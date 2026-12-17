@@ -2,7 +2,7 @@ table	row	column	kind	value
 sample	all	n	n	1200
 sample	all	group_small	count	masked
 sample	all	group_large	count	250
-sample	all	duration	seconds	1800
+sample	all	runtime_s	estimate	1.800e+03
 sample	all	method	label	Linear model
 model	intercept	estimate	estimate	1.234e-02
 model	intercept	se	estimate	2.500e-03

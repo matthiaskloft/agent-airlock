@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from agent_airlock import export, ledger, render, shape
-from agent_airlock.config import Config, ConfigError, load_config
+from agent_airlock.config import Config, ConfigError, load_config, settings_hash, settings_text
 from agent_airlock.export import Finding
 from agent_airlock.hosts import windows
 
@@ -23,6 +23,11 @@ def _print_findings(findings: Sequence[Finding]) -> None:
         where = "file" if f.line == 0 else f"line {f.line}"
         field = f" ({f.field})" if f.field else ""
         print(f"refused: {where}: {f.code}{field}")
+
+
+def _print_settings(config: Config) -> None:
+    print(settings_text(config.export))
+    print(f"settings {settings_hash(config.export)}")
 
 
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -68,6 +73,7 @@ def cmd_shape(config: Config, args: argparse.Namespace) -> int:
     if args.out is not None:
         args.out.write_bytes(shape.shape_bytes(cells))
     print(render.render_text(cells))
+    _print_settings(config)
     print(f"shape {shape.shape_hash(cells)}")
     return EXIT_OK
 
@@ -97,6 +103,7 @@ def cmd_check(config: Config, args: argparse.Namespace) -> int:
         _print_findings(findings)
         return EXIT_REFUSED
     print(render.render_text(cells))
+    _print_settings(config)
     print(f"matches shape {shape.shape_hash(approved)}; all rules passed")
     return EXIT_OK
 

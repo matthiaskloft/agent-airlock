@@ -86,7 +86,9 @@ def run_in_container(
     """Run `sh -c <script>` with exactly the argv that podman_argv builds."""
     config = Config(
         name="example",
-        export=ExportRules(),
+        export=ExportRules(
+            max_lines=2000, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10
+        ),
         runs_per_day=0,
         run=RunSettings(entry=("sh", "-c", script), steps=("run",), memory="256m", pids=64),
         image_digests=(image_digest,),

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from agent_airlock import rules
 from agent_airlock.config import ExportRules
 
-KINDS = ("count", "n", "estimate", "seconds", "label")
+KINDS = ("count", "n", "estimate", "label")
 
 FINDING_CODES = (
     "bad_byte",
@@ -140,11 +140,9 @@ def parse_lines(
 def value_allowed(kind: str, value: str, export_rules: ExportRules) -> bool:
     """Whether `value` is the one allowed spelling for its kind."""
     if kind == "count":
-        return rules.count_allowed(value, export_rules.count_mask_below)
+        return rules.count_allowed(value, export_rules.count_mask_below, export_rules.count_base)
     if kind == "n":
         return rules.n_allowed(value, export_rules.n_base)
-    if kind == "seconds":
-        return rules.seconds_allowed(value, export_rules.seconds_base)
     if kind == "estimate":
         return rules.estimate_allowed(value, export_rules.estimate_digits)
     if kind == "label":

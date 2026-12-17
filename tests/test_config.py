@@ -2,7 +2,15 @@ from pathlib import Path
 
 import pytest
 
-from agent_airlock.config import ConfigError, ExportRules, WindowsHost, load_config, parse_config
+from agent_airlock.config import (
+    ConfigError,
+    ExportRules,
+    WindowsHost,
+    load_config,
+    parse_config,
+    settings_hash,
+    settings_text,
+)
 
 BASE = """
 [project]
@@ -12,7 +20,7 @@ name = "example"
 max_lines = 2000
 estimate_digits = 4
 n_base = 10
-seconds_base = 60
+count_base = 1
 count_mask_below = 10
 
 [run]
@@ -45,7 +53,9 @@ runner_user = "user_b"
 def test_minimal_defaults() -> None:
     config = parse_config(BASE)
     assert config.name == "example"
-    assert config.export == ExportRules()
+    assert config.export == ExportRules(
+        max_lines=2000, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10
+    )
     assert config.runs_per_day == 0
     assert config.image_digests == ()
     assert config.windows == WindowsHost()
@@ -80,22 +90,25 @@ def test_load(tmp_path: Path) -> None:
         ('name = "example"', 'name = "example"\nextra = 1'),
         ("max_lines = 2000", "max_lines = 0"),
         ("max_lines = 2000", "max_lines = 100001"),
-        ("max_lines = 2000", "max_lines = 10001"),
+        ("count_mask_below = 10", "count_mask_below = 2\ncount_base = 4"),
         ("max_lines = 2000", "max_lines = true"),
         ("max_lines = 2000", "max_lines = 2000.0"),
         ("max_lines = 2000", 'max_lines = "2000"'),
         ("max_lines = 2000\n", ""),
         ("estimate_digits = 4", "estimate_digits = 0"),
         ("estimate_digits = 4", "estimate_digits = 9"),
-        ("estimate_digits = 4", "estimate_digits = 7"),
-        ("n_base = 10", "n_base = 4"),
+        ("count_mask_below = 10", "count_mask_below = 1"),
+        ("n_base = 10", "n_base = 1"),
         ("n_base = 10", "n_base = 1000001"),
-        ("seconds_base = 60", "seconds_base = 59"),
-        ("seconds_base = 60", "seconds_base = 1000001"),
-        ("count_mask_below = 10", "count_mask_below = 4"),
+        ("count_base = 1", "count_base = 0"),
+        ("count_base = 1", "count_base = 1000001"),
+        ("count_base = 1", "count_base = 3"),
+        ("count_base = 1\n", ""),
+        ("count_base = 1", "count_base = 1\nseconds_base = 60"),
+        ("estimate_digits = 4", "estimate_digits = -1"),
         ("count_mask_below = 10", "count_mask_below = 1000001"),
         ("n_base = 10", "n_base = 0"),
-        ("seconds_base = 60", "seconds_base = false"),
+        ("count_base = 1", "count_base = false"),
         ("count_mask_below = 10", "count_mask_below = 0"),
         ('entry = ["tool", "render", "main.qmd"]', "entry = []"),
         ('entry = ["tool", "render", "main.qmd"]', 'entry = ["tool", ""]'),
@@ -160,12 +173,15 @@ def test_bad_value_message_does_not_echo() -> None:
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        ("max_lines = 2000", "max_lines = 10000"),
-        ("estimate_digits = 4", "estimate_digits = 6"),
-        ("n_base = 10", "n_base = 5"),
+        ("max_lines = 2000", "max_lines = 1"),
+        ("max_lines = 2000", "max_lines = 100000"),
+        ("estimate_digits = 4", "estimate_digits = 1"),
+        ("estimate_digits = 4", "estimate_digits = 8"),
+        ("n_base = 10", "n_base = 2"),
         ("n_base = 10", "n_base = 1000000"),
-        ("seconds_base = 60", "seconds_base = 1000000"),
-        ("count_mask_below = 10", "count_mask_below = 5"),
+        ("count_base = 1", "count_base = 5"),
+        ("count_base = 1", "count_base = 10"),
+        ("count_mask_below = 10", "count_mask_below = 2"),
         ("count_mask_below = 10", "count_mask_below = 1000000"),
     ],
 )
@@ -196,3 +212,59 @@ def test_windows_host_refused(a: str, r: str, au: str, ru: str) -> None:
 def test_windows_host_allowed() -> None:
     config = parse_config(BASE + WIN.format(a="dist-a", r="dist-b", au="rooter", ru="user_b"))
     assert config.windows.agent_user == "rooter"
+
+
+def test_limits_upper_count_base() -> None:
+    text = BASE.replace("count_base = 1", "count_base = 1000000").replace(
+        "count_mask_below = 10", "count_mask_below = 1000000"
+    )
+    assert parse_config(text).export.count_base == 1000000
+
+
+def test_seconds_base_is_an_unknown_key() -> None:
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(BASE.replace("count_base = 1", "count_base = 1\nseconds_base = 60"))
+
+
+def test_mask_below_must_be_a_multiple_of_count_base() -> None:
+    with pytest.raises(ConfigError, match="multiple"):
+        parse_config(BASE.replace("count_base = 1", "count_base = 3"))
+    rules = parse_config(BASE.replace("count_base = 1", "count_base = 5")).export
+    assert rules.count_base == 5
+
+
+def test_export_rules_have_no_defaults() -> None:
+    with pytest.raises(TypeError):
+        ExportRules()  # type: ignore[call-arg]
+
+
+def test_settings_line_and_hash() -> None:
+    rules = ExportRules(
+        max_lines=2000, estimate_digits=4, n_base=10, count_base=5, count_mask_below=10
+    )
+    line = settings_text(rules)
+    assert line == (
+        "settings: count_mask_below=10 count_base=5 n_base=10 estimate_digits=4 max_lines=2000"
+    )
+    # Recorded independently: sha256 of the line above plus a line feed.
+    import hashlib
+
+    assert settings_hash(rules) == hashlib.sha256(line.encode("ascii") + b"\n").hexdigest()
+    assert len(settings_hash(rules)) == 64
+    other = ExportRules(
+        max_lines=2000, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10
+    )
+    assert settings_hash(other) != settings_hash(rules)
+
+
+TEMPLATE = Path(__file__).resolve().parents[1] / "templates" / "airlock.toml"
+
+
+def test_template_parses_with_the_suggested_values() -> None:
+    config = load_config(TEMPLATE)
+    assert config.export == ExportRules(
+        max_lines=2000, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10
+    )
+    first = TEMPLATE.read_text(encoding="ascii").splitlines()[0]
+    assert first.startswith("#")
+    assert "docs/disclosure-settings.md" in first

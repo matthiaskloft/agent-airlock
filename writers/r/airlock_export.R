@@ -14,8 +14,9 @@
 #   airlock_write(cells, "export.tsv")
 #
 # The digits and bases passed here must be the values of the project's configuration file.
-# Counts: airlock_count(x, mask_below) gives the word masked for 1 to mask_below - 1, and the
-# exact whole number for 0 and for mask_below and above.
+# Counts: airlock_count(x, mask_below, base) gives the word masked for 1 to mask_below - 1,
+# 0 for 0, and for mask_below and above the nearest multiple of base (half up); base 1 gives the
+# exact count. mask_below must be a multiple of base. Run times are reported as estimates.
 #
 # This file is ASCII only on purpose.
 
@@ -112,10 +113,6 @@ airlock_n <- function(x, base) {
   .airlock_multiple(x, base, "n")
 }
 
-airlock_seconds <- function(x, base) {
-  .airlock_multiple(x, base, "seconds")
-}
-
 airlock_label <- function(x) {
   x <- .airlock_string(x, "a label")
   codes <- .airlock_codes(x)
@@ -130,8 +127,12 @@ airlock_label <- function(x) {
   x
 }
 
-airlock_count <- function(x, mask_below) {
+airlock_count <- function(x, mask_below, base) {
   mask_below <- .airlock_whole(mask_below, "mask_below", 1)
+  base <- .airlock_whole(base, "base", 1)
+  if (mask_below %% base != 0) {
+    .airlock_stop("mask_below must be a multiple of base")
+  }
   if (length(x) != 1L || !is.numeric(x) || is.na(x) || !is.finite(x)) {
     .airlock_stop("a count must be one finite number")
   }
@@ -141,11 +142,17 @@ airlock_count <- function(x, mask_below) {
   if (x >= 1 && x < mask_below) {
     return(structure("masked", class = "airlock_count"))
   }
-  structure(sprintf("%.0f", as.numeric(x)), class = "airlock_count")
+  # Half up. Since mask_below is a multiple of base, a count at or above mask_below never
+  # rounds below it, and a masked count is never rounded up into a number.
+  rounded <- floor(as.numeric(x) / base + 0.5) * base
+  if (rounded > 999999999) {
+    .airlock_stop("a count has more than nine digits after rounding")
+  }
+  structure(sprintf("%.0f", rounded), class = "airlock_count")
 }
 
 # `value` is the text made by one of the functions above, for the same `kind`. A count must
-# come from airlock_count, which knows mask_below.
+# come from airlock_count, which knows mask_below and base.
 airlock_cell <- function(table, row, column, kind, value) {
   .airlock_cell(table, row, column, kind, value, FALSE)
 }
@@ -158,11 +165,11 @@ airlock_cell <- function(table, row, column, kind, value) {
     }
   }
   kind <- .airlock_string(kind, "kind")
-  if (!(kind %in% c("count", "n", "estimate", "seconds", "label"))) {
+  if (!(kind %in% c("count", "n", "estimate", "label"))) {
     .airlock_stop("kind is not allowed")
   }
   if (identical(kind, "count")) {
-    # The cell does not know mask_below, so only a value made by airlock_count is accepted.
+    # The cell does not know mask_below or base, so only a value made by airlock_count is accepted.
     if (!made_here && !inherits(value, "airlock_count")) {
       .airlock_stop("a count value must be made with airlock_count")
     }

@@ -12,19 +12,24 @@ EXPORT = (
     b"tab1\trow_a\tcol_x\tn\t120\n"
     b"tab1\trow_a\tcol_y\testimate\t1.234e-02\n"
     b"tab1\trow_b\tcol_x\tlabel\tGroup A\n"
-    b"tab2\trow_a\tcol_x\tseconds\t180\n"
+    b"tab2\trow_a\tcol_x\tcount\t250\n"
 )
 SHAPE = (
     b"table\trow\tcolumn\tkind\tvalue\n"
     b"tab1\trow_a\tcol_x\tn\t\n"
     b"tab1\trow_a\tcol_y\testimate\t\n"
     b"tab1\trow_b\tcol_x\tlabel\tGroup A\n"
-    b"tab2\trow_a\tcol_x\tseconds\t\n"
+    b"tab2\trow_a\tcol_x\tcount\t\n"
 )
 
 
 def cells() -> tuple[Cell, ...]:
-    parsed, findings = parse_export(EXPORT, ExportRules())
+    parsed, findings = parse_export(
+        EXPORT,
+        ExportRules(
+            max_lines=2000, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10
+        ),
+    )
     assert findings == ()
     return parsed
 

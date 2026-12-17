@@ -7,7 +7,7 @@ name = "example"
 max_lines = 100
 estimate_digits = 4
 n_base = 10
-seconds_base = 60
+count_base = 1
 count_mask_below = 10
 
 [run]

@@ -1,4 +1,5 @@
 import re
+from dataclasses import replace
 
 import pytest
 
@@ -6,7 +7,7 @@ from agent_airlock import rules
 from agent_airlock.config import ExportRules
 from agent_airlock.export import FINDING_CODES, Cell, Finding, parse_export
 
-RULES = ExportRules()
+RULES = ExportRules(max_lines=2000, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10)
 HEADER = b"table\trow\tcolumn\tkind\tvalue\n"
 
 
@@ -14,7 +15,7 @@ HEADER = b"table\trow\tcolumn\tkind\tvalue\n"
 def counts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand-in for the maintainer's count rule: 0 or a whole number >= mask_below."""
 
-    def fake(value: str, mask_below: int) -> bool:
+    def fake(value: str, mask_below: int, base: int) -> bool:
         return re.fullmatch("0|[1-9][0-9]{0,8}", value) is not None and (
             value == "0" or int(value) >= mask_below
         )
@@ -38,7 +39,7 @@ VALID = (
     + line("tab1", "row_a", "col_x", "n", "120")
     + line("tab1", "row_a", "col_y", "estimate", "1.234e-02")
     + line("tab1", "row_b", "col_x", "label", "Group A")
-    + line("tab2", "row_a", "col_x", "seconds", "180")
+    + line("tab2", "row_a", "col_x", "n", "180")
     + line("tab2", "row_a", "col_y", "estimate", "NA")
 )
 
@@ -60,6 +61,20 @@ def test_count_with_the_real_rule() -> None:
     ok = HEADER + line("t", "r", "c1", "count", "masked") + line("t", "r", "c2", "count", "50")
     assert codes(ok) == []
     assert codes(HEADER + line("t", "r", "c", "count", "7")) == [(2, "bad_value", "value")]
+
+
+def test_count_base_from_the_rules() -> None:
+    by_five = replace(RULES, count_base=5)
+    ok = HEADER + line("t", "r", "a", "count", "15") + line("t", "r", "b", "count", "0")
+    assert codes(ok, by_five) == []
+    assert codes(HEADER + line("t", "r", "c", "count", "12"), by_five) == [
+        (2, "bad_value", "value")
+    ]
+    assert codes(HEADER + line("t", "r", "c", "count", "12")) == []
+
+
+def test_seconds_is_not_a_kind() -> None:
+    assert codes(HEADER + line("t", "r", "c", "seconds", "180")) == [(2, "bad_kind", "kind")]
 
 
 def test_finding_codes_fixed() -> None:
@@ -126,7 +141,7 @@ def test_line_too_long() -> None:
 
 
 def test_too_many_lines() -> None:
-    small = ExportRules(max_lines=2)
+    small = replace(RULES, max_lines=2)
     two = HEADER + line("t", "r", "a", "n", "10") + line("t", "r", "b", "n", "10")
     assert codes(two, small) == []
     three = two + line("t", "r", "c", "n", "10")
@@ -187,8 +202,6 @@ def test_duplicate_cell() -> None:
         ("n", " 10"),
         ("n", "-10"),
         ("n", "1000000000"),
-        ("seconds", "90"),
-        ("seconds", "060"),
         ("estimate", "-0.000e+00"),
         ("estimate", "1.2340e-02"),
         ("estimate", "1.234E-02"),
@@ -218,7 +231,7 @@ def test_bad_value(kind: str, value: str) -> None:
     ],
 )
 def test_estimate_digits(digits: int, good: str, bad: str) -> None:
-    export_rules = ExportRules(estimate_digits=digits)
+    export_rules = replace(RULES, estimate_digits=digits)
     assert codes(HEADER + line("t", "r", "c", "estimate", good), export_rules) == []
     assert codes(HEADER + line("t", "r", "c", "estimate", bad), export_rules) == [
         (2, "bad_value", "value")
@@ -226,7 +239,7 @@ def test_estimate_digits(digits: int, good: str, bad: str) -> None:
 
 
 def test_n_base() -> None:
-    export_rules = ExportRules(n_base=5)
+    export_rules = replace(RULES, n_base=5)
     assert codes(HEADER + line("t", "r", "c", "n", "15"), export_rules) == []
 
 
@@ -252,7 +265,7 @@ def test_whole_file_findings_first() -> None:
 
 
 def test_too_large_before_splitting() -> None:
-    small = ExportRules(max_lines=2)
+    small = replace(RULES, max_lines=2)
     limit = (2 + 1) * 301
     assert codes(HEADER + line("t", "r", "a", "n", "10"), small) == []
     data = HEADER + b"\n" * (limit - len(HEADER) + 1)

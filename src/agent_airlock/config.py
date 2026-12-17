@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import tomllib
 from dataclasses import dataclass
@@ -15,11 +16,13 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class ExportRules:
-    max_lines: int = 2000
-    estimate_digits: int = 4
-    n_base: int = 10
-    seconds_base: int = 60
-    count_mask_below: int = 10
+    """The disclosure settings of a project. No defaults: every value is the project's decision."""
+
+    max_lines: int
+    estimate_digits: int
+    n_base: int
+    count_base: int
+    count_mask_below: int
 
 
 @dataclass(frozen=True)
@@ -48,13 +51,16 @@ class Config:
     windows: WindowsHost
 
 
-# Floors and ceilings: policy defaults of the kit. A configuration cannot go beyond them, so it
-# cannot silently switch a protection off.
-MIN_COUNT_MASK_BELOW = 5
-MIN_N_BASE = 5
-MIN_SECONDS_BASE = 60
-MAX_ESTIMATE_DIGITS = 6
-MAX_LINES = 10000
+# Ranges of the [export] settings. They are not policy: every value inside them is the project's
+# decision. They only make sure that no protection can be switched off (no masking, no rounding,
+# unbounded digits or lines). Policy advice lives in docs/disclosure-settings.md.
+MIN_COUNT_MASK_BELOW = 2
+MIN_N_BASE = 2
+MIN_COUNT_BASE = 1
+MIN_ESTIMATE_DIGITS = 1
+MAX_ESTIMATE_DIGITS = 8
+MIN_LINES = 1
+MAX_LINES = 100000
 MAX_BASE = 1000000
 
 _NAME = "[a-z0-9][a-z0-9_-]{0,39}"
@@ -141,15 +147,20 @@ def parse_config(text: str) -> Config:
     _keys(
         export,
         "export",
-        {"max_lines", "estimate_digits", "n_base", "seconds_base", "count_mask_below"},
+        {"max_lines", "estimate_digits", "n_base", "count_base", "count_mask_below"},
     )
     rules = ExportRules(
-        max_lines=_int(export, "export", "max_lines", 1, MAX_LINES),
-        estimate_digits=_int(export, "export", "estimate_digits", 1, MAX_ESTIMATE_DIGITS),
+        max_lines=_int(export, "export", "max_lines", MIN_LINES, MAX_LINES),
+        estimate_digits=_int(
+            export, "export", "estimate_digits", MIN_ESTIMATE_DIGITS, MAX_ESTIMATE_DIGITS
+        ),
         n_base=_int(export, "export", "n_base", MIN_N_BASE, MAX_BASE),
-        seconds_base=_int(export, "export", "seconds_base", MIN_SECONDS_BASE, MAX_BASE),
+        count_base=_int(export, "export", "count_base", MIN_COUNT_BASE, MAX_BASE),
         count_mask_below=_int(export, "export", "count_mask_below", MIN_COUNT_MASK_BELOW, MAX_BASE),
     )
+    # A count at or above count_mask_below must not round to a number below it.
+    if rules.count_mask_below % rules.count_base != 0:
+        raise ConfigError("export.count_mask_below is not a multiple of export.count_base")
 
     runs_per_day = 0
     limits = _table(data, "limits", required=False)
@@ -206,6 +217,20 @@ def parse_config(text: str) -> Config:
         image_digests=digests,
         windows=windows,
     )
+
+
+def settings_text(rules: ExportRules) -> str:
+    """The one line of disclosure settings shown where a person approves."""
+    return (
+        f"settings: count_mask_below={rules.count_mask_below} count_base={rules.count_base}"
+        f" n_base={rules.n_base} estimate_digits={rules.estimate_digits}"
+        f" max_lines={rules.max_lines}"
+    )
+
+
+def settings_hash(rules: ExportRules) -> str:
+    """SHA-256, lower-case hex, of the settings line followed by a line feed."""
+    return hashlib.sha256((settings_text(rules) + "\n").encode("ascii")).hexdigest()
 
 
 def load_config(path: Path) -> Config:

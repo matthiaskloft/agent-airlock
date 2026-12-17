@@ -18,7 +18,8 @@ pytestmark = pytest.mark.needs_r
 
 WRITER = Path(__file__).resolve().parents[2] / "writers" / "r" / "airlock_export.R"
 N_BASE = 10
-SECONDS_BASE = 60
+COUNT_MASK_BELOW = 10
+COUNT_BASE = 5
 
 # name, R expression, the same number in Python (None: NA)
 ESTIMATES: tuple[tuple[str, str, float | None], ...] = (
@@ -46,11 +47,8 @@ WHOLE: tuple[tuple[str, str, str], ...] = (
     ("n_rounded", "airlock_n(1234567, N_BASE)", "1234570"),
     ("n_int", "airlock_n(250L, N_BASE)", "250"),
     ("n_max", "airlock_n(999999990, N_BASE)", "999999990"),
-    ("s_big", "airlock_seconds(86400 * 30, SECONDS_BASE)", "2592000"),
-    ("s_round", "airlock_seconds(100000007, SECONDS_BASE)", "100000020"),
-    ("s_zero", "airlock_seconds(0, SECONDS_BASE)", "0"),
 )
-# name, R expression, expected text (mask_below 10)
+# name, R expression, expected text (mask_below 10, base 1: exact counts)
 COUNTS: tuple[tuple[str, str, str], ...] = (
     ("c0", "0", "0"),
     ("c1", "1", "masked"),
@@ -60,6 +58,18 @@ COUNTS: tuple[tuple[str, str, str], ...] = (
     ("c100000", "100000", "100000"),
     ("cmax", "999999999", "999999999"),
 )
+# name, R expression, expected text (mask_below 10, base 5: rounded half up, never below 10)
+ROUNDED_COUNTS: tuple[tuple[str, str, str], ...] = (
+    ("r0", "0", "0"),
+    ("r3", "3", "masked"),
+    ("r9", "9", "masked"),
+    ("r10", "10", "10"),
+    ("r12", "12", "10"),
+    ("r13", "13", "15"),
+    ("r17", "17", "15"),
+    ("r100003", "100003", "100005"),
+    ("rint", "12L", "10"),
+)
 LABELS: tuple[tuple[str, str], ...] = (
     ("Linear model", "Linear model"),
     ("a", "a"),
@@ -68,13 +78,13 @@ LABELS: tuple[tuple[str, str], ...] = (
 )
 
 
-def rules(digits: int) -> ExportRules:
+def rules(digits: int, count_base: int = 1) -> ExportRules:
     return ExportRules(
         max_lines=2000,
         estimate_digits=digits,
         n_base=N_BASE,
-        seconds_base=SECONDS_BASE,
-        count_mask_below=10,
+        count_base=count_base,
+        count_mask_below=COUNT_MASK_BELOW,
     )
 
 
@@ -94,7 +104,8 @@ def driver(body: str) -> str:
         "out <- args[2]\n"
         "digits <- as.integer(args[3])\n"
         f"N_BASE <- {N_BASE}\n"
-        f"SECONDS_BASE <- {SECONDS_BASE}\n" + body
+        f"COUNT_MASK_BELOW <- {COUNT_MASK_BELOW}\n"
+        f"COUNT_BASE <- {COUNT_BASE}\n" + body
     )
 
 
@@ -109,10 +120,12 @@ def full_driver() -> str:
             f'airlock_cell("est", "{name}", "v", "estimate", airlock_estimate({expr}, digits))'
         )
     for name, expr, _ in WHOLE:
-        kind = "n" if name.startswith("n_") else "seconds"
-        cells.append(f'airlock_cell("whole", "{name}", "v", "{kind}", {expr})')
+        cells.append(f'airlock_cell("whole", "{name}", "v", "n", {expr})')
     for name, expr, _ in COUNTS:
-        cells.append(f'airlock_cell("cnt", "{name}", "v", "count", airlock_count({expr}, 10))')
+        cells.append(
+            f'airlock_cell("cnt", "{name}", "v", "count", '
+            f"airlock_count({expr}, COUNT_MASK_BELOW, 1))"
+        )
     for index, (text, _) in enumerate(LABELS):
         cells.append(
             f'airlock_cell("lab", "l{index}", "v", "label", airlock_label({r_string(text)}))'
@@ -145,6 +158,31 @@ def export_for(
 
 def value_of(cells: tuple[Cell, ...], table: str, row: str) -> str:
     return next(c.value for c in cells if c.table == table and c.row == row)
+
+
+def rounded_counts_driver() -> str:
+    cells = [
+        f'airlock_cell("rc", "{name}", "v", "count", '
+        f"airlock_count({expr}, COUNT_MASK_BELOW, COUNT_BASE))"
+        for name, expr, _ in ROUNDED_COUNTS
+    ]
+    return driver("cells <- list(\n  " + ",\n  ".join(cells) + "\n)\nairlock_write(cells, out)\n")
+
+
+def test_rounded_counts_pass_the_gate_with_count_base(rscript: str, tmp_path: Path) -> None:
+    script, out = tmp_path / "driver.R", tmp_path / "export.tsv"
+    script.write_text(rounded_counts_driver(), encoding="ascii", newline="\n")
+    done = run_r(rscript, script, out, 4)
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    data = out.read_bytes()
+    cells, findings = parse_export(data, rules(4, COUNT_BASE))
+    assert findings == ()
+    for name, _expr, expected in ROUNDED_COUNTS:
+        assert value_of(cells, "rc", name) == expected, name
+    # Control: the check above means something only if the gate refuses a count that is not a
+    # multiple of the base.
+    _, refused = parse_export(data.replace(b"\t15\n", b"\t13\n"), rules(4, COUNT_BASE))
+    assert refused
 
 
 @pytest.mark.parametrize("digits", range(1, 7))
@@ -255,18 +293,21 @@ ERRORS: tuple[tuple[str, str], ...] = (
     ("n_nan", "airlock_n(NaN, 10)"),
     ("n_na", "airlock_n(NA, 10)"),
     ("n_ten_digits", "airlock_n(1e10, 10)"),
-    ("seconds_inf", "airlock_seconds(Inf, 60)"),
-    ("count_na", "airlock_count(NA, 10)"),
-    ("count_nan", "airlock_count(NaN, 10)"),
-    ("count_inf", "airlock_count(Inf, 10)"),
-    ("count_negative", "airlock_count(-1, 10)"),
-    ("count_fraction", "airlock_count(2.5, 10)"),
-    ("count_too_big", "airlock_count(1e9, 10)"),
-    ("count_vector", "airlock_count(c(1, 2), 10)"),
-    ("count_text", 'airlock_count("5", 10)'),
-    ("count_mask_zero", "airlock_count(5, 0)"),
-    ("count_mask_fraction", "airlock_count(5, 2.5)"),
-    ("count_mask_na", "airlock_count(5, NA)"),
+    ("count_na", "airlock_count(NA, 10, 1)"),
+    ("count_nan", "airlock_count(NaN, 10, 1)"),
+    ("count_inf", "airlock_count(Inf, 10, 1)"),
+    ("count_negative", "airlock_count(-1, 10, 1)"),
+    ("count_fraction", "airlock_count(2.5, 10, 1)"),
+    ("count_too_big", "airlock_count(1e9, 10, 1)"),
+    ("count_rounds_too_big", "airlock_count(999999998, 10, 5)"),
+    ("count_base_zero", "airlock_count(5, 10, 0)"),
+    ("count_base_na", "airlock_count(5, 10, NA)"),
+    ("count_mask_not_multiple", "airlock_count(20, 12, 5)"),
+    ("count_vector", "airlock_count(c(1, 2), 10, 1)"),
+    ("count_text", 'airlock_count("5", 10, 1)'),
+    ("count_mask_zero", "airlock_count(5, 0, 1)"),
+    ("count_mask_fraction", "airlock_count(5, 2.5, 1)"),
+    ("count_mask_na", "airlock_count(5, NA, 1)"),
 )
 
 

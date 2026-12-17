@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,7 @@ name = "example"
 max_lines = 100
 estimate_digits = 4
 n_base = 10
-seconds_base = 60
+count_base = 1
 count_mask_below = 10
 
 [run]
@@ -70,7 +72,24 @@ def test_shape_then_matching_export_passes(
     real = write(project, "export.tsv", REAL)
     capsys.readouterr()
     assert check(project, real, shape_file, digest) == cli.EXIT_OK
-    assert f"matches shape {digest}; all rules passed" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"matches shape {digest}; all rules passed" in out
+    settings = (
+        "settings: count_mask_below=10 count_base=1 n_base=10 estimate_digits=4 max_lines=100\n"
+    )
+    settings_hash = hashlib.sha256(settings.encode("ascii")).hexdigest()
+    assert settings + f"settings {settings_hash}\nmatches shape {digest}" in out
+
+
+def test_shape_prints_settings_before_the_shape_hash(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    preview = write(project, "preview.tsv", PREVIEW)
+    assert run(project, "shape", preview) == cli.EXIT_OK
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-3].startswith("settings: count_mask_below=10 count_base=1 ")
+    assert re.fullmatch("settings [0-9a-f]{64}", lines[-2])
+    assert re.fullmatch("shape [0-9a-f]{64}", lines[-1])
 
 
 def test_shape_file_with_other_hash_is_refused(project: Path) -> None:

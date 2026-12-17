@@ -18,21 +18,24 @@ def _is_int(value: object) -> bool:
     return type(value) is int
 
 
-def count_allowed(value: str, mask_below: int) -> bool:
+def count_allowed(value: str, mask_below: int, base: int) -> bool:
     """Whether `value` is an allowed spelling of a count.
 
     Counts from 1 to `mask_below - 1` describe few people and must not leave as numbers:
-    the only spelling for them is the word `masked`. 0 and counts from `mask_below` on are
-    written exactly (maintainer's decision: an empty group may be told from a small one).
+    the only spelling for them is the word `masked`. 0 is written as `0` (maintainer's decision:
+    an empty group may be told from a small one). A count from `mask_below` on is a multiple of
+    `base`; base 1 means exact counts.
     """
     if type(value) is not str or not _is_int(mask_below) or mask_below < 1:
+        return False
+    if not _is_int(base) or base < 1:
         return False
     if value == MASKED:
         return True
     if re.fullmatch(_WHOLE, value) is None:
         return False
     number = int(value)
-    return number == 0 or number >= mask_below
+    return number == 0 or (number >= mask_below and number % base == 0)
 
 
 def _multiple_allowed(value: str, base: int) -> bool:
@@ -44,11 +47,6 @@ def _multiple_allowed(value: str, base: int) -> bool:
 
 
 def n_allowed(value: str, base: int) -> bool:
-    """`0` or a whole number without leading zeros, at most nine digits, a multiple of `base`."""
-    return _multiple_allowed(value, base)
-
-
-def seconds_allowed(value: str, base: int) -> bool:
     """`0` or a whole number without leading zeros, at most nine digits, a multiple of `base`."""
     return _multiple_allowed(value, base)
 

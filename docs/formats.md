@@ -21,11 +21,11 @@ Written by the project, read with `tomllib`. Unknown keys and tables are refused
 name = "example"                      # [a-z0-9][a-z0-9_-]{0,39}
 
 [export]
-max_lines = 2000                      # data lines, 1 to 10000
-estimate_digits = 4                   # significant digits, 1 to 6
-n_base = 10                           # n must be a multiple of this, 5 to 1000000
-seconds_base = 60                     # seconds must be a multiple of this, 60 to 1000000
-count_mask_below = 10                 # counts from 1 to this minus 1 must be masked, 5 to 1000000
+count_mask_below = 10                 # counts from 1 to this minus 1 must be masked, 2 to 1000000
+count_base = 1                        # exact counts must be a multiple of this, 1 to 1000000
+n_base = 10                           # n must be a multiple of this, 2 to 1000000
+estimate_digits = 4                   # significant digits, 1 to 8
+max_lines = 2000                      # data lines, 1 to 100000
 
 [limits]
 runs_per_day = 0                      # 0 = no limit
@@ -46,10 +46,25 @@ agent_user = "agent"
 runner_user = "runner"
 ```
 
-The limits of `[export]` are policy defaults of the kit (module constants `MIN_COUNT_MASK_BELOW`,
-`MIN_N_BASE`, `MIN_SECONDS_BASE`, `MAX_ESTIMATE_DIGITS`, `MAX_LINES`, `MAX_BASE` in
-`agent_airlock.config`): a configuration cannot go beyond them and so cannot silently switch a
-protection off.
+Every key of `[export]` is required and has no default: each value is the project's (the data
+owner's) decision. `templates/airlock.toml` is a commented starting point with suggested values;
+advice on choosing them is in `docs/disclosure-settings.md`. The ranges above are not policy;
+they only make sure that no protection can be switched off (module constants
+`MIN_COUNT_MASK_BELOW`, `MIN_N_BASE`, `MIN_COUNT_BASE`, `MIN_ESTIMATE_DIGITS`,
+`MAX_ESTIMATE_DIGITS`, `MIN_LINES`, `MAX_LINES`, `MAX_BASE` in `agent_airlock.config`).
+`count_mask_below` must be a multiple of `count_base`, so that a count at or above
+`count_mask_below` cannot round to a number below it; a configuration where it is not is refused.
+
+The settings are shown where a person approves. `settings_text(rules)` is the one line
+
+```text
+settings: count_mask_below=<v> count_base=<v> n_base=<v> estimate_digits=<v> max_lines=<v>
+```
+
+with the values as decimal integers, and `settings_hash(rules)` is the SHA-256, in lower-case hex,
+of that line followed by one line feed. `airlock shape` and `airlock check` print the settings line
+and then `settings <hash>` before their shape hash line. Binding an approval to the settings hash
+comes with the approval commands; until then the line is shown, not checked.
 
 `[limits]`, `[image]` and `[hosts.windows]` are optional with the defaults shown (`digests`
 defaults to empty). The two distribution names must differ also when case is ignored (WSL ignores
@@ -60,7 +75,8 @@ class ConfigError(Exception): ...
 
 @dataclass(frozen=True)
 class ExportRules:
-    max_lines: int; estimate_digits: int; n_base: int; seconds_base: int; count_mask_below: int
+    max_lines: int; estimate_digits: int; n_base: int; count_base: int; count_mask_below: int
+    # no defaults: code cannot build rules without stating every value
 
 @dataclass(frozen=True)
 class RunSettings:
@@ -76,6 +92,8 @@ class Config:
     image_digests: tuple[str, ...]; windows: WindowsHost
 
 def load_config(path: Path) -> Config: ...      # raises ConfigError
+def settings_text(rules: ExportRules) -> str: ...
+def settings_hash(rules: ExportRules) -> str: ...
 def parse_config(text: str) -> Config: ...
 ```
 
@@ -99,7 +117,8 @@ Lines:
 - The first line is exactly `table<TAB>row<TAB>column<TAB>kind<TAB>value`.
 - Every other line has exactly five fields separated by single tabs.
 - `table`, `row`, `column`: `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`.
-- `kind`: one of `count`, `n`, `estimate`, `seconds`, `label`.
+- `kind`: one of `count`, `n`, `estimate`, `label`. There is no kind for run times; they are
+  reported as `estimate`.
 - The triple (`table`, `row`, `column`) is unique in the file.
 
 Values. Each kind allows exactly one spelling per value, so that the choice of spelling cannot
@@ -107,19 +126,20 @@ carry information:
 
 | Kind | Allowed |
 |---|---|
-| `count` | the word `masked`; or `0`; or `[1-9][0-9]{0,8}` with a value of at least `count_mask_below`. Counts from 1 to `count_mask_below - 1` have no number spelling: they are written as `masked` |
+| `count` | the word `masked`; or `0`; or `[1-9][0-9]{0,8}` with a value of at least `count_mask_below` that is a multiple of `count_base` (`count_base` 1: exact counts). Counts from 1 to `count_mask_below - 1` have no number spelling: they are written as `masked`, never rounded up into a number |
 | `n` | `0`, or `[1-9][0-9]{0,8}`, and a multiple of `n_base` |
-| `seconds` | `0`, or `[1-9][0-9]{0,8}`, and a multiple of `seconds_base` |
 | `estimate` | `NA`, or scientific notation with exactly `estimate_digits` significant digits: an optional `-`, one digit `1` to `9`, a `.` and `estimate_digits - 1` digits (the `.` is left out when `estimate_digits` is 1), `e`, a sign `+` or `-`, and exactly two digits. Zero is written with the digit `0`, zeros after the point, `e+00` and no minus sign. `e-00` is not allowed. Examples for 4 digits: `1.234e-02`, `-9.870e+01`, `0.000e+00` |
 | `label` | `[A-Za-z0-9][A-Za-z0-9_. :-]{0,63}`, no space at the end, no two spaces in a row |
 
 Projects that write the export from R use `writers/r/airlock_export.R`. `formatC` alone is not
 enough: it writes `-0.000e+00` for a negative zero and three exponent digits for very small numbers.
+`airlock_count(x, mask_below, base)` writes `masked` for 1 to `mask_below - 1`, `0` for 0, and
+for `mask_below` and above the nearest multiple of `base`, halves rounded up.
 
 Interface, module `agent_airlock.export`:
 
 ```python
-KINDS = ("count", "n", "estimate", "seconds", "label")
+KINDS = ("count", "n", "estimate", "label")
 
 @dataclass(frozen=True)
 class Cell:
@@ -191,9 +211,8 @@ that a label cannot be taken for a number, for a missing estimate or for two cel
 Module `agent_airlock.rules`:
 
 ```python
-def count_allowed(value: str, mask_below: int) -> bool: ...
+def count_allowed(value: str, mask_below: int, base: int) -> bool: ...
 def n_allowed(value: str, base: int) -> bool: ...
-def seconds_allowed(value: str, base: int) -> bool: ...
 def estimate_allowed(value: str, digits: int) -> bool: ...
 def label_allowed(value: str) -> bool: ...
 def estimate_to_plain(value: str) -> str: ...     # for rendering; value already allowed

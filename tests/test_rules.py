@@ -21,7 +21,6 @@ HOSTILE = [
 @pytest.mark.parametrize("value", ["0", "10", "990", "123456780"])
 def test_n_allowed(value: str) -> None:
     assert rules.n_allowed(value, 10)
-    assert rules.seconds_allowed(value, 10)
 
 
 @pytest.mark.parametrize(
@@ -48,12 +47,6 @@ def test_n_allowed(value: str) -> None:
 )
 def test_n_refused(value: str) -> None:
     assert not rules.n_allowed(value, 10)
-    assert not rules.seconds_allowed(value, 10)
-
-
-def test_seconds_base() -> None:
-    assert rules.seconds_allowed("120", 60)
-    assert not rules.seconds_allowed("90", 60)
 
 
 @pytest.mark.parametrize("base", [0, -1, True])
@@ -139,15 +132,15 @@ def test_never_raise(value: str) -> None:
     for digits in range(-1, 10):
         rules.estimate_allowed(value, digits)
     rules.n_allowed(value, 10)
-    rules.seconds_allowed(value, 60)
     rules.label_allowed(value)
     rules.estimate_to_plain(value)
-    rules.count_allowed(value, 10)
+    rules.count_allowed(value, 10, 1)
+    rules.count_allowed(value, 10, 5)
 
 
 @pytest.mark.parametrize("value", ["masked", "0", "10", "11", "250", "999999999"])
 def test_count_allowed(value: str) -> None:
-    assert rules.count_allowed(value, 10) is True
+    assert rules.count_allowed(value, 10, 1) is True
 
 
 @pytest.mark.parametrize(
@@ -156,12 +149,24 @@ def test_count_allowed(value: str) -> None:
      "010", "+10", "-1", "10.0", "1e1", "1_0", "\u0661\u0660", "1000000000", "NA"],
 )  # fmt: skip
 def test_count_refused(value: str) -> None:
-    assert rules.count_allowed(value, 10) is False
+    assert rules.count_allowed(value, 10, 1) is False
 
 
 def test_count_threshold_follows_the_setting() -> None:
-    assert rules.count_allowed("5", 5) is True
-    assert rules.count_allowed("4", 5) is False
-    assert rules.count_allowed("19", 20) is False
-    assert rules.count_allowed("10", 0) is False
-    assert rules.count_allowed("10", True) is False  # type: ignore[arg-type]  # bool is refused
+    assert rules.count_allowed("5", 5, 1) is True
+    assert rules.count_allowed("4", 5, 1) is False
+    assert rules.count_allowed("19", 20, 1) is False
+    assert rules.count_allowed("10", 0, 1) is False
+    assert rules.count_allowed("10", True, 1) is False  # type: ignore[arg-type]  # bool is refused
+
+
+def test_count_base() -> None:
+    assert rules.count_allowed("10", 10, 5) is True
+    assert rules.count_allowed("15", 10, 5) is True
+    assert rules.count_allowed("12", 10, 5) is False
+    assert rules.count_allowed("5", 10, 5) is False
+    assert rules.count_allowed("0", 10, 5) is True
+    assert rules.count_allowed("masked", 10, 5) is True
+    assert rules.count_allowed("15", 10, 0) is False
+    assert rules.count_allowed("15", 10, -5) is False
+    assert rules.count_allowed("15", 10, True) is False  # type: ignore[arg-type]  # bool is refused
