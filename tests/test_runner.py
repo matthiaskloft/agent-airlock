@@ -39,6 +39,7 @@ def test_exact_argv() -> None:
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
+        "--userns=keep-id:uid=65534,gid=65534",
         "--user=65534:65534",
         "--tmpfs=/tmp:rw,noexec,nosuid,size=1g",
         "--memory=8g",

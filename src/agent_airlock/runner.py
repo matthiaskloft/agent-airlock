@@ -81,6 +81,10 @@ def podman_argv(config: Config, paths: RunPaths, image_digest: str) -> list[str]
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
+        # Rootless podman maps the host user to root inside the container. This maps it to
+        # the unprivileged container user instead, so that user can read the mounted folders
+        # and write /out without the folders being opened to others on the host.
+        "--userns=keep-id:uid=65534,gid=65534",
         "--user=65534:65534",
         "--tmpfs=/tmp:rw,noexec,nosuid,size=1g",
         f"--memory={run.memory}",

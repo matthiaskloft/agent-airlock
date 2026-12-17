@@ -286,7 +286,7 @@ def podman_argv(config: Config, paths: RunPaths, image_digest: str) -> list[str]
 ```
 
 The result is, in this order: `podman`, `run`, `--rm`, `--network=none`, `--read-only`,
-`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user=65534:65534`,
+`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--userns=keep-id:uid=65534,gid=65534`, `--user=65534:65534`,
 `--tmpfs=/tmp:rw,noexec,nosuid,size=1g`, `--memory=<memory>`, `--pids-limit=<pids>`,
 `--env=HOME=/tmp`, `--workdir=/code`, `--volume=<code>:/code:ro`, `--volume=<data>:/data:ro`,
 `--volume=<out>:/out:rw`, `--pull=never`, the image as `<image_digest>` (podman accepts an image
