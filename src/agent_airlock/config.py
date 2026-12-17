@@ -1,0 +1,221 @@
+"""The project's configuration file, `airlock.toml` (docs/formats.md, section 1)."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+class ConfigError(Exception):
+    """The configuration file is missing, malformed or holds a value that is not allowed."""
+
+
+@dataclass(frozen=True)
+class ExportRules:
+    max_lines: int = 2000
+    estimate_digits: int = 4
+    n_base: int = 10
+    seconds_base: int = 60
+    count_mask_below: int = 10
+
+
+@dataclass(frozen=True)
+class RunSettings:
+    entry: tuple[str, ...]
+    steps: tuple[str, ...]
+    memory: str = "8g"
+    pids: int = 512
+
+
+@dataclass(frozen=True)
+class WindowsHost:
+    agent_distribution: str = "airlock-agents-nodata"
+    runner_distribution: str = "airlock-runner-offline"
+    agent_user: str = "agent"
+    runner_user: str = "runner"
+
+
+@dataclass(frozen=True)
+class Config:
+    name: str
+    export: ExportRules
+    runs_per_day: int
+    run: RunSettings
+    image_digests: tuple[str, ...]
+    windows: WindowsHost
+
+
+# Floors and ceilings: policy defaults of the kit. A configuration cannot go beyond them, so it
+# cannot silently switch a protection off.
+MIN_COUNT_MASK_BELOW = 5
+MIN_N_BASE = 5
+MIN_SECONDS_BASE = 60
+MAX_ESTIMATE_DIGITS = 6
+MAX_LINES = 10000
+MAX_BASE = 1000000
+
+_NAME = "[a-z0-9][a-z0-9_-]{0,39}"
+_STEP = "[a-z0-9][a-z0-9_-]{0,39}"
+_MEMORY = "[1-9][0-9]{0,5}[mg]"
+_DIGEST = "sha256:[0-9a-f]{64}"
+_DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+_USER = "[a-z_][a-z0-9_-]{0,31}"
+_ENTRY_ARG = "[\\x20-\\x7e]{1,4096}"
+
+
+def _table(data: dict[str, Any], key: str, *, required: bool) -> dict[str, Any] | None:
+    if key not in data:
+        if required:
+            raise ConfigError(f"missing table [{key}]")
+        return None
+    value = data[key]
+    if not isinstance(value, dict):
+        raise ConfigError(f"[{key}] is not a table")
+    return value
+
+
+def _keys(table: dict[str, Any], where: str, allowed: set[str]) -> None:
+    unknown = set(table) - allowed
+    if unknown:
+        raise ConfigError(f"unknown key in [{where}]")
+    missing = allowed - set(table)
+    if missing:
+        # Keys are fixed names from this module, never file content.
+        raise ConfigError(f"missing key in [{where}]: {sorted(missing)[0]}")
+
+
+def _int(table: dict[str, Any], where: str, key: str, low: int, high: int | None) -> int:
+    value = table[key]
+    # bool is a subclass of int: refuse it explicitly.
+    if type(value) is not int:
+        raise ConfigError(f"{where}.{key} is not an integer")
+    if value < low or (high is not None and value > high):
+        raise ConfigError(f"{where}.{key} is out of range")
+    return value
+
+
+def _str(table: dict[str, Any], where: str, key: str, pattern: str) -> str:
+    value = table[key]
+    if type(value) is not str or re.fullmatch(pattern, value, re.ASCII) is None:
+        raise ConfigError(f"{where}.{key} is not allowed")
+    return value
+
+
+def _str_list(
+    table: dict[str, Any], where: str, key: str, pattern: str, *, non_empty: bool, unique: bool
+) -> tuple[str, ...]:
+    value = table[key]
+    if type(value) is not list:
+        raise ConfigError(f"{where}.{key} is not a list")
+    if non_empty and not value:
+        raise ConfigError(f"{where}.{key} is empty")
+    for item in value:
+        if type(item) is not str or re.fullmatch(pattern, item, re.ASCII) is None:
+            raise ConfigError(f"{where}.{key} holds a value that is not allowed")
+    if unique and len(set(value)) != len(value):
+        raise ConfigError(f"{where}.{key} holds a duplicate")
+    return tuple(value)
+
+
+def parse_config(text: str) -> Config:
+    """Parse and validate the text of an `airlock.toml`. Raises ConfigError."""
+    if type(text) is not str:
+        raise ConfigError("configuration is not text")
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        raise ConfigError("configuration is not valid TOML") from None
+    if set(data) - {"project", "export", "limits", "run", "image", "hosts"}:
+        raise ConfigError("unknown table")
+
+    project = _table(data, "project", required=True)
+    assert project is not None
+    _keys(project, "project", {"name"})
+    name = _str(project, "project", "name", _NAME)
+
+    export = _table(data, "export", required=True)
+    assert export is not None
+    _keys(
+        export,
+        "export",
+        {"max_lines", "estimate_digits", "n_base", "seconds_base", "count_mask_below"},
+    )
+    rules = ExportRules(
+        max_lines=_int(export, "export", "max_lines", 1, MAX_LINES),
+        estimate_digits=_int(export, "export", "estimate_digits", 1, MAX_ESTIMATE_DIGITS),
+        n_base=_int(export, "export", "n_base", MIN_N_BASE, MAX_BASE),
+        seconds_base=_int(export, "export", "seconds_base", MIN_SECONDS_BASE, MAX_BASE),
+        count_mask_below=_int(export, "export", "count_mask_below", MIN_COUNT_MASK_BELOW, MAX_BASE),
+    )
+
+    runs_per_day = 0
+    limits = _table(data, "limits", required=False)
+    if limits is not None:
+        _keys(limits, "limits", {"runs_per_day"})
+        runs_per_day = _int(limits, "limits", "runs_per_day", 0, None)
+
+    run = _table(data, "run", required=True)
+    assert run is not None
+    _keys(run, "run", {"entry", "steps", "memory", "pids"})
+    settings = RunSettings(
+        entry=_str_list(run, "run", "entry", _ENTRY_ARG, non_empty=True, unique=False),
+        steps=_str_list(run, "run", "steps", _STEP, non_empty=True, unique=True),
+        memory=_str(run, "run", "memory", _MEMORY),
+        pids=_int(run, "run", "pids", 16, 65536),
+    )
+
+    digests: tuple[str, ...] = ()
+    image = _table(data, "image", required=False)
+    if image is not None:
+        _keys(image, "image", {"digests"})
+        digests = _str_list(image, "image", "digests", _DIGEST, non_empty=False, unique=True)
+
+    windows = WindowsHost()
+    hosts = _table(data, "hosts", required=False)
+    if hosts is not None:
+        if set(hosts) - {"windows"}:
+            raise ConfigError("unknown table in [hosts]")
+        win = _table(hosts, "windows", required=True)
+        assert win is not None
+        where = "hosts.windows"
+        _keys(
+            win,
+            where,
+            {"agent_distribution", "runner_distribution", "agent_user", "runner_user"},
+        )
+        windows = WindowsHost(
+            agent_distribution=_str(win, where, "agent_distribution", _DISTRIBUTION),
+            runner_distribution=_str(win, where, "runner_distribution", _DISTRIBUTION),
+            agent_user=_str(win, where, "agent_user", _USER),
+            runner_user=_str(win, where, "runner_user", _USER),
+        )
+        # WSL compares distribution names without regard to case.
+        if windows.agent_distribution.lower() == windows.runner_distribution.lower():
+            raise ConfigError("hosts.windows: the two distributions must differ")
+        if "root" in (windows.agent_user, windows.runner_user):
+            raise ConfigError("hosts.windows: a user must not be root")
+
+    return Config(
+        name=name,
+        export=rules,
+        runs_per_day=runs_per_day,
+        run=settings,
+        image_digests=digests,
+        windows=windows,
+    )
+
+
+def load_config(path: Path) -> Config:
+    """Read and validate an `airlock.toml`. Raises ConfigError."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise ConfigError("configuration file cannot be read") from None
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise ConfigError("configuration file is not UTF-8") from None
+    return parse_config(text)

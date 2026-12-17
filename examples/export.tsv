@@ -1,0 +1,12 @@
+table	row	column	kind	value
+sample	all	n	n	1200
+sample	all	group_small	count	masked
+sample	all	group_large	count	250
+sample	all	duration	seconds	1800
+sample	all	method	label	Linear model
+model	intercept	estimate	estimate	1.234e-02
+model	intercept	se	estimate	2.500e-03
+model	slope	estimate	estimate	-9.870e+01
+model	slope	se	estimate	1.020e+01
+model	slope	p	estimate	NA
+model	offset	estimate	estimate	0.000e+00

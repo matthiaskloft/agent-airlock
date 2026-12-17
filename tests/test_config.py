@@ -1,0 +1,198 @@
+from pathlib import Path
+
+import pytest
+
+from agent_airlock.config import ConfigError, ExportRules, WindowsHost, load_config, parse_config
+
+BASE = """
+[project]
+name = "example"
+
+[export]
+max_lines = 2000
+estimate_digits = 4
+n_base = 10
+seconds_base = 60
+count_mask_below = 10
+
+[run]
+entry = ["tool", "render", "main.qmd"]
+steps = ["read", "prepare", "export"]
+memory = "8g"
+pids = 512
+"""
+
+FULL = (
+    BASE
+    + """
+[limits]
+runs_per_day = 3
+
+[image]
+digests = ["sha256:"""
+    + "a" * 64
+    + """"]
+
+[hosts.windows]
+agent_distribution = "dist-a"
+runner_distribution = "dist-b"
+agent_user = "user_a"
+runner_user = "user_b"
+"""
+)
+
+
+def test_minimal_defaults() -> None:
+    config = parse_config(BASE)
+    assert config.name == "example"
+    assert config.export == ExportRules()
+    assert config.runs_per_day == 0
+    assert config.image_digests == ()
+    assert config.windows == WindowsHost()
+    assert config.run.entry == ("tool", "render", "main.qmd")
+
+
+def test_full() -> None:
+    config = parse_config(FULL)
+    assert config.runs_per_day == 3
+    assert config.image_digests == ("sha256:" + "a" * 64,)
+    assert config.windows.agent_user == "user_a"
+
+
+def test_load(tmp_path: Path) -> None:
+    path = tmp_path / "airlock.toml"
+    path.write_bytes(BASE.encode())
+    assert load_config(path).name == "example"
+    with pytest.raises(ConfigError):
+        load_config(tmp_path / "missing.toml")
+    path.write_bytes(b"\xff\xfe")
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('name = "example"', 'name = "Example"'),
+        ('name = "example"', 'name = "-x"'),
+        ('name = "example"', 'name = "' + "a" * 41 + '"'),
+        ('name = "example"', "name = 1"),
+        ('name = "example"', 'name = "example"\nextra = 1'),
+        ("max_lines = 2000", "max_lines = 0"),
+        ("max_lines = 2000", "max_lines = 100001"),
+        ("max_lines = 2000", "max_lines = 10001"),
+        ("max_lines = 2000", "max_lines = true"),
+        ("max_lines = 2000", "max_lines = 2000.0"),
+        ("max_lines = 2000", 'max_lines = "2000"'),
+        ("max_lines = 2000\n", ""),
+        ("estimate_digits = 4", "estimate_digits = 0"),
+        ("estimate_digits = 4", "estimate_digits = 9"),
+        ("estimate_digits = 4", "estimate_digits = 7"),
+        ("n_base = 10", "n_base = 4"),
+        ("n_base = 10", "n_base = 1000001"),
+        ("seconds_base = 60", "seconds_base = 59"),
+        ("seconds_base = 60", "seconds_base = 1000001"),
+        ("count_mask_below = 10", "count_mask_below = 4"),
+        ("count_mask_below = 10", "count_mask_below = 1000001"),
+        ("n_base = 10", "n_base = 0"),
+        ("seconds_base = 60", "seconds_base = false"),
+        ("count_mask_below = 10", "count_mask_below = 0"),
+        ('entry = ["tool", "render", "main.qmd"]', "entry = []"),
+        ('entry = ["tool", "render", "main.qmd"]', 'entry = ["tool", ""]'),
+        ('entry = ["tool", "render", "main.qmd"]', 'entry = ["tool", 1]'),
+        ('entry = ["tool", "render", "main.qmd"]', 'entry = "tool"'),
+        ('steps = ["read", "prepare", "export"]', 'steps = ["read", "read"]'),
+        ('steps = ["read", "prepare", "export"]', "steps = []"),
+        ('memory = "8g"', 'memory = "8"'),
+        ('memory = "8g"', 'memory = "8G"'),
+        ('memory = "8g"', 'memory = "08g"'),
+        ('memory = "8g"', 'memory = "8g "'),
+        ("pids = 512", "pids = 15"),
+        ("pids = 512", "pids = 65537"),
+        ("[run]", "[run]\nnetwork = true"),
+        ("[run]", "[other]\nx = 1\n[run]"),
+    ],
+)
+def test_refused(old: str, new: str) -> None:
+    assert old in BASE
+    with pytest.raises(ConfigError):
+        parse_config(BASE.replace(old, new, 1))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "[limits]\nruns_per_day = -1\n",
+        "[limits]\nruns_per_day = true\n",
+        "[limits]\n",
+        '[image]\ndigests = ["sha256:abc"]\n',
+        '[image]\ndigests = ["sha256:' + "A" * 64 + '"]\n',
+        '[image]\ndigests = ["sha256:' + "a" * 64 + '", "sha256:' + "a" * 64 + '"]\n',
+        "[hosts.linux]\nx = 1\n",
+        '[hosts.windows]\nagent_distribution = "x"\n',
+        "[hosts]\nwindows = 1\n",
+    ],
+)
+def test_optional_tables_refused(extra: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_config(BASE + extra)
+
+
+@pytest.mark.parametrize("missing", ["[project]", "[export]", "[run]"])
+def test_required_tables(missing: str) -> None:
+    text = BASE.replace(missing, "[unused]")
+    with pytest.raises(ConfigError):
+        parse_config(text)
+
+
+def test_invalid_toml_message_does_not_echo() -> None:
+    with pytest.raises(ConfigError) as info:
+        parse_config('secret_value_xyz = "')
+    assert "secret_value_xyz" not in str(info.value)
+
+
+def test_bad_value_message_does_not_echo() -> None:
+    with pytest.raises(ConfigError) as info:
+        parse_config(BASE.replace('name = "example"', 'name = "SECRETXYZ"'))
+    assert "SECRETXYZ" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("max_lines = 2000", "max_lines = 10000"),
+        ("estimate_digits = 4", "estimate_digits = 6"),
+        ("n_base = 10", "n_base = 5"),
+        ("n_base = 10", "n_base = 1000000"),
+        ("seconds_base = 60", "seconds_base = 1000000"),
+        ("count_mask_below = 10", "count_mask_below = 5"),
+        ("count_mask_below = 10", "count_mask_below = 1000000"),
+    ],
+)
+def test_limits_inclusive(old: str, new: str) -> None:
+    parse_config(BASE.replace(old, new, 1))
+
+
+WIN = (
+    '[hosts.windows]\nagent_distribution = "{a}"\nrunner_distribution = "{r}"\n'
+    'agent_user = "{au}"\nrunner_user = "{ru}"\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("a", "r", "au", "ru"),
+    [
+        ("dist-a", "DIST-A", "user_a", "user_b"),
+        ("Dist", "dist", "user_a", "user_b"),
+        ("dist-a", "dist-b", "root", "user_b"),
+        ("dist-a", "dist-b", "user_a", "root"),
+    ],
+)
+def test_windows_host_refused(a: str, r: str, au: str, ru: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_config(BASE + WIN.format(a=a, r=r, au=au, ru=ru))
+
+
+def test_windows_host_allowed() -> None:
+    config = parse_config(BASE + WIN.format(a="dist-a", r="dist-b", au="rooter", ru="user_b"))
+    assert config.windows.agent_user == "rooter"

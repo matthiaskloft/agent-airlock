@@ -1,0 +1,56 @@
+#!/bin/sh
+# Checks before every commit. Enable once per clone with:
+#   git config core.hooksPath .githooks
+# Refuses a commit whose author or committer address is not a GitHub no-reply address or the
+# Claude no-reply address, then runs the public-content check and the lint and type checks.
+# (An address given with `git commit --author` is not known yet when this hook runs; the
+# configured identity is what is checked here.)
+
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+check_address() {
+    role=$1
+    ident=$(git var "$role") || {
+        echo "pre-commit: no $role identity is configured" >&2
+        exit 1
+    }
+    address=$(printf '%s\n' "$ident" | sed -n 's/^.*<\([^<>]*\)>.*$/\1/p')
+    case "$address" in
+        ?*@users.noreply.github.com | noreply@anthropic.com) ;;
+        *)
+            echo "pre-commit: the $role address must be *@users.noreply.github.com" >&2
+            echo "pre-commit: or noreply@anthropic.com; set it with git config user.email" >&2
+            exit 1
+            ;;
+    esac
+}
+
+check_address GIT_AUTHOR_IDENT
+check_address GIT_COMMITTER_IDENT
+
+# uv is run as `uv` or as `python -m uv`, whichever works here.
+if uv --version >/dev/null 2>&1; then
+    uv_kind=uv
+elif python -m uv --version >/dev/null 2>&1; then
+    uv_kind=python
+elif python3 -m uv --version >/dev/null 2>&1; then
+    uv_kind=python3
+else
+    echo "pre-commit: uv not found (tried uv, python -m uv, python3 -m uv)" >&2
+    exit 1
+fi
+
+run_uv() {
+    case "$uv_kind" in
+        uv) uv "$@" ;;
+        python) python -m uv "$@" ;;
+        *) python3 -m uv "$@" ;;
+    esac
+}
+
+run_uv run python tools/check_public.py --staged
+run_uv run ruff check .
+run_uv run ruff format --check .
+run_uv run mypy

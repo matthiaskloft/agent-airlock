@@ -3,8 +3,11 @@
 Job submission for AI agents: the agent writes the code, never sees the confidential data, and
 gets back only approved results.
 
-Status: **design only. Nothing is built, and nothing here has been tested or reviewed for
-security.** Do not use it to protect real data.
+Status: **early. The gate's core is built and tested; nothing that touches real data exists
+yet.** Built: the export format and its checks, shapes, ledger, request check, the container
+command, `doctor` for Windows, a reference writer for R. Not built: `install`, `selftest`, preview
+and run, vault handling. No part has had a security review by a second person. Do not use it to
+protect real data.
 
 ## What it is for
 

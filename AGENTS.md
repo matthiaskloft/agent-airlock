@@ -32,12 +32,35 @@ data (see `README.md`). It is private for now and meant to become public. Status
 - Python, run with `uv`; standard library where possible. A thin entry script per host
   (PowerShell on Windows).
 - Checks before every commit: `uv run ruff check .`, `uv run ruff format --check .`,
-  `uv run mypy`, `uv run pytest -q`. (To be set up with the first code.)
+  `uv run mypy`, `uv run pytest -q`, `uv run python tools/check_public.py`. Enable the hook once
+  per clone: `git config core.hooksPath .githooks`. Never bypass it.
+- `docs/formats.md` is the specification. Code and specification change together.
 
-## Layout (planned)
+## Product checks
 
-- `gate/`: request check, code fetch, preview, shape check, number rules, ledger, approval.
-- `hosts/`: one adapter per host: runtime, vault, agent zone.
-- `selftest/`: the isolation tests with marker data.
+A product is checked where its consumer meets it, with the real producer and the real consumer,
+not with a stand-in (`tests/product/`). A test that reads an output as text does not show that its
+consumer accepts it.
+
+| Product | Real producer | Real consumer | Marker |
+|---|---|---|---|
+| `export.tsv` | R, through `writers/r/airlock_export.R` | the gate's parser | `needs_r` |
+| Container command | `runner.podman_argv` | Podman; the test looks from inside the container | `needs_podman` |
+| Host report | `wsl.exe` on a real machine | `doctor` | `host` (maintainer only, `AIRLOCK_HOST_TESTS=1`) |
+| Examples in `examples/` | the files as shipped | the `airlock` command | none |
+
+- A change to a format, the writer, the command or the doctor comes with its product check.
+- CI runs the first two on every push; a missing R or Podman fails there instead of skipping.
+- Say in the pull request which product checks ran and which did not.
+
+## Layout
+
+- `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`),
+  the container command (`runner`), `hosts/` with one adapter per host, and the command line.
+- `writers/`: reference writers for `export.tsv`, one per language.
+- `tests/`: unit tests with fakes; `tests/product/`: product checks.
+- `tools/check_public.py`: refuses private content (paths, addresses, tokens).
+- `examples/`: a small invented project.
+- Planned: `install`, `selftest`, preview and run, vault adapters.
 - `specs/`: approved task specs of the software factory, `specs/<issue>-<slug>/task.json`.
   Never edit one after approval.
