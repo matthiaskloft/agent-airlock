@@ -59,6 +59,11 @@ agent_distribution = "airlock-agents-nodata"
 runner_distribution = "airlock-runner-offline"
 agent_user = "agent"
 runner_user = "runner"
+
+[hosts.windows.image]                 # optional; `install` refuses to create without it
+name = "invented-linux"               # [a-z0-9][a-z0-9._-]{0,63}
+url = "https://images.example.org/invented-linux.tar"  # https, lower-case host, no query
+sha256 = "<64 lower-case hex>"
 ```
 
 Every key of `[export]` is required and has no default: each value is the project's (the data
@@ -83,7 +88,10 @@ comes with the approval commands; until then the line is shown, not checked.
 
 `[limits]`, `[image]` and `[hosts.windows]` are optional with the defaults shown (`digests`
 defaults to empty). The two distribution names must differ also when case is ignored (WSL ignores
-it); neither user may be `root`. Interface, module `agent_airlock.config`:
+it); neither user may be `root`. `[hosts.windows.image]` is optional inside `[hosts.windows]`;
+if present, all three keys are required: `url` matches
+`https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/%+-]{1,1000}`.
+Interface, module `agent_airlock.config`:
 
 ```python
 class ConfigError(Exception): ...
@@ -99,8 +107,13 @@ class RunSettings:
     # the defaults serve code that builds settings itself; the file must state both keys
 
 @dataclass(frozen=True)
+class WindowsImage:
+    name: str; url: str; sha256: str
+
+@dataclass(frozen=True)
 class WindowsHost:
     agent_distribution: str; runner_distribution: str; agent_user: str; runner_user: str
+    image: WindowsImage | None = None
 
 @dataclass(frozen=True)
 class Config:
@@ -437,3 +450,53 @@ What the checks establish, and what they do not:
 - The runner distribution's automount, interop and network settings are not checked.
 - All WSL 2 distributions of a user share one virtual machine and one kernel; the doctor does not
   and cannot check the isolation between them.
+
+## 9 Install and self-test (Windows host)
+
+Run by the owner, never by an agent. The owner's guide, with every command, file and check, is
+`docs/install-windows.md`; this section is the interface.
+
+All host access goes through one interface, module `agent_airlock.hosts.command`:
+
+```python
+class Host(Protocol):
+    def run(self, argv: list[str], *, stdin: bytes | None = None, timeout: int = 60) -> CommandResult: ...
+    def exists(self, path: str) -> bool: ...
+    def sha256(self, path: str) -> str | None: ...   # regular file only; None otherwise
+
+class RealHost: ...        # subprocess without a shell; a timeout or OSError gives code 127
+```
+
+Module `agent_airlock.hosts.windows_install`:
+
+```python
+def install(windows: WindowsHost, host: Host, out: Callable[[str], None],
+            ask: Callable[[str], str], *, apply: bool, image_file: str | None,
+            instances_dir: str) -> int: ...        # 0 done or dry run, 1 refused, 2 a step failed
+def wsl_conf(default_user: str) -> bytes: ...      # accepted by doctor (tested)
+def marker(name: str, role: str) -> bytes: ...     # /etc/agent-airlock-instance
+```
+
+- Without `apply` it issues only read commands and prints the plan. With `apply` it asks for the
+  two instance names, separated by one space, and changes nothing unless they match exactly.
+- It refuses, before any change: an unreadable or older WSL than `MIN_WSL_VERSION` (2.0.0); an
+  existing instance without the exact marker or not `ok` in every `doctor` check of its role; a
+  name that differs only in case; an existing instance folder; a missing pin; an image file
+  without the pinned SHA-256. It checks the hash again right before each import.
+- It never runs `--unregister`, never removes a file and never downloads.
+
+Module `agent_airlock.selftest` (host-independent) and `agent_airlock.hosts.windows_selftest`:
+
+```python
+@dataclass(frozen=True)
+class Result:
+    name: str; status: str; reason: str     # status "ok" or "failed"; reason a fixed text
+
+def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -> list[Result]: ...
+def container_checks(config: Config, host: Host, prefix: Sequence[str], image_digest: str,
+                     secret: str) -> tuple[list[Result], bytes | None]: ...
+def selftest(config: Config, host: Host, image_digest: str, secret: str) -> list[Result]: ...
+```
+
+The check names and their conditions are listed in `docs/install-windows.md`, section 5. The
+container scripts are fixed texts in `agent_airlock.selftest`; no configuration value enters them.

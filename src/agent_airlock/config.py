@@ -36,11 +36,21 @@ class RunSettings:
 
 
 @dataclass(frozen=True)
+class WindowsImage:
+    """The distribution image `install` creates both instances from, pinned by the project."""
+
+    name: str
+    url: str
+    sha256: str
+
+
+@dataclass(frozen=True)
 class WindowsHost:
     agent_distribution: str = "airlock-agents-nodata"
     runner_distribution: str = "airlock-runner-offline"
     agent_user: str = "agent"
     runner_user: str = "runner"
+    image: WindowsImage | None = None  # None: not pinned; `install` then refuses to create
 
 
 @dataclass(frozen=True)
@@ -75,6 +85,12 @@ _DIGEST = "sha256:[0-9a-f]{64}"
 _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
 _ENTRY_ARG = "[\\x20-\\x7e]{1,4096}"
+_IMAGE_NAME = "[a-z0-9][a-z0-9._-]{0,63}"
+# https only, a plain lower-case host name, no user part, no query and no fragment.
+_IMAGE_URL = (
+    "https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/%+-]{1,1000}"
+)
+_HEX64 = "[0-9a-f]{64}"
 
 
 def _table(data: dict[str, Any], key: str, *, required: bool) -> dict[str, Any] | None:
@@ -203,16 +219,28 @@ def parse_config(text: str) -> Config:
         win = _table(hosts, "windows", required=True)
         assert win is not None
         where = "hosts.windows"
+        names = {k: v for k, v in win.items() if k != "image"}
         _keys(
-            win,
+            names,
             where,
             {"agent_distribution", "runner_distribution", "agent_user", "runner_user"},
         )
+        pinned: WindowsImage | None = None
+        image_table = _table(win, "image", required=False)
+        if image_table is not None:
+            where_image = "hosts.windows.image"
+            _keys(image_table, where_image, {"name", "url", "sha256"})
+            pinned = WindowsImage(
+                name=_str(image_table, where_image, "name", _IMAGE_NAME),
+                url=_str(image_table, where_image, "url", _IMAGE_URL),
+                sha256=_str(image_table, where_image, "sha256", _HEX64),
+            )
         windows = WindowsHost(
-            agent_distribution=_str(win, where, "agent_distribution", _DISTRIBUTION),
-            runner_distribution=_str(win, where, "runner_distribution", _DISTRIBUTION),
-            agent_user=_str(win, where, "agent_user", _USER),
-            runner_user=_str(win, where, "runner_user", _USER),
+            agent_distribution=_str(names, where, "agent_distribution", _DISTRIBUTION),
+            runner_distribution=_str(names, where, "runner_distribution", _DISTRIBUTION),
+            agent_user=_str(names, where, "agent_user", _USER),
+            runner_user=_str(names, where, "runner_user", _USER),
+            image=pinned,
         )
         # WSL compares distribution names without regard to case.
         if windows.agent_distribution.lower() == windows.runner_distribution.lower():

@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from agent_airlock import export, ledger, render, shape
+from agent_airlock import selftest as selftest_checks
 from agent_airlock.config import Config, ConfigError, load_config, settings_hash, settings_text
 from agent_airlock.export import Finding
 from agent_airlock.files import READ_CODES, ReadError, read_limited
-from agent_airlock.hosts import windows
+from agent_airlock.hosts import windows, windows_install, windows_selftest
+from agent_airlock.hosts.command import RealHost
 
 EXIT_OK = 0
 EXIT_REFUSED = 1  # the input was read and refused
@@ -60,6 +63,52 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
     for check in checks:
         print(f"{check.status:<8}{check.name}")
     return EXIT_OK if all(c.status == "ok" for c in checks) else EXIT_REFUSED
+
+
+def default_instances_dir() -> str | None:
+    """`%LOCALAPPDATA%\\agent-airlock\\wsl`, or None if LOCALAPPDATA is not set."""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        return None
+    return base.rstrip("\\") + "\\agent-airlock\\wsl"
+
+
+def cmd_install(config: Config, args: argparse.Namespace) -> int:
+    """Owner only. A dry run unless --apply; --apply changes the host after a typed confirmation.
+
+    `selftest` creates and removes temporary files in the runner instance; also owner only.
+    """
+    if sys.platform != "win32":
+        print("install: only the Windows host is implemented", file=sys.stderr)
+        return EXIT_USAGE
+    instances_dir = args.instances_dir or default_instances_dir()
+    if instances_dir is None:
+        print("install: LOCALAPPDATA is not set; pass --instances-dir", file=sys.stderr)
+        return EXIT_USAGE
+    return windows_install.install(
+        config.windows,
+        RealHost(),
+        print,
+        input,
+        apply=args.apply,
+        image_file=args.image_file,
+        instances_dir=instances_dir,
+    )
+
+
+def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
+    if sys.platform != "win32":
+        print("selftest: only the Windows host is implemented", file=sys.stderr)
+        return EXIT_USAGE
+    if type(args.image) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", args.image) is None:
+        print("refused: --image is not sha256:<64 lower-case hex digits>")
+        return EXIT_USAGE
+    results = windows_selftest.selftest(
+        config, RealHost(), args.image, selftest_checks.invented_secret()
+    )
+    for result in results:
+        print(f"{result.status:<8}{result.name}: {result.reason}")
+    return EXIT_OK if all(r.status == selftest_checks.OK for r in results) else EXIT_REFUSED
 
 
 def cmd_shape(config: Config, args: argparse.Namespace) -> int:
@@ -150,6 +199,23 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ledger-verify", help="verify the chain of a ledger")
     p.add_argument("ledger", type=Path)
     p.set_defaults(func=cmd_ledger_verify)
+
+    p = sub.add_parser(
+        "install",
+        help="set up the two WSL instances; a dry run unless --apply (run by the owner only)",
+    )
+    p.add_argument(
+        "--apply", action="store_true", help="make the changes, after a typed confirmation"
+    )
+    p.add_argument("--image-file", help="the downloaded image; must have the pinned SHA-256")
+    p.add_argument("--instances-dir", help="where the instances live (default under LOCALAPPDATA)")
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser(
+        "selftest", help="prove the installed rooms behave, with invented data (owner only)"
+    )
+    p.add_argument("--image", required=True, help="approved image digest, sha256:<64 hex>")
+    p.set_defaults(func=cmd_selftest)
     return parser
 
 

@@ -1,0 +1,56 @@
+"""A fake host for `install` and `selftest`: records every call, answers from a table."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from agent_airlock.hosts.windows import CommandResult
+
+Responder = Callable[[tuple[str, ...], bytes | None], CommandResult | None]
+
+# Words that make a command a change to the host. A dry run must issue none of them.
+CHANGING = frozenset(
+    {"--import", "--terminate", "--unregister", "useradd", "usermod", "apt-get", "tee", "rm"}
+)
+
+
+def ok(out: bytes = b"") -> CommandResult:
+    return CommandResult(0, out, b"")
+
+
+def fail(code: int = 1, out: bytes = b"") -> CommandResult:
+    return CommandResult(code, out, b"")
+
+
+def u16(text: str) -> bytes:
+    return text.encode("utf-16-le")
+
+
+@dataclass
+class FakeHost:
+    responders: list[Responder] = field(default_factory=list)
+    paths: set[str] = field(default_factory=set)
+    hashes: dict[str, str] = field(default_factory=dict)
+    calls: list[tuple[tuple[str, ...], bytes | None]] = field(default_factory=list)
+
+    def run(
+        self, argv: list[str], *, stdin: bytes | None = None, timeout: int = 60
+    ) -> CommandResult:
+        assert isinstance(argv, list) and all(type(a) is str for a in argv)
+        key = tuple(argv)
+        self.calls.append((key, stdin))
+        for responder in self.responders:
+            result = responder(key, stdin)
+            if result is not None:
+                return result
+        return fail(99)
+
+    def exists(self, path: str) -> bool:
+        return path in self.paths
+
+    def sha256(self, path: str) -> str | None:
+        return self.hashes.get(path)
+
+    def changing_calls(self) -> list[tuple[str, ...]]:
+        return [argv for argv, _ in self.calls if CHANGING & set(argv)]

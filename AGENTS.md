@@ -5,7 +5,9 @@
 This repository is a kit that lets AI agents write code for confidential data without seeing the
 data (see `README.md`). It is private for now and meant to become public. Status: early; the gate's core (formats,
 checks, shapes, ledger, request check), the container command, `doctor` for Windows and the R
-writer are built. Install, self-test, running, the agent zone and the vault are planned.
+writer are built. `install` and `selftest` for Windows are written and tested against a fake host,
+never run on a real one (`docs/install-windows.md`). Running, the agent zone and the vault are
+planned.
 
 ## Rules
 
@@ -24,7 +26,7 @@ writer are built. Install, self-test, running, the agent zone and the vault are 
 - **Fail closed.** If a check cannot be made, the answer is "not passed". Never skip a check,
   loosen a rule or add a fallback to get a run or an export through.
 - **Say what is checked and what is not.** A claim about isolation needs a test (a product check
-  today, the planned self-test later) that would fail without it. Without one, write "not tested".
+  or a self-test check) that would fail without it. Without one, write "not tested".
 - **Do not parse messages.** Programs print in the user's language. Read exit codes and structured
   output; `wsl.exe` prints UTF-16.
 - Never create or move a tag without the maintainer's approval.
@@ -49,6 +51,7 @@ consumer accepts it.
 | `export.tsv` | R, through `writers/r/airlock_export.R` | the gate's parser | `needs_r` |
 | Container command | `runner.podman_argv` | Podman; the test looks from inside the container | `needs_podman` |
 | Host report | `wsl.exe` on a real machine | `doctor` | `host` (maintainer only, `AIRLOCK_HOST_TESTS=1`) |
+| Self-test container, gate and ledger checks | `selftest.container_checks` through `runner.podman_argv` | Podman, the gate's parser, the ledger | `needs_podman` |
 | Examples in `examples/` | the files as shipped | the `airlock` command | none |
 
 - A change to a format, the writer, the command or the doctor comes with its product check.
@@ -58,13 +61,15 @@ consumer accepts it.
 ## Layout
 
 - `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
-  `files`), the configuration (`config`), the container command (`runner`), `hosts/` with the
-  Windows adapter, and the command line (`cli`).
+  `files`), the configuration (`config`), the container command (`runner`), the self-test
+  checks (`selftest`), `hosts/` with the Windows adapter (`windows`: doctor, `windows_install`,
+  `windows_selftest`, and `command`, the one interface to the host), and the command line (`cli`).
 - `writers/`: reference writers for `export.tsv`, one per language.
 - `tests/`: unit tests with fakes; `tests/product/`: product checks.
 - `tools/check_public.py`: refuses private content (paths, addresses, tokens).
 - `examples/`: a small invented project; `templates/`: a commented starting configuration.
-- `docs/`: the specification (`formats.md`) and advice on settings (`disclosure-settings.md`).
+- `docs/`: the specification (`formats.md`), advice on settings (`disclosure-settings.md`) and
+  the owner's guide to install and self-test (`install-windows.md`).
 - `.githooks/`: the pre-commit hook.
-- Planned, no folder yet: `install`, `selftest`, preview and run, vault adapters, and `specs/`
+- Planned, no folder yet: preview and run, vault adapters, and `specs/`
   for approved task specs (`specs/<issue>-<slug>/task.json`; never edit one after approval).
