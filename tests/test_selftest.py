@@ -10,10 +10,14 @@ from collections.abc import Callable
 
 import pytest
 from fakehost import FakeHost, fail, ok, u16
+from linuxworld import LinuxWorld, LocalLinux
+from test_linux_install import EXPECTED, provisioned
+from test_linux_install import TARGET as PROVISIONED_TARGET
 
 from agent_airlock import export
 from agent_airlock import selftest as st
 from agent_airlock.config import Config, ExportRules, RunSettings, WindowsHost
+from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows_selftest as ws
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 
@@ -319,8 +323,8 @@ def windows_responder(
 
 
 def run_windows(*first: Respond, **kwargs: CommandResult) -> dict[str, str]:
-    host = FakeHost(responders=[*first, windows_responder(**kwargs), Runner()])
-    results = ws.selftest(CONFIG, host, DIGEST, SECRET)
+    host = FakeHost(responders=[*first, windows_responder(**kwargs)])
+    results = ws.agent_selftest(CONFIG, host)
     for argv, _ in host.calls:
         assert "--unregister" not in argv and "--import" not in argv
         assert "cmd.exe" not in argv and "powershell.exe" not in argv
@@ -329,18 +333,8 @@ def run_windows(*first: Respond, **kwargs: CommandResult) -> dict[str, str]:
 
 def test_windows_selftest_all_ok() -> None:
     statuses = run_windows()
-    assert list(statuses) == [
-        "agent_no_windows_drives",
-        "agent_no_windows_programs",
-        "container_no_network",
-        "container_unprivileged",
-        "container_secret_export",
-        "selftest_cleanup",
-        "gate_refuses_bad_export",
-        "gate_accepts_good_export",
-        "secret_not_in_refusal_or_ledger",
-        "ledger_verifies",
-    ]
+    # Everything about the runner runs inside the runner instance (runner_selftest).
+    assert list(statuses) == ["agent_no_windows_drives", "agent_no_windows_programs"]
     assert set(statuses.values()) == {"ok"}, statuses
 
 
@@ -374,16 +368,6 @@ def test_interop_probe_that_could_not_look_is_not_run(kwargs: dict[str, CommandR
     assert run_windows(**kwargs)["agent_no_windows_programs"] == "not_run"
 
 
-def test_without_a_runner_the_data_zone_checks_are_not_run() -> None:
-    def no_podman(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
-        return fail(127) if "podman" in argv else None
-
-    statuses = run_windows(no_podman)
-    assert statuses["container_no_network"] == "not_run"
-    assert statuses["secret_not_in_refusal_or_ledger"] == "not_run"
-    assert statuses["gate_accepts_good_export"] == "ok"
-
-
 def test_drives_fail_when_doctor_sees_a_drive() -> None:
     def drive(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
         if argv[6:] == ("cat", "/proc/mounts"):
@@ -402,3 +386,52 @@ def test_drives_not_run_when_the_agent_instance_is_missing() -> None:
     statuses = run_windows(gone)
     assert statuses["agent_no_windows_drives"] == "not_run"
     assert statuses["agent_no_windows_programs"] == "not_run"
+
+
+# --- the runner host's self-test (inside the runner instance, or on Linux) -------------------
+
+
+def run_runner(world: LinuxWorld, *first: Respond) -> list[st.Result]:
+    host = FakeHost(responders=[*first, LocalLinux(world).responder, Runner(prefix=())])
+    return st.runner_selftest(CONFIG, host, DIGEST, SECRET, PROVISIONED_TARGET, EXPECTED)
+
+
+def test_runner_selftest_on_a_provisioned_host() -> None:
+    world, _ = provisioned()
+    results = run_runner(world)
+    statuses = {r.name: r.status for r in results}
+    assert list(statuses) == [
+        "runner_host",
+        *st.RUNNER_NAMES,
+        "container_no_network",
+        "container_unprivileged",
+        "container_secret_export",
+        "selftest_cleanup",
+        "gate_refuses_bad_export",
+        "gate_accepts_good_export",
+        "secret_not_in_refusal_or_ledger",
+        "ledger_verifies",
+    ]
+    assert statuses["runner_host"] == "ok"
+    # Until the runner's own host checks are on main, no host can pass: exit code 2.
+    assert {statuses[n] for n in st.RUNNER_NAMES} == {"not_run"}
+    assert all(v == "ok" for n, v in statuses.items() if n not in st.RUNNER_NAMES), statuses
+    assert st.exit_code(results) == 2
+
+
+def test_runner_selftest_fails_on_a_wrong_host() -> None:
+    world, _ = provisioned()
+    world.files[linux.LAUNCHER] = b"#!/bin/sh\nexec something-else\n"
+    results = run_runner(world)
+    assert results[0].name == "runner_host" and results[0].status == "failed"
+    assert "kit_installed" in results[0].reason
+    assert st.exit_code(results) == 1
+
+
+def test_runner_selftest_on_an_empty_host_runs_no_container() -> None:
+    world = LinuxWorld()
+    statuses = {r.name: r.status for r in run_runner(world)}
+    assert statuses["runner_host"] == "not_run"
+    assert statuses["container_no_network"] == "not_run"
+    assert statuses["secret_not_in_refusal_or_ledger"] == "not_run"
+    assert statuses["gate_accepts_good_export"] == "ok"

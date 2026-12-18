@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import configparser
-import json
 import re
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from agent_airlock.config import WindowsHost
+
+if TYPE_CHECKING:
+    from agent_airlock.hosts import linux
 
 OK = "ok"
 MISSING = "missing"
@@ -26,10 +29,29 @@ CHECK_NAMES: tuple[str, ...] = (
     "agent_drives_not_mounted",
     "runner_distribution_exists",
     "runner_distribution_wsl2",
+    "runner_automount_off",
+    "runner_interop_off",
+    "runner_systemd_on",
     "runner_user_exists",
     "runner_user_no_sudo",
-    "runner_podman_rootless",
+    "runner_drives_not_mounted",
 )
+# The checks of what the Linux half set up in the runner instance (hosts/linux.py), reported
+# here with the prefix runner_. linux.CHECK_NAMES without user_exists, which is checked above.
+LINUX_CHECK_NAMES: tuple[str, ...] = (
+    "systemd_running",
+    "podman_version",
+    "subids",
+    "linger",
+    "cgroup_delegated",
+    "podman_rootless",
+    "output_area",
+    "kit_installed",
+)
+# What the Windows half alone makes of the runner instance: these must be ok for install to
+# keep an existing runner instance and run the Linux half in it again.
+WINDOWS_RUNNER_CHECKS = tuple(n for n in CHECK_NAMES if n.startswith("runner_"))
+ALL_CHECK_NAMES = CHECK_NAMES + tuple("runner_" + n for n in LINUX_CHECK_NAMES)
 
 _DISTRIBUTION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
 _USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}", re.ASCII)
@@ -42,8 +64,8 @@ PRIVILEGED_GROUPS = frozenset(
     {"root", "sudo", "admin", "wheel", "adm", "docker", "podman", "lxd", "incus"}
 )
 # Sections and keys of /etc/wsl.conf that the doctor reads.
-_CONF_NAMES = ("automount", "interop", "enabled", "appendWindowsPath")
-_CONF_SECTIONS = ("automount", "interop")
+_CONF_NAMES = ("automount", "interop", "enabled", "appendWindowsPath", "boot", "systemd")
+_CONF_SECTIONS = ("automount", "interop", "boot")
 _CONF_KEY_LINE = re.compile(r"([^=:]*)([=:]).*")
 _CONF_SECTION_LINE = re.compile(r"\[([^\]]*)\]")
 # Bytes allowed in /etc/wsl.conf: printable ASCII, tab and line feed; a carriage return only
@@ -195,6 +217,12 @@ def _conf_false(conf: configparser.ConfigParser, section: str, key: str) -> str:
     return OK if value.strip(" \t") == "false" else WRONG
 
 
+def _conf_true(conf: configparser.ConfigParser, section: str, key: str) -> str:
+    if not conf.has_section(section) or not conf.has_option(section, key):
+        return MISSING
+    return OK if conf.get(section, key).strip(" \t") == "true" else WRONG
+
+
 def _combine(*statuses: str) -> str:
     if all(s == OK for s in statuses):
         return OK
@@ -246,13 +274,14 @@ class _Host:
             return MISSING
         return OK if all(v == "2" for v in self.versions[self.dist]) else WRONG
 
-    def conf_status(self, section_keys: Sequence[tuple[str, str]]) -> str:
+    def conf_status(self, section_keys: Sequence[tuple[str, str]], *, want: str = "false") -> str:
         if (blocked := self._usable()) is not None:
             return blocked
         conf = _read_conf(self.run, self.dist)
         if isinstance(conf, str):
             return conf
-        return _combine(*(_conf_false(conf, s, k) for s, k in section_keys))
+        read = _conf_false if want == "false" else _conf_true
+        return _combine(*(read(conf, s, k) for s, k in section_keys))
 
     def user_exists(self) -> str:
         if self._user_exists is None:
@@ -348,28 +377,28 @@ class _Host:
                 return WRONG
         return OK
 
-    def podman_rootless(self) -> str:
-        if self.user_exists() != OK:
-            return self.user_exists()
-        result = self.run(_inside(self.dist, self.user, ["podman", "info", "--format", "json"]))
-        if result.returncode != 0:
-            return WRONG
-        text = _decode_utf8(result.stdout)
-        if text is None:
-            return WRONG
-        try:
-            data = json.loads(text)
-        except (ValueError, RecursionError):
-            return WRONG
-        try:
-            rootless = data["host"]["security"]["rootless"]
-        except (KeyError, TypeError, IndexError):
-            return WRONG
-        return OK if rootless is True else WRONG
+
+def doctor(
+    windows: WindowsHost, run: Runner, expected: linux.Expected | None = None
+) -> tuple[Check, ...]:
+    """Report all checks in the order of CHECK_NAMES, then, with `expected`, the checks of the
+    Linux half in the runner instance (ALL_CHECK_NAMES). Only reads; never raises for bad
+    output."""
+    from agent_airlock.hosts import linux as linux_host
+
+    checks = _windows_checks(windows, run)
+    if expected is None:
+        return checks
+    needed = ("runner_distribution_exists", "runner_user_exists")
+    runner_usable = all(c.status == OK for c in checks if c.name in needed)
+    if not runner_usable:
+        return checks + tuple(Check("runner_" + n, MISSING) for n in LINUX_CHECK_NAMES)
+    target = linux_host.wsl_target(windows.runner_distribution, windows.runner_user)
+    found = {c.name: c.status for c in linux_host.doctor(target, run, expected)}
+    return checks + tuple(Check("runner_" + n, found[n]) for n in LINUX_CHECK_NAMES)
 
 
-def doctor(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
-    """Report all checks in the order of CHECK_NAMES. Only reads; never raises for bad output."""
+def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
     installed = run([_WSL, "--version"]).returncode == 0
     listed = _listed_names(run) if installed else None
     versions = _listed_versions(run) if installed else None
@@ -397,8 +426,11 @@ def doctor(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             agent.drives_not_mounted(),
             runner.distribution_exists(),
             runner.wsl2(),
+            runner.conf_status([("automount", "enabled")]),
+            runner.conf_status([("interop", "enabled"), ("interop", "appendWindowsPath")]),
+            runner.conf_status([("boot", "systemd")], want="true"),
             runner.user_exists(),
             runner.no_sudo(),
-            runner.podman_rootless(),
+            runner.drives_not_mounted(),
         ]
     return tuple(Check(n, s) for n, s in zip(CHECK_NAMES, statuses, strict=True))

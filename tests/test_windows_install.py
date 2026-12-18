@@ -1,16 +1,24 @@
-"""`install` for Windows against a fake host: every step, every refusal, the dry run."""
+"""`install` for Windows against a fake host: both halves, every refusal, the dry run."""
 
 from __future__ import annotations
 
-import json
+import hashlib
 from dataclasses import dataclass, field, replace
 
 import pytest
 from fakehost import FakeHost, fail, ok, u16
+from linuxworld import LinuxWorld
 
 from agent_airlock.config import WindowsHost, WindowsImage
+from agent_airlock.hosts import linux
+from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import windows_install as wi
-from agent_airlock.hosts.windows import CHECK_NAMES, SUDO_PROBE, CommandResult, doctor
+from agent_airlock.hosts.windows import (
+    ALL_CHECK_NAMES,
+    SUDO_PROBE,
+    CommandResult,
+    doctor,
+)
 
 AGENT_D = "lab-agents"
 RUNNER_D = "lab-runner"
@@ -22,25 +30,41 @@ HOST = WindowsHost(AGENT_D, RUNNER_D, AGENT_U, RUNNER_U, IMAGE)
 DIR = "C:\\Airlock\\instances"
 IMAGE_FILE = "C:\\Downloads\\invented-linux.tar"
 CONFIRM = f"{AGENT_D} {RUNNER_D}"
-MOUNTS = b"none / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid 0 0\n"
-PODMAN_OK = json.dumps({"host": {"security": {"rootless": True}}}).encode()
 # The form observed from a real wsl.exe (localized label, no byte order mark).
 VERSION_OUT = u16("WSL-Version: 2.6.3.0\r\nKernelversion: 6.6.87.2-1\r\n")
+WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
+WHEEL_DATA = b"invented wheel bytes"
+SETTINGS = li.Settings(
+    64 * 1024 * 1024,
+    1000,
+    WHEEL,
+    hashlib.sha256(WHEEL_DATA).hexdigest(),
+    WHEEL_DATA,
+    b'[project]\nname = "lab"\n',
+)
 
 
 @dataclass
 class World:
-    """A simulated host whose state follows the changes install makes."""
+    """A simulated Windows host: wsl.exe, and a simulated Linux in each instance."""
 
     listed: list[str] = field(default_factory=list)
-    files: dict[tuple[str, str], bytes] = field(default_factory=dict)
-    users: dict[str, str] = field(default_factory=dict)
-    podman: set[str] = field(default_factory=set)
+    instances: dict[str, LinuxWorld] = field(default_factory=dict)
     version: CommandResult = field(default_factory=lambda: ok(VERSION_OUT))
     fail_on: str | None = None  # a word: the first command holding it fails
-    subuid_present: bool = False
     sudo_present: bool = False  # a minimal image has no sudo
-    grep_code: int | None = None  # the answer of the sub-id probe, if not the default
+    grep_code: int | None = None  # the answer of the sub-id probes, if not the default
+
+    def __post_init__(self) -> None:
+        for name in self.listed:  # instances that exist before install: plain images
+            self.instances[name] = LinuxWorld(systemd=False)
+
+    def new_instance(self, name: str) -> LinuxWorld:
+        # systemd starts only once wsl.conf asks for it and the instance has been restarted.
+        world = LinuxWorld(systemd=False, sudo_present=self.sudo_present, grep_code=self.grep_code)
+        self.listed.append(name)
+        self.instances[name] = world
+        return world
 
     def responder(self, argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
         if self.fail_on is not None and self.fail_on in argv:
@@ -53,62 +77,34 @@ class World:
             rows = "".join(f"  {n}  Stopped  2\r\n" for n in self.listed)
             return ok(u16("  NAME  STATE  VERSION\r\n" + rows))
         if argv[:2] == ("wsl.exe", "--import"):
-            self.listed.append(argv[2])
+            self.new_instance(argv[2])
             return ok()
         if argv[:2] == ("wsl.exe", "--terminate"):
+            world = self.instances[argv[2]]
+            if b"[boot]\nsystemd = true\n" in world.files.get("/etc/wsl.conf", b""):
+                world.dirs.add("/run/systemd/system")
             return ok()
         if argv[:2] != ("wsl.exe", "-d") or argv[3] != "-u" or argv[5] != "--exec":
             return None
         dist, user, cmd = argv[2], argv[4], argv[6:]
         if dist not in self.listed:
             return fail(1)
-        return self.inside(dist, user, cmd, stdin)
-
-    def inside(
-        self, dist: str, user: str, cmd: tuple[str, ...], stdin: bytes | None
-    ) -> CommandResult | None:
-        if cmd == ("cat", "/proc/mounts"):
-            return ok(MOUNTS)
-        if cmd[0] == "cat":
-            data = self.files.get((dist, cmd[1]))
-            return fail(1) if data is None else ok(data)
+        world = self.instances[dist]
         if cmd[0] == "tee":
             assert stdin is not None
-            self.files[(dist, cmd[1])] = stdin
+            world.files[cmd[1]] = stdin
             return ok(stdin)
-        if cmd[0] == "useradd":
-            self.users[dist] = cmd[-1]
-            return ok()
-        if cmd[0] == "env" and "install" in cmd:
-            self.podman.add(dist)
-            return ok()
-        if cmd[0] in ("env", "usermod"):
-            return ok()
-        if cmd[0] == "grep":
-            if self.grep_code is not None:
-                return CommandResult(self.grep_code, b"", b"")
-            return ok() if self.subuid_present else fail(1)
-        if cmd[:2] == ("sh", "-c"):
-            return ok(b"present\n" if self.sudo_present else b"absent\n")
-        if cmd[:2] == ("id", "-u"):
-            return ok(b"1000\n") if self.users.get(dist) == cmd[2] else fail(1)
-        if cmd[0] == "id":
-            return ok(cmd[2].encode() + b"\n") if cmd[1] == "-nG" else ok(b"1000\n")
-        if cmd[:2] == ("sudo", "-n"):
-            return fail(1)
-        if cmd[:2] == ("ls", "-A"):
-            return ok(b"wsl\n")
-        if cmd[0] == "podman":
-            return ok(PODMAN_OK) if dist in self.podman else fail(127)
-        return None
+        return world.handle(user, cmd, stdin)
 
-    def made_by_kit(self, dist: str, user: str, role: str) -> None:
-        self.listed.append(dist)
-        self.users[dist] = user
-        self.files[(dist, "/etc/wsl.conf")] = wi.wsl_conf(user)
-        self.files[(dist, wi.MARKER_PATH)] = wi.marker(dist, role)
+    def made_by_kit(self, dist: str, user: str, role: str) -> LinuxWorld:
+        """What the Windows half leaves: the user, wsl.conf and the marker."""
+        world = self.new_instance(dist)
+        world.users[user] = 1000
+        world.files["/etc/wsl.conf"] = wi.wsl_conf(user, systemd=role == wi.RUNNER)
+        world.files[wi.MARKER_PATH] = wi.marker(dist, role)
         if role == wi.RUNNER:
-            self.podman.add(dist)
+            world.dirs.add("/run/systemd/system")
+        return world
 
 
 def make(world: World, *, hashes: dict[str, str] | None = None) -> FakeHost:
@@ -126,6 +122,7 @@ def run_install(
     typed: str | None = CONFIRM,
     windows: WindowsHost = HOST,
     instances_dir: str = DIR,
+    settings: li.Settings = SETTINGS,
 ) -> tuple[int, list[str], list[str]]:
     lines: list[str] = []
     asked: list[str] = []
@@ -144,90 +141,29 @@ def run_install(
         apply=apply,
         image_file=image_file,
         instances_dir=instances_dir,
+        settings=settings,
     )
     return code, lines, asked
 
 
-EXPECTED_STEPS = [
-    ("wsl.exe", "--import", AGENT_D, DIR + "\\" + AGENT_D, IMAGE_FILE, "--version", "2"),
-    (
-        "wsl.exe",
-        "-d",
-        AGENT_D,
-        "-u",
-        "root",
-        "--exec",
-        "useradd",
-        "--create-home",
-        "--user-group",
-        "--shell",
-        "/bin/sh",
-        AGENT_U,
-    ),
-    ("wsl.exe", "-d", AGENT_D, "-u", "root", "--exec", "tee", "/etc/wsl.conf"),
-    ("wsl.exe", "-d", AGENT_D, "-u", "root", "--exec", "tee", wi.MARKER_PATH),
-    ("wsl.exe", "--terminate", AGENT_D),
-    ("wsl.exe", "--import", RUNNER_D, DIR + "\\" + RUNNER_D, IMAGE_FILE, "--version", "2"),
-    (
-        "wsl.exe",
-        "-d",
-        RUNNER_D,
-        "-u",
-        "root",
-        "--exec",
-        "useradd",
-        "--create-home",
-        "--user-group",
-        "--shell",
-        "/bin/sh",
-        RUNNER_U,
-    ),
-    (
-        "wsl.exe",
-        "-d",
-        RUNNER_D,
-        "-u",
-        "root",
-        "--exec",
-        "env",
-        "DEBIAN_FRONTEND=noninteractive",
-        "apt-get",
-        "update",
-    ),
-    (
-        "wsl.exe",
-        "-d",
-        RUNNER_D,
-        "-u",
-        "root",
-        "--exec",
-        "env",
-        "DEBIAN_FRONTEND=noninteractive",
-        "apt-get",
-        "install",
-        "--yes",
-        "--no-install-recommends",
-        "podman",
-        "uidmap",
-    ),
-    (
-        "wsl.exe",
-        "-d",
-        RUNNER_D,
-        "-u",
-        "root",
-        "--exec",
-        "usermod",
-        "--add-subuids",
-        wi.SUBID_RANGE,
-        "--add-subgids",
-        wi.SUBID_RANGE,
-        RUNNER_U,
-    ),
-    ("wsl.exe", "-d", RUNNER_D, "-u", "root", "--exec", "tee", "/etc/wsl.conf"),
-    ("wsl.exe", "-d", RUNNER_D, "-u", "root", "--exec", "tee", wi.MARKER_PATH),
-    ("wsl.exe", "--terminate", RUNNER_D),
-]
+def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
+    inside = ("wsl.exe", "-d", name, "-u", "root", "--exec")
+    return [
+        ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
+        (*inside, "useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user),
+        (*inside, "tee", "/etc/wsl.conf"),
+        (*inside, "tee", wi.MARKER_PATH),
+        ("wsl.exe", "--terminate", name),
+    ]
+
+
+# The Windows half: five steps for each instance. The Linux half follows, all in the runner.
+WINDOWS_STEPS = _windows_steps(AGENT_D, AGENT_U) + _windows_steps(RUNNER_D, RUNNER_U)
+RUNNER_ROOT = ("wsl.exe", "-d", RUNNER_D, "-u", "root", "--exec")
+
+
+def linux_steps(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    return calls[len(WINDOWS_STEPS) :]
 
 
 # --- the written files -----------------------------------------------------------------------
@@ -247,9 +183,16 @@ def test_written_wsl_conf_passes_the_real_doctor_parser() -> None:
 
 def test_wsl_conf_content() -> None:
     text = wi.wsl_conf("alice").decode("ascii")
+    assert "[boot]" not in text  # the agent instance starts no systemd
     assert "[automount]\nenabled = false\n" in text
     assert "[interop]\nenabled = false\nappendWindowsPath = false\n" in text
     assert "[user]\ndefault = alice\n" in text
+
+
+def test_runner_wsl_conf_starts_systemd_and_keeps_fstab_off() -> None:
+    text = wi.wsl_conf("bob", systemd=True).decode("ascii")
+    assert "[boot]\nsystemd = true\n" in text
+    assert "mountFsTab = false\n" in text and "[interop]\nenabled = false\n" in text
 
 
 @pytest.mark.parametrize("user", ["root", "Alice", "a b", "", "x;y"])
@@ -282,13 +225,19 @@ def test_dry_run_prints_every_step_in_order_and_changes_nothing() -> None:
     assert code == 0
     assert asked == []
     assert host.changing_calls() == []
-    runs = [line for line in lines if line.startswith("  run: ")]
-    assert runs == ["  run: " + wi.display(list(step)) for step in EXPECTED_STEPS]
+    runs = [line.removeprefix("  run: ") for line in lines if line.startswith("  run: ")]
+    assert runs[: len(WINDOWS_STEPS)] == [wi.display(list(step)) for step in WINDOWS_STEPS]
+    prefix = wi.display(list(RUNNER_ROOT))
+    assert all(r.startswith(prefix) for r in runs[len(WINDOWS_STEPS) :])
+    assert len(runs) > len(WINDOWS_STEPS) + 10  # the Linux half follows
     assert "  writes /etc/wsl.conf in lab-agents:" in lines
     assert "    | default = alice" in lines
     assert "    | role=runner" in lines
+    assert "    | systemd = true" in lines
+    assert f"checked: user {RUNNER_U} is made by the Windows half" in lines
+    assert not any("useradd" in r for r in runs[len(WINDOWS_STEPS) :])
     assert lines[-1].startswith("last: doctor")
-    assert any("only if this exits" in line and "/etc/subuid" in line for line in lines)
+    assert any("only if this exits with 1" in x and "/etc/subuid" in x for x in lines)
 
 
 def test_dry_run_without_image_file_shows_the_manual_download() -> None:
@@ -389,7 +338,7 @@ def test_existing_instance_not_made_by_the_kit_is_refused() -> None:
 def test_existing_instance_with_wrong_marker_is_refused() -> None:
     world = World()
     world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
-    world.files[(AGENT_D, wi.MARKER_PATH)] = wi.marker(AGENT_D, wi.RUNNER)
+    world.instances[AGENT_D].files[wi.MARKER_PATH] = wi.marker(AGENT_D, wi.RUNNER)
     host = make(world)
     code, _, _ = run_install(host, apply=True)
     assert code == 1 and host.changing_calls() == []
@@ -398,7 +347,7 @@ def test_existing_instance_with_wrong_marker_is_refused() -> None:
 def test_existing_kit_instance_that_is_not_intact_is_refused() -> None:
     world = World()
     world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
-    world.files[(AGENT_D, "/etc/wsl.conf")] = b"[automount]\nenabled = true\n"
+    world.instances[AGENT_D].files["/etc/wsl.conf"] = b"[automount]\nenabled = true\n"
     host = make(world)
     code, lines, _ = run_install(host, apply=True)
     assert code == 1 and "not intact" in lines[-1]
@@ -435,28 +384,35 @@ def test_unreadable_listing_is_refused() -> None:
 # --- applying --------------------------------------------------------------------------------
 
 
-def test_apply_runs_the_plan_in_order_then_doctor() -> None:
+def test_apply_runs_both_halves_in_order_then_doctor() -> None:
     world = World()
     host = make(world)
     code, lines, asked = run_install(host, apply=True)
     assert code == 0, lines
     assert len(asked) == 1 and CONFIRM in asked[0]
-    assert host.changing_calls() == EXPECTED_STEPS
-    assert world.files[(AGENT_D, "/etc/wsl.conf")] == wi.wsl_conf(AGENT_U)
-    assert world.files[(RUNNER_D, "/etc/wsl.conf")] == wi.wsl_conf(RUNNER_U)
-    assert world.podman == {RUNNER_D}  # podman in the runner instance only
+    changes = host.changing_calls()
+    assert changes[: len(WINDOWS_STEPS)] == WINDOWS_STEPS
+    assert all(argv[:6] == RUNNER_ROOT for argv in linux_steps(changes))
+    agent, runner = world.instances[AGENT_D], world.instances[RUNNER_D]
+    assert agent.files["/etc/wsl.conf"] == wi.wsl_conf(AGENT_U)
+    assert runner.files["/etc/wsl.conf"] == wi.wsl_conf(RUNNER_U, systemd=True)
+    # The kit, podman and the output area are in the runner instance only.
+    assert agent.podman is None and runner.podman is not None
+    assert linux.KIT_PIN_PATH in runner.files and linux.KIT_PIN_PATH not in agent.files
+    assert runner.mounted and not agent.mounted
     assert lines[-1].startswith("install: done")
-    for name in CHECK_NAMES:
+    for name in ALL_CHECK_NAMES:
         assert f"ok      {name}" in lines
 
 
-def test_apply_skips_subids_the_image_already_gave() -> None:
-    world = World(subuid_present=True)
+def test_the_linux_half_runs_after_systemd_is_on() -> None:
+    world = World()
     host = make(world)
-    code, lines, _ = run_install(host, apply=True)
-    assert code == 0
-    assert not any("usermod" in argv for argv in host.changing_calls())
-    assert any(line.startswith("skipped: step 10") for line in lines)
+    run_install(host, apply=True)
+    calls = [argv for argv, _ in host.calls]
+    terminate = calls.index(("wsl.exe", "--terminate", RUNNER_D))
+    first_apt = next(i for i, a in enumerate(calls) if "apt-get" in a)
+    assert terminate < first_apt
 
 
 @pytest.mark.parametrize("typed", ["", "yes", AGENT_D, f"{RUNNER_D} {AGENT_D}", None])
@@ -480,7 +436,8 @@ def test_apply_stops_at_the_first_failing_step() -> None:
     host = make(world)
     code, lines, _ = run_install(host, apply=True)
     assert code == 2
-    assert host.changing_calls() == [*EXPECTED_STEPS[:7], EXPECTED_STEPS[7]]
+    update = (*RUNNER_ROOT, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update")
+    assert host.changing_calls() == [*WINDOWS_STEPS, update]
     assert any("nothing was removed" in line for line in lines)
 
 
@@ -500,23 +457,44 @@ def test_apply_refuses_an_image_that_changed_after_the_plan() -> None:
     assert host.changing_calls() == []
 
 
-def test_apply_on_an_intact_install_changes_nothing_and_asks_nothing() -> None:
+def test_apply_on_an_intact_install_creates_and_overwrites_nothing() -> None:
     world = World()
-    world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
-    world.made_by_kit(RUNNER_D, RUNNER_U, wi.RUNNER)
-    host = make(world, hashes={})
-    code, lines, asked = run_install(host, apply=True, image_file=None)
+    host = make(world)
+    assert run_install(host, apply=True)[0] == 0
+    host.calls.clear()
+    host.hashes.clear()  # no image is needed: nothing is created
+    code, lines, _ = run_install(host, apply=True, image_file=None)
     assert code == 0, lines
-    assert asked == [] and host.changing_calls() == []
+    changes = host.changing_calls()
+    assert not any("--import" in a or "dd" in a or "useradd" in a for a in changes), changes
 
 
 def test_apply_with_one_intact_instance_creates_only_the_other() -> None:
     world = World()
     world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
     host = make(world)
-    code, _, _ = run_install(host, apply=True)
-    assert code == 0
-    assert host.changing_calls() == EXPECTED_STEPS[5:]
+    code, lines, _ = run_install(host, apply=True)
+    assert code == 0, lines
+    assert host.changing_calls()[:5] == _windows_steps(RUNNER_D, RUNNER_U)
+
+
+def test_a_kept_runner_instance_gets_only_the_linux_half() -> None:
+    world = World()
+    world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
+    world.made_by_kit(RUNNER_D, RUNNER_U, wi.RUNNER)  # e.g. a Linux half that failed before
+    host = make(world, hashes={})
+    code, lines, _ = run_install(host, apply=True, image_file=None)
+    assert code == 0, lines
+    changes = host.changing_calls()
+    assert changes and all(argv[:6] == RUNNER_ROOT for argv in changes)
+
+
+def test_the_agent_instance_gets_nothing_of_the_linux_half() -> None:
+    world = World()
+    host = make(world)
+    run_install(host, apply=True)
+    agent_changes = [a for a in host.changing_calls() if AGENT_D in a]
+    assert agent_changes == _windows_steps(AGENT_D, AGENT_U)
 
 
 def test_apply_reports_a_failing_doctor() -> None:
@@ -568,7 +546,7 @@ def test_failed_step_explains_removal_of_what_was_made() -> None:
     assert code == 2
     assert f"remove:   wsl.exe --unregister {AGENT_D}" in lines
     assert f"remove:   wsl.exe --unregister {RUNNER_D}" in lines
-    assert lines[-1].startswith("failed: step 8")
+    assert lines[-1].startswith("failed: step 11")
 
 
 def test_failed_doctor_explains_removal() -> None:
@@ -586,7 +564,7 @@ def test_failed_doctor_explains_removal() -> None:
 def test_not_intact_instance_explains_removal() -> None:
     world = World()
     world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
-    world.files[(AGENT_D, "/etc/wsl.conf")] = b"[automount]\nenabled = true\n"
+    world.instances[AGENT_D].files["/etc/wsl.conf"] = b"[automount]\nenabled = true\n"
     code, lines, _ = run_install(make(world))
     assert code == 1
     assert f"remove:   wsl.exe --unregister {AGENT_D}" in lines

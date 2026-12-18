@@ -11,7 +11,22 @@ Responder = Callable[[tuple[str, ...], bytes | None], CommandResult | None]
 
 # Words that make a command a change to the host. A dry run must issue none of them.
 CHANGING = frozenset(
-    {"--import", "--terminate", "--unregister", "useradd", "usermod", "apt-get", "tee", "rm"}
+    {
+        "--import",
+        "--terminate",
+        "--unregister",
+        "useradd",
+        "usermod",
+        "apt-get",
+        "tee",
+        "rm",
+        "dd",
+        "systemctl",
+        "loginctl",
+        "chmod",
+        "install",
+        "venv",
+    }
 )
 
 

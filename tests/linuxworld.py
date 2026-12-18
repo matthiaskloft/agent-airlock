@@ -1,0 +1,209 @@
+"""A simulated Debian-family Linux host whose state follows the commands provisioning issues.
+
+It answers commands without their prefix: `handle(user, argv, stdin)`. `LocalLinux` puts it
+behind `sudo -n` (a plain Linux machine); the Windows world of test_windows_install puts one
+behind `wsl.exe -d <instance> -u <user> --exec` per instance.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+
+from fakehost import fail, ok
+
+from agent_airlock.hosts import linux
+from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
+
+MOUNTS = b"none / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid 0 0\n"
+NEW_PODMAN = b"podman version 4.9.3\n"
+CGROUP_ROOT = "/sys/fs/cgroup/cgroup.controllers"
+
+
+@dataclass
+class LinuxWorld:
+    systemd: bool = True
+    cgroup2: bool = True
+    apt: bool = True
+    page: int = 4096
+    podman_after_apt: bytes = NEW_PODMAN
+    sudo_present: bool = False
+    fail_on: str | None = None  # a word: the first command holding it fails with 1
+    grep_code: int | None = None  # the answer of every sub-id probe, if set
+    files: dict[str, bytes] = field(default_factory=dict)
+    dirs: set[str] = field(default_factory=set)
+    users: dict[str, int] = field(default_factory=dict)
+    subuid: set[str] = field(default_factory=set)
+    subgid: set[str] = field(default_factory=set)
+    podman: bytes | None = None  # `podman --version` output once installed
+    mounted: bool = False
+    log: list[tuple[str, ...]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.systemd:
+            self.dirs.add("/run/systemd/system")
+        if self.cgroup2:
+            self.files[CGROUP_ROOT] = b"cpuset cpu io memory pids\n"
+        if self.apt:
+            self.files["/usr/bin/apt-get"] = b""
+
+    # --- helpers -------------------------------------------------------------------------
+
+    def _unit_options(self) -> dict[str, str]:
+        unit = self.files.get(linux.OUTPUT_UNIT_PATH, b"").decode()
+        match = re.search(r"^Options=(.*)$", unit, re.MULTILINE)
+        if match is None:
+            return {}
+        return dict(o.split("=", 1) if "=" in o else (o, "") for o in match.group(1).split(","))
+
+    def _delegated(self) -> bool:
+        return linux.DELEGATE_PATH in self.files
+
+    def _sha_check(self, listing: bytes) -> CommandResult:
+        for line in listing.decode().splitlines():
+            digest, path = line.split("  ", 1)
+            data = self.files.get(path)
+            if data is None or hashlib.sha256(data).hexdigest() != digest:
+                return fail(1)
+        return ok()
+
+    # --- the commands --------------------------------------------------------------------
+
+    def handle(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        self.log.append(cmd)
+        if self.fail_on is not None and self.fail_on in cmd:
+            return fail(1)
+        name = cmd[0]
+        if name == "test":
+            flag, path = cmd[1], cmd[2]
+            found = {
+                "-d": path in self.dirs,
+                "-e": path in self.dirs or path in self.files,
+                "-f": path in self.files,
+                "-x": path in self.files,
+            }[flag]
+            return ok() if found else fail(1)
+        if cmd == ("cat", "/proc/mounts"):
+            return ok(MOUNTS)
+        if name == "cat":
+            path = cmd[1]
+            if path.endswith("/cgroup.controllers") and path != CGROUP_ROOT:
+                uid = path.split("user@")[1].split(".")[0]
+                lingering = any(
+                    f"{linux.LINGER_DIR}/{u}" in self.files
+                    for u, i in self.users.items()
+                    if str(i) == uid
+                )
+                if not lingering:
+                    return fail(1)
+                return ok(b"cpu memory pids\n" if self._delegated() else b"memory pids\n")
+            data = self.files.get(path)
+            return fail(1) if data is None else ok(data)
+        if name == "dd":
+            path = cmd[1].removeprefix("of=")
+            assert cmd[2:] == ("conv=excl", "status=none") and stdin is not None
+            if path in self.files or path in self.dirs:
+                return fail(1)
+            self.files[path] = stdin
+            return ok()
+        if name == "id":
+            uid = self.users.get(cmd[2])
+            if uid is None:
+                return fail(1)
+            if cmd[1] in ("-u", "-g", "-G"):
+                return ok(f"{uid}\n".encode())
+            return ok(cmd[2].encode() + b"\n")  # -nG: the user's own group only
+        if cmd == ("getconf", "PAGESIZE"):
+            return ok(f"{self.page}\n".encode())
+        if name == "useradd":
+            self.users[cmd[-1]] = 1000 + len(self.users)
+            return ok()
+        if name == "env" and "apt-get" in cmd:
+            if "install" in cmd:
+                self.podman = self.podman_after_apt
+            return ok()
+        if cmd == ("podman", "--version"):
+            return ok(self.podman) if self.podman is not None else fail(127)
+        if name == "grep":
+            if self.grep_code is not None:
+                return CommandResult(self.grep_code, b"", b"")
+            who = cmd[3].removeprefix("^").removesuffix(":")
+            have = self.subuid if cmd[4] == "/etc/subuid" else self.subgid
+            return ok() if who in have else fail(1)
+        if name == "usermod":
+            (self.subuid if cmd[1] == "--add-subuids" else self.subgid).add(cmd[3])
+            return ok()
+        if cmd == ("systemctl", "daemon-reload"):
+            return ok()
+        if cmd == ("systemctl", "enable", "--now", linux.OUTPUT_UNIT):
+            if linux.OUTPUT_UNIT_PATH not in self.files:
+                return fail(1)
+            self.mounted = True
+            self.dirs.add(linux.OUTPUT_AREA)
+            return ok()
+        if cmd[:2] == ("loginctl", "enable-linger"):
+            self.files[f"{linux.LINGER_DIR}/{cmd[2]}"] = b""
+            return ok()
+        if cmd[:2] == ("install", "-d"):
+            self.dirs.add(cmd[-1])
+            return ok()
+        if name == "chmod":
+            return ok()
+        if name == "sha256sum":
+            source = stdin if cmd[-1] == "-" else self.files.get(cmd[-1])
+            return fail(1) if source is None else self._sha_check(source)
+        if cmd[:3] == ("python3", "-m", "venv"):
+            self.dirs.add(cmd[3])
+            return ok()
+        if name == f"{linux.VENV}/bin/python":
+            if linux.VENV not in self.dirs or cmd[-1] not in self.files:
+                return fail(1)
+            self.files[f"{linux.VENV}/bin/airlock"] = b""
+            return ok()
+        if cmd[:2] == ("stat", "--file-system"):
+            if not self.mounted:
+                return fail(1)
+            opts = self._unit_options()
+            size, entries = int(opts["size"]), int(opts["nr_inodes"])
+            return ok(f"{-(-size // self.page)} {self.page} {entries}\n".encode())
+        if cmd[:2] == ("stat", "--format=%u %a"):
+            if not self.mounted:
+                return fail(1)
+            return ok(f"{self._unit_options()['uid']} 700\n".encode())
+        if name == "find":
+            return ok() if self.mounted else fail(1)
+        if name == "env" and "podman" in cmd:
+            if self.podman is None:
+                return fail(127)
+            controllers = ["cpu", "memory", "pids"] if self._delegated() else ["memory", "pids"]
+            info = {
+                "host": {
+                    "security": {"rootless": True},
+                    "cgroupVersion": "v2",
+                    "cgroupControllers": controllers,
+                }
+            }
+            return ok(json.dumps(info).encode())
+        if cmd[:2] == ("sh", "-c") and cmd[2] == SUDO_PROBE:
+            return ok(b"present\n" if self.sudo_present else b"absent\n")
+        if cmd[:2] == ("sudo", "-n"):
+            return fail(1)
+        if cmd[:2] == ("ls", "-A"):
+            return ok(b"wsl\n")
+        return None
+
+
+@dataclass
+class LocalLinux:
+    """A plain Linux machine reached by a user with `sudo -n` (linux.local_target)."""
+
+    world: LinuxWorld
+
+    def responder(self, argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if len(argv) > 5 and argv[:3] == ("sudo", "-n", "-u") and argv[4] == "--":
+            return self.world.handle(argv[3], argv[5:], stdin)
+        if argv[:2] == ("sudo", "-n"):
+            return self.world.handle("root", argv[2:], stdin)
+        return None

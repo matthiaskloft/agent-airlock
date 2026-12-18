@@ -1,27 +1,51 @@
-"""`install` for a Windows host (docs/install-windows.md). Run by the owner, never by an agent.
+"""`install` for a Windows host, the Windows half (docs/install-windows.md). Run by the owner,
+never by an agent.
+
+The Windows half checks WSL, verifies the pinned image, creates the two instances and writes their
+/etc/wsl.conf (the runner's starts systemd); then it calls the Linux half (hosts/linux_install.py)
+inside the runner instance through `wsl.exe --exec`, which installs podman, the output area and
+the kit there. The agent instance gets no kit: nothing in it can write the kit, the ledger or the
+output area, which all live in the runner instance.
 
 The default is a dry run: it reads the host, prints every command it would run and every file it
 would write, in order, and changes nothing. Only `apply=True` together with a typed confirmation
 naming both instances changes the host. It never removes, unregisters or overwrites anything: an
-instance that already exists is kept only if it carries this kit's marker and `doctor` finds it
-intact; otherwise the whole install is refused before the first change.
+instance that already exists is kept only if it carries this kit's marker and `doctor` finds what
+the Windows half made of it intact; otherwise the whole install is refused before the first
+change. In a kept runner instance the Linux half runs again; it changes only what is missing.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
 
 from agent_airlock.config import WindowsHost, WindowsImage
-from agent_airlock.hosts import windows
+from agent_airlock.hosts import linux, linux_install, windows
 from agent_airlock.hosts.command import Host, display
-from agent_airlock.hosts.windows import CHECK_NAMES, Check, CommandResult
+from agent_airlock.hosts.plan import (
+    EXIT_OK,
+    EXIT_REFUSED,
+    EXIT_USAGE,
+    InstallRefusedError,
+    Plan,
+    Step,
+    print_plan,
+    run_steps,
+)
+from agent_airlock.hosts.windows import ALL_CHECK_NAMES, Check, CommandResult
 
-EXIT_OK = 0
-EXIT_REFUSED = 1
-EXIT_USAGE = 2
+__all__ = [
+    "EXIT_OK",
+    "EXIT_REFUSED",
+    "EXIT_USAGE",
+    "InstallRefusedError",
+    "Plan",
+    "Step",
+    "install",
+    "make_plan",
+]
 
 WSL = "wsl.exe"
 # Oldest WSL release accepted. 2.0.0 is the first release line of WSL from the Store that is
@@ -29,12 +53,8 @@ WSL = "wsl.exe"
 MIN_WSL_VERSION = (2, 0, 0)
 MARKER_PATH = "/etc/agent-airlock-instance"
 CONF_PATH = "/etc/wsl.conf"
-# Sub-id range given to the runner user if the image gave it none (rootless podman needs one).
-SUBID_RANGE = "100000-165535"
-PODMAN_PACKAGES = ("podman", "uidmap")
 
 IMPORT_TIMEOUT = 900
-APT_TIMEOUT = 1800
 
 _VERSION = re.compile(r"(?<![0-9.])([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,6})(?:\.[0-9]{1,6})?")
 # A Windows path: drive letter and segments of plain characters; no segment may start or end
@@ -51,46 +71,20 @@ AGENT = "agent"
 RUNNER = "runner"
 
 
-class InstallRefusedError(Exception):
-    """Install cannot go on. The message is a fixed text, never host output.
+def wsl_conf(default_user: str, *, systemd: bool = False) -> bytes:
+    """The /etc/wsl.conf of an instance, in the form `doctor` accepts.
 
-    `remove` names instances the owner has to remove by hand before install can go on.
+    The runner's starts systemd (`systemd=True`): the output area is a systemd mount unit, and
+    rootless podman needs the user's systemd manager for cgroup delegation. With systemd, fstab
+    is read by systemd itself whatever mountFsTab says; mountFsTab stays false, nothing is put
+    in /etc/fstab, and doctor's drive check reads /proc/mounts, which covers any mount.
     """
-
-    def __init__(self, message: str, remove: tuple[str, ...] = ()) -> None:
-        super().__init__(message)
-        self.remove = remove
-
-
-@dataclass(frozen=True)
-class Step:
-    """One change to the host: a command, optionally with standard input (a file it writes)."""
-
-    title: str
-    argv: tuple[str, ...]
-    instance: str = ""  # the instance the step changes
-    stdin: bytes | None = None
-    writes: str | None = None  # the file the command writes, for the person reading the plan
-    timeout: int = 60
-    # Run only if this read command exits with a code other than 0.
-    unless: tuple[str, ...] | None = None
-    # Before running: the file at this path must still have this SHA-256.
-    image_check: tuple[str, str] | None = None
-
-
-@dataclass
-class Plan:
-    notes: list[str] = field(default_factory=list)
-    steps: list[Step] = field(default_factory=list)
-    manual: list[str] = field(default_factory=list)
-
-
-def wsl_conf(default_user: str) -> bytes:
-    """The /etc/wsl.conf of both instances, in the form `doctor` accepts."""
     if windows._USER_RE.fullmatch(default_user) is None or default_user == "root":
         raise InstallRefusedError("user name is not allowed")
+    boot = "[boot]\nsystemd = true\n\n" if systemd else ""
     return (
         "# Written by agent-airlock install. Changing it can undo the isolation.\n"
+        f"{boot}"
         "[automount]\n"
         "enabled = false\n"
         "mountFsTab = false\n"
@@ -136,7 +130,12 @@ def _inside(name: str, user: str, *command: str) -> tuple[str, ...]:
 
 
 def _role_checks(checks: Sequence[Check], role: str) -> bool:
-    mine = [c for c in checks if c.name.startswith(role + "_")]
+    """For the agent: all its checks. For the runner: what the Windows half made of it (the
+    Linux half runs again in a kept runner instance)."""
+    if role == RUNNER:
+        mine = [c for c in checks if c.name in windows.WINDOWS_RUNNER_CHECKS]
+    else:
+        mine = [c for c in checks if c.name.startswith(role + "_")]
     return bool(mine) and all(c.status == windows.OK for c in mine)
 
 
@@ -156,70 +155,40 @@ def _instance_steps(
             _inside(
                 name, "root", "useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user
             ),
+            instance=name,
         ),
     ]
-    if role == RUNNER:
-        apt = ("env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
-        steps += [
-            Step(
-                f"update the package lists in {name}",
-                _inside(name, "root", *apt, "update"),
-                timeout=APT_TIMEOUT,
-            ),
-            Step(
-                f"install rootless podman in {name}",
-                _inside(
-                    name,
-                    "root",
-                    *apt,
-                    "install",
-                    "--yes",
-                    "--no-install-recommends",
-                    *PODMAN_PACKAGES,
-                ),
-                timeout=APT_TIMEOUT,
-            ),
-            Step(
-                f"give {user} sub-ids for rootless podman, if the image gave none",
-                _inside(
-                    name,
-                    "root",
-                    "usermod",
-                    "--add-subuids",
-                    SUBID_RANGE,
-                    "--add-subgids",
-                    SUBID_RANGE,
-                    user,
-                ),
-                unless=_inside(name, "root", "grep", "-q", "-e", f"^{user}:", "/etc/subuid"),
-            ),
-        ]
     steps += [
         Step(
             f"write {CONF_PATH} in {name}",
             _inside(name, "root", "tee", CONF_PATH),
-            stdin=wsl_conf(user),
+            stdin=wsl_conf(user, systemd=role == RUNNER),
             writes=f"{CONF_PATH} in {name}",
+            instance=name,
         ),
         Step(
             f"mark {name} as made by agent-airlock",
             _inside(name, "root", "tee", MARKER_PATH),
             stdin=marker(name, role),
             writes=f"{MARKER_PATH} in {name}",
+            instance=name,
         ),
         Step(
             f"stop {name} so that {CONF_PATH} applies at its next start",
             (WSL, "--terminate", name),
+            instance=name,
         ),
     ]
     return steps
 
 
-def _doctor(windows_host: WindowsHost, host: Host) -> tuple[Check, ...]:
+def _doctor(
+    windows_host: WindowsHost, host: Host, expected: linux.Expected | None = None
+) -> tuple[Check, ...]:
     def run(argv: Sequence[str]) -> CommandResult:
         return host.run(list(argv))
 
-    return windows.doctor(windows_host, run)
+    return windows.doctor(windows_host, run, expected)
 
 
 def make_plan(
@@ -329,21 +298,27 @@ def make_plan(
     return plan
 
 
-def print_plan(plan: Plan, out: Callable[[str], None]) -> None:
-    for note in plan.notes:
-        out(f"checked: {note}")
-    for line in plan.manual:
-        out(f"manual: {line}")
-    for number, step in enumerate(plan.steps, start=1):
-        out(f"step {number}: {step.title}")
-        if step.unless is not None:
-            out(f"  only if this exits with a code other than 0: {display(list(step.unless))}")
-        out(f"  run: {display(list(step.argv))}")
-        if step.stdin is not None:
-            out(f"  writes {step.writes}:")
-            for line in step.stdin.decode("ascii").splitlines():
-                out(f"    | {line}")
-    out("last: doctor (read-only); every check must be ok")
+def runner_target(windows_host: WindowsHost) -> linux.Target:
+    return linux.wsl_target(windows_host.runner_distribution, windows_host.runner_user)
+
+
+def _runner_is_new(plan: Plan, windows_host: WindowsHost) -> bool:
+    return any(
+        s.argv[:3] == (WSL, "--import", windows_host.runner_distribution) for s in plan.steps
+    )
+
+
+def linux_plans(
+    windows_host: WindowsHost, host: Host, plan: Plan, settings: linux_install.Settings
+) -> tuple[Plan, Plan]:
+    """The Linux half's two phases in the runner instance. If install creates the instance,
+    nothing in it can be read yet: phase A is planned for a fresh instance, and phase B is
+    planned again with the instance's own answers before it runs."""
+    target = runner_target(windows_host)
+    fresh = _runner_is_new(plan, windows_host)
+    base = linux_install.base_plan(target, host, settings, fresh=fresh, user_made=fresh)
+    rest = linux_install.rest_plan(target, host, settings, fresh=fresh)
+    return base, rest
 
 
 def confirmation_text(windows_host: WindowsHost) -> str:
@@ -365,46 +340,6 @@ def removal_lines(names: Sequence[str], instances_dir: str) -> list[str]:
     return lines
 
 
-def _execute(
-    plan: Plan, host: Host, out: Callable[[str], None], instances_dir: str
-) -> tuple[int, list[str]]:
-    """Run the steps; return the exit code and the instances touched so far."""
-    touched: list[str] = []
-
-    def stop(code: int, message: str) -> tuple[int, list[str]]:
-        out("nothing was removed.")
-        for line in removal_lines(touched, instances_dir):
-            out(line)
-        out(message)
-        return code, touched
-
-    for number, step in enumerate(plan.steps, start=1):
-        if step.image_check is not None:
-            path, expected = step.image_check
-            if host.sha256(path) != expected:
-                return stop(EXIT_REFUSED, f"refused: step {number}: the image file changed")
-        if step.unless is not None:
-            probe = host.run(list(step.unless)).returncode
-            if probe == 0:
-                out(f"skipped: step {number}: {step.title}")
-                continue
-            if probe != 1:  # 1: the condition is false; anything else: no answer
-                return stop(
-                    EXIT_USAGE,
-                    f"failed: step {number}: its condition could not be checked"
-                    f" (exit code {probe})",
-                )
-        if step.instance and step.instance not in touched:
-            touched.append(step.instance)
-        done = host.run(list(step.argv), stdin=step.stdin, timeout=step.timeout)
-        if done.returncode != 0:
-            return stop(
-                EXIT_USAGE, f"failed: step {number}: {step.title}: exit code {done.returncode}"
-            )
-        out(f"done: step {number}: {step.title}")
-    return EXIT_OK, touched
-
-
 def install(
     windows_host: WindowsHost,
     host: Host,
@@ -414,41 +349,66 @@ def install(
     apply: bool,
     image_file: str | None,
     instances_dir: str,
+    settings: linux_install.Settings,
 ) -> int:
     """Dry run (default) or apply. Returns the exit code: 0 ok, 1 refused, 2 could not run."""
     try:
         plan = make_plan(windows_host, host, image_file=image_file, instances_dir=instances_dir)
+        base, rest = linux_plans(windows_host, host, plan, settings)
     except InstallRefusedError as err:
         for line in removal_lines(err.remove, instances_dir):
             out(line)
         out(f"refused: {err}")
         return EXIT_REFUSED
+    runner = windows_host.runner_distribution
+
+    def show() -> None:
+        print_plan(plan, out)
+        out(f"then the Linux half, inside {runner} as root (hosts/linux_install.py):")
+        linux_install.print_both(base, rest, out, first=len(plan.steps) + 1)
+        out("last: doctor (read-only); every check must be ok")
+
     if not apply:
         out("install: dry run; nothing is changed. Add --apply to make these changes.")
-        print_plan(plan, out)
+        if settings.wheel_data is None:
+            out(f"manual: pass --wheel with the pinned wheel {settings.wheel}")
+        show()
         return EXIT_OK
-    print_plan(plan, out)
-    if plan.steps:
-        if image_file is None:
-            out("refused: --apply needs --image-file with the pinned image")
-            return EXIT_REFUSED
-        expected = confirmation_text(windows_host)
-        try:
-            typed = ask(f"Type the two instance names to apply ({expected}): ")
-        except (EOFError, KeyboardInterrupt):
-            typed = ""
-        if typed.strip() != expected:
-            out("refused: the confirmation did not match; nothing was changed")
-            return EXIT_REFUSED
-        code, touched = _execute(plan, host, out, instances_dir)
-        if code != EXIT_OK:
-            return code
-    else:
-        touched = []
-    checks = _doctor(windows_host, host)
+    show()
+    if plan.steps and image_file is None:
+        out("refused: --apply needs --image-file with the pinned image")
+        return EXIT_REFUSED
+    if settings.wheel_data is None:
+        out(f"refused: --apply needs --wheel with the pinned wheel {settings.wheel}")
+        return EXIT_REFUSED
+    expected = confirmation_text(windows_host)
+    try:
+        typed = ask(f"Type the two instance names to apply ({expected}): ")
+    except (EOFError, KeyboardInterrupt):
+        typed = ""
+    if typed.strip() != expected:
+        out("refused: the confirmation did not match; nothing was changed")
+        return EXIT_REFUSED
+    done = run_steps(plan.steps, host, out)
+    touched = list(done.touched)
+    if done.code == EXIT_OK:
+        # Phase A is planned again from the runner instance's own answers: the dry run's plan
+        # was for an instance that did not exist yet.
+        done = linux_install.apply_both(
+            runner_target(windows_host), host, settings, out, first=len(plan.steps) + 1
+        )
+        touched += [t for t in done.touched if t not in touched]
+    if done.code != EXIT_OK:
+        out("nothing was removed.")
+        for line in removal_lines(touched, instances_dir):
+            out(line)
+        out(done.message)
+        return done.code
+    checks = _doctor(windows_host, host, settings.expected())
     for check in checks:
         out(f"{check.status:<8}{check.name}")
-    if tuple(c.name for c in checks) != CHECK_NAMES or any(c.status != windows.OK for c in checks):
+    complete = tuple(c.name for c in checks) == ALL_CHECK_NAMES
+    if not complete or any(c.status != windows.OK for c in checks):
         # A new install refuses instances that are not intact; say how to start again.
         for line in removal_lines(touched, instances_dir):
             out(line)

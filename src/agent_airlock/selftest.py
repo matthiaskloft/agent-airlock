@@ -1,4 +1,4 @@
-"""Self-test checks that do not depend on the host (docs/install-windows.md, self-test).
+"""Self-test checks (docs/install-windows.md and docs/install-linux.md, self-test).
 
 Each check gives a name, one of three outcomes and a fixed reason:
 
@@ -6,9 +6,10 @@ Each check gives a name, one of three outcomes and a fixed reason:
 - failed: the probe ran and observed the protection missing;
 - not_run: the probe could not run or its output could not be read. Never ok.
 
-Only invented data is used. The container checks run the exact command of `runner.podman_argv`
-behind a prefix: `wsl.exe -d <runner> -u <user> --exec` on Windows (no shell in the instance),
-nothing on Linux (the product check). Everything they create is removed again.
+Only invented data is used. `runner_selftest` is the whole self-test of the runner host. It runs
+where the kit runs: inside the runner instance of a Windows host (forwarded by the launcher) or on
+a provisioned Linux machine, and the Linux product checks run the same code. The container checks
+run the exact command of `runner.podman_argv`. Everything they create is removed again.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from pathlib import Path
 
 from agent_airlock import export, ledger, shape
 from agent_airlock.config import Config, ExportRules
+from agent_airlock.hosts import linux
+from agent_airlock.hosts import windows as doctor_status
 from agent_airlock.hosts.command import Host
 from agent_airlock.runner import RunnerError, RunPaths, podman_argv
 
@@ -390,3 +393,52 @@ def _run_containers(
         return None
     results.append(ok(name, "the container wrote an export from the secret planted in /data"))
     return written
+
+
+# The checks that need the runner of PR #2 (`check_podman`, `check_output_area`, `run_container`
+# with invented data). Until it is on main they are not_run, so no host can pass selftest
+# without them; at the rebase they call the runner's own functions.
+RUNNER_NAMES = ("runner_limits_enforced", "runner_output_area_capped", "runner_run_container")
+
+
+def runner_checks() -> list[Result]:
+    reason = "needs the runner's own host checks (PR #2), not yet on main"
+    return [not_run(name, reason) for name in RUNNER_NAMES]
+
+
+def runner_selftest(
+    config: Config,
+    host: Host,
+    image_digest: str,
+    secret: str,
+    target: linux.Target,
+    expected: linux.Expected,
+) -> list[Result]:
+    """`selftest` on the runner host: inside the runner instance of a Windows host (through the
+    launcher) or on a provisioned Linux machine. The Linux product checks run this same code.
+
+    A check that cannot be made is not_run, never ok.
+    """
+    checks = linux.doctor(target, lambda argv: host.run(list(argv)), expected)
+    wrong = [c.name for c in checks if c.status == doctor_status.WRONG]
+    missing = [c.name for c in checks if c.status == doctor_status.MISSING]
+    if wrong:
+        results = [failed("runner_host", "doctor finds wrong: " + " ".join(wrong))]
+    elif missing:
+        results = [not_run("runner_host", "doctor finds missing: " + " ".join(missing))]
+    else:
+        results = [ok("runner_host", "every doctor check of the runner host is ok")]
+    results += runner_checks()
+    planted: bytes | None = None
+    if "podman_rootless" in wrong + missing:
+        reason = "doctor finds no rootless podman"
+        results += [not_run(n, reason) for n in CONTAINER_NAMES]
+    else:
+        container_results, planted = container_checks(config, host, [], image_digest, secret)
+        results += container_results
+    for result in gate_checks(config.export, secret, planted):
+        if planted is None and result.name == "secret_not_in_refusal_or_ledger":
+            # Without an export from the data zone the check was made on a stand-in: not enough.
+            result = not_run(result.name, "no export was written in the data zone")
+        results.append(result)
+    return results

@@ -9,14 +9,18 @@ import sys
 import pytest
 
 from agent_airlock.config import WindowsHost
-from agent_airlock.hosts import windows_install
+from agent_airlock.hosts import linux_install, windows_install
 from agent_airlock.hosts.command import RealHost
 from agent_airlock.hosts.windows import CommandResult
 
 pytestmark = pytest.mark.host
 
 CHANGING = {"--import", "--terminate", "--unregister", "--shutdown", "useradd", "usermod"}
-CHANGING |= {"apt-get", "tee", "rm"}
+CHANGING |= {"apt-get", "tee", "rm", "dd", "systemctl", "loginctl", "chmod", "install", "venv"}
+# Invented pin: the dry run does not need the wheel itself.
+SETTINGS = linux_install.Settings(
+    64 * 1024 * 1024, 1000, "agent_airlock-0.0.0-py3-none-any.whl", "ab" * 32, None, b""
+)
 
 
 class ReadOnlyHost(RealHost):
@@ -42,6 +46,7 @@ def test_install_dry_run_reads_the_real_host() -> None:
         apply=False,
         image_file=None,
         instances_dir="C:\\airlock-host-test-not-created",
+        settings=SETTINGS,
     )
     # Without a pinned image a host with missing instances is refused (1); otherwise a plan (0).
     assert code in (0, 1), lines

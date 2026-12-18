@@ -1,8 +1,9 @@
-"""`selftest` for a Windows host: proves the rooms behave after `install`. Run by the owner.
+"""`selftest` for a Windows host: the agent instance's part. Run by the owner.
 
-The agent instance checks run here; the container, gate and ledger checks come from
-`agent_airlock.selftest`, with the container started inside the runner instance. Every command
-inside an instance is started with `--exec`: no shell of the instance reads it.
+The agent instance checks run here, from Windows. Everything about the runner (doctor of the
+runner host, the runner's limits, the container, gate and ledger checks) runs inside the runner
+instance, where the kit is: the launcher forwards `selftest` there (`runner_selftest`). Every
+command inside an instance is started with `--exec`: no shell of the instance reads it.
 """
 
 from __future__ import annotations
@@ -10,7 +11,6 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
-from agent_airlock import selftest as checks_mod
 from agent_airlock.config import Config
 from agent_airlock.hosts import windows
 from agent_airlock.hosts.command import Host
@@ -112,28 +112,11 @@ def _programs_check(host: Host, name: str, user: str, interop_conf: str) -> Resu
     return ok(check, "wsl.conf switches interop off and no WSL interop handler is enabled")
 
 
-def selftest(config: Config, host: Host, image_digest: str, secret: str) -> list[Result]:
-    """All checks, in a fixed order. A check that cannot be made is not_run, never ok."""
+def agent_selftest(config: Config, host: Host) -> list[Result]:
+    """The checks of the agent instance, made from Windows. The runner's self-test runs inside
+    the runner instance (`runner_selftest`, forwarded by the launcher)."""
 
     def run(argv: Sequence[str]) -> CommandResult:
         return host.run(list(argv))
 
-    checks = windows.doctor(config.windows, run)
-    results = agent_checks(config, host, checks)
-    win = config.windows
-    planted: bytes | None = None
-    if _status(checks, "runner_podman_rootless") != windows.OK:
-        reason = "doctor finds no rootless podman in the runner"
-        results += [not_run(n, reason) for n in checks_mod.CONTAINER_NAMES]
-    else:
-        prefix = _as(win.runner_distribution, win.runner_user)
-        container_results, planted = checks_mod.container_checks(
-            config, host, prefix, image_digest, secret
-        )
-        results += container_results
-    for result in checks_mod.gate_checks(config.export, secret, planted):
-        if planted is None and result.name == "secret_not_in_refusal_or_ledger":
-            # Without an export from the data zone the check was made on a stand-in: not enough.
-            result = not_run(result.name, "no export was written in the data zone")
-        results.append(result)
-    return results
+    return agent_checks(config, host, windows.doctor(config.windows, run))

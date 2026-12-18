@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
@@ -27,6 +26,8 @@ GOOD_CONF = (
     "[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n"
 )
 GOOD_CONF_TAIL = "[interop]\nenabled=false\nappendWindowsPath=false\n"
+# The runner instance starts systemd (hosts/linux.py needs it); everything else is the same.
+GOOD_RUNNER_CONF = "[boot]\nsystemd = true\n\n" + GOOD_CONF
 # Invented, in the form WSL documents: its own 9p mounts with other anames are not drives.
 MOUNTS = (
     "none / ext4 rw,relatime 0 0\n"
@@ -34,7 +35,6 @@ MOUNTS = (
     "drivers /usr/lib/wsl/drivers 9p ro,relatime,aname=drivers;fmask=222,trans=fd 0 0\n"
     "none /mnt/wslg tmpfs rw,relatime 0 0\n"
 )
-PODMAN_OK = json.dumps({"host": {"security": {"rootless": True}}}).encode()
 
 
 def u16(text: str, bom: bool = True) -> bytes:
@@ -78,7 +78,10 @@ class Fake:
     runner_gid: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     runner_sudo: CommandResult = field(default_factory=fail)
     runner_probe: CommandResult = field(default_factory=lambda: ok(b"present\n"))
-    runner_podman: CommandResult = field(default_factory=lambda: ok(PODMAN_OK))
+    runner_conf: CommandResult = field(default_factory=lambda: ok(GOOD_RUNNER_CONF.encode()))
+    runner_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
+    runner_mnt: CommandResult = field(default_factory=lambda: ok(b"wsl\n"))
+    runner_drive: CommandResult = field(default_factory=ok)
     bom: bool = True
     rows: list[tuple[str, str, str]] = field(
         default_factory=lambda: [(AGENT_D, "Running", "2"), (RUNNER_D, "Stopped", "2")]
@@ -106,7 +109,7 @@ class Fake:
     def _inside(self, dist: str, cmd: list[str]) -> CommandResult:
         agent = dist == AGENT_D
         if cmd == ["cat", "/etc/wsl.conf"]:
-            return self.agent_conf
+            return self.agent_conf if agent else self.runner_conf
         if cmd[:2] == ["id", "-u"]:
             return self.agent_id if agent else self.runner_id
         if cmd[:2] == ["id", "-nG"]:
@@ -115,18 +118,16 @@ class Fake:
             return self.agent_gids if agent else self.runner_gids
         if cmd[:2] == ["id", "-g"]:
             return self.agent_gid if agent else self.runner_gid
-        if cmd == ["cat", "/proc/mounts"] and agent:
-            return self.agent_mounts
+        if cmd == ["cat", "/proc/mounts"]:
+            return self.agent_mounts if agent else self.runner_mounts
         if cmd == ["sh", "-c", SUDO_PROBE]:
             return self.agent_probe if agent else self.runner_probe
         if cmd == ["sudo", "-n", "true"]:
             return self.agent_sudo if agent else self.runner_sudo
         if cmd == ["ls", "-A", "/mnt"]:
-            return self.agent_mnt
+            return self.agent_mnt if agent else self.runner_mnt
         if cmd[:2] == ["ls", "-A"] and len(cmd) == 3 and cmd[2].startswith("/mnt/"):
-            return self.agent_drive
-        if cmd == ["podman", "info", "--format", "json"]:
-            return self.runner_podman
+            return self.agent_drive if agent else self.runner_drive
         return fail(98)
 
 
@@ -145,9 +146,9 @@ def test_all_ok() -> None:
 
 
 def test_check_names_fixed() -> None:
-    assert len(CHECK_NAMES) == 13
+    assert len(CHECK_NAMES) == 16
     assert CHECK_NAMES[0] == "wsl_installed"
-    assert CHECK_NAMES[-1] == "runner_podman_rootless"
+    assert CHECK_NAMES[-1] == "runner_drives_not_mounted"
 
 
 def test_wsl_absent_runs_nothing_else() -> None:
@@ -211,16 +212,23 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
         set(),
     ),
     (
-        "runner_user_exists",
-        Fake(runner_id=fail(1)),
-        {"runner_user_no_sudo", "runner_podman_rootless"},
-    ),
-    ("runner_user_no_sudo", Fake(runner_sudo=ok()), set()),
-    (
-        "runner_podman_rootless",
-        Fake(runner_podman=ok(b'{"host":{"security":{"rootless":false}}}')),
+        "runner_automount_off",
+        Fake(
+            runner_conf=ok(
+                b"[boot]\nsystemd=true\n[automount]\nenabled=true\n" + GOOD_CONF_TAIL.encode()
+            )
+        ),
         set(),
     ),
+    (
+        "runner_interop_off",
+        Fake(runner_conf=ok(b"[boot]\nsystemd=true\n[automount]\nenabled=false\n[interop]\n")),
+        set(),
+    ),
+    ("runner_systemd_on", Fake(runner_conf=ok(GOOD_CONF.encode())), set()),
+    ("runner_user_exists", Fake(runner_id=fail(1)), {"runner_user_no_sudo"}),
+    ("runner_user_no_sudo", Fake(runner_sudo=ok()), set()),
+    ("runner_drives_not_mounted", Fake(runner_mnt=ok(b"c\n"), runner_drive=ok(b"x\n")), set()),
 ]
 
 
@@ -368,7 +376,7 @@ def test_mnt_absent_is_wrong() -> None:
 def test_every_drive_letter_is_listed() -> None:
     fake = Fake(agent_mnt=ok(b"c\nD\nwsl\nzz\n../x\n"))
     assert drives(fake) == "ok"
-    inner = [c[6:] for c in fake.calls if c[6:8] == ["ls", "-A"]]
+    inner = [c[6:] for c in fake.calls if c[6:8] == ["ls", "-A"] and c[2] == AGENT_D]
     assert inner == [["ls", "-A", "/mnt"], ["ls", "-A", "/mnt/c"], ["ls", "-A", "/mnt/D"]]
 
 
@@ -449,28 +457,6 @@ def test_conf_comments_and_other_sections_allowed() -> None:
 
 
 @pytest.mark.parametrize(
-    "out",
-    [
-        b'{"host":{"security":{"rootless":false}}}',
-        b'{"host":{"security":{"rootless":"true"}}}',
-        b'{"host":{"security":{"rootless":1}}}',
-        b'{"host":{"security":{}}}',
-        b'{"host":{}}',
-        b"[]",
-        b"not json",
-        b"",
-        b"\xff\xfe",
-    ],
-)
-def test_podman_not_rootless(out: bytes) -> None:
-    assert statuses(Fake(runner_podman=ok(out)))["runner_podman_rootless"] != "ok"
-
-
-def test_podman_nonzero_exit() -> None:
-    assert statuses(Fake(runner_podman=fail(1, PODMAN_OK)))["runner_podman_rootless"] != "ok"
-
-
-@pytest.mark.parametrize(
     "field_name", ["agent_distribution", "runner_distribution", "agent_user", "runner_user"]
 )
 @pytest.mark.parametrize("bad", ["bad name", "-dx", "a;b", "", "x" * 70, "näme", "ok\n", "$(x)"])
@@ -492,7 +478,7 @@ def test_user_pattern_differs_from_distribution_pattern() -> None:
 def test_same_distribution_for_both_is_not_ok() -> None:
     s = statuses(Fake(), replace(HOST, runner_distribution=AGENT_D.upper()))
     assert s["runner_distribution_exists"] == "wrong"
-    assert s["runner_podman_rootless"] != "ok"
+    assert s["runner_user_exists"] != "ok"
 
 
 def test_agent_user_root_is_not_ok() -> None:
@@ -511,7 +497,6 @@ ALLOWED_INSIDE = [
     ["sudo", "-n", "true"],
     ["ls", "-A", "/mnt"],
     ["ls", "-A", "/mnt/c"],
-    ["podman", "info", "--format", "json"],
 ]
 ALLOWED_OUTSIDE = [
     ["wsl.exe", "--version"],
@@ -537,7 +522,7 @@ def test_only_read_only_commands_are_issued() -> None:
                 for allowed in ALLOWED_INSIDE
                 for u in (AGENT_U, RUNNER_U)
             ), call
-            if cmd[0] in {"sudo", "podman", "sh"}:
+            if cmd[0] in {"sudo", "sh"}:
                 assert call[4] in {AGENT_U, RUNNER_U}
             else:
                 assert call[4] == "root"

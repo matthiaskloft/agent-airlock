@@ -1,0 +1,519 @@
+"""The Linux half of install: provision a runner host (docs/install-linux.md).
+
+It runs on a plain Debian-family Linux machine with systemd (`airlock provision`), and inside the
+runner instance of a Windows host, called by the Windows half through `wsl.exe --exec`. Run by the
+owner, never by an agent.
+
+Like the Windows half it is a dry run by default, and it never removes or overwrites: every file
+it would write must be absent or already hold exactly the bytes it would write; anything else
+refuses the whole provisioning before the first change. Files are written with `dd conv=excl`,
+which fails instead of overwriting if a file appeared after the plan was made.
+
+Two phases. Phase A makes the user, installs the packages, gives sub-ids, delegates the cgroup
+controllers and lets the user's systemd manager linger. Phase B needs the user's uid: it mounts
+the output area and installs the kit, the configuration and the launcher, and writes the kit pin
+last. In a dry run where the user does not exist yet, phase B shows `<uid>` and `<gid>`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from agent_airlock.hosts import linux
+from agent_airlock.hosts.command import Host
+from agent_airlock.hosts.linux import Target
+from agent_airlock.hosts.plan import (
+    EXIT_OK,
+    EXIT_REFUSED,
+    InstallRefusedError,
+    Outcome,
+    Plan,
+    Step,
+    print_plan,
+    print_steps,
+    run_steps,
+    write_new,
+)
+from agent_airlock.hosts.windows import OK
+
+APT_TIMEOUT = 1800
+PIP_TIMEOUT = 600
+ASSUMED_PAGE = 4096
+_HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_PAGE = re.compile(r"([1-9][0-9]{2,7})\n?", re.ASCII)
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What provisioning needs from the project: its limits, the pinned kit, its config."""
+
+    output_size: int  # bytes, from [run] output_size
+    output_entries: int  # from [run] output_entries
+    wheel: str  # file name of the kit's wheel, pinned in airlock.toml
+    wheel_sha256: str
+    wheel_data: bytes | None  # its bytes, checked against the pin; None: not given (dry run)
+    config_text: bytes  # the project's airlock.toml, installed as the runner's fixed config
+
+    def expected(self) -> linux.Expected:
+        return linux.Expected(self.output_size, self.output_entries, self.wheel, self.wheel_sha256)
+
+
+def check_settings(settings: Settings) -> None:
+    if linux.WHEEL_NAME.fullmatch(settings.wheel) is None:
+        raise InstallRefusedError("the pinned wheel name is not allowed")
+    if _HEX64.fullmatch(settings.wheel_sha256) is None:
+        raise InstallRefusedError("the pinned wheel SHA-256 is not valid")
+    data = settings.wheel_data
+    if data is not None and hashlib.sha256(data).hexdigest() != settings.wheel_sha256:
+        raise InstallRefusedError("the wheel file does not have the pinned SHA-256")
+    if not 1 <= settings.output_entries <= 10**9:
+        raise InstallRefusedError("output_entries is not allowed")
+
+
+def _read_state(host: Host, target: Target, path: str, content: bytes) -> bool:
+    """True if the file must be written, False if it already holds `content`. Raises if the
+    path holds anything else or cannot be read."""
+    code = host.run(list(target.root("test", "-e", path))).returncode
+    if code == 1:
+        return True
+    if code != 0:
+        raise InstallRefusedError(f"cannot check whether {path} exists")
+    done = host.run(list(target.root("cat", path)))
+    if done.returncode != 0:
+        raise InstallRefusedError(f"{path} exists but cannot be read; nothing is overwritten")
+    if done.stdout != content:
+        raise InstallRefusedError(f"{path} exists with other content; nothing is overwritten")
+    return False
+
+
+def _write(target: Target, title: str, path: str, content: bytes) -> Step:
+    return Step(
+        title,
+        write_new(target.root_prefix, path),
+        instance=target.instance,
+        stdin=content,
+        writes=path,
+    )
+
+
+def preflight(target: Target, host: Host) -> list[str]:
+    """Read-only checks before anything is planned. Returns notes; raises if the host cannot be
+    provisioned."""
+    if not linux.valid_user(target.user):
+        raise InstallRefusedError("the runner user name is not allowed")
+    probes = (
+        (
+            ("test", "-d", "/run/systemd/system"),
+            "systemd is not the init system (on WSL: [boot] systemd=true in /etc/wsl.conf and a"
+            " restart of the instance; elsewhere a distribution started by systemd)",
+            "systemd is the init system",
+        ),
+        (
+            ("test", "-f", "/sys/fs/cgroup/cgroup.controllers"),
+            "the cgroup v2 hierarchy is not mounted at /sys/fs/cgroup",
+            "cgroup v2 is mounted",
+        ),
+        (
+            ("test", "-x", "/usr/bin/apt-get"),
+            "apt-get was not found: only Debian-family systems are supported",
+            "apt-get is present",
+        ),
+    )
+    notes = []
+    for command, refusal, note in probes:
+        code = host.run(list(target.root(*command))).returncode
+        if code == 1:
+            raise InstallRefusedError(refusal)
+        if code != 0:
+            raise InstallRefusedError(f"the host cannot be read (exit code {code})")
+        notes.append(note)
+    return notes
+
+
+def _user_state(target: Target, host: Host) -> int | None:
+    """The user's uid; None if there is no such user. Raises for root or an unreadable answer."""
+    done = host.run(list(target.root("id", "-u", target.user)))
+    if done.returncode == 1:
+        return None
+    if done.returncode == 0:
+        if done.stdout.strip() == b"0":
+            raise InstallRefusedError(f"{target.user} is root under another name")
+        uid = linux.parse_uid(done.stdout)
+        if uid is not None:
+            return uid
+    raise InstallRefusedError("the user database cannot be read")
+
+
+def base_plan(
+    target: Target, host: Host, settings: Settings, *, fresh: bool, user_made: bool = False
+) -> Plan:
+    """Phase A. With `fresh` the host does not exist yet (a WSL instance not yet imported):
+    nothing is read and everything is assumed absent, except the user if `user_made` (the
+    Windows half creates it). Such a plan is only printed: before it runs it is made again
+    from the host's own answers."""
+    check_settings(settings)
+    plan = Plan()
+    if fresh:
+        plan.notes.append("the runner host does not exist yet; it is read before phase A runs")
+        uid = 0 if user_made else None
+        delegate_missing = True
+    else:
+        plan.notes += preflight(target, host)
+        uid = _user_state(target, host)
+        delegate_missing = _read_state(host, target, linux.DELEGATE_PATH, linux.delegate_conf())
+    user = target.user
+    root = target.root
+    where = target.instance
+    if uid is None:
+        plan.steps.append(
+            Step(
+                f"create the unprivileged user {user}",
+                root("useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user),
+                instance=where,
+            )
+        )
+    elif fresh:
+        plan.notes.append(f"user {user} is made by the Windows half")
+    else:
+        plan.notes.append(f"user {user} exists (uid {uid}); kept")
+    apt = ("env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
+    plan.steps += [
+        Step(
+            "update the package lists",
+            root(*apt, "update"),
+            instance=where,
+            timeout=APT_TIMEOUT,
+        ),
+        Step(
+            "install rootless podman and Python's venv",
+            root(*apt, "install", "--yes", "--no-install-recommends", *linux.PACKAGES),
+            instance=where,
+            timeout=APT_TIMEOUT,
+        ),
+        Step(
+            "check the podman version",
+            root("podman", "--version"),
+            instance=where,
+            require=linux.podman_new_enough,
+            require_text="podman {}.{} or newer".format(*linux.MIN_PODMAN),
+        ),
+    ]
+    for kind, path in (("uids", "/etc/subuid"), ("gids", "/etc/subgid")):
+        plan.steps.append(
+            Step(
+                f"give {user} sub-{kind[:-1]}s for rootless podman, if it has none",
+                root("usermod", f"--add-sub{kind}", linux.SUBID_RANGE, user),
+                instance=where,
+                unless=root("grep", "-q", "-e", f"^{user}:", path),
+            )
+        )
+    if delegate_missing:
+        plan.steps.append(
+            _write(
+                target,
+                "delegate cpu, memory and pids to each user's systemd manager",
+                linux.DELEGATE_PATH,
+                linux.delegate_conf(),
+            )
+        )
+        plan.steps.append(Step("reload systemd", root("systemctl", "daemon-reload"), where))
+    else:
+        plan.notes.append(f"{linux.DELEGATE_PATH} is in place; kept")
+    plan.steps.append(
+        Step(
+            f"let the systemd manager of {user} run without a login",
+            root("loginctl", "enable-linger", user),
+            instance=where,
+            unless=root("test", "-f", f"{linux.LINGER_DIR}/{user}"),
+        )
+    )
+    return plan
+
+
+def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) -> Plan:
+    """Phase B: the output area, the kit, the configuration, the launcher, the kit pin."""
+    check_settings(settings)
+    plan = Plan()
+    root = target.root
+    where = target.instance
+    uid: int | str = "<uid>"
+    gid: int | str = "<gid>"
+    page = ASSUMED_PAGE
+    unit_missing = config_missing = launcher_missing = True
+    kit_missing = wheel_missing = True
+    pin = linux.kit_pin(settings.wheel, settings.wheel_sha256)
+    if fresh:
+        plan.notes.append(f"page size assumed to be {ASSUMED_PAGE} until the host can be read")
+    else:
+        found = _user_state(target, host)
+        if found is not None:
+            gid_done = host.run(list(root("id", "-g", target.user)))
+            gid_found = linux.parse_uid(gid_done.stdout) if gid_done.returncode == 0 else None
+            if gid_found is None:
+                raise InstallRefusedError(f"the group of {target.user} cannot be read")
+            uid, gid = found, gid_found
+        page_done = host.run(list(root("getconf", "PAGESIZE")))
+        page_match = _PAGE.fullmatch(page_done.stdout.decode("ascii", "replace"))
+        if page_done.returncode != 0 or page_match is None:
+            raise InstallRefusedError("the page size cannot be read")
+        page = int(page_match.group(1))
+    size = linux.page_capped(settings.output_size, page)
+    if size <= 0:
+        raise InstallRefusedError(
+            f"output_size is below one page ({page} bytes); a tmpfs cannot be capped below it"
+        )
+    unit = linux.output_unit(size, settings.output_entries, uid, gid)
+    if not fresh and isinstance(uid, int):
+        unit_missing = _read_state(host, target, linux.OUTPUT_UNIT_PATH, unit)
+        kit_missing = _read_state(host, target, linux.KIT_PIN_PATH, pin)
+        config_missing = _read_state(host, target, linux.CONFIG_PATH, settings.config_text)
+        launcher_missing = _read_state(host, target, linux.LAUNCHER, linux.launcher())
+        wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
+        code = host.run(list(root("test", "-e", wheel_path))).returncode
+        if code not in (0, 1):
+            raise InstallRefusedError(f"cannot check whether {wheel_path} exists")
+        wheel_missing = code == 1
+        if (
+            not wheel_missing
+            and host.run(
+                list(root("sha256sum", "--check", "--strict", "--quiet", "-")), stdin=pin
+            ).returncode
+            != 0
+        ):
+            raise InstallRefusedError(f"{wheel_path} exists with other content; not overwritten")
+    if unit_missing:
+        plan.steps += [
+            _write(
+                target,
+                f"describe the output area: a tmpfs of {size} bytes and"
+                f" {settings.output_entries} entries",
+                linux.OUTPUT_UNIT_PATH,
+                unit,
+            ),
+            Step("reload systemd", root("systemctl", "daemon-reload"), where),
+        ]
+    else:
+        plan.notes.append(f"{linux.OUTPUT_UNIT_PATH} is in place; kept")
+    plan.steps.append(
+        Step(
+            f"mount the output area at {linux.OUTPUT_AREA}, now and at every start",
+            root("systemctl", "enable", "--now", linux.OUTPUT_UNIT),
+            where,
+        )
+    )
+    if not kit_missing:
+        plan.notes.append("the pinned kit is installed; kept")
+    else:
+        wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
+        plan.steps.append(
+            Step(
+                "make the root-owned folder for the kit",
+                root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", linux.WHEEL_DIR),
+                where,
+            )
+        )
+        if wheel_missing:
+            plan.steps.append(
+                Step(
+                    f"copy the pinned wheel {settings.wheel}",
+                    write_new(target.root_prefix, wheel_path),
+                    instance=where,
+                    stdin=settings.wheel_data if settings.wheel_data is not None else b"",
+                    writes=wheel_path,
+                    shown_stdin=False,
+                )
+            )
+        plan.steps += [
+            Step(
+                "check the copied wheel against the pin",
+                root("sha256sum", "--check", "--strict", "--quiet", "-"),
+                where,
+                stdin=pin,
+            ),
+            Step(
+                "make the kit's virtual environment",
+                root("python3", "-m", "venv", linux.VENV),
+                where,
+                unless=root("test", "-e", linux.VENV),
+            ),
+            Step(
+                "install the kit from the wheel only (no index, no other package)",
+                root(
+                    f"{linux.VENV}/bin/python",
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-index",
+                    "--no-deps",
+                    "--no-cache-dir",
+                    wheel_path,
+                ),
+                where,
+                timeout=PIP_TIMEOUT,
+            ),
+        ]
+    if config_missing:
+        plan.steps += [
+            Step(
+                "make the configuration folder",
+                root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", linux.CONFIG_DIR),
+                where,
+            ),
+            _write(
+                target,
+                "install the project's configuration",
+                linux.CONFIG_PATH,
+                settings.config_text,
+            ),
+        ]
+    if launcher_missing:
+        plan.steps += [
+            _write(target, "install the launcher", linux.LAUNCHER, linux.launcher()),
+            Step("make the launcher runnable", root("chmod", "0755", linux.LAUNCHER), where),
+        ]
+    plan.steps.append(
+        Step(
+            f"make the ledger folder, owned by {target.user}",
+            root(
+                "install",
+                "-d",
+                "-m",
+                "0700",
+                "-o",
+                target.user,
+                "-g",
+                target.user,
+                linux.LEDGER_DIR,
+            ),
+            where,
+            unless=root("test", "-d", linux.LEDGER_DIR),
+        )
+    )
+    if kit_missing:
+        plan.steps.append(
+            _write(target, "record the installed kit (last)", linux.KIT_PIN_PATH, pin)
+        )
+    return plan
+
+
+def print_both(base: Plan, rest: Plan, out: Callable[[str], None], first: int = 1) -> None:
+    """Both phases; step numbers start at `first` (after the Windows half's steps)."""
+    for note in base.notes + rest.notes:
+        out(f"checked: {note}")
+    for line in base.manual:
+        out(f"manual: {line}")
+    print_steps(base.steps, out, first=first)
+    print_steps(rest.steps, out, first=first + len(base.steps))
+
+
+def apply_both(
+    target: Target,
+    host: Host,
+    settings: Settings,
+    out: Callable[[str], None],
+    *,
+    base: Plan | None = None,
+    first: int = 1,
+) -> Outcome:
+    """Run phase A, then read the host again and run phase B. No confirmation is asked here.
+
+    Without `base` phase A is planned here from the host's answers and printed first (the
+    Windows half, whose dry run could only show a plan for an instance not yet made)."""
+    if base is None:
+        try:
+            base = base_plan(target, host, settings, fresh=False)
+        except InstallRefusedError as err:
+            return Outcome(EXIT_REFUSED, [], f"refused: {err}")
+        for note in base.notes:
+            out(f"checked: {note}")
+        print_steps(base.steps, out, first=first)
+    done = run_steps(base.steps, host, out, first=first)
+    if done.code != EXIT_OK:
+        return done
+    try:
+        rest = rest_plan(target, host, settings, fresh=False)
+    except InstallRefusedError as err:
+        return Outcome(EXIT_REFUSED, done.touched, f"refused: {err}")
+    for note in rest.notes:
+        out(f"checked: {note}")
+    first += len(base.steps)
+    print_steps(rest.steps, out, first=first)
+    second = run_steps(rest.steps, host, out, first=first)
+    touched = done.touched + [t for t in second.touched if t not in done.touched]
+    return Outcome(second.code, touched, second.message)
+
+
+def provision(
+    target: Target,
+    host: Host,
+    settings: Settings,
+    out: Callable[[str], None],
+    ask: Callable[[str], str],
+    *,
+    apply: bool,
+) -> int:
+    """`airlock provision` on a plain Linux machine. 0 ok, 1 refused, 2 could not run."""
+    try:
+        base = base_plan(target, host, settings, fresh=False)
+        rest = rest_plan(target, host, settings, fresh=False)
+    except InstallRefusedError as err:
+        out(f"refused: {err}")
+        return EXIT_REFUSED
+    if not apply:
+        out("provision: dry run; nothing is changed. Add --apply to make these changes.")
+        if settings.wheel_data is None:
+            out(f"manual: pass --wheel with the pinned wheel {settings.wheel}")
+        print_both(base, rest, out)
+        out("last: doctor (read-only); every check must be ok")
+        return EXIT_OK
+    if settings.wheel_data is None:
+        out(f"refused: --apply needs --wheel with the pinned wheel {settings.wheel}")
+        return EXIT_REFUSED
+    print_plan(base, out)
+    out("then phase B, planned again once phase A is done")
+    try:
+        typed = ask(f"Type the runner user's name to apply ({target.user}): ")
+    except (EOFError, KeyboardInterrupt):
+        typed = ""
+    if typed.strip() != target.user:
+        out("refused: the confirmation did not match; nothing was changed")
+        return EXIT_REFUSED
+    outcome = apply_both(target, host, settings, out, base=base)
+    if outcome.code != EXIT_OK:
+        out("nothing was removed.")
+        out(outcome.message)
+        return outcome.code
+    return final_doctor(target, host, settings, out)
+
+
+def final_doctor(target: Target, host: Host, settings: Settings, out: Callable[[str], None]) -> int:
+    checks = linux.doctor(target, lambda argv: host.run(list(argv)), settings.expected())
+    for check in checks:
+        out(f"{check.status:<8}{check.name}")
+    if any(c.status != OK for c in checks):
+        out("refused: doctor does not find every check ok")
+        return EXIT_REFUSED
+    out("provision: done; run `airlock selftest` next")
+    return EXIT_OK
+
+
+_SIZE = re.compile(r"([1-9][0-9]{0,5})([kmg])", re.ASCII)
+
+
+def run_limits(run: object) -> tuple[int, int] | None:
+    """[run] output_size in bytes and output_entries, or None if the configuration has neither.
+
+    They arrive with the runner limits (PR #2). Until that is on main this reads them by name;
+    at the rebase it becomes `size_bytes(run.output_size), run.output_entries`.
+    """
+    size = getattr(run, "output_size", None)
+    entries = getattr(run, "output_entries", None)
+    if type(size) is not str or type(entries) is not int:
+        return None
+    match = _SIZE.fullmatch(size)
+    if match is None:
+        return None
+    return int(match.group(1)) * 1024 ** "kmg".index(match.group(2)) * 1024, entries

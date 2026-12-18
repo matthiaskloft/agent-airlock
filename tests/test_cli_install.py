@@ -1,13 +1,20 @@
-"""The `install` and `selftest` subcommands. The real host is never used: a fake replaces it."""
+"""`install`, `provision`, `selftest` and the launcher. The real host is never used: a fake
+replaces it, and the launcher's subprocess is replaced too."""
 
 from __future__ import annotations
 
+import hashlib
+import subprocess
 from pathlib import Path
 
 import pytest
 from fakehost import FakeHost, ok, u16
 
 from agent_airlock import cli
+from agent_airlock.hosts import linux, linux_install
+
+WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
+WHEEL_DATA = b"invented wheel bytes"
 
 CONFIG = """
 [project]
@@ -37,13 +44,22 @@ name = "invented-linux"
 url = "https://images.example.org/invented-linux.tar"
 sha256 = "{sha}"
 """
+KIT = f"""
+[hosts.kit]
+wheel = "{WHEEL}"
+sha256 = "{hashlib.sha256(WHEEL_DATA).hexdigest()}"
+"""
 SHA = "ab" * 32
 
 
 @pytest.fixture
-def config(tmp_path: Path) -> Path:
+def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "airlock.toml"
-    path.write_text(CONFIG.format(sha=SHA), encoding="utf-8")
+    path.write_text(CONFIG.format(sha=SHA) + KIT, encoding="utf-8")
+    (tmp_path / WHEEL).write_bytes(WHEEL_DATA)
+    # [run] output_size and output_entries arrive with the runner limits (PR #2); until then
+    # the parser refuses them, so the limits are given here.
+    monkeypatch.setattr(linux_install, "run_limits", lambda _run: (64 * 1024 * 1024, 1000))
     return path
 
 
@@ -58,12 +74,37 @@ def fresh_host() -> FakeHost:
     return FakeHost(responders=[respond], hashes={"C:\\img\\a.tar": SHA})  # type: ignore[list-item]
 
 
-@pytest.mark.parametrize("command", [["install"], ["selftest", "--image", "sha256:" + "a" * 64]])
-def test_not_windows_is_a_usage_error(
-    command: list[str], config: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_install_is_the_windows_half(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli.sys, "platform", "linux")
-    assert cli.main(["--config", str(config), *command]) == 2
+    assert cli.main(["--config", str(config), "install"]) == 2
+
+
+def test_provision_is_linux_only(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert cli.main(["--config", str(config), "provision"]) == 2
+
+
+def test_install_without_run_limits_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "airlock.toml"
+    path.write_text(CONFIG.format(sha=SHA) + KIT, encoding="utf-8")
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert cli.main(["--config", str(path), "install"]) == 1
+    assert "output_size and output_entries" in capsys.readouterr().out
+
+
+def test_install_without_a_kit_pin_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "airlock.toml"
+    path.write_text(CONFIG.format(sha=SHA), encoding="utf-8")
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert cli.main(["--config", str(path), "install"]) == 1
+    assert "no kit is pinned" in capsys.readouterr().out
 
 
 def test_install_without_apply_is_a_dry_run(
@@ -88,6 +129,8 @@ def test_install_without_apply_is_a_dry_run(
     assert host.changing_calls() == []
     out = capsys.readouterr().out
     assert "dry run" in out and "wsl.exe --import lab-agents C:\\inst\\lab-agents" in out
+    assert "then the Linux half, inside lab-runner" in out
+    assert "manual: pass --wheel" in out
 
 
 def test_install_apply_refuses_a_wrong_confirmation(
@@ -98,7 +141,7 @@ def test_install_apply_refuses_a_wrong_confirmation(
     monkeypatch.setattr(cli, "RealHost", lambda: host)
     monkeypatch.setattr("builtins.input", lambda _: "yes")
     argv = ["--config", str(config), "install", "--apply", "--image-file", "C:\\img\\a.tar"]
-    argv += ["--instances-dir", "C:\\inst"]
+    argv += ["--instances-dir", "C:\\inst", "--wheel", str(config.parent / WHEEL)]
     assert cli.main(argv) == 1
     assert host.changing_calls() == []
 
@@ -114,3 +157,73 @@ def test_selftest_refuses_a_bad_digest(config: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
     assert cli.main(["--config", str(config), "selftest", "--image", "busybox"]) == 2
+
+
+# --- the launcher on Windows -----------------------------------------------------------------
+
+
+class Recorder:
+    def __init__(self, code: int = 0) -> None:
+        self.code = code
+        self.argv: list[str] | None = None
+
+    def __call__(self, argv: list[str], check: bool) -> subprocess.CompletedProcess[bytes]:
+        assert check is False
+        self.argv = argv
+        return subprocess.CompletedProcess(argv, self.code)
+
+
+def launch(monkeypatch: pytest.MonkeyPatch, argv: list[str], code: int = 0) -> tuple[int, Recorder]:
+    recorder = Recorder(code)
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli.sys, "argv", ["airlock", *argv])
+    monkeypatch.setattr(cli.subprocess, "run", recorder)
+    return cli.entry(), recorder
+
+
+def test_launcher_forwards_into_the_runner_instance(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, rec = launch(
+        monkeypatch, ["--config", str(config), "ledger-verify", "/var/lib/airlock/l"]
+    )
+    assert code == 0
+    assert rec.argv == [
+        "wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec",
+        linux.LAUNCHER, "ledger-verify", "/var/lib/airlock/l",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(("inner", "outer"), [(0, 0), (1, 1), (2, 2), (4294967295, 2), (127, 2)])
+def test_launcher_maps_exit_codes(
+    config: Path, monkeypatch: pytest.MonkeyPatch, inner: int, outer: int
+) -> None:
+    code, _ = launch(monkeypatch, ["--config", str(config), "ledger-verify", "/x"], inner)
+    assert code == outer
+
+
+@pytest.mark.parametrize("arg", ["a b", "$(x)", "a;b", "C:\\x", "'q'"])
+def test_launcher_refuses_arguments_it_does_not_pass_on(
+    config: Path, monkeypatch: pytest.MonkeyPatch, arg: str
+) -> None:
+    code, rec = launch(monkeypatch, ["--config", str(config), "ledger-verify", arg])
+    assert code == 2 and rec.argv is None
+
+
+def test_launcher_runs_install_and_doctor_here(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[str] = []
+    monkeypatch.setattr(cli, "main", lambda argv: called.append(argv[-1]) or 0)
+    code, rec = launch(monkeypatch, ["--config", str(config), "doctor"])
+    assert code == 0 and rec.argv is None and called == ["doctor"]
+
+
+def test_launcher_finds_the_subcommand_after_a_config_of_the_same_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "shape"
+    path.write_text(CONFIG.format(sha=SHA), encoding="utf-8")
+    code, rec = launch(monkeypatch, ["--config", str(path), "shape", "/srv/x.tsv"])
+    assert code == 0
+    assert rec.argv is not None and rec.argv[-2:] == ["shape", "/srv/x.tsv"]
