@@ -272,8 +272,13 @@ converts back to the same float (Python's `repr`), and the rule on decimal place
 digits applies to that decimal: `min = 0.1` with `fixed` and `digits = 0` is `attribute_range`,
 and so is `max = 0.12345` with `scientific` and `digits = 4`. A `double` cannot be a key.
 
-- `fixed`: `(max - min) * 10^digits <= 2^53 - 1`, so that every allowed value is a whole number of
-  steps that a double holds exactly.
+- `fixed`: `max(|min|, |max|) * 10^digits < 10^15`. Every allowed value then has at most 15
+  significant digits, and a double keeps every decimal of 15 significant digits apart (IEEE 754,
+  `DBL_DIG` = 15): reading a value into R or Python and formatting it again gives back the same
+  bytes. A bound on the width `max - min` alone would not do: with `min = 999999999999999`,
+  `max = 1000000000000000` and `digits = 10`, `999999999999999.0000000000` and
+  `999999999999999.0000000001` would both be allowed and read back as the same double.
+  `scientific` columns need no extra rule: at most 8 significant digits.
 - `scientific`: at least one non-zero value must be allowed, that is some value of the form
   `m x 10^e` (section 3.5) with `e` from `min_exponent` to `max_exponent` must lie in
   `[min, max]`; otherwise `attribute_range`. The exponent bounds -99 and 15 keep every exponent to
@@ -340,6 +345,8 @@ decisions 3 and 4.
 | Combinations are unique and in canonical order (section 4.3) | `combination_order` |
 | Every name in `min_units` is a unit-count column of the same table | `bad_min_units` |
 | At most one `status` column; `failed` only with `status`; `failed` levels are levels of the column | `bad_status` |
+| No column is named `<name>_masked` where `<name>` is a masked unit-count column of the same table: the readers add a column of that name (section 10.3) | `name_collision` |
+| In a table with `json`: no column path is a prefix of another (`a` and `a__b`), and no column's first segment equals the field of a child table of this table (section 9.1) | `bad_json` |
 | A `text` column needs `allow_text` in `airlock.toml` and the table must have at most `max_text_rows` rows | `text_not_enabled`, `text_rows` |
 | Masking rules of section 5 | codes in 5.7 |
 
@@ -632,8 +639,13 @@ The gate cannot know that a row failed unless the schema says how failure shows.
 column with `status = true` does that:
 
 ```toml
-{ name = "status", type = "categorical", levels = ["ok", "singular", "failed"],
-  status = true, failed = ["failed"], na = false }
+[[tables.columns]]
+name = "status"
+type = "categorical"
+levels = ["ok", "singular", "failed"]
+status = true
+failed = ["failed"]
+na = false
 ```
 
 The gate then checks, for every row whose status is one of the `failed` levels, that every other
@@ -750,8 +762,13 @@ approvals. They do not stop a project from doing it.
 A `double` column may carry `min_units`:
 
 ```toml
-{ name = "mean_score", type = "double", min = 0, max = 100, digits = 1,
-  min_units = { n_pupils = 20, n_schools = 3 } }
+[[tables.columns]]
+name = "mean_score"
+type = "double"
+min = 0
+max = 100
+digits = 1
+min_units = { n_pupils = 20, n_schools = 3 }
 ```
 
 The gate then requires, in every row: the `mean_score` cell is `NA` unless **each** named column
@@ -892,8 +909,8 @@ Schema codes are listed in sections 2 and 5 (`not_toml`, `bad_byte`, `unknown_ke
 `too_many_columns`, `too_many_keys`, `too_many_levels`, `too_many_rows`, `too_many_cells`,
 `too_many_combinations`, `line_too_wide`, `export_too_large`, `key_not_first`, `key_type`,
 `key_attribute`, `no_value_column`, `bad_rows`, `bad_combination`, `combination_order`,
-`bad_min_units`, `bad_status`, `bad_json`, `text_not_enabled`, `text_rows`, `unit_not_allowed`,
-`mask_on_unitless`, `mask_looser`, `mask_off_not_listed`, `mask_off_not_declared`,
+`bad_min_units`, `bad_status`, `bad_json`, `name_collision`, `text_not_enabled`, `text_rows`,
+`unit_not_allowed`, `mask_on_unitless`, `mask_looser`, `mask_off_not_listed`, `mask_off_not_declared`,
 `schema_too_large`). A schema finding names the table, the column and the attribute (`key`
 field), never a value.
 
@@ -1182,7 +1199,17 @@ never cut.
 
 Child tables may themselves have children, to a depth of three below the root. The gate checks
 the structure of a `json` declaration (`bad_json`): the parent exists and comes earlier, the keys
-match, the index key and `present` exist. It does not otherwise treat these tables differently.
+match, the index key and `present` exist, and no two children of one table use the same field. It
+also refuses, when the schema is read, any schema whose records could not be rebuilt:
+
+- **a field that would be both a value and an object**: a column `a` next to `a__b`, or `a__b`
+  next to `a__b__c`. Every column path (its name split at `__`) must not be a prefix of another
+  column path of the same table;
+- **a field that would be both a column and an array**: a column whose first segment is the
+  field of a child table of the same table (a column `locators`, or `locators__page`, next to a
+  child table declared `json = "verdicts.locators"`).
+
+It does not otherwise treat these tables differently.
 
 The root table must have at least one key, because records need an identity that is fixed in
 advance (an item from a declared list, or a position 1 to N).
@@ -1318,7 +1345,8 @@ airlock_count(x, mask_below, round_to)       # "masked", "0", or the rounded cou
 # Agent zone, after release: read the export back.
 airlock_export_read(path, schema)            # -> named list of data frames
 #   column classes as in section 10.3, decided by the schema, never by the data. A masked
-#   column keeps its class, with NA for masked cells, plus a logical column <name>_masked.
+#   column keeps its class, with NA for masked cells, plus a logical column <name>_masked
+#   (a name the schema cannot use for another column, section 2.8).
 
 # JSON shims (records as nested lists, e.g. from jsonlite::fromJSON(simplifyVector = FALSE)).
 airlock_from_json(records, schema, root)     # -> named list of data frames for airlock_export_write
@@ -1458,7 +1486,7 @@ by the data, so the same schema always gives the same classes:
 | Column type | R class | `NA` | Special values |
 |---|---|---|---|
 | `logical` | `logical` | `NA` | none |
-| `integer` | `integer` if `min` and `max` both lie within ±(2^31 - 1), otherwise `numeric` | `NA_integer_` or `NA_real_` | none |
+| `integer` | `integer` if `min` and `max` both lie from -(2^31 - 1) to 2^31 - 1, otherwise `numeric` | `NA_integer_` or `NA_real_` | none |
 | `double` | `numeric` | `NA_real_` | `NaN`, `Inf`, `-Inf` |
 | `categorical` | `factor` with the schema's levels, `ordered` where declared; no `NA` level | missing factor value | none |
 | `text` | `character` | `NA_character_` | none |
@@ -1526,15 +1554,12 @@ description = "Test scores by region and grade, invented example"
 name = "by_region"
 description = "One row per region and grade"
 columns = [
-  { name = "region", type = "categorical", key = true,
-    levels = ["north", "east", "south", "west"] },
+  { name = "region", type = "categorical", key = true, levels = ["north", "east", "south", "west"] },
   { name = "grade", type = "integer", key = true, min = 5, max = 7 },
   { name = "n_pupils", type = "integer", min = 0, max = 5000, unit = "persons", na = false },
   { name = "n_schools", type = "integer", min = 0, max = 200, unit = "schools", na = false },
-  { name = "mean_score", type = "double", min = 0, max = 100, digits = 1,
-    min_units = { n_pupils = 20, n_schools = 3 } },
-  { name = "sd_score", type = "double", min = 0, max = 50, digits = 1,
-    min_units = { n_pupils = 20, n_schools = 3 } },
+  { name = "mean_score", type = "double", min = 0, max = 100, digits = 1, min_units = { n_pupils = 20, n_schools = 3 } },
+  { name = "sd_score", type = "double", min = 0, max = 50, digits = 1, min_units = { n_pupils = 20, n_schools = 3 } },
 ]
 ```
 
@@ -1630,8 +1655,7 @@ description = "One row per fit"
 columns = [
   { name = "file", type = "integer", key = true, min = 1, max = 250 },
   { name = "condition", type = "integer", key = true, min = 1, max = 200 },
-  { name = "status", type = "categorical", levels = ["ok", "singular", "failed"],
-    status = true, failed = ["failed"], na = false },
+  { name = "status", type = "categorical", levels = ["ok", "singular", "failed"], status = true, failed = ["failed"], na = false },
   { name = "b0", type = "double", min = -50, max = 50, digits = 4 },
   { name = "b1", type = "double", min = -50, max = 50, digits = 4 },
   { name = "b2", type = "double", min = -50, max = 50, digits = 4 },
@@ -1640,14 +1664,11 @@ columns = [
   { name = "se_b1", type = "double", min = 0, max = 50, digits = 4 },
   { name = "se_b2", type = "double", min = 0, max = 50, digits = 4 },
   { name = "se_b3", type = "double", min = 0, max = 50, digits = 4 },
-  { name = "var_u0", type = "double", notation = "scientific", digits = 4,
-    min = 0, max = 100, min_exponent = -8, max_exponent = 1 },
-  { name = "cov_u01", type = "double", notation = "scientific", digits = 4,
-    min = -100, max = 100, min_exponent = -8, max_exponent = 1 },
+  { name = "var_u0", type = "double", notation = "scientific", digits = 4, min = 0, max = 100, min_exponent = -8, max_exponent = 1 },
+  { name = "cov_u01", type = "double", notation = "scientific", digits = 4, min = -100, max = 100, min_exponent = -8, max_exponent = 1 },
   { name = "iterations", type = "integer", min = 0, max = 10000, unit = "none" },
   { name = "converged", type = "logical" },
-  { name = "max_rhat", type = "double", min = 0.9, max = 5, digits = 3,
-    special = ["Inf", "NaN"] },
+  { name = "max_rhat", type = "double", min = 0.9, max = 5, digits = 3, special = ["Inf", "NaN"] },
   { name = "seconds", type = "double", min = 0, max = 3600, digits = 1 },
 ]
 
@@ -1739,32 +1760,80 @@ description = "Verdicts on 40 checklist items over five documents, invented exam
 [[tables]]
 name = "verdicts"
 json = "root"
-columns = [
-  { name = "item", type = "categorical", key = true,
-    levels = ["q01", "q02", "q03", "q04", "q05", "q06", "q07", "q08", "q09", "q10",
-              "q11", "q12", "q13", "q14", "q15", "q16", "q17", "q18", "q19", "q20",
-              "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29", "q30",
-              "q31", "q32", "q33", "q34", "q35", "q36", "q37", "q38", "q39", "q40"] },
-  { name = "verdict", type = "categorical", levels = ["supported", "contradicted", "unclear"] },
-  { name = "confidence", type = "double", min = 0, max = 1, digits = 2 },
-  { name = "scope__document", type = "categorical", levels = ["d1", "d2", "d3", "d4", "d5"] },
-  { name = "scope__section", type = "integer", min = 1, max = 40, unit = "none" },
+
+[[tables.columns]]
+name = "item"
+type = "categorical"
+key = true
+levels = [
+  "q01", "q02", "q03", "q04", "q05", "q06", "q07", "q08", "q09", "q10",
+  "q11", "q12", "q13", "q14", "q15", "q16", "q17", "q18", "q19", "q20",
+  "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29", "q30",
+  "q31", "q32", "q33", "q34", "q35", "q36", "q37", "q38", "q39", "q40",
 ]
+
+[[tables.columns]]
+name = "verdict"
+type = "categorical"
+levels = ["supported", "contradicted", "unclear"]
+
+[[tables.columns]]
+name = "confidence"
+type = "double"
+min = 0
+max = 1
+digits = 2
+
+[[tables.columns]]
+name = "scope__document"
+type = "categorical"
+levels = ["d1", "d2", "d3", "d4", "d5"]
+
+[[tables.columns]]
+name = "scope__section"
+type = "integer"
+min = 1
+max = 40
+unit = "none"
 
 [[tables]]
 name = "locators"
 json = "verdicts.locators"
-columns = [
-  { name = "item", type = "categorical", key = true,
-    levels = ["q01", "q02", "q03", "q04", "q05", "q06", "q07", "q08", "q09", "q10",
-              "q11", "q12", "q13", "q14", "q15", "q16", "q17", "q18", "q19", "q20",
-              "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29", "q30",
-              "q31", "q32", "q33", "q34", "q35", "q36", "q37", "q38", "q39", "q40"] },
-  { name = "loc", type = "integer", key = true, min = 1, max = 3 },
-  { name = "present", type = "logical", na = false },
-  { name = "document", type = "categorical", levels = ["d1", "d2", "d3", "d4", "d5"] },
-  { name = "page", type = "integer", min = 1, max = 400, unit = "none" },
+
+[[tables.columns]]
+name = "item"
+type = "categorical"
+key = true
+levels = [
+  "q01", "q02", "q03", "q04", "q05", "q06", "q07", "q08", "q09", "q10",
+  "q11", "q12", "q13", "q14", "q15", "q16", "q17", "q18", "q19", "q20",
+  "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29", "q30",
+  "q31", "q32", "q33", "q34", "q35", "q36", "q37", "q38", "q39", "q40",
 ]
+
+[[tables.columns]]
+name = "loc"
+type = "integer"
+key = true
+min = 1
+max = 3
+
+[[tables.columns]]
+name = "present"
+type = "logical"
+na = false
+
+[[tables.columns]]
+name = "document"
+type = "categorical"
+levels = ["d1", "d2", "d3", "d4", "d5"]
+
+[[tables.columns]]
+name = "page"
+type = "integer"
+min = 1
+max = 400
+unit = "none"
 ```
 
 Export: as in section 9.4.
@@ -1851,7 +1920,7 @@ The capacity of a cell is log2 of the number of spellings the column allows:
 | `integer` 0 to 10000, with `NA` | 10002 | 13.3 |
 | masked unit count 0 to 5000, below 10, round to 5, no `NA` | 1001 | 9.97 |
 | `double` -50 to 50, 4 decimals, with `NA` | 1000002 | 19.9 |
-| `double` -10^15 to 10^15, 0 decimals | about 2 x 10^15 | 51 |
+| `double` -(10^15 - 1) to 10^15 - 1, 0 decimals (the widest `fixed` column) | about 2 x 10^15 | 51 |
 | `double`, `scientific`, 4 significant digits, exponents -8 to 1, 0 to 100, with `NA` | 90002 | 16.5 |
 | `double`, `scientific`, 4 significant digits, exponents -6 to 2, -1000 to 1000, with `NA` | 162002 | 17.3 |
 | `double`, `fixed`, 9 decimals, -1000 to 1000, with `NA` | 2000000000002 | 40.9 |
