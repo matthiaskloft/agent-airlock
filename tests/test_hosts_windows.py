@@ -598,3 +598,9 @@ def test_sudo_probe_that_did_not_answer_is_not_ok(probe: CommandResult) -> None:
 def test_privileged_group_is_wrong_even_without_sudo() -> None:
     s = statuses(Fake(agent_probe=ok(b"absent\n"), agent_groups=ok(b"alice sudo\n")))
     assert s["agent_user_no_sudo"] == "wrong"
+
+
+def test_the_runner_checks_are_the_linux_doctor_checks() -> None:
+    from agent_airlock.hosts import linux, windows
+
+    assert tuple(n for n in linux.CHECK_NAMES if n != "user_exists") == windows.LINUX_CHECK_NAMES

@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 from fakehost import FakeHost, fail
-from linuxworld import LinuxWorld, LocalLinux
+from linuxworld import CallerLinux, LinuxWorld, LocalLinux
 
 from agent_airlock.config import RunSettings
 from agent_airlock.hosts import linux
@@ -358,6 +358,16 @@ def provisioned(**world_options: bool) -> tuple[LinuxWorld, FakeHost]:
     host = make(world)
     assert provision(host, apply=True)[0] == 0
     return world, host
+
+
+def test_doctor_as_another_user_without_sudo_for_reading() -> None:
+    """`airlock doctor` by the owner: the caller reads as itself and lists the output area
+    (mode 0700) as the runner user, never as root."""
+    world, _ = provisioned()
+    host = FakeHost(responders=[CallerLinux(world).responder])
+    target = linux.caller_target(USER, "owner", is_root=False)
+    checks = linux.doctor(target, lambda argv: host.run(list(argv)), EXPECTED)
+    assert {c.name: c.status for c in checks} == dict.fromkeys(linux.CHECK_NAMES, "ok")
 
 
 def statuses(host: FakeHost, expected: linux.Expected = EXPECTED) -> dict[str, str]:

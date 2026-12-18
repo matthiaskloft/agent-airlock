@@ -433,9 +433,13 @@ class _Doctor:
             return WRONG
         if int(found.group(1)) != uid or found.group(2) != "700":
             return WRONG
-        # Empty: nothing at depth one (find prints the first entry it meets, if any).
+        # Empty: nothing at depth one (find prints the first entry it meets, if any). Listed as
+        # the runner user, its owner: the area is mode 0700, so a caller reading without sudo
+        # (caller_target) cannot list it, and root is not needed.
         listing = self._ok(
-            self.t.root("find", OUTPUT_AREA, "-mindepth", "1", "-maxdepth", "1", "-print", "-quit")
+            self.t.as_user(
+                "find", OUTPUT_AREA, "-mindepth", "1", "-maxdepth", "1", "-print", "-quit"
+            )
         )
         return OK if listing.returncode == 0 and listing.stdout == b"" else WRONG
 

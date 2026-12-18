@@ -216,7 +216,11 @@ class LinuxWorld:
             first = sorted(self.loose)[:1]
             return ok("".join(f"{p}\n" for p in first).encode())
         if name == "find":
-            return ok() if self.mounted else fail(1)
+            if not self.mounted:
+                return fail(1)
+            # The area is mode 0700: only root and its owner can list it.
+            owner = int(self._unit_options()["uid"])
+            return ok() if user == "root" or self.users.get(user) == owner else fail(1)
         if name == "env" and "podman" in cmd:
             if self.podman is None:
                 return fail(127)
@@ -255,3 +259,17 @@ class LocalLinux:
         if argv[:2] == ("sudo", "-n"):
             return self.world.handle("root", argv[2:], stdin)
         return None
+
+
+@dataclass
+class CallerLinux:
+    """The same machine, run by an unprivileged caller without sudo for reading
+    (linux.caller_target): plain commands run as `caller`, `sudo -n -H -u` as the user."""
+
+    world: LinuxWorld
+    caller: str = "owner"
+
+    def responder(self, argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if argv[:1] == ("sudo",):
+            return LocalLinux(self.world).responder(argv, stdin)
+        return self.world.handle(self.caller, argv, stdin)

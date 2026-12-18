@@ -37,12 +37,14 @@ CHECK_NAMES: tuple[str, ...] = (
     "runner_drives_not_mounted",
 )
 # The checks of what the Linux half set up in the runner instance (hosts/linux.py), reported
-# here with the prefix runner_. linux.CHECK_NAMES without user_exists, which is checked above.
+# here with the prefix runner_. linux.CHECK_NAMES without user_exists, which is checked above
+# (a copy: linux imports this module; a test keeps the two equal).
 LINUX_CHECK_NAMES: tuple[str, ...] = (
     "systemd_running",
     "podman_version",
     "subids",
     "linger",
+    "runtime_dir",
     "cgroup_delegated",
     "podman_rootless",
     "output_area",
