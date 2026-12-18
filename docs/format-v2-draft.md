@@ -997,52 +997,63 @@ How it stays readable for a table of a million rows:
     `18 x 10^(digits - 1) x (max_exponent - min_exponent + 1) + 1`; otherwise the gate counts per
     exponent and sign with whole-number arithmetic (no floats);
   - in every type, plus one for `NA` where allowed and one per listed special value.
-- **Hashes** at the end, as today: `schema`, `settings`, `images`, `run`, and `binding`.
+- **Layout as `airlock shape` has it today** (`docs/formats.md` section 9 on `main`): every
+  line of content is indented by two spaces: the schema view, then, after the line
+  `an approval binds the schema above and:`, the settings line and the image list, run settings
+  and limits in their byte forms. The kit's own lines stand at column 0: a line saying that the
+  commit is recorded as typed and not verified, then `schema <hash>`, `settings <hash>`,
+  `images <hash>`, `run <hash>`, `limits <hash>`, and last `binding <hash>`. No name, level or
+  description from the schema is ever printed at column 0, so none can imitate one of these lines;
+  the binding hash is always the last line. (In the mock-ups below, the byte forms of images, run
+  and limits are left out.)
 
 A mock-up (the large example of section 11(b), shortened where marked):
 
 ```text
-SCHEMA  format 2   "Simulation: 250 generated files x 200 conditions, invented example"
+  SCHEMA  format 2   "Simulation: 250 generated files x 200 conditions, invented example"
 
-TABLE fits   50,000 rows = file (250) x condition (200), every combination
-  keys
-    file          integer      1, 2, 3 ... 248, 249, 250                (250 values)
-    condition     integer      1, 2, 3 ... 198, 199, 200                (200 values)
-  columns                                                      NA    bits/cell
-    status        categorical  ok | singular | failed           no     1.58   STATUS failed => rest NA
-    b0            double       -50.0000 .. 50.0000              yes   19.93
-    b1 .. b3      (same as b0)                                  yes   19.93 each
-    se_b0         double       0.0000 .. 50.0000                yes   18.93
-    se_b1 .. se_b3 (same as se_b0)                              yes   18.93 each
-    var_u0        double sci   4 significant, exponent -8 .. +1,
-                               0.000e+00 .. 1.000e+02           yes   16.46   SCIENTIFIC
-    cov_u01       double sci   4 significant, exponent -8 .. +1,
-                               -1.000e+02 .. 1.000e+02          yes   17.46   SCIENTIFIC
-    iterations    integer      0 .. 10000, unit none            yes   13.29   NOT MASKED (unit none)
-    converged     logical                                       yes    1.58
-    max_rhat      double       0.900 .. 5.000, also Inf, NaN    yes   12.00   SPECIAL Inf, NaN
-    seconds       double       0.0 .. 3600.0                    yes   15.14
-  units behind these values: not checked (no unit-count column in this table)
-  room: 233.0 bits per row, 11.65 Mbit (1.46 MB) in all
+  TABLE fits   50,000 rows = file (250) x condition (200), every combination
+    keys
+      file          integer      1, 2, 3 ... 248, 249, 250                (250 values)
+      condition     integer      1, 2, 3 ... 198, 199, 200                (200 values)
+    columns                                                      NA    bits/cell
+      status        categorical  ok | singular | failed           no     1.58   STATUS failed => rest NA
+      b0            double       -50.0000 .. 50.0000              yes   19.93
+      b1 .. b3      (same as b0)                                  yes   19.93 each
+      se_b0         double       0.0000 .. 50.0000                yes   18.93
+      se_b1 .. se_b3 (same as se_b0)                              yes   18.93 each
+      var_u0        double sci   4 significant, exponent -8 .. +1,
+                                 0.000e+00 .. 1.000e+02           yes   16.46   SCIENTIFIC
+      cov_u01       double sci   4 significant, exponent -8 .. +1,
+                                 -1.000e+02 .. 1.000e+02          yes   17.46   SCIENTIFIC
+      iterations    integer      0 .. 10000, unit none            yes   13.29   NOT MASKED (unit none)
+      converged     logical                                       yes    1.58
+      max_rhat      double       0.900 .. 5.000, also Inf, NaN    yes   12.00   SPECIAL Inf, NaN
+      seconds       double       0.0 .. 3600.0                    yes   15.14
+    units behind these values: not checked (no unit-count column in this table)
+    room: 233.0 bits per row, 11.65 Mbit (1.46 MB) in all
 
-TABLE per_condition   200 rows = condition (200)
-  ...
-  room: 72.7 bits per row, 14.5 kbit (1.8 KB) in all
+  TABLE per_condition   200 rows = condition (200)
+    ...
+    room: 72.7 bits per row, 14.5 kbit (1.8 KB) in all
 
-EXPORT
-  2 tables, 50,200 rows, 851,400 cells; largest possible file 6.6 MB
-  room if every cell were chosen freely: 11.66 Mbit (1.46 MB)
-  text columns: none     masking off: none     release: manual
+  EXPORT
+    2 tables, 50,200 rows, 851,400 cells; largest possible file 6.6 MB
+    room if every cell were chosen freely: 11.66 Mbit (1.46 MB)
+    text columns: none     masking off: none     release: manual
 
-STAND-IN RUN (preview of commit 3f2a9c1, stand-in data)
-  [the export summary of section 8.2, computed from the stand-in export]
+  STAND-IN RUN (preview of commit 3f2a9c1, stand-in data)
+    [the export summary of section 8.2, computed from the stand-in export]
 
-settings: release=manual allow_text=false max_text_rows=100 max_text_length=200
-  mask below=10 round_to=1 (kit default) units=any unmasked=none
-settings 5d0e...                            (64 hex digits, shortened here)
-schema   9c4e...
+  an approval binds the schema above and:
+  settings: release=manual allow_text=false max_text_rows=100 max_text_length=200
+    mask below=10 round_to=1 (kit default) units=any unmasked=none
+the commit is recorded as typed and not verified
+schema   9c4e...                            (64 hex digits, shortened here)
+settings 5d0e...
 images   a1b2...
 run      77f0...
+limits   3b8d...
 binding  e3c9...
 ```
 
@@ -1129,29 +1140,57 @@ a TOML parser. The magic line of the export carries its hash.
 
 ### 8.4 What the approval binding then covers
 
-The approval binding (branch `claude/approval-binding-aad2bd`, `docs/formats.md` section 9 there)
-binds an approval to five values: the commit and four hashes, `shape`, `settings`, `images`,
-`run`. v2 changes:
+The approval binding (`docs/formats.md` section 9, on `main` since `3452736`) binds an approval
+to six values: the commit and five hashes, `shape`, `settings`, `images`, `run` and `limits`. v2
+replaces the `shape` part and leaves the other four as they are, apart from what `settings`
+covers:
 
 - **`shape` becomes `schema`**: the SHA-256 of `schema_bytes`. Its byte form begins with
-  `airlock-schema`, which differs from the other forms (`settings: `, `images`, `run`), so one
-  cannot be taken for another. `binding_bytes` gets the line `schema <hash>` in place of
-  `shape <hash>`. The check code `shape_differs` becomes `schema_differs`.
+  `airlock-schema`, which differs from the other forms (`settings: `, `images`, `run`,
+  `limits`), so one cannot be taken for another. `binding_bytes` becomes the line `binding`,
+  then `schema <hash>`, `settings <hash>`, `images <hash>`, `run <hash>` and `limits <hash>`,
+  each ending in a line feed; the binding hash is its SHA-256, and the commit stays outside it
+  because the person types it. `binding_of(config, schema_hash, commit)` takes the schema hash
+  where it took the shape hash. The ledger entries of purpose `approval` and `run` carry the field
+  `schema` in place of `shape`.
 - **`settings`** covers the new `[export]` keys: `release`, `allow_text`, `max_text_rows`,
   `max_text_length`, the masking policy (`below`, `round_to`, `units`, each per-unit policy) and
-  every `[[export.unmasked]]` entry with its reason, in a fixed order.
-- **What the binding then guarantees**, under its existing precondition that the agent zone
-  cannot write the ledger: an export passes `airlock check` only if it validates against the
-  approved schema, was produced by a run recorded under that approval, under the same settings,
-  images and `[run]`, and the approval was not used before.
+  every `[[export.unmasked]]` entry with its reason, in a fixed order. `images`, `run` and
+  `limits` are unchanged.
+- **`airlock schema <schema.toml>`** takes the place of `airlock shape <export>`. It shows
+  everything an approval would bind, in the layout of section 8.1, ending with `binding <hash>`.
+- **`airlock approve <schema.toml> --binding-hash <hash> --commit <40 hex> --ledger <file>
+  --by <name>`** works as today with a schema in place of a shape file: it checks its arguments,
+  reads and resolves the schema against the configuration as they are at that moment, verifies
+  the ledger, shows the same block as `airlock schema` and then `commit <commit>`, refuses if the
+  binding hash of what it shows is not the one given, and otherwise asks
+  `record this approval? type yes:`. Only `yes` counts; anything else ends with
+  `not approved: nothing was written`. Exit codes as today (2 for bad arguments or an unreadable
+  ledger, 1 for a refused schema, a different binding hash, no confirmation or a ledger that does
+  not verify).
+- **`airlock check <export> --ledger <file> [--schema <schema.toml>]`** keeps its order of codes,
+  with `schema_differs` in place of `shape_differs` in both of its rows. Where `check` today
+  computes the shape of the export from its bytes again, it now validates the export against the
+  approved schema (section 7) and compares the hash on the export's magic line with the approved
+  schema hash; a run entry that claims the approved schema for an export written for another is
+  refused. With `--schema`, a refusal is followed by the validation findings.
+- **What the binding then guarantees**, under its precondition as stated on `main` (the ledger
+  path and the configuration path that `approve` and `check` use are fixed outside the agent's
+  reach, and the agent cannot run `approve`): an export passes `airlock check` only if it
+  validates against the approved schema, was produced by a run recorded under that approval,
+  under the same settings, images, `[run]` and `[limits]`, and the approval was not used before.
+  The precondition itself is not built; without it, `check` shows only that the ledger it was
+  given is consistent.
 - **Export approval** adds a ledger entry: direction `out`, purpose `export`, decision `approved`
   or `refused`, the export's file name, size and SHA-256, the run entry it follows from, and `by`.
   `airlock release <export> --sha256 <hex> --ledger <file> --by <name>` appends it, after running
-  the same check again; the person types the hash shown in the summary view, so a file swapped in
-  between is refused.
+  the same check again and showing the summary view; the person types the hash shown in the
+  summary view, so a file swapped in between is refused, and then confirms with a typed `yes` as
+  at `approve`.
 
-Unchanged and still not established (from section 9 of the binding): who wrote the ledger, that a
-run happened, what the images contain, and who `--by` is.
+Unchanged and still not established (from section 9 of the binding): that the ledger and
+configuration are out of the agent's reach, that a run happened, what the images contain, and
+who `--by` is.
 
 ### 8.5 Release mode
 
@@ -1599,35 +1638,38 @@ writing a number there is `below_min_units`. `east 5`: an empty group is `0`, no
 Schema view:
 
 ```text
-SCHEMA  format 2   "Test scores by region and grade, invented example"
+  SCHEMA  format 2   "Test scores by region and grade, invented example"
 
-TABLE by_region   12 rows = region (4) x grade (3), every combination
-  keys
-    region       categorical  north | east | south | west
-    grade        integer      5, 6, 7
-  columns                                                     NA    bits/cell
-    n_pupils     integer      0 .. 5000, unit persons          no     9.97   MASKED <10 ROUND 5 (project)
-    n_schools    integer      0 .. 200, unit schools           no     7.64   MASKED <3 (project, unit schools)
-    mean_score   double       0.0 .. 100.0                     yes    9.97   NEEDS n_pupils >= 20, n_schools >= 3
-    sd_score     double       0.0 .. 50.0                      yes    8.97   NEEDS n_pupils >= 20, n_schools >= 3
-  room: 36.6 bits per row, 439 bits (55 bytes) in all
+  TABLE by_region   12 rows = region (4) x grade (3), every combination
+    keys
+      region       categorical  north | east | south | west
+      grade        integer      5, 6, 7
+    columns                                                     NA    bits/cell
+      n_pupils     integer      0 .. 5000, unit persons          no     9.97   MASKED <10 ROUND 5 (project)
+      n_schools    integer      0 .. 200, unit schools           no     7.64   MASKED <3 (project, unit schools)
+      mean_score   double       0.0 .. 100.0                     yes    9.97   NEEDS n_pupils >= 20, n_schools >= 3
+      sd_score     double       0.0 .. 50.0                      yes    8.97   NEEDS n_pupils >= 20, n_schools >= 3
+    room: 36.6 bits per row, 439 bits (55 bytes) in all
 
-EXPORT
-  1 table, 12 rows, 72 cells; largest possible file 0.5 KB
-  room if every cell were chosen freely: 439 bits (55 bytes)
-  text columns: none     masking off: none     release: manual
+  EXPORT
+    1 table, 12 rows, 72 cells; largest possible file 0.5 KB
+    room if every cell were chosen freely: 439 bits (55 bytes)
+    text columns: none     masking off: none     release: manual
 
-STAND-IN RUN (preview of commit 41b07de, stand-in data)
-  [summary as below, from the stand-in export]
+  STAND-IN RUN (preview of commit 41b07de, stand-in data)
+    [summary as below, from the stand-in export]
 
-settings: release=manual allow_text=false max_text_rows=100 max_text_length=200
-  mask below=10 round_to=5 (project) units=persons,schools
-  mask unit schools below=3 round_to=1
-  unmasked=none
-settings 0f3c...
+  an approval binds the schema above and:
+  settings: release=manual allow_text=false max_text_rows=100 max_text_length=200
+    mask below=10 round_to=5 (project) units=persons,schools
+    mask unit schools below=3 round_to=1
+    unmasked=none
+the commit is recorded as typed and not verified
 schema   6a1f...
+settings 0f3c...
 images   a1b2...
 run      77f0...
+limits   3b8d...
 binding  58d2...
 ```
 
@@ -1856,33 +1898,33 @@ Export: as in section 9.4.
 Schema view:
 
 ```text
-SCHEMA  format 2   "Verdicts on 40 checklist items over five documents, invented example"
+  SCHEMA  format 2   "Verdicts on 40 checklist items over five documents, invented example"
 
-TABLE verdicts   40 rows = item (40), every combination        JSON root
-  keys
-    item             categorical  q01, q02, q03, q04, q05 ... q36, q37, q38, q39, q40   (40 levels)
-  columns                                                      NA    bits/cell
-    verdict          categorical  supported | contradicted | unclear   yes   2.00
-    confidence       double       0.00 .. 1.00                         yes   6.67   units behind this value: not checked
-    scope__document  categorical  d1 | d2 | d3 | d4 | d5               yes   2.58
-    scope__section   integer      1 .. 40, unit none                   yes   5.36   NOT MASKED (unit none)
-  room: 16.6 bits per row, 665 bits (83 bytes) in all
+  TABLE verdicts   40 rows = item (40), every combination        JSON root
+    keys
+      item             categorical  q01, q02, q03, q04, q05 ... q36, q37, q38, q39, q40   (40 levels)
+    columns                                                      NA    bits/cell
+      verdict          categorical  supported | contradicted | unclear   yes   2.00
+      confidence       double       0.00 .. 1.00                         yes   6.67   units behind this value: not checked
+      scope__document  categorical  d1 | d2 | d3 | d4 | d5               yes   2.58
+      scope__section   integer      1 .. 40, unit none                   yes   5.36   NOT MASKED (unit none)
+    room: 16.6 bits per row, 665 bits (83 bytes) in all
 
-TABLE locators   120 rows = item (40) x loc (3), every combination   JSON verdicts.locators
-  keys
-    item             categorical  q01, q02, q03, q04, q05 ... q36, q37, q38, q39, q40   (40 levels)
-    loc              integer      1, 2, 3
-  columns                                                      NA    bits/cell
-    present          logical                                       no    1.00
-    document         categorical  d1 | d2 | d3 | d4 | d5           yes   2.58
-    page             integer      1 .. 400, unit none              yes   8.65   NOT MASKED (unit none)
-  room: 12.2 bits per row, 1.47 kbit (183 bytes) in all
+  TABLE locators   120 rows = item (40) x loc (3), every combination   JSON verdicts.locators
+    keys
+      item             categorical  q01, q02, q03, q04, q05 ... q36, q37, q38, q39, q40   (40 levels)
+      loc              integer      1, 2, 3
+    columns                                                      NA    bits/cell
+      present          logical                                       no    1.00
+      document         categorical  d1 | d2 | d3 | d4 | d5           yes   2.58
+      page             integer      1 .. 400, unit none              yes   8.65   NOT MASKED (unit none)
+    room: 12.2 bits per row, 1.47 kbit (183 bytes) in all
 
-EXPORT
-  2 tables, 160 rows, 800 cells; largest possible file 4 KB
-  room if every cell were chosen freely: 2.13 kbit (267 bytes)
-  text columns: none     masking off: none     release: manual
-...
+  EXPORT
+    2 tables, 160 rows, 800 cells; largest possible file 4 KB
+    room if every cell were chosen freely: 2.13 kbit (267 bytes)
+    text columns: none     masking off: none     release: manual
+  ...
 ```
 
 Export summary view:
@@ -2048,7 +2090,7 @@ With `release = "automatic"`, the last two are not done by anyone.
 | `render_text` | the schema view and the export summary view (section 8) |
 | `export.tsv` v1 | `export.tsv` v2; the magic line tells them apart. The gate reads v2 only |
 | `writers/r/airlock_export.R` | rewritten with the functions of 10.1; v1 functions removed |
-| approval binding | `shape` hash becomes `schema` hash; `settings_text` covers the new `[export]`; new `release` command and ledger purpose use (section 8.4) |
+| approval binding (`main`, `3452736`: five parts `shape`, `settings`, `images`, `run`, `limits`) | the `shape` part becomes `schema`; the other four parts stay; `settings_text` covers the new `[export]`; `approve` keeps `--binding-hash` and the typed `yes`, with a schema file in place of a shape file; `check` gets `--schema` in place of `--shape` and `schema_differs` in place of `shape_differs`; new `release` command (section 8.4) |
 | ledger purpose `shape` | `schema` |
 | `docs/formats.md` sections 2, 3, 4 | replaced by sections 2 to 8 of this draft; section 9 (binding) adapted |
 | `docs/disclosure-settings.md` | rewritten for units, masking policy, digits per column, capacity, text |
@@ -2069,8 +2111,8 @@ v1 yet (the README says so), and two formats in one gate double what must be rev
 | `summary.py` | new: per-column summary accumulators |
 | `render.py` | rewritten: schema view, export summary view |
 | `shape.py` | removed |
-| `binding.py`, `ledger.py` | schema hash in place of shape hash; release entry |
-| `cli.py` | `schema` (replaces `shape`), `approve`, `check`, new `release` |
+| `binding.py`, `ledger.py` | schema hash in place of shape hash (`binding_of`, `binding_bytes`, `approve`, `record_run`, `check`; the entry field `shape` becomes `schema`); release entry |
+| `cli.py` | `schema` (replaces `shape`), `approve` (schema file in place of shape file), `check` (`--schema` in place of `--shape`), new `release` |
 | `files.py` | a streaming reader with the same checks as `read_limited` |
 | `writers/r/airlock_export.R` | rewritten |
 | `writers/python/airlock_export.py` | new |
@@ -2110,9 +2152,15 @@ open decision 14 (the alternative is seeded generators written with the standard
    in a valid export is refused or still valid, never a crash.
 6. **Views.** Unit tests: the mock-ups of this document as golden files for the three examples;
    long level lists and explicit key lists shortened as specified; output is printable ASCII.
-7. **Binding and commands.** Schema hash in the binding; `release`. Unit tests as the binding
-   has today, with `schema_differs`. Product check (no marker): the `airlock` command on the
-   shipped examples, through real files: `schema`, `approve`, `check`, `release`.
+7. **Binding and commands.** Schema hash in place of the shape part of the binding on `main`
+   (five parts: `schema`, `settings`, `images`, `run`, `limits`); `release`. Unit tests as the
+   binding has today, with `schema_differs`: a change of the schema, or of the project's masking
+   that changes the resolved schema, gives a different binding hash and is refused at `approve`
+   and at `check`; `approve` writes nothing without a typed `yes`; no schema name, level or
+   description can appear at column 0 of `schema` or `approve` output (a test with names built to
+   look like hash lines). Product check (no marker): the `airlock` command on the shipped
+   examples, through real files: `schema`, `approve` (with `yes` on standard input), `check`,
+   `release`.
 8. **R writer.** Product check `needs_r`: R writes the three examples through the writer, the
    gate's parser accepts them; values at range edges, negative zero, ties in rounding, masking
    edges, failed rows, `min_units`; for `scientific`: carries into the next exponent, both
