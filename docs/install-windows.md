@@ -274,7 +274,6 @@ Not tested:
 
 - That `wsl.exe` splits its own command line by the rules of `CommandLineToArgvW`: observed for
   the trial's arguments only.
-- The runner's own host checks inside the self-test (PR #2, not yet on main).
 - Upgrading the kit in place (refused today).
 
 Known limits:

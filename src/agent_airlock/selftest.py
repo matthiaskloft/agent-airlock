@@ -25,12 +25,20 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_airlock import export, ledger, shape
-from agent_airlock.config import Config, ExportRules
+from agent_airlock import export, ledger, runner, shape
+from agent_airlock.config import Config, ExportRules, cpu_hundredths, size_bytes
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows as doctor_status
 from agent_airlock.hosts.command import Host
 from agent_airlock.runner import RunnerError, RunPaths, podman_argv
+
+# The fixed script of the run check: the container's own cgroup limits, as the kernel holds them.
+LIMITS_SCRIPT = (
+    "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/pids.max"
+    " /sys/fs/cgroup/cpu.max > /out/limits.txt"
+)
+LIMITS_FILE = "limits.txt"
+CPU_PERIOD = 100000  # podman's --cpus sets cpu.max to "<cpus x period> <period>"
 
 OK = "ok"
 FAILED = "failed"
@@ -356,7 +364,9 @@ def _run_containers(
             config, run=dataclasses.replace(config.run, entry=("sh", "-c", script))
         )
         try:
-            argv = podman_argv(run_config, paths, image_digest)
+            argv = podman_argv(
+                run_config, paths, image_digest, "airlock-run-" + secrets.token_hex(8)
+            )
         except RunnerError:
             return None
         result: tuple[int, bytes] = run(*argv, timeout=CONTAINER_TIMEOUT)
@@ -395,15 +405,104 @@ def _run_containers(
     return written
 
 
-# The checks that need the runner of PR #2 (`check_podman`, `check_output_area`, `run_container`
-# with invented data). Until it is on main they are not_run, so no host can pass selftest
-# without them; at the rebase they call the runner's own functions.
+# The runner's own checks (runner_checks): check_output_area, and a real run_container (which
+# calls check_podman, check_no_run and run_lock) with invented code and the project's limits.
 RUNNER_NAMES = ("runner_limits_enforced", "runner_output_area_capped", "runner_run_container")
 
 
-def runner_checks() -> list[Result]:
-    reason = "needs the runner's own host checks (PR #2), not yet on main"
-    return [not_run(name, reason) for name in RUNNER_NAMES]
+def expected_limits(config: Config) -> bytes:
+    """What LIMITS_SCRIPT must print for the project's [run] limits."""
+    run = config.run
+    hundredths = cpu_hundredths(run.cpus)
+    quota = (hundredths or 0) * CPU_PERIOD // 100
+    return f"{size_bytes(run.memory)}\n0\n{run.pids}\n{quota} {CPU_PERIOD}\n".encode("ascii")
+
+
+def runner_checks(
+    config: Config,
+    image_digest: str,
+    out: Path = Path(linux.OUTPUT_AREA),
+    podman: Sequence[str] = ("podman",),
+) -> list[Result]:
+    """The runner's own checks, with the project's limits: the output area as `run_container`
+    checks it, then a real `run_container` with invented code and no data, whose container
+    reports the cgroup limits the kernel holds for it. A host the runner would refuse fails.
+
+    Afterwards the output area is emptied again (runner.clear_output)."""
+    run = config.run
+    capped, enforced, ran = RUNNER_NAMES[1], RUNNER_NAMES[0], RUNNER_NAMES[2]
+    results: list[Result] = []
+    try:
+        runner.check_output_area(out, size_bytes(run.output_size), run.output_entries)
+        results.append(
+            ok(
+                capped,
+                "the output area is empty and capped at output_size and"
+                " output_entries (runner.check_output_area)",
+            )
+        )
+    except RunnerError as err:
+        results.append(failed(capped, f"the runner refuses the output area: {err}"))
+    run_config = dataclasses.replace(
+        config, run=dataclasses.replace(run, entry=("sh", "-c", LIMITS_SCRIPT))
+    )
+    with tempfile.TemporaryDirectory(prefix="airlock-selftest-run.") as base:
+        code, data = Path(base, "code"), Path(base, "data")
+        code.mkdir()
+        data.mkdir()
+        try:
+            result = runner.run_container(
+                run_config,
+                RunPaths(code.as_posix(), data.as_posix(), out.as_posix()),
+                image_digest,
+                podman=podman,
+            )
+        except RunnerError as err:
+            reason = f"the runner refuses or cannot run: {err}"
+            return [failed(enforced, reason), *results, failed(ran, reason)]
+        judged = _judge_run(config, run_config, out, result)
+        try:
+            runner.clear_output(out, run.output_entries)
+        except RunnerError:
+            judged = [r for r in judged if r.name != ran]
+            judged.append(failed(ran, "the output area cannot be emptied after the run"))
+    order = {name: index for index, name in enumerate(RUNNER_NAMES)}
+    return sorted(results + judged, key=lambda r: order[r.name])
+
+
+def _judge_run(
+    config: Config, run_config: Config, out: Path, result: runner.RunResult
+) -> list[Result]:
+    enforced, ran = RUNNER_NAMES[0], RUNNER_NAMES[2]
+    if result.outcome != "finished" or result.exit_code != 0:
+        return [
+            not_run(enforced, "the run did not finish"),
+            failed(ran, f"the run ended as {result.outcome}"),
+        ]
+    try:
+        seen = runner.read_output(out, LIMITS_FILE, run_config, 4096)
+    except RunnerError as err:
+        return [
+            not_run(enforced, f"the run's output cannot be read: {err}"),
+            failed(ran, "the run finished but left no readable output"),
+        ]
+    judged = [
+        ok(
+            ran,
+            "run_container ran a container with the project's limits and its output passed"
+            " check_output",
+        )
+    ]
+    if seen == expected_limits(config):
+        judged.append(
+            ok(
+                enforced,
+                "the container's cgroup holds memory (no swap), pids and cpus as configured",
+            )
+        )
+    else:
+        judged.append(failed(enforced, "the container's cgroup limits differ from [run]"))
+    return judged
 
 
 def runner_selftest(
@@ -428,7 +527,7 @@ def runner_selftest(
         results = [not_run("runner_host", "doctor finds missing: " + " ".join(missing))]
     else:
         results = [ok("runner_host", "every doctor check of the runner host is ok")]
-    results += runner_checks()
+    results += runner_checks(config, image_digest)
     planted: bytes | None = None
     if "podman_rootless" in wrong + missing:
         reason = "doctor finds no rootless podman"

@@ -11,7 +11,7 @@ import pytest
 from fakehost import FakeHost, ok, u16
 
 from agent_airlock import cli
-from agent_airlock.hosts import linux, linux_install, windows
+from agent_airlock.hosts import linux, windows
 
 WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
 WHEEL_DATA = b"invented wheel bytes"
@@ -32,6 +32,11 @@ entry = ["tool"]
 steps = ["read"]
 memory = "1g"
 pids = 64
+cpus = "1"
+time_limit = 600
+output_size = "64m"
+output_entries = 1000
+log_size = "256k"
 
 [hosts.windows]
 agent_distribution = "lab-agents"
@@ -57,9 +62,6 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "airlock.toml"
     path.write_text(CONFIG.format(sha=SHA) + KIT, encoding="utf-8")
     (tmp_path / WHEEL).write_bytes(WHEEL_DATA)
-    # [run] output_size and output_entries arrive with the runner limits (PR #2); until then
-    # the parser refuses them, so the limits are given here.
-    monkeypatch.setattr(linux_install, "run_limits", lambda _run: (64 * 1024 * 1024, 1000))
     return path
 
 
@@ -83,17 +85,6 @@ def test_provision_is_linux_only(config: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
     assert cli.main(["--config", str(config), "provision"]) == 2
-
-
-def test_install_without_run_limits_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    path = tmp_path / "airlock.toml"
-    path.write_text(CONFIG.format(sha=SHA) + KIT, encoding="utf-8")
-    monkeypatch.setattr(cli.sys, "platform", "win32")
-    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
-    assert cli.main(["--config", str(path), "install"]) == 1
-    assert "output_size and output_entries" in capsys.readouterr().out
 
 
 def test_install_without_a_kit_pin_is_refused(

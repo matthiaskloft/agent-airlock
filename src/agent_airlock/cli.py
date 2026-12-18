@@ -89,9 +89,8 @@ def _is_root() -> bool:
 
 
 def _expected(config: Config) -> linux.Expected:
-    """What doctor compares the runner host against. Without a pin or the run limits the
-    checks that need them cannot be ok."""
-    limits = linux_install.run_limits(config.run) or (0, 0)
+    """What doctor compares the runner host against. Without a pin the kit check cannot be ok."""
+    limits = linux_install.run_limits(config.run)
     kit = config.kit
     return linux.Expected(
         limits[0], limits[1], kit.wheel if kit else "", kit.sha256 if kit else "0" * 64
@@ -103,9 +102,6 @@ def _linux_settings(config: Config, args: argparse.Namespace) -> linux_install.S
         print("refused: no kit is pinned: [hosts.kit] with wheel and sha256 is required")
         return EXIT_REFUSED
     limits = linux_install.run_limits(config.run)
-    if limits is None:
-        print("refused: [run] output_size and output_entries are required")
-        return EXIT_REFUSED
     wheel: bytes | None = None
     if args.wheel is not None:
         data = _read(args.wheel, MAX_WHEEL_BYTES, "wheel")

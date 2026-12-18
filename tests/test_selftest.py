@@ -5,8 +5,10 @@ Rule under test: ok needs positive evidence; a probe that could not run is not_r
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from fakehost import FakeHost, fail, ok, u16
@@ -27,7 +29,17 @@ CONFIG = Config(
     name="example",
     export=RULES,
     runs_per_day=0,
-    run=RunSettings(entry=("Rscript", "analysis.R"), steps=("run",), memory="256m", pids=64),
+    run=RunSettings(
+        entry=("Rscript", "analysis.R"),
+        steps=("run",),
+        memory="256m",
+        pids=64,
+        cpus="1",
+        time_limit=60,
+        output_size="64m",
+        output_entries=1000,
+        log_size="64k",
+    ),
     image_digests=(DIGEST,),
     windows=WindowsHost("lab-agents", "lab-runner", "alice", "bob"),
 )
@@ -403,9 +415,21 @@ def test_drives_not_run_when_the_agent_instance_is_missing() -> None:
 # --- the runner host's self-test (inside the runner instance, or on Linux) -------------------
 
 
-def run_runner(world: LinuxWorld, *first: Respond) -> list[st.Result]:
+RUNNER_OK = [st.ok(name, "stub") for name in st.RUNNER_NAMES]
+
+
+def run_runner(
+    world: LinuxWorld, *first: Respond, runner_results: list[st.Result] | None = None
+) -> list[st.Result]:
+    """runner_selftest on the simulated host; runner_checks (which call the runner's own
+    functions on this machine) are replaced by `runner_results`, all ok by default."""
     host = FakeHost(responders=[*first, LocalLinux(world).responder, Runner(prefix=())])
-    return st.runner_selftest(CONFIG, host, DIGEST, SECRET, PROVISIONED_TARGET, EXPECTED)
+    real = st.runner_checks
+    st.runner_checks = lambda *_a, **_k: list(runner_results or RUNNER_OK)  # type: ignore[assignment]
+    try:
+        return st.runner_selftest(CONFIG, host, DIGEST, SECRET, PROVISIONED_TARGET, EXPECTED)
+    finally:
+        st.runner_checks = real
 
 
 def test_runner_selftest_on_a_provisioned_host() -> None:
@@ -424,11 +448,15 @@ def test_runner_selftest_on_a_provisioned_host() -> None:
         "secret_not_in_refusal_or_ledger",
         "ledger_verifies",
     ]
-    assert statuses["runner_host"] == "ok"
-    # Until the runner's own host checks are on main, no host can pass: exit code 2.
-    assert {statuses[n] for n in st.RUNNER_NAMES} == {"not_run"}
-    assert all(v == "ok" for n, v in statuses.items() if n not in st.RUNNER_NAMES), statuses
-    assert st.exit_code(results) == 2
+    assert all(v == "ok" for v in statuses.values()), statuses
+    assert st.exit_code(results) == 0
+
+
+def test_runner_selftest_fails_when_the_runner_refuses() -> None:
+    world, _ = provisioned()
+    refused = [st.failed(name, "refused") for name in st.RUNNER_NAMES]
+    results = run_runner(world, runner_results=refused)
+    assert st.exit_code(results) == 1
 
 
 def test_runner_selftest_fails_on_a_wrong_host() -> None:
@@ -447,3 +475,133 @@ def test_runner_selftest_on_an_empty_host_runs_no_container() -> None:
     assert statuses["container_no_network"] == "not_run"
     assert statuses["secret_not_in_refusal_or_ledger"] == "not_run"
     assert statuses["gate_accepts_good_export"] == "ok"
+
+
+# --- runner_checks: the runner's own functions, replaced here (their own tests are PR #2's) ---
+
+
+class FakeRunner:
+    """Stands in for runner.check_output_area, run_container, read_output and clear_output."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.area_error: str | None = None
+        self.run_error: str | None = None
+        self.outcome = "finished"
+        self.exit_code: int | None = 0
+        self.output: bytes | None = st.expected_limits(CONFIG)
+        self.clear_error = False
+        self.calls: list[str] = []
+        monkeypatch.setattr(st.runner, "check_output_area", self.check_output_area)
+        monkeypatch.setattr(st.runner, "run_container", self.run_container)
+        monkeypatch.setattr(st.runner, "read_output", self.read_output)
+        monkeypatch.setattr(st.runner, "clear_output", self.clear_output)
+
+    def check_output_area(self, out: Path, limit: int, entries: int) -> int:
+        self.calls.append(f"area {out} {limit} {entries}")
+        if self.area_error:
+            raise st.RunnerError(self.area_error)
+        return 0o700
+
+    def run_container(
+        self, config: Config, paths: st.RunPaths, digest: str, *, podman: object
+    ) -> st.runner.RunResult:
+        self.calls.append(f"run {config.run.entry[2]} {paths.out} {config.run.memory}")
+        if self.run_error:
+            raise st.RunnerError(self.run_error)
+        return st.runner.RunResult(
+            self.outcome, self.exit_code, b"", b"", False, False, False, "airlock-run-0"
+        )
+
+    def read_output(self, out: Path, name: str, config: Config, limit: int) -> bytes:
+        if self.output is None:
+            raise st.RunnerError("output_missing")
+        return self.output
+
+    def clear_output(self, out: Path, entries: int) -> None:
+        self.calls.append("clear")
+        if self.clear_error:
+            raise st.RunnerError("cleanup_failed")
+
+
+def checks(fake: FakeRunner) -> dict[str, str]:
+    results = st.runner_checks(CONFIG, DIGEST)
+    assert [r.name for r in results] == list(st.RUNNER_NAMES)
+    return {r.name: r.status for r in results}
+
+
+def test_runner_checks_pass_on_a_host_the_runner_accepts(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeRunner(monkeypatch)
+    assert set(checks(fake).values()) == {"ok"}
+    run = CONFIG.run
+    # The project's own limits and the fixed output area; the area is emptied afterwards.
+    assert fake.calls == [
+        f"area {Path(linux.OUTPUT_AREA)} {64 * 1024 * 1024} {run.output_entries}",
+        f"run {st.LIMITS_SCRIPT} {linux.OUTPUT_AREA} {run.memory}",
+        "clear",
+    ]
+
+
+@pytest.mark.parametrize("code", ["output_area_unbounded", "output_area_too_large"])
+def test_an_output_area_the_runner_refuses_fails(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    fake = FakeRunner(monkeypatch)
+    fake.area_error = code
+    assert checks(fake)["runner_output_area_capped"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "code", ["controller_not_delegated", "memory_above_host", "run_lock_unavailable"]
+)
+def test_a_host_where_the_runner_refuses_to_run_fails(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    fake = FakeRunner(monkeypatch)
+    fake.run_error = code
+    found = checks(fake)
+    assert found["runner_run_container"] == "failed"
+    assert found["runner_limits_enforced"] == "failed"
+    assert "clear" not in fake.calls  # run_container empties or keeps the area itself
+
+
+def test_limits_the_kernel_does_not_hold_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeRunner(monkeypatch)
+    fake.output = b"max\n0\n64\nmax 100000\n"
+    found = checks(fake)
+    assert found["runner_limits_enforced"] == "failed"
+    assert found["runner_run_container"] == "ok"
+
+
+@pytest.mark.parametrize(("outcome", "code"), [("timed_out", None), ("failed", 1)])
+def test_a_run_that_does_not_finish_fails(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, code: int | None
+) -> None:
+    fake = FakeRunner(monkeypatch)
+    fake.outcome, fake.exit_code = outcome, code
+    found = checks(fake)
+    assert found["runner_run_container"] == "failed"
+    assert found["runner_limits_enforced"] == "not_run"
+
+
+def test_an_output_area_that_cannot_be_emptied_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeRunner(monkeypatch)
+    fake.clear_error = True
+    assert checks(fake)["runner_run_container"] == "failed"
+
+
+def test_unreadable_output_is_not_run_for_the_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeRunner(monkeypatch)
+    fake.output = None
+    found = checks(fake)
+    assert found["runner_limits_enforced"] == "not_run"
+    assert found["runner_run_container"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("cpus", "line"),
+    [("1", b"100000 100000\n"), ("0.5", b"50000 100000\n"), ("2.25", b"225000 100000\n")],
+)
+def test_expected_cpu_quota(cpus: str, line: bytes) -> None:
+    config = dataclasses.replace(CONFIG, run=dataclasses.replace(CONFIG.run, cpus=cpus))
+    assert st.expected_limits(config).endswith(line)
+    assert st.expected_limits(config).startswith(b"268435456\n0\n64\n")

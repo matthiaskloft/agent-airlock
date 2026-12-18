@@ -59,8 +59,9 @@ wheel = "agent_airlock-0.1.0-py3-none-any.whl"    # agent_airlock-<version>-py3-
 sha256 = "<64 lower-case hex digits>"
 ```
 
-- `[run] output_size` and `output_entries` (the runner limits). Provisioning refuses without
-  them.
+- The project's `[run]` limits (`docs/formats.md`, section 7). `output_size` and
+  `output_entries` cap the output area; `memory` and `cpus` must be at most three quarters of
+  what the runner host has, which the runner checks at every run and the self-test with it.
 
 Provisioning makes no network access of its own. `apt-get` does: the package lists and
 packages come from the distribution's archive, and their versions are not pinned. The kit comes
@@ -207,6 +208,7 @@ issues only read commands.
 | `podman_version` | `podman --version` shows 4.3 or newer |
 | `subids` | the user has one range of at least 65536 in each of `/etc/subuid` and `/etc/subgid`, overlapping no other entry |
 | `linger` | `/var/lib/systemd/linger/<user>` exists |
+| `runtime_dir` | `/run/user/<uid>` is a folder of the user with mode 700: the user's systemd manager keeps it while it lingers. Rootless Podman keeps its state there, and the runner takes its run lock (`agent-airlock-run.lock`) in it; the launcher sets `XDG_RUNTIME_DIR` to it |
 | `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
 | `podman_rootless` | `podman info` as the user, in a clean environment started in `/` (`env -i -C /` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`; Podman changes into the current folder, which the user may not enter), shows rootless, cgroup v2, the cgroup manager `systemd` (each container's scope is made under the user's systemd manager) and the controllers `cpu`, `memory`, `pids` |
 | `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
@@ -221,7 +223,9 @@ run the same code (`selftest.runner_selftest`).
 | Check | `ok` when |
 |---|---|
 | `runner_host` | every doctor check of section 5 is `ok`; a `wrong` one is `failed`, a `missing` one `not_run` |
-| `runner_limits_enforced`, `runner_output_area_capped`, `runner_run_container` | the runner's own host checks pass (`check_podman`, `check_output_area`) and `run_container` runs a container with invented data. **Until the runner limits (PR #2) are on main these are `not_run`, so no host can pass the self-test.** |
+| `runner_output_area_capped` | the runner's own `check_output_area` accepts `/srv/airlock/out` with the project's `output_size` and `output_entries` (empty, capped size and inode count, neither reported as zero) |
+| `runner_run_container` | the runner's own `run_container` (with `check_podman`, `check_no_run` and the run lock) runs a container with the project's `[run]` limits, invented code and an empty data folder; the run finishes with exit 0, its output passes `check_output`, and the output area is emptied again afterwards. Any refusal of the runner is `failed` |
+| `runner_limits_enforced` | inside that container, the fixed script reads its own cgroup: `memory.max` is `memory` in bytes, `memory.swap.max` is 0, `pids.max` is `pids`, and `cpu.max` is `<cpus × 100000> 100000`; anything else is `failed` |
 | `container_*`, `selftest_cleanup`, `gate_*`, `secret_not_in_refusal_or_ledger`, `ledger_verifies` | as in [install-windows.md](install-windows.md#5-self-test), with the container started on this host |
 
 ## 7 Removal (by hand; there is no command)

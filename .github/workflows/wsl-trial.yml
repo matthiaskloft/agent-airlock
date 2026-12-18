@@ -94,12 +94,17 @@ jobs:
           uv run python .github/runner_ci.py write-config $wheel "$env:RUNNER_TEMP\airlock.toml" $env:IMAGE_URL $env:IMAGE_SHA256
       - name: Install (both halves, apply), into a folder whose parent does not exist yet
         shell: pwsh
-        run: uv run python .github/runner_ci.py windows-install "$env:RUNNER_TEMP\airlock.toml" $env:WHEEL "$env:RUNNER_TEMP\ubuntu.tar.gz" "$env:RUNNER_TEMP\airlock\wsl"
+        # The owner's command; the typed confirmation is both instance names.
+        run: >-
+          "airlock-agents-nodata airlock-runner-offline" |
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" install --apply
+          --image-file "$env:RUNNER_TEMP\ubuntu.tar.gz" --wheel $env:WHEEL
+          --instances-dir "$env:RUNNER_TEMP\airlock\wsl"
       - name: Doctor
         if: always()
         continue-on-error: true
         shell: pwsh
-        run: uv run python .github/runner_ci.py windows-doctor "$env:RUNNER_TEMP\airlock.toml"
+        run: uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
       - name: Self-test, agent part (from Windows)
         if: always()
         continue-on-error: true

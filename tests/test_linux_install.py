@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 from fakehost import FakeHost, fail
 from linuxworld import LinuxWorld, LocalLinux
 
+from agent_airlock.config import RunSettings
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts.plan import InstallRefusedError
@@ -103,17 +103,10 @@ def test_podman_version_gate(out: bytes, expected: bool) -> None:
 
 @pytest.mark.parametrize(
     ("size", "entries", "expected"),
-    [
-        ("64m", 1000, (64 * 1024 * 1024, 1000)),
-        ("1k", 1, (1024, 1)),
-        ("2g", 5, (2 * 1024**3, 5)),
-        ("64M", 1000, None),
-        (None, 1000, None),
-        ("64m", None, None),
-    ],
+    [("64m", 1000, (64 * 1024 * 1024, 1000)), ("1k", 1, (1024, 1)), ("2g", 5, (2 * 1024**3, 5))],
 )
-def test_run_limits(size: object, entries: object, expected: tuple[int, int] | None) -> None:
-    run = SimpleNamespace(output_size=size, output_entries=entries)
+def test_run_limits(size: str, entries: int, expected: tuple[int, int]) -> None:
+    run = RunSettings(("true",), ("run",), "256m", 64, "1", 60, size, entries, "64k")
     assert li.run_limits(run) == expected
 
 

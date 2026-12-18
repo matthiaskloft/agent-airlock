@@ -1,17 +1,13 @@
-"""CI only: run both halves of install for real on GitHub's disposable machines, then doctor and
-the self-test. Never run on a person's machine.
+"""CI only: what the CI jobs cannot do with the plain commands. Never run on a person's machine.
 
-Until the runner limits (PR #2) are on main, a configuration cannot carry [run] output_size and
-output_entries, so this script passes LIMITS itself instead of `airlock provision`, `airlock
-doctor` and `airlock selftest`. At the rebase these steps become the plain commands.
+The jobs run `airlock provision --apply`, `airlock install --apply` and `airlock doctor` as an
+owner would. This script writes their configuration and runs the self-test with an image pulled
+fresh in CI, whose ID cannot be in a configuration written before (it is approved for that run
+only); it also probes whether the agent user can start a Windows program.
 
 Usage:
   runner_ci.py write-config <wheel> <out.toml> [<image url> <image sha256>]
-  runner_ci.py provision <config.toml> <wheel>          (Linux, as a user with sudo -n)
-  runner_ci.py doctor <config.toml>                     (Linux, as a user with sudo -n)
   runner_ci.py selftest <image digest>                  (Linux, as the runner user, inside)
-  runner_ci.py windows-install <config.toml> <wheel> <image file> <instances folder>
-  runner_ci.py windows-doctor <config.toml>
   runner_ci.py windows-agent-selftest <config.toml>
   runner_ci.py windows-runner-selftest <config.toml>    (selftest inside the runner instance)
   runner_ci.py windows-interop-probe <config.toml>      (can the agent start whoami.exe?)
@@ -27,10 +23,8 @@ from pathlib import Path
 
 from agent_airlock import selftest
 from agent_airlock.config import Config, load_config
-from agent_airlock.hosts import linux, linux_install, windows, windows_install, windows_selftest
+from agent_airlock.hosts import linux, linux_install, windows, windows_selftest
 from agent_airlock.hosts.command import RealHost
-
-LIMITS = (64 * 1024 * 1024, 1000)  # what [run] output_size = "64m", output_entries = 1000 give
 
 CONFIG = """\
 [project]
@@ -48,6 +42,11 @@ entry = ["sh", "-c", "true"]
 steps = ["run"]
 memory = "256m"
 pids = 64
+cpus = "1"
+time_limit = 120
+output_size = "64m"
+output_entries = 1000
+log_size = "64k"
 
 [hosts.linux]
 user = "airlock"
@@ -68,25 +67,6 @@ name = "ubuntu-noble-wsl"
 url = "{url}"
 sha256 = "{sha}"
 """
-
-
-def settings(config_path: str, wheel_path: str | None) -> linux_install.Settings:
-    config = load_config(Path(config_path))
-    assert config.kit is not None
-    return linux_install.Settings(
-        output_size=LIMITS[0],
-        output_entries=LIMITS[1],
-        wheel=config.kit.wheel,
-        wheel_sha256=config.kit.sha256,
-        wheel_data=Path(wheel_path).read_bytes() if wheel_path else None,
-        config_text=Path(config_path).read_bytes(),
-    )
-
-
-def report(checks: tuple[windows.Check, ...]) -> int:
-    for check in checks:
-        print(f"{check.status:<8}{check.name}")
-    return 0 if all(c.status == windows.OK for c in checks) else 1
 
 
 def show(done: windows.CommandResult) -> None:
@@ -155,24 +135,14 @@ def main(argv: list[str]) -> int:
         Path(args[1]).write_text(text, encoding="utf-8", newline="\n")
         print(text)
         return 0
-    if command == "provision":
-        config = load_config(Path(args[0]))
-        target = linux.local_target(config.linux.user, is_root=False)
-        return linux_install.provision(
-            target, host, settings(args[0], args[1]), print, lambda _: config.linux.user, apply=True
-        )
-    if command == "doctor":
-        config = load_config(Path(args[0]))
-        target = linux.local_target(config.linux.user, is_root=False)
-        run = lambda argv: host.run(list(argv))  # noqa: E731
-        return report(linux.doctor(target, run, settings(args[0], None).expected()))
     if command == "selftest":
         import pwd
 
         config = load_config(Path(linux.CONFIG_PATH))
         assert config.kit is not None
         user = pwd.getpwuid(os.geteuid()).pw_name
-        expected = linux.Expected(LIMITS[0], LIMITS[1], config.kit.wheel, config.kit.sha256)
+        output_size, output_entries = linux_install.run_limits(config.run)
+        expected = linux.Expected(output_size, output_entries, config.kit.wheel, config.kit.sha256)
         # CI only: the image is pulled fresh, so its digest cannot be in the fixed config.
         config = dataclasses.replace(config, image_digests=(args[0],))
         results = selftest.runner_selftest(
@@ -185,27 +155,7 @@ def main(argv: list[str]) -> int:
         )
         for result in results:
             print(f"{result.status:<8}{result.name}: {result.reason}")
-        # Before the rebase exactly the runner's own host checks are not_run; all else is ok.
-        pending = {r.name for r in results if r.status == selftest.NOT_RUN}
-        others_ok = all(r.status == selftest.OK for r in results if r.name not in pending)
-        return 0 if others_ok and pending == set(selftest.RUNNER_NAMES) else 1
-    if command == "windows-install":
-        config = load_config(Path(args[0]))
-        win = config.windows
-        return windows_install.install(
-            win,
-            host,
-            print,
-            lambda _: windows_install.confirmation_text(win),
-            apply=True,
-            image_file=args[2],
-            instances_dir=args[3],
-            settings=settings(args[0], args[1]),
-        )
-    if command == "windows-doctor":
-        config = load_config(Path(args[0]))
-        run = lambda argv: host.run(list(argv))  # noqa: E731
-        return report(windows.doctor(config.windows, run, settings(args[0], None).expected()))
+        return selftest.exit_code(results)
     if command == "windows-agent-selftest":
         results = windows_selftest.agent_selftest(load_config(Path(args[0])), host)
         for result in results:

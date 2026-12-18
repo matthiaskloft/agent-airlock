@@ -22,6 +22,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from agent_airlock.config import RunSettings, size_bytes
 from agent_airlock.hosts import linux
 from agent_airlock.hosts.command import Host
 from agent_airlock.hosts.linux import Target
@@ -567,20 +568,6 @@ def final_doctor(target: Target, host: Host, settings: Settings, out: Callable[[
     return EXIT_OK
 
 
-_SIZE = re.compile(r"([1-9][0-9]{0,5})([kmg])", re.ASCII)
-
-
-def run_limits(run: object) -> tuple[int, int] | None:
-    """[run] output_size in bytes and output_entries, or None if the configuration has neither.
-
-    They arrive with the runner limits (PR #2). Until that is on main this reads them by name;
-    at the rebase it becomes `size_bytes(run.output_size), run.output_entries`.
-    """
-    size = getattr(run, "output_size", None)
-    entries = getattr(run, "output_entries", None)
-    if type(size) is not str or type(entries) is not int:
-        return None
-    match = _SIZE.fullmatch(size)
-    if match is None:
-        return None
-    return int(match.group(1)) * 1024 ** "kmg".index(match.group(2)) * 1024, entries
+def run_limits(run: RunSettings) -> tuple[int, int]:
+    """The caps of the output area: [run] output_size in bytes and output_entries."""
+    return size_bytes(run.output_size), run.output_entries

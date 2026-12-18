@@ -25,6 +25,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from agent_airlock import runner
 from agent_airlock.hosts.windows import (
     FIXED_PATH,
     MISSING,
@@ -52,10 +53,9 @@ LINGER_DIR = "/var/lib/systemd/linger"
 
 # Debian-family packages. podman must be at least MIN_PODMAN (Ubuntu 24.04 has 4.9).
 PACKAGES = ("podman", "uidmap", "dbus-user-session", "python3-venv")
-# The oldest podman the runner accepts. Mirrors runner.MIN_PODMAN of PR #2 (4.3); becomes an
-# import of it once that is on main.
-MIN_PODMAN = (4, 3)
-CONTROLLERS = ("cpu", "memory", "pids")
+# The oldest podman and the controllers the runner accepts: the runner's own values.
+MIN_PODMAN = runner.MIN_PODMAN
+CONTROLLERS = runner.REQUIRED_CONTROLLERS
 # Sub-ids: each user's range must be its own. A range shared with another user would let that
 # user's containers and the runner's share ids. No fixed range is used: an existing one is kept
 # only if it overlaps no other user's, otherwise the next free range after all others is taken.
@@ -70,6 +70,7 @@ CHECK_NAMES: tuple[str, ...] = (
     "podman_version",
     "subids",
     "linger",
+    "runtime_dir",
     "cgroup_delegated",
     "podman_rootless",
     "output_area",
@@ -339,6 +340,17 @@ class _Doctor:
         code = self._ok(self.t.root("test", "-f", f"{LINGER_DIR}/{self.t.user}")).returncode
         return OK if code == 0 else MISSING if code == 1 else WRONG
 
+    def runtime_dir(self) -> str:
+        """/run/user/<uid>, which the user's systemd manager keeps while it lingers: rootless
+        podman's runtime folder and the place of the runner's run lock (runner.run_lock)."""
+        uid = self.uid()
+        if uid is None:
+            return MISSING
+        done = self._ok(self.t.root("stat", "--format=%u %a %F", f"/run/user/{uid}"))
+        if done.returncode != 0:
+            return MISSING
+        return OK if done.stdout == f"{uid} 700 directory\n".encode() else WRONG
+
     def cgroup_delegated(self) -> str:
         uid = self.uid()
         if uid is None:
@@ -457,6 +469,7 @@ def doctor(target: Target, run: Runner, expected: Expected) -> tuple[Check, ...]
         d.podman_version(),
         d.subids(),
         d.linger(),
+        d.runtime_dir(),
         d.cgroup_delegated(),
         d.podman_rootless(),
         d.output_area(),

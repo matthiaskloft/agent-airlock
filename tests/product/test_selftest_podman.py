@@ -45,7 +45,17 @@ def config(image_digest: str) -> Config:
             max_lines=100, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10
         ),
         runs_per_day=0,
-        run=RunSettings(entry=("true",), steps=("run",), memory="256m", pids=64),
+        run=RunSettings(
+            entry=("true",),
+            steps=("run",),
+            memory="256m",
+            pids=64,
+            cpus="1",
+            time_limit=60,
+            output_size="64m",
+            output_entries=1000,
+            log_size="64k",
+        ),
         image_digests=(image_digest,),
         windows=WindowsHost(),
     )

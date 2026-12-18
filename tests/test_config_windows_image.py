@@ -20,6 +20,11 @@ entry = ["tool"]
 steps = ["read"]
 memory = "8g"
 pids = 512
+cpus = "1"
+time_limit = 600
+output_size = "64m"
+output_entries = 1000
+log_size = "256k"
 
 [hosts.windows]
 agent_distribution = "dist-a"

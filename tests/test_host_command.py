@@ -106,7 +106,17 @@ def _all_argv() -> list[list[str]]:
             max_lines=1, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10
         ),
         runs_per_day=0,
-        run=RunSettings(entry=("true",), steps=("run",), memory="256m", pids=64),
+        run=RunSettings(
+            entry=("true",),
+            steps=("run",),
+            memory="256m",
+            pids=64,
+            cpus="1",
+            time_limit=60,
+            output_size="64m",
+            output_entries=1000,
+            log_size="64k",
+        ),
         image_digests=("sha256:" + "1f" * 32,),
         windows=HOST,
     )
@@ -123,7 +133,12 @@ def _all_argv() -> list[list[str]]:
     ]
     for text in (selftest.NETWORK_SCRIPT, selftest.PRIVILEGE_SCRIPT, selftest.SECRET_SCRIPT):
         run = dataclasses.replace(config.run, entry=("sh", "-c", text))
-        argv = podman_argv(dataclasses.replace(config, run=run), paths, config.image_digests[0])
+        argv = podman_argv(
+            dataclasses.replace(config, run=run),
+            paths,
+            config.image_digests[0],
+            "airlock-run-0123456789abcdef",
+        )
         commands.append(prefix + argv)
     assert SHA  # the plan above verified the pinned hash
     return commands
