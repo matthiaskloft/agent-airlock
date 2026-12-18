@@ -101,6 +101,9 @@ class Outcome:
     message: str = ""  # the last line to print when code is not 0
 
 
+# useradd and usermod write the user databases and lastlog; on GitHub's Ubuntu machine one
+# useradd waited on the disk for 35 seconds, and some ran into a 60 second limit.
+USER_TIMEOUT = 300
 ERROR_LINES = 10
 ERROR_WIDTH = 200
 

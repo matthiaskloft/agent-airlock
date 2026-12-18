@@ -103,7 +103,11 @@ def windows_runner_selftest(config: Config, host: RealHost) -> int:
     win = config.windows
     root = ["wsl.exe", "-d", win.runner_distribution, "-u", "root", "--exec"]
     user = ["wsl.exe", "-d", win.runner_distribution, "-u", win.runner_user, "--exec"]
-    show(host.run([*root, "tee", "/tmp/runner_ci.py"], stdin=Path(__file__).read_bytes()))
+    show(
+        host.run(
+            [*root, "dd", "of=/tmp/runner_ci.py", "status=none"], stdin=Path(__file__).read_bytes()
+        )
+    )
     uid = host.run([*user, "id", "-u"]).stdout.decode().strip()
     env = ["env", f"XDG_RUNTIME_DIR=/run/user/{uid}"]
     image = "docker.io/library/busybox:stable"

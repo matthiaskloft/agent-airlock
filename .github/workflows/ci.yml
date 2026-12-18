@@ -135,9 +135,11 @@ jobs:
           # The launcher keeps its configuration: no option may come before the subcommand.
           code=0; as_runner /usr/local/bin/airlock --config /tmp/x.toml doctor || code=$?
           test "$code" = 2 || { echo "launcher took a --config: exit $code"; exit 1; }
-          # It runs the installed kit with the fixed configuration (an unreadable ledger: 2).
-          code=0; as_runner /usr/local/bin/airlock ledger-verify /nonexistent || code=$?
-          test "$code" = 2 || { echo "launcher did not run the kit: exit $code"; exit 1; }
+          # It runs the installed kit with the fixed configuration: a configuration that does
+          # not load gives 2; a ledger that does not exist yet verifies as empty.
+          out=$(as_runner /usr/local/bin/airlock ledger-verify /var/lib/airlock/none.jsonl)
+          echo "$out"
+          case "$out" in "0 entries;"*) ;; *) echo "launcher did not run the kit"; exit 1 ;; esac
       - name: Self-test as the runner user
         run: |
           set -u

@@ -28,6 +28,7 @@ from agent_airlock.hosts.linux import Target
 from agent_airlock.hosts.plan import (
     EXIT_OK,
     EXIT_REFUSED,
+    USER_TIMEOUT,
     InstallRefusedError,
     Outcome,
     Plan,
@@ -173,6 +174,7 @@ def base_plan(
                 f"create the unprivileged user {user}",
                 root("useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user),
                 instance=where,
+                timeout=USER_TIMEOUT,
             )
         )
     elif fresh:
@@ -271,6 +273,7 @@ def _subid_steps(target: Target, host: Host, uid: int | None, *, fresh: bool) ->
                 f"give {user} sub-{kind[:-1]}s of its own for rootless podman, if it has none",
                 target.root("usermod", f"--add-sub{kind}", shown, user),
                 instance=target.instance,
+                timeout=USER_TIMEOUT,
                 unless=target.root("grep", "-q", "-e", f"^{user}:", path),
             )
         )

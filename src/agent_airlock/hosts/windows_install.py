@@ -28,6 +28,7 @@ from agent_airlock.hosts.plan import (
     EXIT_OK,
     EXIT_REFUSED,
     EXIT_USAGE,
+    USER_TIMEOUT,
     InstallRefusedError,
     Plan,
     Step,
@@ -156,6 +157,7 @@ def _instance_steps(
                 name, "root", "useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user
             ),
             instance=name,
+            timeout=USER_TIMEOUT,
         ),
     ]
     steps += [
