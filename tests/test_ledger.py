@@ -440,3 +440,21 @@ def test_symlinked_ledger_is_not_read(tmp_path: Path) -> None:
         pytest.skip("this platform cannot create a symlink here")
     with pytest.raises(LedgerError, match="not_regular"):
         verify(link)
+
+
+def test_append_refuses_to_grow_past_the_read_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_airlock import ledger
+
+    p = tmp_path / "l.jsonl"
+    add(p)
+    size = len(p.read_bytes())
+    monkeypatch.setattr(ledger, "MAX_LEDGER_BYTES", 2 * size - 1)
+    with pytest.raises(LedgerError, match="too_large"):
+        add(p, 1)
+    assert len(p.read_bytes()) == size
+    assert len(verify(p)) == 1
+    monkeypatch.setattr(ledger, "MAX_LEDGER_BYTES", 2 * size)
+    add(p, 1)
+    assert len(verify(p)) == 2

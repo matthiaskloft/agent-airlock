@@ -316,7 +316,8 @@ def file_sha256(path: Path) -> tuple[int, str]: ...  # size and hash of a file
 
 `append` verifies the whole ledger first and refuses to write to one that does not verify. It
 validates every field and raises only `LedgerError`, whatever the argument values or types; it
-refuses a time earlier than the last line's. A missing file is an empty ledger. The ledger is read
+refuses a time earlier than the last line's, and an entry that would take the file above
+`MAX_LEDGER_BYTES` (`too_large`, nothing written). A missing file is an empty ledger. The ledger is read
 as described under "Regular files only", with a limit of `MAX_LEDGER_BYTES` (64 MiB); the read
 codes are `LedgerError` messages, and `airlock ledger-verify` reports them with exit code 2.
 

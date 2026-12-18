@@ -240,7 +240,8 @@ def append(
         raise LedgerError("bad_path")
     if now is not None and not isinstance(now, datetime):
         raise LedgerError("bad_time")
-    entries, prev = _verify_bytes(_read(path))
+    data = _read(path)
+    entries, prev = _verify_bytes(data)
     if now is None:
         now = datetime.now(UTC)
     try:
@@ -271,6 +272,8 @@ def append(
     if entries and stamp < entries[-1].time:
         raise LedgerError("time_order")
     line = _serialise(obj)
+    if len(data) + len(line) > MAX_LEDGER_BYTES:
+        raise LedgerError("too_large")  # the result could no longer be read
     try:
         with path.open("ab") as handle:
             handle.write(line)
