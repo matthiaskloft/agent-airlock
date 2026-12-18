@@ -52,13 +52,23 @@ def main() -> int:
         f"== wsl --version: exit {version.returncode}, parsed {parse_wsl_version(version.stdout)}"
     )
     show("wsl --status", ["wsl.exe", "--status"])
-    print(f"== target folder exists before import: {Path(folder).exists()}")
-    code = show(
-        "import", ["wsl.exe", "--import", NAME, folder, image, "--version", "2"], timeout=600
-    )
-    print(f"== target folder exists after import: {Path(folder).exists()}")
+    # Learned on the first run (WSL 3.0.5): with the parent folder missing, --import fails with
+    # Wsl/ERROR_PATH_NOT_FOUND and exit 4294967295. Try three cases in turn and say which works.
+    target = Path(folder)
+    importing = ["wsl.exe", "--import", NAME, folder, image, "--version", "2"]
+    code = 1
+    for case, prepare in (
+        ("parent and target missing", lambda: None),
+        ("parent exists, target missing", lambda: target.parent.mkdir(parents=True)),
+        ("target exists and is empty", lambda: target.mkdir()),
+    ):
+        prepare()
+        code = show(f"import, {case}", importing, timeout=600)
+        print(f"RESULT: import with {case}: exit {code}, target exists after: {target.exists()}")
+        if code == 0:
+            break
     if code != 0:
-        print("RESULT: import failed; WSL 2 is not usable here")
+        print("RESULT: import failed in every case; WSL 2 is not usable here")
         return 1
     show("list verbose", ["wsl.exe", "--list", "--verbose"])
 
