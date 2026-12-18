@@ -175,6 +175,7 @@ table       := { name: name,
                  rows?: "cross" | "list",                    default "cross"
                  combinations?: [ [ keyvalue ]{k} ]{1..100000},   only with rows = "list"
                  json?: "root" | name "." name,              section 9
+                 json_items?: "objects" | "scalars",         child tables only; default "objects"
                  columns: [ column ]{1..64}, at least one of them not a key }
 
 column      := logical | integer | double | categorical | text
@@ -226,7 +227,8 @@ field (section 9) and nothing else.
 | table `description` | no | Shown in the schema view |
 | table `rows` | no | `cross` (default): every combination of the key columns' values. `list`: exactly the combinations in `combinations` (section 4) |
 | table `combinations` | only with `rows = "list"` | The approved combinations, in canonical order |
-| table `json` | no | Marks the table for the JSON shims (section 9); the gate checks only its form and the structural rules of 9.2 |
+| table `json` | no | Marks the table for the JSON shims (section 9); the gate checks only its form and the structural rules of 9.1 |
+| table `json_items` | no, child tables only | `objects` (default) or `scalars`: whether the JSON array holds objects or scalars (section 9.1) |
 | table `columns` | yes | Key columns first, then the others |
 
 ### 2.5 Every type and every attribute
@@ -1104,7 +1106,8 @@ Rules for the resolved form:
 - Line 1: `airlock-schema`, tab, `2`.
 - An optional line `description`, tab, the text.
 - Per table, in schema order: a line `table`, `<name>`, `<cross|list>`, `<rows>`; an optional
-  `description` line; an optional `json` line; then one line per column; then, for a list, one
+  `description` line; an optional `json` line (for a child table with its resolved
+  `json_items`); then one line per column; then, for a list, one
   `row` line per combination with its key values in their export spellings.
 - A column line: `column`, name, type, then **every** attribute with its resolved value as
   `name=value`, in a fixed order per type, defaults included: for example
@@ -1176,8 +1179,8 @@ A **root table** (`json = "root"`) holds one row per top-level record.
 | a record (object) | one row of the root table |
 | a field with a scalar value | the column of the same name |
 | a field whose value is an object `{"a": {"b": 1}}` | columns named with `__` between the parts: `a__b` |
-| a field whose value is an array of objects `"locators": [ {...}, {...} ]` | a **child table** declared with `json = "<parent>.<field>"` |
-| a field whose value is an array of scalars | a child table with one value column named `value` |
+| a field whose value is an array of objects `"locators": [ {...}, {...} ]` | a **child table** declared with `json = "<parent>.<field>"` and `json_items = "objects"` (the default) |
+| a field whose value is an array of scalars `"scores": [42, 17]` | a child table declared with `json = "<parent>.<field>"` and `json_items = "scalars"`, with exactly one item column, named `value` |
 | `true`, `false` | `logical` |
 | an integer | `integer` |
 | a number | `double`, rounded to `digits` |
@@ -1191,6 +1194,16 @@ A **child table** has:
   (`min = 1`, `max = <largest array length allowed>`);
 - a `logical` column named `present` with `na = false`: `TRUE` for an item that exists;
 - then the item's fields as columns.
+
+**Which kind of array a child table holds is declared, not guessed.** Without it,
+`"scores": [42]` and `"scores": [{"value": 42}]` would give the same cells, and the rebuilder
+could not tell which to write back. So a child table states `json_items`:
+
+- `"objects"` (default): every item is an object; its fields are the item columns. A scalar item
+  is an error in the flattener.
+- `"scalars"`: every item is a scalar; the table has exactly one item column, named `value`
+  (`bad_json` otherwise). An object item, including `{"value": 42}`, is an error in the
+  flattener. `json_items` on a table that is not a child table is `bad_json`.
 
 Because the row set is fixed, a child table has a row for every possible position of every
 parent row. An array shorter than the maximum fills the remaining positions with `present = FALSE`
@@ -1220,8 +1233,10 @@ The rebuilder reads the released export and the resolved schema and writes, for 
 canonical order, one record:
 
 - fields in schema column order; `a__b` columns become nested objects;
-- each child table becomes an array of the items with `present = TRUE`, in index order, without
-  the key columns and without `present`;
+- each child table becomes an array of the items with `present = TRUE`, in index order: with
+  `json_items = "objects"`, each item an object of its item columns (without the key columns and
+  without `present`); with `json_items = "scalars"`, each item the bare value of its `value`
+  column;
 - `NA` becomes `null`; `masked` becomes the string `"masked"` (a consumer that expects a number
   sees a type error rather than a wrong number);
 - `double` values are written as JSON numbers with the digits of their export spelling: `fixed`
