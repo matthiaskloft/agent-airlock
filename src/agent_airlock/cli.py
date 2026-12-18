@@ -81,9 +81,21 @@ def cmd_shape(config: Config, args: argparse.Namespace) -> int:
             print("cannot write the shape file", file=sys.stderr)
             return EXIT_USAGE
     print(render.render_text(cells))
-    _print_settings(config)
-    print(f"shape {shape.shape_hash(cells)}")
+    _print_binding(config, shape.shape_hash(cells))
     return EXIT_OK
+
+
+def _print_binding(config: Config, shape_hash: str) -> str:
+    """Show everything an approval binds, then the binding hash, which is returned."""
+    _print_settings(config)
+    print(binding.images_bytes(config.image_digests).decode("ascii"), end="")
+    print(binding.entry_bytes(config.run.entry).decode("ascii"), end="")
+    bound = binding.binding_of(config, shape_hash, "")
+    for name in ("shape", "images", "entry"):
+        print(f"{name} {getattr(bound, name)}")
+    digest = binding.binding_hash(bound)
+    print(f"binding {digest}")
+    return digest
 
 
 def _ledger_refusal(err: ledger.LedgerError) -> int:
@@ -100,7 +112,7 @@ def _ledger_refusal(err: ledger.LedgerError) -> int:
 def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     """Record a person's approval of a shape, for one commit, under the configuration now."""
     for value, pattern, text in (
-        (args.shape_hash, _HASH, "--shape-hash is not 64 lower-case hex digits"),
+        (args.binding_hash, _HASH, "--binding-hash is not 64 lower-case hex digits"),
         (args.commit, _COMMIT, "--commit is not 40 lower-case hex digits"),
         (args.by, _BY, "--by is not a name of the form [a-z0-9][a-z0-9_-]{0,39}"),
     ):
@@ -114,20 +126,17 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     if findings:
         print("refused: the shape file is not valid")
         return EXIT_REFUSED
-    if shape.shape_hash(approved) != args.shape_hash:
-        print("refused: the shape file does not have the given hash")
+    # The shape file and the configuration must be what the person saw: nothing is written else.
+    bound = binding.binding_of(config, shape.shape_hash(approved), args.commit)
+    if binding.binding_hash(bound) != args.binding_hash:
+        print("refused: the shape file or the configuration does not have the given binding hash")
         return EXIT_REFUSED
     try:
         entry = binding.approve(args.ledger, config, approved, commit=args.commit, by=args.by)
     except ledger.LedgerError as err:
         return _ledger_refusal(err)
     print(render.render_text(approved))
-    _print_settings(config)
-    print(binding.images_bytes(config.image_digests).decode("ascii"), end="")
-    print(binding.entry_bytes(config.run.entry).decode("ascii"), end="")
-    print(f"shape {entry.shape}")
-    print(f"images {entry.images}")
-    print(f"entry {entry.entry}")
+    _print_binding(config, entry.shape)
     print(f"commit {entry.commit}")
     print(f"approval {entry.seq}")
     return EXIT_OK
@@ -202,7 +211,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("approve", help="record the approval of a shape in the ledger")
     p.add_argument("shape", type=Path, help="the shape file written by `shape --out`")
-    p.add_argument("--shape-hash", required=True, help="the shape hash shown, 64 hex digits")
+    p.add_argument(
+        "--binding-hash", required=True, help="the binding hash `shape` showed, 64 hex digits"
+    )
     p.add_argument("--commit", required=True, help="the commit approved, 40 hex digits")
     p.add_argument("--ledger", type=Path, required=True)
     p.add_argument("--by", required=True, help="who approves")

@@ -210,11 +210,12 @@ or `shape_label` (a label's text differs). An empty result means the export has 
 `max_lines`, so its size limit is `MAX_SHAPE_BYTES = (MAX_SHAPE_LINES + 1) * 301`; a non-empty
 value on a non-label line is `bad_value`.
 
-`airlock approve <shape file> --shape-hash <64 lower-case hex> ...` refuses, before it writes,
-if `shape_hash` of the cells parsed from the shape file differs from the given hash: the person
-types the hash that `airlock shape` showed, so a shape file swapped in between is refused. Which
-export passes is decided by the approval in the ledger (section 9), not by a hash on the command
-line.
+`airlock shape` ends with the binding hash (section 9), which covers the shape hash.
+`airlock approve <shape file> --binding-hash <64 lower-case hex> ...` refuses, before it writes,
+if the binding hash of the shape file and the configuration differs from the given one: the
+person types the hash that `airlock shape` showed, so a shape file or a configuration swapped in
+between is refused. Which export passes is decided by the approval in the ledger (section 9), not
+by a hash on the command line.
 
 Rendering for people, module `agent_airlock.render`:
 
@@ -513,6 +514,8 @@ class BindingError(Exception): ...                   # its message is one of COD
 def images_bytes(digests: Sequence[str]) -> bytes: ...
 def entry_bytes(entry: Sequence[str]) -> bytes: ...
 def binding_of(config: Config, shape_hash: str, commit: str) -> Binding: ...
+def binding_bytes(bound: Binding) -> bytes: ...
+def binding_hash(bound: Binding) -> str: ...         # SHA-256 of binding_bytes
 def approve(path: Path, config: Config, approved: Sequence[Cell], *, commit: str, by: str,
             now: datetime | None = None) -> Entry: ...
 def record_run(path: Path, config: Config, data: bytes, *, file: str, commit: str, image: str,
@@ -520,14 +523,21 @@ def record_run(path: Path, config: Config, data: bytes, *, file: str, commit: st
 def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence[Cell]) -> Entry: ...
 ```
 
-- `airlock approve <shape file> --shape-hash <hash> --commit <40 hex> --ledger <file> --by <name>`
-  parses the shape file, refuses if its hash is not the one given, and appends an approval entry:
-  direction `internal`, purpose `approval`, decision `approved`, no file, no image, the commit, and
-  the four hashes. It prints the shape, the settings, the image list and the entry command in
-  their byte forms, the four hashes, the commit, and last `approval <seq>`. A malformed hash,
+- `airlock shape <export>` shows what an approval would bind: the shape, the settings line and
+  `settings <hash>`, the image list and the entry command in their byte forms, then `shape <hash>`,
+  `images <hash>`, `entry <hash>`, and last `binding <hash>`. The binding hash is the SHA-256 of
+  `binding_bytes`: the line `binding`, then `shape <hash>`, `settings <hash>`, `images <hash>` and
+  `entry <hash>`, each line ending in a line feed. The commit is not part of it; the person types
+  the commit.
+- `airlock approve <shape file> --binding-hash <hash> --commit <40 hex> --ledger <file> --by <name>`
+  parses the shape file and refuses, before it writes, if the binding hash of the shape file and
+  the configuration it reads is not the one given. So what is written is what the person saw at
+  `shape`, configuration included. It then appends an approval entry: direction `internal`,
+  purpose `approval`, decision `approved`, no file, no image, the commit, and the four hashes. It
+  prints what `shape` prints, then `commit <commit>`, and last `approval <seq>`. A malformed hash,
   commit or name, and a ledger that cannot be read or written, is exit code 2; a shape file that
-  is not valid or has another hash, or a ledger that does not verify, is 1
-  (`refused: ledger: <code>`).
+  is not valid, a binding hash that differs, or a ledger that does not verify, is 1
+  (`refused: ledger: <code>` for the ledger).
 - `record_run` is what the planned `airlock run` calls once a run has ended. It refuses an export
   that does not pass the rules (`export_refused`) and an image that is not in the configuration
   (`image_not_approved`), and otherwise appends a run entry: direction `internal`, purpose `run`,

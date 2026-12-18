@@ -640,3 +640,20 @@ def test_bind_codes_come_in_the_documented_order(path: Path, clock: Clock) -> No
         del changes[name]
     ledger.append(path, **_run_fields(clock))
     assert list(ledger.BIND_CODES[1:6]) == expected
+
+
+def test_binding_bytes_is_exact_and_leaves_out_the_commit() -> None:
+    bound = binding.Binding(
+        commit=COMMIT, shape="11" * 32, settings="22" * 32, images="33" * 32, entry="44" * 32
+    )
+    expected = "binding\n" + "".join(
+        f"{name} {digit * 32}\n"
+        for name, digit in (("shape", "11"), ("settings", "22"), ("images", "33"), ("entry", "44"))
+    )
+    assert binding.binding_bytes(bound) == expected.encode("ascii")
+    assert binding.binding_hash(bound) == hashlib.sha256(expected.encode("ascii")).hexdigest()
+    other = binding.Binding(OTHER_COMMIT, *(getattr(bound, n) for n in binding._CONFIRMED))
+    assert binding.binding_hash(other) == binding.binding_hash(bound)
+    for name in binding._CONFIRMED:
+        changed = binding.Binding(**{**bound.__dict__, name: "55" * 32})
+        assert binding.binding_hash(changed) != binding.binding_hash(bound)

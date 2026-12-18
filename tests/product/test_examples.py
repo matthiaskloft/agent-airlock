@@ -32,10 +32,13 @@ def approve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Path:
     shape_file = tmp_path / "shape.tsv"
     ledger_file = tmp_path / "ledger.jsonl"
     assert run("shape", str(EXPORT), "--out", str(shape_file)) == cli.EXIT_OK
-    printed = re.search(r"^shape ([0-9a-f]{64})$", capsys.readouterr().out, re.MULTILINE)
+    out = capsys.readouterr().out
+    printed = re.search(r"^shape ([0-9a-f]{64})$", out, re.MULTILINE)
     assert printed is not None
     assert printed.group(1) == example_hash()
-    approve = ["approve", str(shape_file), "--shape-hash", printed.group(1)]
+    shown = re.search(r"^binding ([0-9a-f]{64})$", out, re.MULTILINE)
+    assert shown is not None
+    approve = ["approve", str(shape_file), "--binding-hash", shown.group(1)]
     approve += ["--commit", COMMIT, "--ledger", str(ledger_file), "--by", "maintainer"]
     assert run(*approve) == cli.EXIT_OK
     assert capsys.readouterr().out.endswith("approval 1\n")

@@ -61,14 +61,20 @@ def write(project: Path, name: str, text: str) -> str:
     return str(path)
 
 
+def shape_hash_of(shape_file: str) -> str:
+    cells, findings = shape.parse_shape(Path(shape_file).read_bytes())
+    assert not findings
+    return shape.shape_hash(cells)
+
+
 def make_shape(project: Path) -> tuple[str, str]:
-    """Write the approved shape from the preview; return its path and hash."""
+    """Write the approved shape from the preview; return its path and the binding hash shown."""
     preview = write(project, "preview.tsv", PREVIEW)
     shape_file = project / "approved.shape"
     assert run(project, "shape", preview, "--out", str(shape_file)) == cli.EXIT_OK
-    cells, findings = shape.parse_shape(shape_file.read_bytes())
-    assert not findings
-    return str(shape_file), shape.shape_hash(cells)
+    config = load_config(project / "airlock.toml")
+    bound = binding.binding_of(config, shape_hash_of(str(shape_file)), "")
+    return str(shape_file), binding.binding_hash(bound)
 
 
 def approve(project: Path, shape_file: str, digest: str, commit: str = COMMIT) -> int:
@@ -76,7 +82,7 @@ def approve(project: Path, shape_file: str, digest: str, commit: str = COMMIT) -
         project,
         "approve",
         shape_file,
-        "--shape-hash",
+        "--binding-hash",
         digest,
         "--commit",
         commit,
@@ -121,14 +127,15 @@ def test_approve_then_matching_export_passes(
     capsys.readouterr()
     assert approve(project, shape_file, digest) == cli.EXIT_OK
     out = capsys.readouterr().out
-    assert f"shape {digest}\n" in out
+    shape_digest = shape_hash_of(shape_file)
+    assert f"shape {shape_digest}\n" in out
     assert f"images\n{IMAGE}\nentry\ntrue\n" in out
-    assert out.endswith(f"commit {COMMIT}\napproval 1\n")
+    assert out.endswith(f"binding {digest}\ncommit {COMMIT}\napproval 1\n")
     assert record(project, REAL).decision == "approved"
     real = write(project, "export.tsv", REAL)
     assert check(project, real) == cli.EXIT_OK
     out = capsys.readouterr().out
-    assert f"matches approval 1 (shape {digest}); all rules passed" in out
+    assert f"matches approval 1 (shape {shape_digest}); all rules passed" in out
     settings = (
         "settings: count_mask_below=10 count_base=1 n_base=10 estimate_digits=4 max_lines=100\n"
     )
@@ -138,15 +145,40 @@ def test_approve_then_matching_export_passes(
     assert len(ledger.verify(project / "ledger.jsonl")) == 2
 
 
-def test_shape_prints_settings_before_the_shape_hash(
+def test_shape_shows_everything_it_binds_then_the_binding_hash(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     preview = write(project, "preview.tsv", PREVIEW)
     assert run(project, "shape", preview) == cli.EXIT_OK
     lines = capsys.readouterr().out.splitlines()
-    assert lines[-3].startswith("settings: count_mask_below=10 count_base=1 ")
-    assert re.fullmatch("settings [0-9a-f]{64}", lines[-2])
-    assert re.fullmatch("shape [0-9a-f]{64}", lines[-1])
+    assert lines[-10].startswith("settings: count_mask_below=10 count_base=1 ")
+    assert re.fullmatch("settings [0-9a-f]{64}", lines[-9])
+    assert lines[-8:-4] == ["images", IMAGE, "entry", "true"]
+    for line, name in zip(lines[-4:], ["shape", "images", "entry", "binding"], strict=True):
+        assert re.fullmatch(name + " [0-9a-f]{64}", line)
+    _, digest = make_shape(project)
+    assert lines[-1] == f"binding {digest}"
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("count_mask_below = 10", "count_mask_below = 20"),
+        ('entry = ["true"]', 'entry = ["false"]'),
+        (f'digests = ["{IMAGE}"]', f'digests = ["{IMAGE}", "sha256:{"7a" * 32}"]'),
+    ],
+)
+def test_approve_refuses_a_configuration_changed_since_shape(
+    project: Path, old: str, new: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The person confirms the binding hash `shape` showed: a configuration swapped in between
+    is refused before anything is written."""
+    shape_file, digest = make_shape(project)
+    (project / "airlock.toml").write_bytes(CONFIG.replace(old, new).encode())
+    capsys.readouterr()
+    assert approve(project, shape_file, digest) == cli.EXIT_REFUSED
+    assert "binding hash" in capsys.readouterr().out
+    assert not (project / "ledger.jsonl").exists()
 
 
 def test_approve_refuses_a_shape_file_with_another_hash(project: Path) -> None:
@@ -164,7 +196,7 @@ def test_approve_refuses_a_swapped_shape_file(project: Path) -> None:
 
 
 @pytest.mark.parametrize("bad", ["", "A" * 64, "a" * 63, "g" * 64])
-def test_approve_refuses_a_malformed_shape_hash(project: Path, bad: str) -> None:
+def test_approve_refuses_a_malformed_binding_hash(project: Path, bad: str) -> None:
     shape_file, _ = make_shape(project)
     assert approve(project, shape_file, bad) == cli.EXIT_USAGE
 
@@ -177,7 +209,7 @@ def test_approve_refuses_a_malformed_commit(project: Path, bad: str) -> None:
 
 def test_approve_refuses_a_malformed_name(project: Path) -> None:
     shape_file, digest = make_shape(project)
-    args = ["approve", shape_file, "--shape-hash", digest, "--commit", COMMIT]
+    args = ["approve", shape_file, "--binding-hash", digest, "--commit", COMMIT]
     args += ["--ledger", str(project / "ledger.jsonl"), "--by", "Not A Name"]
     assert run(project, *args) == cli.EXIT_USAGE
 
@@ -195,10 +227,10 @@ def test_approve_refuses_a_broken_ledger(project: Path, capsys: pytest.CaptureFi
     assert capsys.readouterr().out == "refused: ledger: line 1: bad_json\n"
 
 
-@pytest.mark.parametrize("option", ["--shape-hash", "--commit", "--ledger", "--by"])
+@pytest.mark.parametrize("option", ["--binding-hash", "--commit", "--ledger", "--by"])
 def test_approve_options_are_required(project: Path, option: str) -> None:
     shape_file, digest = make_shape(project)
-    args = {"--shape-hash": digest, "--commit": COMMIT}
+    args = {"--binding-hash": digest, "--commit": COMMIT}
     args |= {"--ledger": str(project / "ledger.jsonl"), "--by": "tester"}
     del args[option]
     with pytest.raises(SystemExit):
@@ -438,7 +470,7 @@ def test_approve_to_an_unwritable_ledger_is_a_usage_error(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     shape_file, digest = make_shape(project)
-    args = ["approve", shape_file, "--shape-hash", digest, "--commit", COMMIT, "--by", "tester"]
+    args = ["approve", shape_file, "--binding-hash", digest, "--commit", COMMIT, "--by", "tester"]
     capsys.readouterr()
     assert run(project, *args, "--ledger", str(project / "absent" / "l.jsonl")) == cli.EXIT_USAGE
     captured = capsys.readouterr()

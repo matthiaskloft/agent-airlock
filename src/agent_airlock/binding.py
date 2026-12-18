@@ -23,6 +23,8 @@ from agent_airlock.export import Cell
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 # An argument of the entry command: printable ASCII, so that a line feed can end it.
 _ARG = re.compile(r"[\x20-\x7e]{1,4096}")
+# The hashes a person confirms with the binding hash, in this order.
+_CONFIRMED = ("shape", "settings", "images", "entry")
 
 # Refusals of `check`, in the order they are tested. Ledger refusals come first, with their own
 # codes (section 6).
@@ -74,6 +76,19 @@ class Binding:
     settings: str
     images: str
     entry: str
+
+
+def binding_bytes(bound: Binding) -> bytes:
+    """Canonical form of what a person confirms: the line `binding`, then `shape <hash>`,
+    `settings <hash>`, `images <hash>`, `entry <hash>`, each line ending in a line feed. The commit
+    is not part of it: the person types it."""
+    lines = ("binding", *(f"{name} {getattr(bound, name)}" for name in _CONFIRMED))
+    return b"".join(line.encode("ascii") + b"\n" for line in lines)
+
+
+def binding_hash(bound: Binding) -> str:
+    """SHA-256 of `binding_bytes`: the one hash `shape` shows and `approve` requires."""
+    return _sha256(binding_bytes(bound))
 
 
 def binding_of(config: Config, shape_hash: str, commit: str) -> Binding:
@@ -238,6 +253,8 @@ __all__ = [
     "Binding",
     "BindingError",
     "approve",
+    "binding_bytes",
+    "binding_hash",
     "binding_of",
     "check",
     "entry_bytes",
