@@ -163,7 +163,8 @@ FINDING_CODES = (
 def parse_export(data: bytes, rules: ExportRules) -> tuple[tuple[Cell, ...], tuple[Finding, ...]]: ...
 ```
 
-`parse_export` returns every finding it can make, in line order. If there is any finding, the
+`parse_export` returns every finding it can make, in line order; a file that is too large or has
+too many lines gets only that one finding and is not read further. If there is any finding, the
 tuple of cells is empty: a file is accepted whole or not at all. `bad_value` covers every value
 that its kind does not allow, including a count that `count_allowed` refuses.
 

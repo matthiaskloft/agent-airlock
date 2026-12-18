@@ -81,13 +81,16 @@ def parse_lines(
         return (), (Finding(0, "no_data", ""),)
     if len(data) > max_bytes(max_lines):
         return (), (Finding(0, "too_large", ""),)
+    # Counted before splitting: a file of nothing but line feeds must not become millions of
+    # lines and findings.
+    line_count = data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+    if line_count - 1 > max_lines:
+        return (), (Finding(0, "too_many_lines", ""),)
     lines = data.split(b"\n")
     if lines[-1] == b"":
         lines.pop()
     else:
         findings.append(Finding(0, "no_final_newline", ""))
-    if len(lines) - 1 > max_lines:
-        findings.append(Finding(0, "too_many_lines", ""))
     if len(lines) < 2:
         findings.append(Finding(0, "no_data", ""))
 

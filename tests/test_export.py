@@ -281,3 +281,9 @@ def test_shape_too_large() -> None:
     assert shape.MAX_SHAPE_BYTES == (shape.MAX_SHAPE_LINES + 1) * 301
     data = HEADER + b"x" * (shape.MAX_SHAPE_BYTES - len(HEADER) + 1)
     assert shape.parse_shape(data)[1][0].code == "too_large"
+
+
+def test_a_flood_of_empty_lines_gives_one_finding() -> None:
+    cells, findings = parse_export(b"\n" * 500_000, replace(RULES, max_lines=100_000))
+    assert cells == ()
+    assert [(f.line, f.code) for f in findings] == [(0, "too_many_lines")]
