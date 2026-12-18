@@ -33,7 +33,7 @@ The diagram is the design. What exists today is marked in the table; everything 
 
 | Part | Status | What it does or is to do |
 |---|---|---|
-| Runner | command and supervised run built | The container command is built and checked: one image, identified by its digest, no network, data read-only, one writable folder. A run is limited in memory, processes, CPU, wall-clock time, output size and kept messages, and refused before it starts on a host where a limit would not hold (see [docs/formats.md](docs/formats.md), section 7). Fetching the code at a commit, a `run` command and placing the writable folder inside the vault are planned. |
+| Runner | command and supervised run built | The container command is built and checked: one image, identified by its digest, no network, data read-only, one writable folder. A run is limited in memory, processes, CPU, wall-clock time, output size and kept messages, and refused before it starts on a host where podman does not report what the limits need (see [docs/formats.md](docs/formats.md), section 7). Fetching the code at a commit, a `run` command and placing the writable folder inside the vault are planned. |
 | Gate | built (core) | Checks each export against a shape that a person approved on stand-in data, and each value against rules for its kind (small counts masked, rounding). It shows what differs. No model takes part. Recording a person's approval is planned. |
 | Agent zone | planned | Is to be where the agent works, unable to see the vault, start programs of the host or reach the container engine. Today `doctor` only reports some of these conditions on Windows. |
 | Vault | planned | Is to be an encrypted folder, open only during a run. |
@@ -43,15 +43,16 @@ The diagram is the design. What exists today is marked in the table; everything 
 ## Limits of a run
 
 Every limit is set by the project in `airlock.toml`; none has a default. Each is enforced by the
-kernel or by podman, and the run is refused before it starts where it would not hold: rootless
-podman 4.0 or later on cgroup v2, with the `cpu`, `memory` and `pids` controllers delegated to the
-user, limits no higher than the host has, and an output folder on a file system no larger than
-the output cap. Each limit has a fixed upper bound so that it cannot be set so high that it is
-off in effect (256 GiB memory, 4096 processes, 64 CPUs, one day, 1 GiB output, 1 MiB kept messages
-per stream). The checks in
+kernel or by podman. Before each run the kit refuses to start unless podman reports what the
+limits need: rootless podman 4.3 or later on cgroup v2, with the `cpu`, `memory` and `pids`
+controllers delegated to the user; memory and CPUs at most three quarters of the host's
+(checked on the runner at run time, so the same config can be refused on another machine); no
+other run's container present; and an output folder on a file system no larger than the output
+cap and with no more inodes than the entry cap. Each limit has a fixed range so that it cannot
+be set so high that it is off in effect (256 GiB memory, 4096 processes, 64 CPUs, 10 s to one
+day, 1 GiB output, 100000 output entries, 1 MiB kept messages per stream). The checks in
 `tests/product/` show each limit with real podman in CI (Linux). Podman inside WSL on Windows has
-not been tested. The kit is assumed to run inside the runner instance; whether it does, or drives
-podman from Windows, is not decided yet.
+not been tested. By design the kit runs inside the runner instance.
 
 | Limit | Enforced by |
 |---|---|
@@ -59,9 +60,11 @@ podman from Windows, is not decided yet.
 | Processes | cgroup, through `--pids-limit` |
 | CPU | cgroup, through `--cpus` |
 | Wall-clock time | podman `--timeout`, and the kit kills podman if it hangs; the output is deleted |
-| Output size | the size of the output folder's file system; the kit reads output only within the limit |
-| Messages | no log driver (`passthrough`): stdout and stderr go only to the kit, which keeps a fixed number of bytes. They are raw and never go to the agent. |
+| Output size and entries | the size and inode count of the output folder's file system; the kit reads output only within the limit |
+| Messages | no log driver (`passthrough`): stdout and stderr go only to the kit, which keeps a fixed number of bytes. They are raw and never go to the agent; nor do the run's exit code and outcome, which the code in the container can choose. |
 
+The kit touches the output folder only after podman confirms the container no longer exists;
+otherwise it leaves the folder as it is and refuses the next run until a person has cleared it.
 Not limited: disk and network bandwidth, and `/tmp` inside the container beyond its fixed 1 GiB
 (counted against memory, not tested).
 
