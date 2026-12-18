@@ -120,6 +120,8 @@ class LinuxWorld:
             if path.rsplit("/", 1)[0] not in self.dirs:  # dd makes no folder
                 return fail(1)
             self.files[path] = stdin
+            if self.loose_umask and path.startswith((linux.KIT_DIR, linux.CONFIG_DIR)):
+                self.loose.add(path)
             return ok()
         if name == "getent" and cmd[1] == "passwd":
             uid = self.users.get(cmd[2])

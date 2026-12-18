@@ -288,6 +288,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
     page = ASSUMED_PAGE
     unit_missing = config_missing = launcher_missing = True
     kit_missing = wheel_missing = True
+    loose = True  # some file of the kit is not root's alone
     pin = linux.kit_pin(settings.wheel, settings.wheel_sha256)
     if fresh:
         plan.notes.append(f"page size assumed to be {ASSUMED_PAGE} until the host can be read")
@@ -320,6 +321,8 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         if code not in (0, 1):
             raise InstallRefusedError(f"cannot check whether {wheel_path} exists")
         wheel_missing = code == 1
+        found_loose = host.run(list(root(*linux.find_loose())))
+        loose = found_loose.returncode != 0 or found_loose.stdout != b""
         if (
             not wheel_missing
             and host.run(
@@ -436,19 +439,19 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             unless=root("test", "-d", linux.LEDGER_DIR),
         )
     )
-    if kit_missing or config_missing or launcher_missing:
-        # venv, pip and dd create files under the umask of the calling root process (observed
-        # on GitHub's Ubuntu machine: the kit's own script writable by the runner user).
+    if kit_missing:
+        plan.steps.append(_write(target, "record the installed kit", linux.KIT_PIN_PATH, pin))
+    if kit_missing or config_missing or launcher_missing or loose:
+        # After every write, the pin included: venv, pip and dd create files under the umask
+        # of the calling root process (observed on GitHub's Ubuntu machine: the kit's own
+        # script writable by the runner user). Also planned when a file of the kit is loose
+        # now, so running provisioning again repairs an interrupted one.
         plan.steps.append(
             Step(
-                "take write access to the kit's files from everyone but root",
+                "take write access to the kit's files from everyone but root (last)",
                 root("chmod", "-R", "go-w", linux.KIT_DIR, linux.CONFIG_DIR),
                 where,
             )
-        )
-    if kit_missing:
-        plan.steps.append(
-            _write(target, "record the installed kit (last)", linux.KIT_PIN_PATH, pin)
         )
     return plan
 

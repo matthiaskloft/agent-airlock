@@ -33,7 +33,7 @@ What this means for the zones:
 - The runner user can run the kit but cannot change it, its configuration or the launcher.
   It can write only the output area and the ledger folder. `venv`, `pip` and `dd` create
   files under the umask of the calling root process, so provisioning takes write access from
-  group and others explicitly (step 12 of phase B), and `doctor` checks it (on GitHub's Ubuntu
+  group and others explicitly (the last step of phase B, after every write), and `doctor` checks it (on GitHub's Ubuntu
   machine the kit's own script was writable by the runner user before this step existed).
 - The output area is capped by the kernel: its size is the project's `output_size` rounded down
   to whole pages (a tmpfs rounds up), and its inode count is `output_entries`. A tmpfs reports
@@ -121,8 +121,8 @@ shared range would let another user's containers and the runner's share ids.
 | 9 | `<root> install -d -m 0755 -o root -g root /etc/airlock`, then `dd of=/etc/airlock/airlock.toml conv=excl` | the config is absent |
 | 10 | `<root> dd of=/usr/local/bin/airlock conv=excl`, then `<root> chmod 0755 /usr/local/bin/airlock` | the launcher is absent |
 | 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1 | |
-| 12 | `<root> chmod -R go-w /opt/airlock /etc/airlock` | the kit, config or launcher was just written |
-| 13 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
+| 12 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
+| 13 | `<root> chmod -R go-w /opt/airlock /etc/airlock`, last | something was just written, or `find` (as in `kit_installed`) shows a file of the kit that is not root's alone |
 
 ### Never overwritten
 

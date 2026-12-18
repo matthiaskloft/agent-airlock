@@ -427,6 +427,23 @@ def test_install_takes_write_access_from_others_whatever_the_umask() -> None:
     assert statuses(host)["kit_installed"] == "ok"
 
 
+def test_the_write_access_step_comes_after_every_write_of_the_kit() -> None:
+    world = LinuxWorld(loose_umask=True)
+    host = make(world)
+    assert provision(host, apply=True)[0] == 0
+    changes = host.changing_calls()
+    chmod = [i for i, argv in enumerate(changes) if "go-w" in argv]
+    writes = [i for i, argv in enumerate(changes) if any(a.startswith("of=") for a in argv)]
+    assert chmod and chmod[-1] > max(writes)
+
+
+def test_running_again_repairs_a_loose_file() -> None:
+    world, host = provisioned()
+    world.loose.add(f"{linux.KIT_PIN_PATH}")
+    assert provision(host, apply=True)[0] == 0
+    assert world.loose == set() and statuses(host)["kit_installed"] == "ok"
+
+
 def test_doctor_finds_an_unmounted_output_area_missing() -> None:
     world, host = provisioned()
     world.mounted = False
