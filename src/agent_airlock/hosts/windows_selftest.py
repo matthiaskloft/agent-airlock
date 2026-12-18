@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from agent_airlock.config import Config
 from agent_airlock.hosts import windows
 from agent_airlock.hosts.command import Host
-from agent_airlock.hosts.windows import CommandResult
+from agent_airlock.hosts.windows import CommandResult, wsl_exec
 from agent_airlock.selftest import Result, failed, not_run, ok
 
 WSL = "wsl.exe"
@@ -24,7 +24,7 @@ _INTEROP_ENTRY = re.compile(r"WSLInterop[A-Za-z0-9_-]{0,32}", re.ASCII)
 
 
 def _as(name: str, user: str, *command: str) -> list[str]:
-    return [WSL, "-d", name, "-u", user, "--exec", *command]
+    return [*wsl_exec(name, user), *command]
 
 
 def _status(checks: Sequence[windows.Check], name: str) -> str:

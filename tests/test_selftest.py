@@ -148,7 +148,16 @@ def test_parse_privileges(raw: bytes, status: str) -> None:
 
 # --- container checks against a fake runner instance -----------------------------------------
 
-PREFIX = ("wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec")
+PREFIX = (
+    "wsl.exe",
+    "-d",
+    "lab-runner",
+    "-u",
+    "bob",
+    "--exec",
+    "/usr/bin/env",
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+)
 
 
 class Runner:
@@ -293,8 +302,11 @@ def windows_responder(
             )
         if argv[:2] != ("wsl.exe", "-d"):
             return None
-        assert argv[5] == "--exec"
-        cmd = argv[6:]
+        assert argv[5] == "--exec" and argv[6:8] == (
+            "/usr/bin/env",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        cmd = argv[8:]
         if cmd == ("cat", "/etc/wsl.conf"):
             return ok(CONF)
         if cmd == ("cat", "/proc/mounts"):
@@ -370,7 +382,7 @@ def test_interop_probe_that_could_not_look_is_not_run(kwargs: dict[str, CommandR
 
 def test_drives_fail_when_doctor_sees_a_drive() -> None:
     def drive(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
-        if argv[6:] == ("cat", "/proc/mounts"):
+        if argv[8:] == ("cat", "/proc/mounts"):
             return ok(b"C:\\ /mnt/c 9p rw,aname=drvfs;path=C:\\ 0 0\n")
         return None
 

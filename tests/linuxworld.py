@@ -193,12 +193,16 @@ class LinuxWorld:
         if name == "env" and "podman" in cmd:
             if self.podman is None:
                 return fail(127)
-            controllers = ["cpu", "memory", "pids"] if self._delegated() else ["memory", "pids"]
+            # As real podman: the controllers are those of the asking process's own cgroup (the
+            # caller's, never the user manager's), and the systemd manager is used only while
+            # the user's systemd runs (lingering).
+            user_manager = any(p.startswith(f"{linux.LINGER_DIR}/") for p in self.files)
             info = {
                 "host": {
                     "security": {"rootless": True},
                     "cgroupVersion": "v2",
-                    "cgroupControllers": controllers,
+                    "cgroupControllers": ["memory", "pids"],
+                    "cgroupManager": "systemd" if user_manager else "cgroupfs",
                 }
             }
             return ok(json.dumps(info).encode())

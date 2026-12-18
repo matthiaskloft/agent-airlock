@@ -446,6 +446,9 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 | `runner_user_no_sudo` | as above |
 | `runner_drives_not_mounted` | as above, in the runner distribution |
 
+Every command inside a distribution starts with `windows.wsl_exec(name, user)`:
+`wsl.exe -d <name> -u <user> --exec /usr/bin/env PATH=<windows.FIXED_PATH>`.
+
 With `expected`, the checks of the runner host follow, each prefixed `runner_`:
 `systemd_running`, `podman_version`, `subids`, `linger`, `cgroup_delegated`, `podman_rootless`,
 `output_area`, `kit_installed` (conditions in `docs/install-linux.md`, section 5). They are

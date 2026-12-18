@@ -103,7 +103,11 @@ class Fake:
                 return self.verbose
             return ok(u16(listing(self.rows, self.header), self.bom))
         if a[:2] == ["wsl.exe", "-d"] and a[3] == "-u" and a[5] == "--exec":
-            return self._inside(a[2], a[6:])
+            assert a[6:8] == [
+                "/usr/bin/env",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ], a  # the fixed search path
+            return self._inside(a[2], a[8:])
         return fail(99)
 
     def _inside(self, dist: str, cmd: list[str]) -> CommandResult:
@@ -376,7 +380,7 @@ def test_mnt_absent_is_wrong() -> None:
 def test_every_drive_letter_is_listed() -> None:
     fake = Fake(agent_mnt=ok(b"c\nD\nwsl\nzz\n../x\n"))
     assert drives(fake) == "ok"
-    inner = [c[6:] for c in fake.calls if c[6:8] == ["ls", "-A"] and c[2] == AGENT_D]
+    inner = [c[8:] for c in fake.calls if c[8:10] == ["ls", "-A"] and c[2] == AGENT_D]
     assert inner == [["ls", "-A", "/mnt"], ["ls", "-A", "/mnt/c"], ["ls", "-A", "/mnt/D"]]
 
 
@@ -515,8 +519,11 @@ def test_only_read_only_commands_are_issued() -> None:
             assert call[:2] == ["wsl.exe", "-d"], call
             assert call[2] in {AGENT_D, RUNNER_D}
             assert call[3] == "-u"
-            assert call[5] == "--exec"
-            cmd = call[6:]
+            assert call[5] == "--exec" and call[6:8] == [
+                "/usr/bin/env",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ]
+            cmd = call[8:]
             assert any(
                 cmd == [p.format(user=u) for p in allowed]
                 for allowed in ALLOWED_INSIDE

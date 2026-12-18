@@ -195,16 +195,7 @@ def _forward(config: Config, command: Sequence[str]) -> int:
         print("refused: an argument holds a character the launcher does not pass on")
         return EXIT_USAGE
     win = config.windows
-    argv = [
-        "wsl.exe",
-        "-d",
-        win.runner_distribution,
-        "-u",
-        win.runner_user,
-        "--exec",
-        linux.LAUNCHER,
-        *command,
-    ]
+    argv = [*windows.wsl_exec(win.runner_distribution, win.runner_user), linux.LAUNCHER, *command]
     try:
         code = subprocess.run(argv, check=False).returncode
     except OSError:

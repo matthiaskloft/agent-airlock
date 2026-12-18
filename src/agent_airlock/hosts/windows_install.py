@@ -34,7 +34,7 @@ from agent_airlock.hosts.plan import (
     print_plan,
     run_steps,
 )
-from agent_airlock.hosts.windows import ALL_CHECK_NAMES, Check, CommandResult
+from agent_airlock.hosts.windows import ALL_CHECK_NAMES, Check, CommandResult, wsl_exec
 
 __all__ = [
     "EXIT_OK",
@@ -126,7 +126,7 @@ def valid_windows_path(path: str) -> bool:
 
 
 def _inside(name: str, user: str, *command: str) -> tuple[str, ...]:
-    return (WSL, "-d", name, "-u", user, "--exec", *command)
+    return (*wsl_exec(name, user), *command)
 
 
 def _role_checks(checks: Sequence[Check], role: str) -> bool:

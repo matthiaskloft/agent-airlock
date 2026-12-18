@@ -111,7 +111,16 @@ def _all_argv() -> list[list[str]]:
         windows=HOST,
     )
     paths = RunPaths(code="/tmp/a/code", data="/tmp/a/data", out="/tmp/a/out")
-    prefix = ["wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec"]
+    prefix = [
+        "wsl.exe",
+        "-d",
+        "lab-runner",
+        "-u",
+        "bob",
+        "--exec",
+        "/usr/bin/env",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ]
     for text in (selftest.NETWORK_SCRIPT, selftest.PRIVILEGE_SCRIPT, selftest.SECRET_SCRIPT):
         run = dataclasses.replace(config.run, entry=("sh", "-c", text))
         argv = podman_argv(dataclasses.replace(config, run=run), paths, config.image_digests[0])

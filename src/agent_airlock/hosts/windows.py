@@ -152,8 +152,19 @@ def _listed_versions(run: Runner) -> dict[str, list[str]] | None:
     return versions
 
 
+# A command started by `wsl.exe --exec` gets a search path without /usr/sbin (observed on
+# WSL 3.0.5: `useradd` was not found). Every command inside an instance is therefore started
+# through env with this fixed path, so it never depends on the instance's own PATH.
+FIXED_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def wsl_exec(name: str, user: str) -> tuple[str, ...]:
+    """The prefix of every command inside an instance: no shell, a fixed search path."""
+    return (_WSL, "-d", name, "-u", user, "--exec", "/usr/bin/env", f"PATH={FIXED_PATH}")
+
+
 def _inside(name: str, user: str, command: Sequence[str]) -> list[str]:
-    return [_WSL, "-d", name, "-u", user, "--exec", *command]
+    return [*wsl_exec(name, user), *command]
 
 
 def _conf_text_strict(text: str) -> bool:

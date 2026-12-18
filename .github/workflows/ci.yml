@@ -95,6 +95,15 @@ jobs:
         run: uv run python .github/runner_ci.py provision "$RUNNER_TEMP/airlock.toml" "$WHEEL"
       - name: Provision again changes nothing that exists
         run: uv run python .github/runner_ci.py provision "$RUNNER_TEMP/airlock.toml" "$WHEEL"
+      - name: Podman's view of cgroups, as the runner user (for the record)
+        if: always()
+        continue-on-error: true
+        run: |
+          uid=$(id -u "$RUNNER_USER")
+          sudo -n -u "$RUNNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" podman info \
+            --format 'rootless={{.Host.Security.Rootless}} cgroup={{.Host.CgroupsVersion}} manager={{.Host.CgroupManager}} controllers={{.Host.CgroupControllers}}'
+          sudo -n -u "$RUNNER_USER" -- cat /proc/self/cgroup
+          cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
       - name: Doctor
         run: uv run python .github/runner_ci.py doctor "$RUNNER_TEMP/airlock.toml"
       - name: Boundaries of the runner user

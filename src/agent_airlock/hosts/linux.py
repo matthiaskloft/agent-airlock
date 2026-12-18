@@ -25,7 +25,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from agent_airlock.hosts.windows import MISSING, OK, WRONG, Check, CommandResult
+from agent_airlock.hosts.windows import MISSING, OK, WRONG, Check, CommandResult, wsl_exec
 
 KIT_DIR = "/opt/airlock"
 VENV = KIT_DIR + "/venv"
@@ -105,8 +105,8 @@ def wsl_target(instance: str, user: str) -> Target:
     """The runner instance of a Windows host, reached with `wsl.exe --exec` (no shell)."""
     return Target(
         user,
-        ("wsl.exe", "-d", instance, "-u", "root", "--exec"),
-        ("wsl.exe", "-d", instance, "-u", user, "--exec"),
+        wsl_exec(instance, "root"),
+        wsl_exec(instance, user),
         instance,
     )
 
@@ -334,12 +334,14 @@ class _Doctor:
             host = data["host"]
             rootless = host["security"]["rootless"]
             version = host["cgroupVersion"]
-            controllers = host["cgroupControllers"]
+            manager = host["cgroupManager"]
         except (ValueError, KeyError, TypeError, IndexError, RecursionError):
             return WRONG
-        if rootless is not True or version != "v2" or type(controllers) is not list:
-            return WRONG
-        return OK if set(CONTROLLERS) <= set(map(str, controllers)) else WRONG
+        # Not host.cgroupControllers: podman reads those from the cgroup of the process that
+        # asks (/proc/self/cgroup), which under sudo or wsl.exe --exec is the caller's, not
+        # where containers go. With the systemd manager a container's scope is made under
+        # user@<uid>.service, whose controllers cgroup_delegated checks.
+        return OK if rootless is True and version == "v2" and manager == "systemd" else WRONG
 
     def output_area(self) -> str:
         uid = self.uid()

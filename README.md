@@ -5,8 +5,9 @@ gets back only approved results.
 
 Status: **early. The gate's core is built and tested; nothing that touches real data exists
 yet.** Built: the export format and its checks, shapes, ledger, request check, the container
-command, `doctor` for Windows, a reference writer for R; `install` and `selftest` for Windows are
-written and tested against a fake host but have never run on a real one. Not built: preview and
+command, `doctor` for Windows, a reference writer for R; `install` (a Windows half and a Linux
+half) and `selftest`, tested against a fake host and in CI on GitHub's disposable machines, never
+yet on an owner's machine. Not built: preview and
 run, vault handling. No part has had a security review by a second person. Do not use it to
 protect real data.
 
@@ -39,7 +40,7 @@ The diagram is the design. What exists today is marked in the table; everything 
 | Agent zone | planned | Is to be where the agent works, unable to see the vault, start programs of the host or reach the container engine. Today `doctor` only reports some of these conditions on Windows. |
 | Vault | planned | Is to be an encrypted folder, open only during a run. |
 | Ledger | built | One line per file that crosses, in either direction, each line carrying the hash of the one before. Nothing writes to it yet but its own functions. |
-| Self-test | written, not yet run on a real host | Proves an installation with invented marker data: no Windows drives or programs in the agent instance, no network and no privileges in the container, a planted secret stays out of a refused export's output and the ledger, the gate and the ledger work. A host is to count as installed only after it passed. See `docs/install-windows.md`. |
+| Self-test | written, not yet run on a real host | Proves an installation with invented marker data: no Windows drives or programs in the agent instance, no network and no privileges in the container, a planted secret stays out of a refused export's output and the ledger, the gate and the ledger work. A host is to count as installed only after it passed. See `docs/install-windows.md` and `docs/install-linux.md`. |
 
 ## What it does not protect against
 
@@ -72,14 +73,17 @@ and all WSL 2 instances share one virtual machine.
 
 ## Commands
 
-Built: `doctor` (Windows), `shape`, `check`, `ledger-verify`. Written but never run on a real host:
-`install` and `selftest` (Windows). The others are planned.
+Built: `doctor`, `shape`, `check`, `ledger-verify`. Written, run only in CI so far: `install`
+(Windows), `provision` (Linux) and `selftest`. The others are planned. On Windows `airlock` is a
+launcher: `shape`, `check` and `ledger-verify` run inside the runner instance, where the kit, the
+ledger and the output area live.
 
 | Command | Does |
 |---|---|
-| `airlock doctor` | Built for Windows. Reports what the host has and lacks; issues only read commands (starting a command in a stopped WSL distribution starts it). |
-| `airlock install` | Windows. Creates the two WSL instances from a pinned image. A dry run unless `--apply`; never removes or overwrites anything; safe to run twice. Run by a person, not by an agent. Guide: `docs/install-windows.md`. |
-| `airlock selftest` | Windows. Proves the isolation with invented marker data, one named check at a time. Run by a person. |
+| `airlock doctor` | Reports what the host has and lacks (Windows: both instances and the runner host; Linux: the runner host); issues only read commands (starting a command in a stopped WSL distribution starts it). |
+| `airlock install` | Windows. Creates the two WSL instances from a pinned image, then runs the Linux half inside the runner instance. A dry run unless `--apply`; never removes or overwrites anything; safe to run twice. Run by a person, not by an agent. Guide: `docs/install-windows.md`. |
+| `airlock provision` | Linux. The Linux half on a plain Linux machine: the runner user, rootless Podman with cgroup delegation, a capped output area, the kit from a pinned wheel. Same rules as `install`. Guide: `docs/install-linux.md`. |
+| `airlock selftest` | Proves the isolation with invented marker data, one named check at a time; the runner part runs on the runner host. Run by a person. |
 | `airlock preview <commit>` | Runs a commit on stand-in data and asks for approval of the export's shape. |
 | `airlock run <commit>` | Runs a commit on the real data. |
 

@@ -20,6 +20,9 @@ from agent_airlock.hosts.windows import (
     doctor,
 )
 
+ENV = "/usr/bin/env"
+FIXED = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 AGENT_D = "lab-agents"
 RUNNER_D = "lab-runner"
 AGENT_U = "alice"
@@ -84,9 +87,9 @@ class World:
             if b"[boot]\nsystemd = true\n" in world.files.get("/etc/wsl.conf", b""):
                 world.dirs.add("/run/systemd/system")
             return ok()
-        if argv[:2] != ("wsl.exe", "-d") or argv[3] != "-u" or argv[5] != "--exec":
+        if argv[:2] != ("wsl.exe", "-d") or argv[3] != "-u" or argv[5:8] != ("--exec", ENV, FIXED):
             return None
-        dist, user, cmd = argv[2], argv[4], argv[6:]
+        dist, user, cmd = argv[2], argv[4], argv[8:]
         if dist not in self.listed:
             return fail(1)
         world = self.instances[dist]
@@ -147,7 +150,7 @@ def run_install(
 
 
 def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
-    inside = ("wsl.exe", "-d", name, "-u", "root", "--exec")
+    inside = ("wsl.exe", "-d", name, "-u", "root", "--exec", ENV, FIXED)
     return [
         ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
         (*inside, "useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user),
@@ -161,7 +164,7 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
 # follows, all in the runner.
 MAKE_DIR = ("make-folder", DIR)
 WINDOWS_STEPS = [MAKE_DIR, *_windows_steps(AGENT_D, AGENT_U), *_windows_steps(RUNNER_D, RUNNER_U)]
-RUNNER_ROOT = ("wsl.exe", "-d", RUNNER_D, "-u", "root", "--exec")
+RUNNER_ROOT = ("wsl.exe", "-d", RUNNER_D, "-u", "root", "--exec", ENV, FIXED)
 
 
 def linux_steps(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
@@ -396,7 +399,7 @@ def test_apply_runs_both_halves_in_order_then_doctor() -> None:
     assert len(asked) == 1 and CONFIRM in asked[0]
     changes = host.changing_calls()
     assert changes[: len(WINDOWS_STEPS)] == WINDOWS_STEPS
-    assert all(argv[:6] == RUNNER_ROOT for argv in linux_steps(changes))
+    assert all(argv[:8] == RUNNER_ROOT for argv in linux_steps(changes))
     agent, runner = world.instances[AGENT_D], world.instances[RUNNER_D]
     assert agent.files["/etc/wsl.conf"] == wi.wsl_conf(AGENT_U)
     assert runner.files["/etc/wsl.conf"] == wi.wsl_conf(RUNNER_U, systemd=True)
@@ -490,7 +493,7 @@ def test_a_kept_runner_instance_gets_only_the_linux_half() -> None:
     code, lines, _ = run_install(host, apply=True, image_file=None)
     assert code == 0, lines
     changes = host.changing_calls()
-    assert changes and all(argv[:6] == RUNNER_ROOT for argv in changes)
+    assert changes and all(argv[:8] == RUNNER_ROOT for argv in changes)
 
 
 def test_the_agent_instance_gets_nothing_of_the_linux_half() -> None:
@@ -531,12 +534,12 @@ def test_commands_are_lists_and_no_shell_is_used() -> None:
         assert argv[0] == "wsl.exe"
         if argv[1] == "-d":
             # Inside an instance: always --exec, so no shell of the instance reads the line.
-            assert argv[3] == "-u" and argv[5] == "--exec", argv
-            assert "--" not in argv[:6]
+            assert argv[3] == "-u" and argv[5:8] == ("--exec", ENV, FIXED), argv
+            assert "--" not in argv[:8]
         shells = {"sh", "bash", "cmd", "cmd.exe", "powershell.exe"} & set(argv)
         if shells:
             # The one shell is doctor's fixed sudo probe, a text of the kit.
-            assert argv[6:] == ("sh", "-c", SUDO_PROBE), argv
+            assert argv[8:] == ("sh", "-c", SUDO_PROBE), argv
 
 
 # --- recovery and guards ---------------------------------------------------------------------

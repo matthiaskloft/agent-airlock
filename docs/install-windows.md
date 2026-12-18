@@ -95,7 +95,10 @@ Commands it runs, in this order, for the agent instance and then the runner inst
 (`<name>`, `<user>`, `<folder>` and `<image>` from the configuration and the flags). Every value
 is checked against a strict pattern first. Every command is an argument list; on Windows it is
 started without a shell, and inside an instance with `wsl.exe ... --exec`, which runs it without
-the instance's shell. (With `wsl.exe ... -- <command>` the rest of the line would be handed to
+the instance's shell. Below, `--exec <command>` is short for `--exec /usr/bin/env
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin <command>`: a command started
+by `--exec` does not find `/usr/sbin` programs otherwise (observed on WSL 3.0.5), and a fixed
+search path never depends on the instance. (With `wsl.exe ... -- <command>` the rest of the line would be handed to
 the instance's default shell, which would expand `$`, quotes and globs.)
 
 | # | Command | Instance |
@@ -257,7 +260,8 @@ Real hosts (CI):
 - **Windows trial** (`wsl-trial`, GitHub's Windows machine, WSL 3.0.5, kernel 6.18): WSL 2
   works there. Observed: `--import` makes the instance's own folder but needs its parent (exit
   4294967295, `Wsl/ERROR_PATH_NOT_FOUND`). `--exec` passes every argument unchanged, while `--`
-  hands them to a shell that changes them. When the command after `--exec` cannot start,
+  hands them to a shell that changes them. A command named without a path is not found in
+  `/usr/sbin` (`execvpe(useradd) failed`), hence the fixed search path. When the command after `--exec` cannot start,
   `wsl.exe` exits **1** (not 127), the same as a command that exits 1, so no check may read exit
   1 as success; the only one that does is `sudo -n true`, and only after a fixed probe has shown
   that `sudo` exists. With interop off in `wsl.conf` (automount off did apply), `binfmt_misc` is

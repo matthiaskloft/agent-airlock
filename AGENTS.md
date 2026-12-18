@@ -5,8 +5,9 @@
 This repository is a kit that lets AI agents write code for confidential data without seeing the
 data (see `README.md`). It is private for now and meant to become public. Status: early; the gate's core (formats,
 checks, shapes, ledger, request check), the container command, `doctor` for Windows and the R
-writer are built. `install` and `selftest` for Windows are written and tested against a fake host,
-never run on a real one (`docs/install-windows.md`). Running, the agent zone and the vault are
+writer are built. `install` (Windows half), `provision` (Linux half) and `selftest` are tested
+against a fake host and in CI on disposable machines, never on an owner's machine
+(`docs/install-windows.md`, `docs/install-linux.md`). Running, the agent zone and the vault are
 planned.
 
 ## Rules
@@ -63,13 +64,15 @@ consumer accepts it.
 - `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
   `files`), the configuration (`config`), the container command (`runner`), the self-test
   checks (`selftest`), `hosts/` with the Windows adapter (`windows`: doctor, `windows_install`,
-  `windows_selftest`, and `command`, the one interface to the host), and the command line (`cli`).
+  `windows_selftest`), the runner host (`linux`: doctor and layout, `linux_install`), the steps
+  both halves run (`plan`) and `command`, the one interface to the host; and the command line
+  (`cli`, whose `entry` is the launcher).
 - `writers/`: reference writers for `export.tsv`, one per language.
 - `tests/`: unit tests with fakes; `tests/product/`: product checks.
 - `tools/check_public.py`: refuses private content (paths, addresses, tokens).
 - `examples/`: a small invented project; `templates/`: a commented starting configuration.
 - `docs/`: the specification (`formats.md`), advice on settings (`disclosure-settings.md`) and
-  the owner's guide to install and self-test (`install-windows.md`).
+  the owner's guides to install and self-test (`install-windows.md`, `install-linux.md`).
 - `.githooks/`: the pre-commit hook.
 - Planned, no folder yet: preview and run, vault adapters, and `specs/`
   for approved task specs (`specs/<issue>-<slug>/task.json`; never edit one after approval).

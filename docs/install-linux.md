@@ -7,8 +7,10 @@ runner instance `airlock-runner-offline`, and the Windows half of `install` runs
 inside it ([install-windows.md](install-windows.md)). On a plain Linux machine the owner runs it
 directly with `airlock provision`. The code is the same (`hosts/linux_install.py`): only the way a
 command reaches the host differs. Locally a command runs as root through `sudo -n` (or directly
-when run as root). In a WSL instance it runs through `wsl.exe -d <instance> -u root --exec`,
-which starts it without the instance's shell.
+when run as root). In a WSL instance it runs through `wsl.exe -d <instance> -u root --exec
+/usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, which starts it
+without the instance's shell and with a fixed search path (a command started by `--exec` does
+not find `/usr/sbin` programs such as `useradd` otherwise; observed on WSL 3.0.5).
 
 ## 1 What it sets up
 
@@ -81,7 +83,7 @@ Read-only checks before anything is planned, each refusing on failure:
 
 ### Phase A
 
-`<root>` is `sudo -n` locally, or `wsl.exe -d <instance> -u root --exec`.
+`<root>` is `sudo -n` locally, or `wsl.exe -d <instance> -u root --exec /usr/bin/env PATH=<fixed>`.
 
 | # | Command | When |
 |---|---|---|
@@ -91,9 +93,10 @@ Read-only checks before anything is planned, each refusing on failure:
 | 4 | `<root> podman --version`, which must show 4.3 or newer | always |
 | 5 | `<root> usermod --add-subuids <first>-<last> <user>`, only if `grep -q -e ^<user>: /etc/subuid` exits 1 | the user has no sub-uids |
 | 6 | the same with `--add-subgids` and `/etc/subgid` | the user has no sub-gids |
-| 7 | `<root> dd of=/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf conv=excl status=none` (file on standard input) | the file is absent |
-| 8 | `<root> systemctl daemon-reload` | after 7 |
-| 9 | `<root> loginctl enable-linger <user>`, only if `test -f /var/lib/systemd/linger/<user>` exits 1 | not lingering yet |
+| 7 | `<root> install -d -m 0755 -o root -g root /etc/systemd/system/user@.service.d`, only if `test -d` on it exits 1 | the drop-in is absent |
+| 8 | `<root> dd of=/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf conv=excl status=none` (file on standard input) | the drop-in is absent |
+| 9 | `<root> systemctl daemon-reload` | after 8 |
+| 10 | `<root> loginctl enable-linger <user>`, only if `test -f /var/lib/systemd/linger/<user>` exits 1 | not lingering yet |
 
 Sub-ids: `<first>` is the first multiple of 65536 after every range in both files (at least
 100000). An existing range of the user is kept only if it is the user's only one, holds at least
@@ -172,7 +175,7 @@ On Windows `airlock` is the launcher. It runs `install`, `doctor` and `selftest`
 forwards `shape`, `check` and `ledger-verify` into the runner instance, as the runner user:
 
 ```text
-wsl.exe -d <runner instance> -u <runner user> --exec /usr/local/bin/airlock <subcommand> <args>
+wsl.exe -d <runner instance> -u <runner user> --exec /usr/bin/env PATH=<fixed> /usr/local/bin/airlock <subcommand> <args>
 ```
 
 The arguments are passed as a list and never through a shell. An argument with any character
@@ -195,7 +198,7 @@ issues only read commands.
 | `subids` | the user has one range of at least 65536 in each of `/etc/subuid` and `/etc/subgid`, overlapping no other entry |
 | `linger` | `/var/lib/systemd/linger/<user>` exists |
 | `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
-| `podman_rootless` | `podman info` as the user shows rootless, cgroup v2 and the three controllers |
+| `podman_rootless` | `podman info` as the user shows rootless, cgroup v2 and the cgroup manager `systemd` (so each container's scope is made under the user's systemd manager, whose delegated controllers `cgroup_delegated` checks). Its `cgroupControllers` are not used: Podman reads them from the cgroup of the process that asks, which under `sudo` or `wsl.exe --exec` is the caller's |
 | `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
 | `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, and the wheel still has the pinned hash |
 

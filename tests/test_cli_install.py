@@ -11,7 +11,7 @@ import pytest
 from fakehost import FakeHost, ok, u16
 
 from agent_airlock import cli
-from agent_airlock.hosts import linux, linux_install
+from agent_airlock.hosts import linux, linux_install, windows
 
 WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
 WHEEL_DATA = b"invented wheel bytes"
@@ -190,6 +190,7 @@ def test_launcher_forwards_into_the_runner_instance(
     assert code == 0
     assert rec.argv == [
         "wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec",
+        "/usr/bin/env", f"PATH={windows.FIXED_PATH}",
         linux.LAUNCHER, "ledger-verify", "/var/lib/airlock/l",
     ]  # fmt: skip
 
