@@ -3,7 +3,8 @@
 FAKE_PODMAN_INFO: the JSON printed by `info` (default: a host where every limit holds).
 FAKE_PODMAN_LOG: a file each call appends its arguments to.
 FAKE_PODMAN_RM_CODE: the exit code of `rm`.
-FAKE_PODMAN_MODE: what `run` does: ok, fail, spew, timeout, hang, write.
+FAKE_PODMAN_MODE: what `run` does: ok, fail, spew, timeout, hang, write, hostile, deep, code.
+FAKE_PODMAN_CODE: the exit code of `run` in mode code.
 """
 
 import json
@@ -17,6 +18,8 @@ GOOD_INFO = {
         "cgroupVersion": "v2",
         "cgroupControllers": ["cpu", "memory", "pids"],
         "security": {"rootless": True},
+        "memTotal": 16 * 1024**3,
+        "cpus": 8,
     },
     "version": {"Version": "4.9.3"},
 }
@@ -24,6 +27,23 @@ GOOD_INFO = {
 
 def option(args: list[str], prefix: str) -> str:
     return next(a[len(prefix) :] for a in args if a.startswith(prefix))
+
+
+def out_folder(args: list[str]) -> str:
+    volume = next(a for a in args if a.startswith("--volume=") and a.endswith(":/out:rw"))
+    return volume[len("--volume=") : -len(":/out:rw")]
+
+
+def make_deep(top: str, depth: int) -> None:
+    """Folders nested `depth` deep with long names: far longer than a path may be."""
+    fd = os.open(top, os.O_RDONLY)
+    for _ in range(depth):
+        os.mkdir("d" * 200, dir_fd=fd)
+        child = os.open("d" * 200, os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    os.close(os.open("file", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+    os.close(fd)
 
 
 def main() -> int:
@@ -36,6 +56,8 @@ def main() -> int:
         sys.stdout.write(os.environ.get("FAKE_PODMAN_INFO") or json.dumps(GOOD_INFO))
         return 0
     if args[0] == "rm":
+        if os.environ.get("FAKE_PODMAN_RM_MODE") == "hang":
+            time.sleep(600)
         return int(os.environ.get("FAKE_PODMAN_RM_CODE", "0"))
     mode = os.environ.get("FAKE_PODMAN_MODE", "ok")
     if mode == "ok":
@@ -59,6 +81,21 @@ def main() -> int:
         volume = next(a for a in args if a.startswith("--volume=") and a.endswith(":/out:rw"))
         out = volume[len("--volume=") : -len(":/out:rw")]
         Path(out, "result.txt").write_bytes(b"x" * int(os.environ["FAKE_PODMAN_SIZE"]))
+        return 0
+    if mode == "code":
+        Path(out_folder(args), "left.txt").write_bytes(b"x")
+        return int(os.environ["FAKE_PODMAN_CODE"])
+    if mode == "hostile":
+        # What a container can do to the folder it owns: no permissions on folders and root.
+        root = Path(out_folder(args))
+        (root / "a" / "b").mkdir(parents=True)
+        (root / "a" / "b" / "file").write_bytes(b"x")
+        (root / "a" / "b").chmod(0)
+        (root / "a").chmod(0)
+        root.chmod(0)
+        return 0
+    if mode == "deep":
+        make_deep(out_folder(args), int(os.environ.get("FAKE_PODMAN_DEPTH", "1200")))
         return 0
     return 99
 

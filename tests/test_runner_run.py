@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -26,9 +27,12 @@ GOOD_INFO: dict[str, object] = {
         "cgroupVersion": "v2",
         "cgroupControllers": ["cpuset", "cpu", "io", "memory", "pids"],
         "security": {"rootless": True},
+        "memTotal": 16 * 1024**3,
+        "cpus": 8,
     },
     "version": {"Version": "4.9.3"},
 }
+linux_only = pytest.mark.skipif(sys.platform == "win32", reason="the runner host is POSIX")
 
 
 @pytest.fixture
@@ -55,7 +59,30 @@ def test_finished_run_keeps_its_messages(calls: Path) -> None:
     result = supervise()
     assert result.outcome == "finished" and result.exit_code == 0 and not result.backstop
     assert result.stdout.strip() == b"hello" and result.stderr.strip() == b"note"
-    assert not any(line.startswith("rm") for line in logged(calls))
+    # Removed by name on every path, also after a normal end.
+    assert f"rm --force --time=0 --ignore {NAME}" in logged(calls)
+
+
+def test_podman_client_dying_early_still_removes_the_container(
+    calls: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_PODMAN_MODE", "fail")
+    result = supervise()
+    assert result.outcome == "failed"
+    assert f"rm --force --time=0 --ignore {NAME}" in logged(calls)
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_podman_could_not_start_the_container(
+    calls: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    monkeypatch.setenv("FAKE_PODMAN_MODE", "code")
+    monkeypatch.setenv("FAKE_PODMAN_CODE", str(code))
+    with pytest.raises(RunnerError, match="container_not_started"):
+        runner.supervise(
+            [*FAKE, "run", "--volume=" + str(calls.parent) + ":/out:rw"], FAKE, NAME, 30, 100
+        )
+    assert f"rm --force --time=0 --ignore {NAME}" in logged(calls)
 
 
 def test_failed_run(calls: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,7 +149,7 @@ def changed(path: tuple[str, ...], value: object) -> dict[str, object]:
 
 def test_podman_info_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     with_info(monkeypatch, GOOD_INFO)
-    runner.check_podman(FAKE)
+    runner.check_podman(FAKE, config().run)
 
 
 @pytest.mark.parametrize(
@@ -139,6 +166,11 @@ def test_podman_info_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
         (("host", "cgroupControllers"), ["cpu", "pids"], "controller_not_delegated"),
         (("host", "cgroupControllers"), "cpu memory pids", "controller_not_delegated"),
         (("host", "cgroupControllers"), None, "controller_not_delegated"),
+        (("host", "memTotal"), None, "podman_unavailable"),
+        (("host", "memTotal"), "16g", "podman_unavailable"),
+        (("host", "memTotal"), 1024**3 - 1, "memory_above_host"),
+        (("host", "cpus"), 0, "podman_unavailable"),
+        (("host", "cpus"), True, "podman_unavailable"),
     ],
 )
 def test_podman_info_refused(
@@ -146,21 +178,28 @@ def test_podman_info_refused(
 ) -> None:
     with_info(monkeypatch, changed(path, value))
     with pytest.raises(RunnerError, match=code):
-        runner.check_podman(FAKE)
+        runner.check_podman(FAKE, config().run)
 
 
 @pytest.mark.parametrize("text", ["not json", "[]", "{}", "\u00ff"])
 def test_podman_info_unreadable(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     with_info(monkeypatch, text)
     with pytest.raises(RunnerError):
-        runner.check_podman(FAKE)
+        runner.check_podman(FAKE, config().run)
+
+
+def test_cpus_above_host_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    with_info(monkeypatch, changed(("host", "cpus"), 1))
+    runner.check_podman(FAKE, config(cpus="1").run)
+    with pytest.raises(RunnerError, match="cpus_above_host"):
+        runner.check_podman(FAKE, config(cpus="1.01").run)
 
 
 def test_podman_info_too_long(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runner, "INFO_LIMIT", 100)
     with_info(monkeypatch, json.dumps({**GOOD_INFO, "pad": "x" * 100}))
     with pytest.raises(RunnerError, match="podman_unavailable"):
-        runner.check_podman(FAKE)
+        runner.check_podman(FAKE, config().run)
 
 
 # --- the output area --------------------------------------------------------------------------
@@ -227,18 +266,45 @@ def test_check_output_refuses_a_link(tmp_path: Path) -> None:
         runner.check_output(tmp_path, 1000)
 
 
-def test_clear_output_removes_everything(tmp_path: Path) -> None:
+@linux_only
+def test_clear_output_removes_unreadable_folders(tmp_path: Path) -> None:
     (tmp_path / "a").write_bytes(b"x")
     locked = tmp_path / "sub" / "locked"
     locked.mkdir(parents=True)
     (locked / "b").write_bytes(b"x")
-    if sys.platform != "win32":
-        locked.chmod(0o000)
+    locked.chmod(0o000)
+    (tmp_path / "sub").chmod(0o000)
     runner.clear_output(tmp_path)
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need privileges on Windows")
+@linux_only
+def test_clear_output_removes_a_tree_deeper_than_a_path(tmp_path: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).parent))
+    from fake_podman import make_deep
+
+    make_deep(str(tmp_path), 1200)  # 1200 names of 200 characters: far past PATH_MAX
+    runner.clear_output(tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+@linux_only
+def test_check_output_refuses_unreadable_and_deep_trees(tmp_path: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).parent))
+    from fake_podman import make_deep
+
+    (tmp_path / "locked").mkdir()
+    (tmp_path / "locked").chmod(0o000)
+    with pytest.raises(RunnerError, match="output_unreadable"):
+        runner.check_output(tmp_path, 1 << 20)
+    (tmp_path / "locked").chmod(0o700)
+    make_deep(str(tmp_path / "locked"), 1200)
+    with pytest.raises(RunnerError, match="output_unreadable"):
+        runner.check_output(tmp_path, 1 << 20)
+    runner.clear_output(tmp_path)
+
+
+@linux_only
 def test_clear_output_never_follows_a_link(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -296,8 +362,6 @@ def test_read_output_absent(tmp_path: Path) -> None:
 
 
 # --- run_container (the runner host is Linux; paths are POSIX) --------------------------------
-
-linux_only = pytest.mark.skipif(sys.platform == "win32", reason="the runner host is POSIX")
 
 
 @pytest.fixture
@@ -358,7 +422,55 @@ def test_run_timed_out_leaves_no_output(
     fake_statvfs(monkeypatch, 1024)
     monkeypatch.setenv("FAKE_PODMAN_MODE", "timeout")
     (Path(run_paths.out) / "partial").write_bytes(b"")  # written after the check, in effect
-    monkeypatch.setattr(runner, "check_output_area", lambda _out, _limit: None)
+    monkeypatch.setattr(runner, "check_output_area", lambda _out, _limit: 0o755)
     result = runner.run_container(config(time_limit=1), run_paths, DIGEST, podman=FAKE)
     assert result.outcome == "timed_out"
+    assert list(Path(run_paths.out).iterdir()) == []
+
+
+@linux_only
+@pytest.mark.parametrize("mode", ["hostile", "deep"])
+def test_hostile_output_is_refused_removed_and_the_next_run_starts(
+    run_paths: RunPaths, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    fake_statvfs(monkeypatch, 1024)
+    out = Path(run_paths.out)
+    out.chmod(0o751)
+    monkeypatch.setenv("FAKE_PODMAN_MODE", mode)
+    result = runner.run_container(config(), run_paths, DIGEST, podman=FAKE)
+    assert result.outcome == "output_refused"
+    assert list(out.iterdir()) == []
+    assert stat.S_IMODE(out.stat().st_mode) == 0o751  # its mode from before the run
+    monkeypatch.setenv("FAKE_PODMAN_MODE", "ok")
+    assert runner.run_container(config(), run_paths, DIGEST, podman=FAKE).outcome == "finished"
+
+
+@linux_only
+@pytest.mark.parametrize("hang", [False, True])
+def test_failed_removal_after_a_timeout_still_empties_the_output(
+    run_paths: RunPaths, monkeypatch: pytest.MonkeyPatch, hang: bool
+) -> None:
+    fake_statvfs(monkeypatch, 1024)
+    monkeypatch.setenv("FAKE_PODMAN_MODE", "timeout")
+    if hang:
+        monkeypatch.setenv("FAKE_PODMAN_RM_MODE", "hang")
+        monkeypatch.setattr(runner, "PODMAN_CALL_SECONDS", 1)
+    else:
+        monkeypatch.setenv("FAKE_PODMAN_RM_CODE", "1")
+    monkeypatch.setattr(runner, "check_output_area", lambda _out, _limit: 0o755)
+    (Path(run_paths.out) / "partial").write_bytes(b"x")
+    with pytest.raises(RunnerError, match=r"cleanup_failed|podman_hung"):
+        runner.run_container(config(time_limit=1), run_paths, DIGEST, podman=FAKE)
+    assert list(Path(run_paths.out).iterdir()) == []
+
+
+@linux_only
+def test_could_not_start_leaves_no_output(
+    run_paths: RunPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_statvfs(monkeypatch, 1024)
+    monkeypatch.setenv("FAKE_PODMAN_MODE", "code")
+    monkeypatch.setenv("FAKE_PODMAN_CODE", "125")
+    with pytest.raises(RunnerError, match="container_not_started"):
+        runner.run_container(config(), run_paths, DIGEST, podman=FAKE)
     assert list(Path(run_paths.out).iterdir()) == []

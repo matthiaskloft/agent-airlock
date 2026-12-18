@@ -383,3 +383,32 @@ def test_nothing_lands_in_a_host_log(image_digest: str, folders: Folders) -> Non
     assert control.encode() in journal, "the control did not reach the journal"
     assert marker.encode() not in journal, "the run's output is in the host journal"
     assert files_with(marker.encode()) == [], "the run's output is in a file of podman's"
+
+
+# --- a container that makes its own output folder hostile -------------------------------------
+
+LONG_NAME = "d" * 200
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # No permissions on nested folders and on /out itself (the container user is the
+        # folder's owner on the host, through the user mapping).
+        "mkdir -p /out/a/b && echo x > /out/a/b/f && chmod 000 /out/a/b /out/a /out",
+        # Folders nested far past the length of a path (1200 names of 200 characters).
+        f"cd /out && i=0 && while [ $i -lt 1200 ]; do mkdir {LONG_NAME} && cd {LONG_NAME} "
+        "|| exit 3; i=$((i+1)); done; echo x > f",
+    ],
+    ids=["no_permissions", "deep"],
+)
+def test_hostile_output_is_refused_removed_and_the_next_run_starts(
+    image_digest: str, folders: Folders, script: str
+) -> None:
+    mode_before = folders.out.stat().st_mode
+    result = run_in_container(image_digest, folders, script)
+    assert result.outcome == "output_refused", explain(result)
+    assert folders.out.stat().st_mode == mode_before
+    assert list(folders.out.iterdir()) == []
+    after = run_in_container(image_digest, folders, "echo next > /out/next.txt")
+    assert after.outcome == "finished", explain(after)

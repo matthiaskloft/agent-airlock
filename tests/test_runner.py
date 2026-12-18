@@ -197,14 +197,16 @@ def test_nul_in_entry() -> None:
         argv(config=config)
 
 
-@pytest.mark.parametrize("memory", ["", "8", "8G", "0g", "8g\n", "-1g", "8 g", "1234567m"])
+@pytest.mark.parametrize(
+    "memory", ["", "8", "8G", "0g", "8g\n", "-1g", "8 g", "1234567m", "15m", "257g", "999999g"]
+)
 def test_bad_memory(memory: str) -> None:
     config = make_config(run=settings(memory=memory))
     with pytest.raises(RunnerError):
         argv(config=config)
 
 
-@pytest.mark.parametrize("pids", [0, 15, 65537, -1, True, "64"])
+@pytest.mark.parametrize("pids", [0, 15, 4097, 65536, -1, True, "64"])
 def test_bad_pids(pids: int) -> None:
     config = make_config(run=settings(pids=pids))
     with pytest.raises(RunnerError):
@@ -234,7 +236,7 @@ def test_paths_differing_beyond_case_allowed() -> None:
     assert argv(RunPaths(code="/srv/x/Code", data="/srv/x/datA", out="/srv/x/OUT"))
 
 
-@pytest.mark.parametrize("memory", ["256m", "999999g"])
+@pytest.mark.parametrize("memory", ["16m", "256m", "256g"])
 def test_swap_equals_memory(memory: str) -> None:
     config = make_config(run=settings(memory=memory))
     result = argv(config=config)
@@ -242,46 +244,64 @@ def test_swap_equals_memory(memory: str) -> None:
     assert f"--memory-swap={memory}" in result
 
 
-def test_memory_pattern_is_the_configuration_pattern() -> None:
-    from agent_airlock import config, runner
-
-    assert runner._MEMORY.pattern == config.MEMORY_PATTERN
+@pytest.mark.parametrize("pids", [16, 4096])
+def test_pids_bounds_allowed(pids: int) -> None:
+    assert f"--pids-limit={pids}" in argv(config=make_config(run=settings(pids=pids)))
 
 
 # --- limits added to the command -------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "cpus", ["", "0", "0.0", "0.00", "2.", ".5", "1.234", "1000", "02", "-1", "2 ", "1e2", 2, True]
+    "cpus",
+    [
+        "",
+        "0",
+        "0.0",
+        "0.00",
+        "2.",
+        ".5",
+        "1.234",
+        "1000",
+        "64.01",
+        "999.99",
+        "02",
+        "-1",
+        "2 ",
+        2,
+        True,
+    ],
 )
 def test_bad_cpus(cpus: object) -> None:
     with pytest.raises(RunnerError, match="bad_cpus"):
         argv(config=make_config(run=settings(cpus=cpus)))
 
 
-@pytest.mark.parametrize("cpus", ["0.01", "0.5", "1", "16", "999.99"])
+@pytest.mark.parametrize("cpus", ["0.01", "0.5", "1", "16", "64", "64.00"])
 def test_cpus_in_argv(cpus: str) -> None:
     assert f"--cpus={cpus}" in argv(config=make_config(run=settings(cpus=cpus)))
 
 
-@pytest.mark.parametrize("limit", [0, -1, 604801, True, 1.5, "60"])
+@pytest.mark.parametrize("limit", [0, -1, 86401, 604800, True, 1.5, "60"])
 def test_bad_time_limit(limit: object) -> None:
     with pytest.raises(RunnerError, match="bad_time_limit"):
         argv(config=make_config(run=settings(time_limit=limit)))
 
 
-@pytest.mark.parametrize("limit", [1, 604800])
+@pytest.mark.parametrize("limit", [1, 86400])
 def test_time_limit_in_argv(limit: int) -> None:
     assert f"--timeout={limit}" in argv(config=make_config(run=settings(time_limit=limit)))
 
 
-@pytest.mark.parametrize("size", ["", "8", "8M", "0m", "1t", "1234567k", 64, None])
+@pytest.mark.parametrize(
+    "size", ["", "8", "8M", "0m", "1t", "1234567k", "1023", "1025m", "2g", 64, None]
+)
 def test_bad_output_size(size: object) -> None:
     with pytest.raises(RunnerError, match="bad_output_size"):
         argv(config=make_config(run=settings(output_size=size)))
 
 
-@pytest.mark.parametrize("size", ["", "8", "0k", "65m", "1g", 1024])
+@pytest.mark.parametrize("size", ["", "8", "0k", "2m", "1025k", "65m", "1g", 1024])
 def test_bad_log_size(size: object) -> None:
     with pytest.raises(RunnerError, match="bad_log_size"):
         argv(config=make_config(run=settings(log_size=size)))

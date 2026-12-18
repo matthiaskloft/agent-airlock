@@ -48,12 +48,12 @@ runs_per_day = 0                      # 0 = no limit
 [run]
 entry = ["quarto", "render", "analysis.qmd"]   # command inside the container, non-empty
 steps = ["read", "prepare", "analyse", "export"]  # fixed list for failure reports
-memory = "8g"                         # [1-9][0-9]{0,5}[mg]; no swap on top
-pids = 512                            # 16 to 65536
-cpus = "2"                            # 0.01 to 999.99, at most two decimals (a string)
-time_limit = 3600                     # wall-clock seconds, 1 to 604800
-output_size = "64m"                   # [1-9][0-9]{0,5}[kmg]; most bytes written to /out
-log_size = "1m"                       # [1-9][0-9]{0,5}[kmg], at most 64m; bytes kept of stdout and of stderr each
+memory = "8g"                         # [1-9][0-9]{0,5}[mg], 16m to 256g; no swap on top
+pids = 512                            # 16 to 4096
+cpus = "2"                            # 0.01 to 64, at most two decimals (a string)
+time_limit = 3600                     # wall-clock seconds, 1 to 86400
+output_size = "64m"                   # [1-9][0-9]{0,5}[kmg], 1k to 1g; most bytes written to /out
+log_size = "1m"                       # [1-9][0-9]{0,5}[kmg], 1k to 1m; bytes kept of stdout and of stderr each
 
 [image]
 digests = ["sha256:<64 hex>"]         # approved images; may be empty
@@ -117,12 +117,18 @@ def settings_text(rules: ExportRules) -> str: ...
 def settings_hash(rules: ExportRules) -> str: ...
 def parse_config(text: str) -> Config: ...
 def size_bytes(text: str) -> int: ...           # "64m" -> 67108864; k, m, g are powers of 1024
-def cpus_allowed(text: object) -> bool: ...     # CPUS_PATTERN and above zero
+def cpu_hundredths(text: object) -> int | None: ...  # "0.5" -> 50; None if not CPUS_PATTERN
+def limit_problem(run: RunSettings) -> str | None: ...  # first [run] limit out of range
 ```
 
-The ranges of `[run]` are module constants too (`MIN_PIDS`, `MAX_PIDS`, `MIN_TIME_LIMIT`,
-`MAX_TIME_LIMIT`, `MAX_LOG_BYTES`, `MEMORY_PATTERN`, `CPUS_PATTERN`, `SIZE_PATTERN`); like the
-export ranges they only make sure that no limit can be switched off.
+The ranges of `[run]` are module constants too (`MIN_MEMORY_BYTES`, `MAX_MEMORY_BYTES`,
+`MIN_PIDS`, `MAX_PIDS`, `MIN_CPU_HUNDREDTHS`, `MAX_CPU_HUNDREDTHS`, `MIN_TIME_LIMIT`,
+`MAX_TIME_LIMIT`, `MIN_OUTPUT_BYTES`, `MAX_OUTPUT_BYTES`, `MIN_LOG_BYTES`, `MAX_LOG_BYTES`, and
+the patterns `MEMORY_PATTERN`, `CPUS_PATTERN`, `SIZE_PATTERN`). Like the export ranges they are not
+policy. The upper bounds make sure that no limit is set so high that it is switched off in
+effect: 256 GiB of memory, 4096 processes, 64 CPUs, one day, 1 GiB of output and 1 MiB of kept
+messages per stream. The runner also refuses memory or CPUs above what the host has.
+`limit_problem` is the one check used by both the configuration and the runner.
 
 ## 2 Export: `export.tsv`
 
@@ -341,6 +347,12 @@ can interleave and break the chain.
 
 ## 7 Runner command and run
 
+**Where the kit runs (an assumption, open for the owner's decision).** The checks of the host and
+of the output folder (`podman info`, `os.lstat`, `os.statvfs`, clean-up) act on the machine the kit
+runs on. `run_container` therefore assumes the kit runs *inside* the runner instance (on Windows:
+inside the runner's WSL distribution), not on Windows driving podman through `wsl.exe`. Until that
+is decided, `RunPaths` are paths on the machine the kit runs on.
+
 Module `agent_airlock.runner`. `podman_argv` is pure: it builds the container command and starts
 nothing. `run_container` checks that every limit of that command holds on this host, refuses to
 start otherwise, then starts and supervises the run.
@@ -403,19 +415,43 @@ podman 4.0 or later (`passthrough` needs it), rootless, cgroup v2, and `cpu`, `m
 among the controllers delegated to the user. A host without one of them is refused: without a
 delegated controller, rootless podman cannot apply the matching limit, and the kit does not run
 unlimited. Delegating a controller (systemd `Delegate=` for `user@.service`) is host setup, done by
-`install`, never by a run.
+`install`, never by a run. The JSON must also give the host's memory (`memTotal`) and CPUs
+(`cpus`); a `memory` or `cpus` above them is refused (`memory_above_host`, `cpus_above_host`): a
+limit the host cannot reach is no limit.
 
 **Run time.** Podman's `--timeout` is the first stop: conmon kills the container at the limit. If
 podman has not ended `GRACE_SECONDS` (30) after the limit, the kit kills podman itself (the
 backstop). A run that ended with a non-zero code at or after the limit, or that the kit killed, is
-`timed_out`; the kit then removes the container by name (`podman rm --force --time=0 --ignore`),
-which also closes the pipes the container still holds, and empties the output folder.
+`timed_out`; its output folder is emptied. The kit's clock starts before podman's, so a run that
+fails on its own in the short window between the limit on the kit's clock and podman's is also
+`timed_out`: this fails closed.
+
+**Removal on every path.** However podman ended (on its own, killed by the kit, or its client died
+early while conmon kept the container running), the kit removes the container by name
+(`podman rm --force --time=0 --ignore`) before it touches the output folder; this also closes the
+pipes the container still holds. Podman's exit codes 125, 126 and 127 mean the container did not
+run (podman failed, the command cannot be invoked, the command was not found): `RunnerError`
+`container_not_started`, not `failed`, and the output folder is emptied. If the removal fails or
+hangs, or anything else in the run fails, `run_container` still empties the output folder and
+raises `RunnerError`; nothing in the folder may then be read.
+
+**A hostile output folder.** The container user maps to the host user who owns the output folder,
+so a run can take the permissions away from `/out` and from folders in it, and can nest folders
+far past the length of a path. Therefore the kit records the folder's permission bits before the
+run and restores them afterwards (`restore_output_root`); `check_output` refuses (`output_refused`)
+any folder it cannot read and any path too long to walk; and `clear_output` walks the tree one open
+folder at a time by names relative to it (no recursion, no path length limit, links removed and
+never followed), giving each folder its permissions back before it empties it. The next run then
+finds an empty folder.
 
 **Output size.** Rootless podman cannot cap the size of a bound folder, and a tmpfs inside the
 container is gone when the run ends. The cap therefore comes from the host: `check_output_area`
 refuses to start unless the output folder is an empty folder (not a link) on a file system whose
 total size (`statvfs`: `f_blocks × f_frsize`) is at most `output_size`, for example a tmpfs of that
-size mounted for the run, or a disk image of that size. A write past the cap then fails inside
+size mounted for the run. On a disk image of that size use an empty folder inside it, not the
+image's root: a freshly made ext4 file system has `lost+found` in its root, which the kit would
+refuse as not empty (`statvfs` of any folder gives the size of the whole file system). A write
+past the cap then fails inside
 the container with "no space left". After the run, `check_output` walks the folder without
 following links, refuses anything but folders and regular files, and sums the sizes; above
 `output_size` the outcome is `output_refused` and the folder is emptied. Files are then read only
@@ -436,6 +472,11 @@ end, keep the first `log_size` bytes of each and drop the rest, so a run that wr
 blocked and does not grow the kit's memory. Podman's own error messages arrive on the same stderr.
 Passthrough needs a run that is attached (never `--detach`).
 
+**The messages are raw.** `RunResult.stdout` and `stderr` are the container's own output,
+unchecked and unmasked: they may hold confidential data. They are for the data zone's own record
+(for example a failure report reduced to the fixed `steps` list) and must never reach the agent
+zone; only an export that passed the gate does. `log_size` is at most 1 MiB per stream.
+
 ### Codes
 
 `RunnerError`, with one of these messages. A `RunnerError` means the run was not started, or its
@@ -448,12 +489,12 @@ clean-up failed: for a command, exit code 2 (could not run).
 | `bad_name` | `name` is not `airlock-run-<16 lower-case hex>` |
 | `bad_path` | a path is not a string, not absolute, is `/`, holds a byte outside printable ASCII, `:` or `,`, or an empty, `.` or `..` segment |
 | `paths_overlap` | two of the three paths are equal or one lies inside another, also when compared ignoring ASCII case (a Windows-backed mount is case-insensitive) |
-| `bad_memory` | `memory` does not match `[1-9][0-9]{0,5}[mg]`, the pattern of section 1 (`config.MEMORY_PATTERN`, used by both) |
-| `bad_pids` | `pids` is not an integer from 16 to 65536 |
-| `bad_cpus` | `cpus` is not a string matching `config.CPUS_PATTERN` above zero |
-| `bad_time_limit` | `time_limit` is not an integer from 1 to 604800 |
-| `bad_output_size` | `output_size` is not a string matching `config.SIZE_PATTERN` |
-| `bad_log_size` | `log_size` is not such a string, or is above 64 MiB |
+| `bad_memory` | `memory` does not match `config.MEMORY_PATTERN` or is outside 16 MiB to 256 GiB |
+| `bad_pids` | `pids` is not an integer from 16 to 4096 |
+| `bad_cpus` | `cpus` is not a string matching `config.CPUS_PATTERN` from 0.01 to 64 |
+| `bad_time_limit` | `time_limit` is not an integer from 1 to 86400 |
+| `bad_output_size` | `output_size` does not match `config.SIZE_PATTERN` or is outside 1 KiB to 1 GiB |
+| `bad_log_size` | `log_size` does not match it or is outside 1 KiB to 1 MiB |
 | `bad_entry` | the entry is empty, holds a non-string, starts with an empty string or holds a NUL |
 | `podman_unavailable` | podman cannot be started, fails, or its `info` is not the JSON described |
 | `podman_hung` | a short podman call (`info`, `rm`) took more than `PODMAN_CALL_SECONDS` |
@@ -461,10 +502,12 @@ clean-up failed: for a command, exit code 2 (could not run).
 | `not_rootless` | podman does not run rootless |
 | `no_cgroup_v2` | the host does not use cgroup v2 |
 | `controller_not_delegated` | `cpu`, `memory` or `pids` is not delegated to the user |
+| `memory_above_host`, `cpus_above_host` | `memory` or `cpus` is above what the host has |
+| `container_not_started` | podman ended with 125, 126 or 127: the container did not run |
 | `output_area_missing`, `output_area_not_folder`, `output_area_not_empty`, `output_area_unreadable` | the output folder is absent, not a folder (or a link), not empty, or cannot be read |
 | `output_area_unchecked` | the platform has no `statvfs` |
 | `output_area_too_large` | the output folder's file system is larger than `output_size` |
-| `cleanup_failed` | the container could not be removed or the output folder not emptied |
+| `cleanup_failed` | the container could not be removed, the output folder's permissions not restored or the folder not emptied |
 | `bad_output_name`, `output_<read code>` | `read_output`: a name that is not allowed, or a `ReadError` code of `read_limited` |
 
 A `RunResult` is how a run that started ended. `finished`: exit code 0. `failed`: any other exit
@@ -478,7 +521,8 @@ code before the time limit. `timed_out` and `output_refused` are refusals (for a
 - Disk and network bandwidth: the `io` controller is not required; there is no network.
 - The number of files in `/out` beyond what the file system's size allows.
 - The time podman needs to set the container up counts against the kit's clock, not podman's.
-- The backstop (the kit killing a hung podman) is tested only with a stand-in for podman.
+- The backstop (the kit killing a hung podman), a failing or hanging `podman rm`, and podman's
+  codes 125 to 127 are tested only with a stand-in for podman.
 - The kit holds up to twice `log_size` of messages in memory.
 
 ## 8 Doctor (Windows host)

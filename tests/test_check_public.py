@@ -17,21 +17,6 @@ check_public = importlib.util.module_from_spec(_SPEC)
 sys.modules["check_public"] = check_public
 _SPEC.loader.exec_module(check_public)
 
-
-@pytest.fixture(autouse=True)
-def _no_outer_git(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run git in a test repository, not the one whose hook runs this test.
-
-    A git hook exports variables such as GIT_INDEX_FILE (in a worktree, an absolute path), and
-    every git call in a temporary repository would otherwise use the outer repository's index.
-    """
-    import os
-
-    for name in list(os.environ):
-        if name.startswith("GIT_"):
-            monkeypatch.delenv(name)
-
-
 BS = "\\"
 USERS = "Us" + "ers"
 AT = "@"

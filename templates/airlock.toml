@@ -26,17 +26,20 @@ entry = ["Rscript", "analysis.R"]
 steps = ["read", "prepare", "analyse", "export"]
 # Limits of one run. Each is the project's decision; the kit refuses a value that would switch
 # the limit off, and refuses to start a run on a host where a limit would not hold.
-# Memory of the container, no swap on top: [1-9][0-9]{0,5} followed by m or g.
+# Memory of the container, no swap on top: [1-9][0-9]{0,5} followed by m or g, 16m to 256g, and
+# not above the host's memory.
 memory = "2g"
-# Most processes and threads at once, 16 to 65536.
+# Most processes and threads at once, 16 to 4096.
 pids = 128
-# CPUs the container may use, a decimal with at most two places, 0.01 to 999.99.
+# CPUs the container may use, a decimal with at most two places, 0.01 to 64, and not above the
+# host's CPUs.
 cpus = "2"
-# Wall-clock seconds, 1 to 604800. A run still going then is stopped, removed and refused; its
+# Wall-clock seconds, 1 to 86400. A run still going then is stopped, removed and refused; its
 # output is deleted.
 time_limit = 1800
-# Most bytes the run may write to /out, in k, m or g. The host's output folder must lie on a
-# file system no larger than this (a tmpfs or disk image of this size); the kit checks it.
+# Most bytes the run may write to /out, in k, m or g, 1k to 1g. The host's output folder must lie
+# on a file system no larger than this (a tmpfs of this size); the kit checks it.
 output_size = "16m"
-# Most bytes kept of the run's stdout and of its stderr each, 1k to 64m; the rest is dropped.
+# Most bytes kept of the run's stdout and of its stderr each, 1k to 1m; the rest is dropped. They
+# are raw output of the run and never reach the agent.
 log_size = "1m"

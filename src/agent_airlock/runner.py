@@ -3,18 +3,23 @@
 `podman_argv` is pure: it builds the command and starts nothing. `run_container` first checks that
 every limit of the command can be enforced on this host and refuses to start otherwise; then it
 starts the command, keeps at most `log_size` bytes of its stdout and of its stderr, stops it at the
-time limit (podman's own `--timeout`, and a backstop of the kit's own if podman hangs) and leaves
-no output behind when a run is cut off or its output is refused.
+time limit (podman's own `--timeout`, and a backstop of the kit's own if podman hangs), removes the
+container by name on every path, and leaves no output behind when a run is cut off, could not
+start or its output is refused.
+
+The checks of the host and of the output folder use this machine's own podman and file system:
+the kit runs inside the runner instance (docs/formats.md, section 7).
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import errno
 import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import threading
@@ -25,24 +30,20 @@ from pathlib import Path
 from typing import IO, Any
 
 from agent_airlock.config import (
-    MAX_LOG_BYTES,
-    MAX_PIDS,
-    MAX_TIME_LIMIT,
-    MEMORY_PATTERN,
-    MIN_PIDS,
-    MIN_TIME_LIMIT,
     Config,
-    cpus_allowed,
+    RunSettings,
+    cpu_hundredths,
+    limit_problem,
     size_bytes,
 )
 from agent_airlock.files import ReadError, read_limited
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-_MEMORY = re.compile(MEMORY_PATTERN)
 _NAME = re.compile(r"airlock-run-[0-9a-f]{16}")
 _OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _PODMAN_VERSION = re.compile(r"([0-9]{1,4})\.[0-9]{1,4}\.[0-9]{1,4}")
 _CHUNK = 1 << 16
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 # Seconds the kit waits beyond the time limit before it kills podman itself (the backstop).
 GRACE_SECONDS = 30
@@ -54,12 +55,18 @@ INFO_LIMIT = 1 << 20
 MIN_PODMAN_MAJOR = 4
 # cgroup v2 controllers that must be delegated to the user, one per limit of the command.
 REQUIRED_CONTROLLERS = ("cpu", "memory", "pids")
+# Podman's own exit codes: 125 podman failed, 126 the command cannot be invoked, 127 the command
+# was not found. The container did not run; the run could not run.
+NOT_STARTED_CODES = (125, 126, 127)
 
 OUTCOMES = ("finished", "failed", "timed_out", "output_refused")
 
 
 class RunnerError(Exception):
-    """The run did not start or did not end cleanly. The message is a fixed code, never a value."""
+    """The run did not start or did not end cleanly. The message is a fixed code, never a value.
+
+    After a RunnerError from `run_container`, nothing in the output folder may be read.
+    """
 
 
 @dataclass(frozen=True)
@@ -71,7 +78,12 @@ class RunPaths:
 
 @dataclass(frozen=True)
 class RunResult:
-    """How a run ended. `outcome` is one of OUTCOMES."""
+    """How a run ended. `outcome` is one of OUTCOMES.
+
+    `stdout` and `stderr` are the container's raw output, unchecked and unmasked: they may hold
+    confidential data. They are for the data zone's own record and must never reach the agent
+    zone; only an export that passed the gate does.
+    """
 
     outcome: str
     exit_code: int | None  # podman's exit code; None when the kit killed podman
@@ -105,15 +117,6 @@ def _overlap(a: str, b: str) -> bool:
     return a == b or b.startswith(a + "/") or a.startswith(b + "/")
 
 
-def _size(value: object) -> int | None:
-    if type(value) is not str:
-        return None
-    try:
-        return size_bytes(value)
-    except ValueError:
-        return None
-
-
 def podman_argv(config: Config, paths: RunPaths, image_digest: str, name: str) -> list[str]:
     """Build the podman command line. Raises RunnerError."""
     if type(image_digest) is not str or _DIGEST.fullmatch(image_digest) is None:
@@ -133,19 +136,9 @@ def podman_argv(config: Config, paths: RunPaths, image_digest: str, name: str) -
         raise RunnerError("paths_overlap")
 
     run = config.run
-    if type(run.memory) is not str or _MEMORY.fullmatch(run.memory) is None:
-        raise RunnerError("bad_memory")
-    if type(run.pids) is not int or not MIN_PIDS <= run.pids <= MAX_PIDS:
-        raise RunnerError("bad_pids")
-    if not cpus_allowed(run.cpus):
-        raise RunnerError("bad_cpus")
-    if type(run.time_limit) is not int or not MIN_TIME_LIMIT <= run.time_limit <= MAX_TIME_LIMIT:
-        raise RunnerError("bad_time_limit")
-    if _size(run.output_size) is None:
-        raise RunnerError("bad_output_size")
-    log_bytes = _size(run.log_size)
-    if log_bytes is None or log_bytes > MAX_LOG_BYTES:
-        raise RunnerError("bad_log_size")
+    problem = limit_problem(run)
+    if problem is not None:
+        raise RunnerError(f"bad_{problem}")
     entry = tuple(run.entry)
     if len(entry) == 0 or any(type(item) is not str for item in entry):
         raise RunnerError("bad_entry")
@@ -258,12 +251,13 @@ def _field(data: Any, *keys: str) -> Any:
     return data
 
 
-def check_podman(podman: Sequence[str]) -> None:
+def check_podman(podman: Sequence[str], run: RunSettings) -> None:
     """Refuse a host where a limit of the command would not hold. Raises RunnerError.
 
     Reads `podman info --format json`: rootless podman 4.0 or later on cgroup v2, with the cpu,
     memory and pids controllers delegated to the user. Without a delegated controller the
     matching flag would be ignored or fail; the kit refuses to start instead of running unlimited.
+    A memory or CPU limit above what the host has would be no limit: refused too.
     """
     code, data = _call([*podman, "info", "--format", "json"], INFO_LIMIT)
     if code != 0:
@@ -283,14 +277,25 @@ def check_podman(podman: Sequence[str]) -> None:
     controllers = _field(info, "host", "cgroupControllers")
     if not isinstance(controllers, list) or any(c not in controllers for c in REQUIRED_CONTROLLERS):
         raise RunnerError("controller_not_delegated")
+    mem_total = _field(info, "host", "memTotal")
+    cpus = _field(info, "host", "cpus")
+    if type(mem_total) is not int or type(cpus) is not int or mem_total <= 0 or cpus <= 0:
+        raise RunnerError("podman_unavailable")
+    if size_bytes(run.memory) > mem_total:
+        raise RunnerError("memory_above_host")
+    hundredths = cpu_hundredths(run.cpus)
+    if hundredths is None or hundredths > cpus * 100:
+        raise RunnerError("cpus_above_host")
 
 
-def check_output_area(out: Path, limit: int) -> None:
-    """Refuse an output folder that could hold more than `limit` bytes. Raises RunnerError.
+def check_output_area(out: Path, limit: int) -> int:
+    """Refuse an output folder that could hold more than `limit` bytes; return its mode.
 
     Rootless podman cannot cap the size of a bound folder, so the cap comes from the host: the
-    folder must be empty and lie on a file system no larger than the limit (a tmpfs or a disk
-    image of that size, set up by the host). The kernel then refuses a write past the cap.
+    folder must be empty and lie on a file system no larger than the limit (a tmpfs of that size,
+    or an empty folder on a disk image of that size). The kernel then refuses a write past the
+    cap. The returned permission bits are restored after the run (the container may change them).
+    Raises RunnerError.
     """
     try:
         info = os.lstat(out)
@@ -312,51 +317,105 @@ def check_output_area(out: Path, limit: int) -> None:
         raise RunnerError("output_area_unreadable") from None
     if fs.f_blocks * fs.f_frsize > limit:
         raise RunnerError("output_area_too_large")
+    return stat.S_IMODE(info.st_mode)
+
+
+def restore_output_root(out: Path, mode: int) -> None:
+    """Give the output folder its permission bits from before the run. Raises RunnerError."""
+    try:
+        info = os.lstat(out)
+        if not stat.S_ISDIR(info.st_mode):
+            raise RunnerError("cleanup_failed")  # it was a folder before the run
+        os.chmod(out, mode)
+    except OSError:
+        raise RunnerError("cleanup_failed") from None
 
 
 def check_output(out: Path, limit: int) -> None:
-    """Refuse output that is not folders and regular files or is above `limit` bytes in all."""
+    """Refuse output that is not folders and regular files or is above `limit` bytes in all.
+
+    Any folder that cannot be read (the container may remove permissions or nest folders past
+    the length of a path) refuses the output.
+    """
 
     def fail(_err: OSError) -> None:
         raise RunnerError("output_unreadable")
 
     total = 0
-    for root, dirs, files in os.walk(out, onerror=fail):
-        for item in (*dirs, *files):
-            try:
-                info = os.lstat(os.path.join(root, item))
-            except OSError:
-                raise RunnerError("output_unreadable") from None
-            if stat.S_ISREG(info.st_mode):
-                total += info.st_size
-            elif not stat.S_ISDIR(info.st_mode):
-                raise RunnerError("output_not_regular")  # a link, a pipe, a device
-        if total > limit:
-            raise RunnerError("output_too_large")
+    try:
+        for root, dirs, files in os.walk(out, onerror=fail):
+            for item in (*dirs, *files):
+                try:
+                    info = os.lstat(os.path.join(root, item))
+                except OSError:
+                    raise RunnerError("output_unreadable") from None
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+                elif not stat.S_ISDIR(info.st_mode):
+                    raise RunnerError("output_not_regular")  # a link, a pipe, a device
+            if total > limit:
+                raise RunnerError("output_too_large")
+    except RecursionError:
+        raise RunnerError("output_unreadable") from None
+
+
+def _empty_level(fd: int) -> str | None:
+    """Remove files and empty folders in the open folder `fd`; return a folder left, if any."""
+    with os.scandir(fd) as entries:
+        items = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+    for name, is_dir in items:
+        if not is_dir:
+            os.unlink(name, dir_fd=fd)  # a file or a link; a link is removed, never followed
+            continue
+        # The container may leave a folder without permissions; the host user owns it (through
+        # the user mapping) and gives them back. It is a folder (lstat), not a link.
+        os.chmod(name, 0o700, dir_fd=fd)
+        try:
+            os.rmdir(name, dir_fd=fd)
+        except OSError as err:
+            if err.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return name
+            raise
+    return None
 
 
 def clear_output(out: Path) -> None:
-    """Remove everything inside the output folder, never following a link. Raises RunnerError."""
+    """Remove everything inside the output folder. Raises RunnerError.
+
+    Holds against a folder the container made hostile: no link is followed, permissions are
+    given back, and the tree is walked one open folder at a time by names relative to it, so
+    neither the depth of the tree nor the length of a path limits it (no recursion, one open
+    folder at a time). Call it only once the container is gone, after `restore_output_root`.
+    """
+    if os.scandir not in os.supports_fd or os.open not in os.supports_dir_fd:
+        raise RunnerError("cleanup_failed")
     try:
-        with os.scandir(out) as entries:
-            items = list(entries)
-        for entry in items:
-            if entry.is_dir(follow_symlinks=False):
-                # The container may leave a folder without write permission; its owner (the
-                # host user, through the user mapping) may give it back. Links are skipped;
-                # each folder is opened before os.walk lists it.
-                os.chmod(entry.path, 0o700)
-                for root, dirs, _files in os.walk(entry.path):
-                    for sub in dirs:
-                        if not os.path.islink(os.path.join(root, sub)):
-                            os.chmod(os.path.join(root, sub), 0o700)
-                shutil.rmtree(entry.path)
-            else:
-                os.unlink(entry.path)
+        fd = os.open(out, _DIR_FLAGS)
+    except OSError:
+        raise RunnerError("cleanup_failed") from None
+    names: list[str] = []
+    try:
+        while True:
+            child = _empty_level(fd)
+            if child is not None:
+                opened = os.open(child, _DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = opened
+                names.append(child)
+                continue
+            if not names:
+                break
+            parent = os.open("..", _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = parent
+            os.rmdir(names.pop(), dir_fd=fd)
         if os.listdir(out):
             raise RunnerError("cleanup_failed")
     except (OSError, RecursionError):
         raise RunnerError("cleanup_failed") from None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def read_output(out: Path, name: str, config: Config, limit: int) -> bytes:
@@ -366,11 +425,10 @@ def read_output(out: Path, name: str, config: Config, limit: int) -> bytes:
     """
     if type(name) is not str or _OUTPUT_NAME.fullmatch(name) is None:
         raise RunnerError("bad_output_name")
-    output_bytes = _size(config.run.output_size)
-    if output_bytes is None:
+    if limit_problem(config.run) is not None:
         raise RunnerError("bad_output_size")
     try:
-        return read_limited(out / name, min(limit, output_bytes))
+        return read_limited(out / name, min(limit, size_bytes(config.run.output_size)))
     except ReadError as err:
         raise RunnerError(f"output_{err}") from None
 
@@ -387,8 +445,13 @@ def supervise(
     """Run `argv`, keep at most `log_bytes` of stdout and of stderr, and enforce the time limit.
 
     Podman's `--timeout` is the first stop. If podman has not ended `GRACE_SECONDS` after the
-    limit, the kit kills podman. A run that ends with a non-zero code at or after the limit, or
-    that the kit killed, is timed out; the container is then removed by name.
+    limit, the kit kills podman. Then, on every path, the container is removed by name: a podman
+    client that ended early may have left conmon and the container running.
+
+    A run that ends with a non-zero code at or after the limit, or that the kit killed, is timed
+    out. This also covers a run that failed on its own between the limit on the kit's clock and
+    podman's (the kit's clock starts first): it fails closed. Raises RunnerError
+    (`container_not_started` for podman's codes 125 to 127, `cleanup_failed`, `podman_hung`).
     """
     started = time.monotonic()
     proc, out, err = _start(argv, log_bytes)
@@ -402,12 +465,13 @@ def supervise(
         proc.wait()
         code = None
     elapsed = time.monotonic() - started
-    timed_out = backstop or (code != 0 and elapsed >= time_limit)
-    if timed_out:
-        # Also closes the pipes the container still holds, so the readers below end.
-        _force_remove(podman, name)
+    # Also closes the pipes the container still holds, so the readers below end.
+    _force_remove(podman, name)
     out.join(GRACE_SECONDS)
     err.join(GRACE_SECONDS)
+    timed_out = backstop or (code != 0 and elapsed >= time_limit)
+    if not timed_out and code in NOT_STARTED_CODES:
+        raise RunnerError("container_not_started")
     stdout, stdout_truncated = out.result()
     stderr, stderr_truncated = err.result()
     outcome = "timed_out" if timed_out else ("finished" if code == 0 else "failed")
@@ -423,27 +487,47 @@ def supervise(
     )
 
 
+def _discard(out: Path, mode: int) -> None:
+    restore_output_root(out, mode)
+    clear_output(out)
+
+
 def run_container(
     config: Config, paths: RunPaths, image_digest: str, *, podman: Sequence[str] = ("podman",)
 ) -> RunResult:
     """Check every limit, run the container and supervise it. Raises RunnerError.
 
-    `paths` are paths on this host (the runner host). A RunnerError means the run was not
-    started, or its clean-up failed: could not run. A result with outcome `timed_out` or
-    `output_refused` is a refusal; its output folder has been emptied.
+    `paths` are paths on this machine, which must be the runner host. A RunnerError means the
+    run was not started, could not start, or did not end cleanly: could not run, and nothing in
+    the output folder may be read (it is emptied where possible). A result with outcome
+    `timed_out` or `output_refused` is a refusal; its output folder has been emptied.
     """
     name = "airlock-run-" + secrets.token_hex(8)
     argv = podman_argv(config, paths, image_digest, name)
     output_bytes = size_bytes(config.run.output_size)
     out = Path(paths.out)
-    check_podman(podman)
-    check_output_area(out, output_bytes)
-    result = supervise(
-        [*podman, *argv[1:]], podman, name, config.run.time_limit, size_bytes(config.run.log_size)
-    )
+    check_podman(podman, config.run)
+    mode = check_output_area(out, output_bytes)
+    try:
+        result = supervise(
+            [*podman, *argv[1:]],
+            podman,
+            name,
+            config.run.time_limit,
+            size_bytes(config.run.log_size),
+        )
+    except RunnerError:
+        # The container may not be gone (its removal failed): clear what can be cleared and
+        # report could not run either way.
+        try:
+            _discard(out, mode)
+        except RunnerError:
+            raise RunnerError("cleanup_failed") from None
+        raise
     if result.outcome == "timed_out":
-        clear_output(out)
+        _discard(out, mode)
         return result
+    restore_output_root(out, mode)
     try:
         check_output(out, output_bytes)
     except RunnerError:

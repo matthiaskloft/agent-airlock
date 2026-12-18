@@ -45,9 +45,13 @@ The diagram is the design. What exists today is marked in the table; everything 
 Every limit is set by the project in `airlock.toml`; none has a default. Each is enforced by the
 kernel or by podman, and the run is refused before it starts where it would not hold: rootless
 podman 4.0 or later on cgroup v2, with the `cpu`, `memory` and `pids` controllers delegated to the
-user, and an output folder on a file system no larger than the output cap. The checks in
+user, limits no higher than the host has, and an output folder on a file system no larger than
+the output cap. Each limit has a fixed upper bound so that it cannot be set so high that it is
+off in effect (256 GiB memory, 4096 processes, 64 CPUs, one day, 1 GiB output, 1 MiB kept messages
+per stream). The checks in
 `tests/product/` show each limit with real podman in CI (Linux). Podman inside WSL on Windows has
-not been tested.
+not been tested. The kit is assumed to run inside the runner instance; whether it does, or drives
+podman from Windows, is not decided yet.
 
 | Limit | Enforced by |
 |---|---|
@@ -56,7 +60,7 @@ not been tested.
 | CPU | cgroup, through `--cpus` |
 | Wall-clock time | podman `--timeout`, and the kit kills podman if it hangs; the output is deleted |
 | Output size | the size of the output folder's file system; the kit reads output only within the limit |
-| Messages | no log driver (`passthrough`): stdout and stderr go only to the kit, which keeps a fixed number of bytes |
+| Messages | no log driver (`passthrough`): stdout and stderr go only to the kit, which keeps a fixed number of bytes. They are raw and never go to the agent. |
 
 Not limited: disk and network bandwidth, and `/tmp` inside the container beyond its fixed 1 GiB
 (counted against memory, not tested).

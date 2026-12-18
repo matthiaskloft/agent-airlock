@@ -77,17 +77,28 @@ _NAME = "[a-z0-9][a-z0-9_-]{0,39}"
 _STEP = "[a-z0-9][a-z0-9_-]{0,39}"
 # Also used by agent_airlock.runner: one pattern in the configuration and in the command.
 MEMORY_PATTERN = "[1-9][0-9]{0,5}[mg]"
-# CPUs as a decimal with at most two places, 0.01 to 999.99; zero is refused separately.
+# CPUs as a decimal with at most two places; the range is checked separately.
 CPUS_PATTERN = "(?:0|[1-9][0-9]{0,2})(?:\\.[0-9]{1,2})?"
 # A size in KiB, MiB or GiB.
 SIZE_PATTERN = "[1-9][0-9]{0,5}[kmg]"
-# Ranges of the [run] limits. Not policy: they only make sure no limit can be switched off.
+# Ranges of the [run] limits. Not policy: inside them every value is the project's decision. They
+# only make sure that no limit is set so high that it is switched off in effect. The runner also
+# refuses memory or CPUs above what the host has.
+MIB = 1024 * 1024
+MIN_MEMORY_BYTES = 16 * MIB
+MAX_MEMORY_BYTES = 256 * 1024 * MIB
 MIN_PIDS = 16
-MAX_PIDS = 65536
+MAX_PIDS = 4096
+MIN_CPU_HUNDREDTHS = 1  # 0.01 CPUs
+MAX_CPU_HUNDREDTHS = 64 * 100  # 64 CPUs
 MIN_TIME_LIMIT = 1
-MAX_TIME_LIMIT = 7 * 24 * 3600
-# The kit keeps the run's stdout and stderr in memory, each up to log_size.
-MAX_LOG_BYTES = 64 * 1024 * 1024
+MAX_TIME_LIMIT = 24 * 3600
+MIN_OUTPUT_BYTES = 1024
+MAX_OUTPUT_BYTES = 1024 * MIB
+# The kit keeps the run's stdout and stderr in memory, each up to log_size. They are raw output
+# of the container: for the data zone's own record, never for the agent.
+MIN_LOG_BYTES = 1024
+MAX_LOG_BYTES = MIB
 _DIGEST = "sha256:[0-9a-f]{64}"
 _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
@@ -156,11 +167,37 @@ def size_bytes(text: str) -> int:
     return int(text[:-1]) * unit
 
 
-def cpus_allowed(text: object) -> bool:
-    """Whether `text` is a CPU count the runner accepts: CPUS_PATTERN and above zero."""
+def cpu_hundredths(text: object) -> int | None:
+    """Hundredths of a CPU of a value matching CPUS_PATTERN ("0.5" -> 50), or None."""
     if type(text) is not str or re.fullmatch(CPUS_PATTERN, text, re.ASCII) is None:
+        return None
+    whole, _, fraction = text.partition(".")
+    return int(whole) * 100 + int((fraction + "00")[:2])
+
+
+def _size_in(value: object, pattern: str, low: int, high: int) -> bool:
+    if type(value) is not str or re.fullmatch(pattern, value, re.ASCII) is None:
         return False
-    return any(ch not in "0." for ch in text)
+    return low <= size_bytes(value) <= high
+
+
+def limit_problem(run: RunSettings) -> str | None:
+    """The first limit of `run` that is not allowed, or None. Used by the configuration and by
+    the runner, so that both refuse the same values."""
+    if not _size_in(run.memory, MEMORY_PATTERN, MIN_MEMORY_BYTES, MAX_MEMORY_BYTES):
+        return "memory"
+    if type(run.pids) is not int or not MIN_PIDS <= run.pids <= MAX_PIDS:
+        return "pids"
+    cpus = cpu_hundredths(run.cpus)
+    if cpus is None or not MIN_CPU_HUNDREDTHS <= cpus <= MAX_CPU_HUNDREDTHS:
+        return "cpus"
+    if type(run.time_limit) is not int or not MIN_TIME_LIMIT <= run.time_limit <= MAX_TIME_LIMIT:
+        return "time_limit"
+    if not _size_in(run.output_size, SIZE_PATTERN, MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES):
+        return "output_size"
+    if not _size_in(run.log_size, SIZE_PATTERN, MIN_LOG_BYTES, MAX_LOG_BYTES):
+        return "log_size"
+    return None
 
 
 def parse_config(text: str) -> Config:
@@ -228,10 +265,10 @@ def parse_config(text: str) -> Config:
         output_size=_str(run, "run", "output_size", SIZE_PATTERN),
         log_size=_str(run, "run", "log_size", SIZE_PATTERN),
     )
-    if not cpus_allowed(settings.cpus):
-        raise ConfigError("run.cpus is out of range")
-    if size_bytes(settings.log_size) > MAX_LOG_BYTES:
-        raise ConfigError("run.log_size is out of range")
+    problem = limit_problem(settings)
+    if problem is not None:
+        # A fixed key name from this module, never file content.
+        raise ConfigError(f"run.{problem} is out of range")
 
     digests: tuple[str, ...] = ()
     image = _table(data, "image", required=False)
