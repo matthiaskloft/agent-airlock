@@ -1,0 +1,56 @@
+name: wsl-trial
+
+# Finds out whether GitHub's Windows machines can run WSL 2 at all, and how wsl.exe behaves
+# (see .github/wsl_trial.py). It can never block a pull request: the job continues on error.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wsl-trial:
+    name: WSL 2 trial (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    env:
+      # Pinned: Alpine minirootfs 3.20.10, hash from the release's own .sha256 file.
+      IMAGE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.10-x86_64.tar.gz
+      IMAGE_SHA256: 0d44a414245f043ae56872a23762e6c9bee585da2cbe4aa81cbd0331eaf53223
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: WSL before anything
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          wsl.exe --version; "exit $LASTEXITCODE"
+          wsl.exe --status; "exit $LASTEXITCODE"
+          Get-ComputerInfo -Property HyperV* | Format-List
+      - name: Install WSL if missing (no distribution)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          wsl.exe --version
+          if ($LASTEXITCODE -ne 0) {
+            wsl.exe --install --no-distribution --web-download; "install exit $LASTEXITCODE"
+            wsl.exe --version; "exit $LASTEXITCODE"
+          }
+      - name: Download and verify the pinned image
+        id: image
+        shell: pwsh
+        run: |
+          curl.exe --fail --location --output "$env:RUNNER_TEMP\image.tar.gz" $env:IMAGE_URL
+          $got = (Get-FileHash "$env:RUNNER_TEMP\image.tar.gz" -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:IMAGE_SHA256) { "hash mismatch: $got"; exit 1 }
+          "hash ok"
+      - name: Trial
+        if: steps.image.outcome == 'success'
+        shell: pwsh
+        run: uv run python .github/wsl_trial.py "$env:RUNNER_TEMP\image.tar.gz" "$env:RUNNER_TEMP\wsl\airlock-trial"
