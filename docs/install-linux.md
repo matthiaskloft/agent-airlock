@@ -202,7 +202,7 @@ issues only read commands.
 | `subids` | the user has one range of at least 65536 in each of `/etc/subuid` and `/etc/subgid`, overlapping no other entry |
 | `linger` | `/var/lib/systemd/linger/<user>` exists |
 | `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
-| `podman_rootless` | `podman info` as the user, in a clean environment (`env -i` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`), shows rootless, cgroup v2 and the cgroup manager `systemd` (so each container's scope is made under the user's systemd manager, whose delegated controllers `cgroup_delegated` checks). Its `cgroupControllers` are not used: Podman reads them from the cgroup of the process that asks, which under `sudo` or `wsl.exe --exec` is the caller's |
+| `podman_rootless` | `podman info` as the user, in a clean environment started in `/` (`env -i -C /` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`; Podman changes into the current folder, which the user may not enter), shows rootless, cgroup v2 and the cgroup manager `systemd` (so each container's scope is made under the user's systemd manager, whose delegated controllers `cgroup_delegated` checks). Its `cgroupControllers` are not used: Podman reads them from the cgroup of the process that asks, which under `sudo` or `wsl.exe --exec` is the caller's |
 | `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
 | `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, and the wheel still has the pinned hash |
 

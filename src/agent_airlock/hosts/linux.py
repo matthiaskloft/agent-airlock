@@ -349,11 +349,14 @@ class _Doctor:
         if home is None:
             return WRONG
         # A clean environment, as the launcher gives the kit: the caller's XDG_CONFIG_HOME and
-        # the like must not decide which configuration podman reads.
+        # the like must not decide which configuration podman reads. Started in / : podman
+        # changes into the current folder, which the user may not be allowed to enter.
         done = self._ok(
             self.t.as_user(
                 "env",
                 "-i",
+                "-C",
+                "/",
                 f"PATH={FIXED_PATH}",
                 f"HOME={home}",
                 f"XDG_RUNTIME_DIR=/run/user/{uid}",

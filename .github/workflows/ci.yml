@@ -100,6 +100,7 @@ jobs:
         continue-on-error: true
         run: |
           uid=$(id -u "$RUNNER_USER")
+          cd /  # the checkout is not readable by the runner user
           sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/bin:/bin HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" XDG_RUNTIME_DIR="/run/user/$uid" podman info \
             --format 'rootless={{.Host.Security.Rootless}} cgroup={{.Host.CgroupsVersion}} manager={{.Host.CgroupManager}} controllers={{.Host.CgroupControllers}}'
           sudo -n -H -u "$RUNNER_USER" -- cat /proc/self/cgroup
@@ -110,6 +111,7 @@ jobs:
         run: |
           set -u
           as_runner() { sudo -n -H -u "$RUNNER_USER" -- "$@"; }
+          cd /  # the checkout is not readable by the runner user
           for path in /opt/airlock/venv/bin/airlock /opt/airlock/wheels /etc/airlock/airlock.toml \
                       /etc/airlock/kit.sha256 /usr/local/bin/airlock; do
             if as_runner test -w "$path"; then echo "runner can write $path"; exit 1; fi

@@ -125,7 +125,8 @@ class LinuxWorld:
                 return fail(2)
             return ok(f"{cmd[2]}:x:{uid}:{uid}::/var/lib/{cmd[2]}:/bin/sh\n".encode())
         if name == "env" and "podman" in cmd and "info" in cmd:
-            assert cmd[1] == "-i" and any(a.startswith("HOME=/") for a in cmd), cmd  # clean env
+            assert cmd[1:4] == ("-i", "-C", "/"), cmd  # a clean environment, started in /
+            assert any(a.startswith("HOME=/") for a in cmd), cmd
         if name == "id":
             uid = self.users.get(cmd[2])
             if uid is None:
