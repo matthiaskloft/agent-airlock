@@ -1627,12 +1627,13 @@ north   5      415       12         61.3        14.2
 north   6      390       12         58.9        15.0
 north   7      masked    masked     NA          NA
 east    5      0         0          NA          NA
-east    6      25        2          NA          NA
+east    6      25        masked     NA          NA
 ...
 west    7      1210      31         63.4        13.1
 ```
 
-`east 6`: 25 pupils (rounded to 5) but schools is `masked` (1 or 2), so the mean must be `NA`;
+`east 6`: 25 pupils (rounded to 5) but schools is `masked` (1 or 2; writing `2` there would be
+`must_mask`), so the mean must be `NA`;
 writing a number there is `below_min_units`. `east 5`: an empty group is `0`, not masked.
 
 Schema view:
