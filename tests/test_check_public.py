@@ -4,6 +4,7 @@ The sample strings are built by concatenation so that this file passes the check
 """
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,16 @@ assert _SPEC is not None and _SPEC.loader is not None
 check_public = importlib.util.module_from_spec(_SPEC)
 sys.modules["check_public"] = check_public
 _SPEC.loader.exec_module(check_public)
+
+
+@pytest.fixture(autouse=True)
+def _no_git_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inside the pre-commit hook of a worktree, git sets GIT_DIR and GIT_INDEX_FILE. A `git init`
+    in a temporary folder would then re-initialise this repository (as bare). Drop them all."""
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+
 
 BS = "\\"
 USERS = "Us" + "ers"

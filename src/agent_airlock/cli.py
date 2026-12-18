@@ -1,4 +1,5 @@
-"""The `airlock` command. No subcommand releases anything; only `shape --out` writes a file."""
+"""The `airlock` command. No subcommand releases anything. `shape --out` writes a file and
+`approve` appends to the ledger; nothing else writes."""
 
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from agent_airlock import export, ledger, render, shape
+from agent_airlock import binding, export, ledger, render, shape
 from agent_airlock.config import Config, ConfigError, load_config, settings_hash, settings_text
 from agent_airlock.export import Finding
 from agent_airlock.files import READ_CODES, ReadError, read_limited
@@ -37,6 +38,8 @@ def _print_settings(config: Config) -> None:
 
 
 _HASH = re.compile(r"[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_BY = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 
 
 def _read(path: Path, limit: int, what: str) -> bytes | int:
@@ -83,34 +86,90 @@ def cmd_shape(config: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def cmd_check(config: Config, args: argparse.Namespace) -> int:
-    """Check an export against the rules and an approved shape. Releases nothing."""
-    if type(args.shape_hash) is not str or _HASH.fullmatch(args.shape_hash) is None:
-        print("refused: --shape-hash is not 64 lower-case hex digits")
+def _ledger_refusal(err: ledger.LedgerError) -> int:
+    if str(err) in READ_CODES:  # the file could not be read: nothing was checked
+        print(f"cannot read the ledger file: {err}", file=sys.stderr)
         return EXIT_USAGE
-    approved_data = _read(args.shape, shape.MAX_SHAPE_BYTES, "shape")
-    if isinstance(approved_data, int):
-        return approved_data
-    approved, shape_findings = shape.parse_shape(approved_data)
-    if shape_findings:
-        print("refused: the approved shape file is not valid")
+    if str(err) == "unwritable":  # nothing was refused; the entry could not be written
+        print("cannot write the ledger file", file=sys.stderr)
+        return EXIT_USAGE
+    print(f"refused: ledger: {err}")
+    return EXIT_REFUSED
+
+
+def cmd_approve(config: Config, args: argparse.Namespace) -> int:
+    """Record a person's approval of a shape, for one commit, under the configuration now."""
+    for value, pattern, text in (
+        (args.shape_hash, _HASH, "--shape-hash is not 64 lower-case hex digits"),
+        (args.commit, _COMMIT, "--commit is not 40 lower-case hex digits"),
+        (args.by, _BY, "--by is not a name of the form [a-z0-9][a-z0-9_-]{0,39}"),
+    ):
+        if type(value) is not str or pattern.fullmatch(value) is None:
+            print(f"refused: {text}")
+            return EXIT_USAGE
+    data = _read(args.shape, shape.MAX_SHAPE_BYTES, "shape")
+    if isinstance(data, int):
+        return data
+    approved, findings = shape.parse_shape(data)
+    if findings:
+        print("refused: the shape file is not valid")
         return EXIT_REFUSED
     if shape.shape_hash(approved) != args.shape_hash:
-        print("refused: the shape file does not have the approved hash")
+        print("refused: the shape file does not have the given hash")
         return EXIT_REFUSED
+    try:
+        entry = binding.approve(args.ledger, config, approved, commit=args.commit, by=args.by)
+    except ledger.LedgerError as err:
+        return _ledger_refusal(err)
+    print(render.render_text(approved))
+    _print_settings(config)
+    print(binding.images_bytes(config.image_digests).decode("ascii"), end="")
+    print(binding.entry_bytes(config.run.entry).decode("ascii"), end="")
+    print(f"shape {entry.shape}")
+    print(f"images {entry.images}")
+    print(f"entry {entry.entry}")
+    print(f"commit {entry.commit}")
+    print(f"approval {entry.seq}")
+    return EXIT_OK
+
+
+def cmd_check(config: Config, args: argparse.Namespace) -> int:
+    """Check an export against the rules and its approval in the ledger. Releases nothing."""
     data = _read(args.export, export.max_bytes(config.export.max_lines), "export")
     if isinstance(data, int):
         return data
     cells, findings = export.parse_export(data, config.export)
-    if not findings:
-        findings = shape.compare(cells, approved)
     if findings:
         _print_findings(findings)
         return EXIT_REFUSED
+    try:
+        entries = ledger.verify(args.ledger)
+    except ledger.LedgerError as err:
+        return _ledger_refusal(err)
+    try:
+        approval = binding.check(entries, config, data, cells)
+    except binding.BindingError as err:
+        print(f"refused: binding: {err}")
+        if str(err) == "shape_differs" and args.shape is not None:
+            return _show_shape_difference(args.shape, cells)
+        return EXIT_REFUSED
     print(render.render_text(cells))
     _print_settings(config)
-    print(f"matches shape {shape.shape_hash(approved)}; all rules passed")
+    print(f"matches approval {approval.seq} (shape {approval.shape}); all rules passed")
     return EXIT_OK
+
+
+def _show_shape_difference(path: Path, cells: Sequence[export.Cell]) -> int:
+    """After a refusal: list where the export differs from a shape file the person names."""
+    approved_data = _read(path, shape.MAX_SHAPE_BYTES, "shape")
+    if isinstance(approved_data, int):
+        return EXIT_REFUSED  # the export is refused whether or not the list can be shown
+    approved, shape_findings = shape.parse_shape(approved_data)
+    if shape_findings:
+        print("refused: the shape file is not valid")
+    else:
+        _print_findings(shape.compare(cells, approved))
+    return EXIT_REFUSED
 
 
 def cmd_ledger_verify(_config: Config, args: argparse.Namespace) -> int:
@@ -141,10 +200,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, help="write the shape file here")
     p.set_defaults(func=cmd_shape)
 
-    p = sub.add_parser("check", help="check an export against the rules and an approved shape")
+    p = sub.add_parser("approve", help="record the approval of a shape in the ledger")
+    p.add_argument("shape", type=Path, help="the shape file written by `shape --out`")
+    p.add_argument("--shape-hash", required=True, help="the shape hash shown, 64 hex digits")
+    p.add_argument("--commit", required=True, help="the commit approved, 40 hex digits")
+    p.add_argument("--ledger", type=Path, required=True)
+    p.add_argument("--by", required=True, help="who approves")
+    p.set_defaults(func=cmd_approve)
+
+    p = sub.add_parser("check", help="check an export against the rules and its approval")
     p.add_argument("export", type=Path)
-    p.add_argument("--shape", type=Path, required=True)
-    p.add_argument("--shape-hash", required=True, help="approved shape hash, 64 hex digits")
+    p.add_argument("--ledger", type=Path, required=True)
+    p.add_argument("--shape", type=Path, help="the approved shape file, to list differences")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("ledger-verify", help="verify the chain of a ledger")

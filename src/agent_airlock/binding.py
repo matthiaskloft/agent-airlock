@@ -1,0 +1,246 @@
+"""The approval binding (docs/formats.md, section 9).
+
+An approval is a ledger entry that binds a person's "yes" to five things: the commit, the shape
+of the export, the disclosure settings, the list of approved images and the entry command. A run
+is a ledger entry that records the same five things as they were when it ran, and claims one
+approval. An export passes `check` only if it is the export of a recorded run that follows from
+an approval which no earlier run used, and the configuration is still the approved one.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from agent_airlock import export, ledger, shape
+from agent_airlock.config import Config, settings_hash
+from agent_airlock.export import Cell
+
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# An argument of the entry command: printable ASCII, so that a line feed can end it.
+_ARG = re.compile(r"[\x20-\x7e]{1,4096}")
+
+# Refusals of `check`, in the order they are tested. Ledger refusals come first, with their own
+# codes (section 6).
+CODES = (
+    "export_refused",  # record_run only: the export does not pass the rules
+    "image_not_approved",  # record_run only: the image is not in the configuration
+    "not_recorded",
+    "no_approval",
+    *ledger.BIND_CODES,
+)
+
+
+class BindingError(Exception):
+    """An export or a run does not follow from an approval. The message is one of CODES."""
+
+
+def images_bytes(digests: Sequence[str]) -> bytes:
+    """Canonical form of the list of approved images: `images`, then the digests sorted, one per
+    line, each line ending in a line feed. Raises ValueError for a digest that is not allowed."""
+    if len(set(digests)) != len(digests):
+        raise ValueError("duplicate image")
+    for digest in digests:
+        if type(digest) is not str or _DIGEST.fullmatch(digest) is None:
+            raise ValueError("image is not a digest")
+    return b"".join(line.encode("ascii") + b"\n" for line in ("images", *sorted(digests)))
+
+
+def entry_bytes(entry: Sequence[str]) -> bytes:
+    """Canonical form of the entry command: `entry`, then each argument in order on its own line,
+    each line ending in a line feed. Raises ValueError for an argument that is not allowed."""
+    if len(entry) == 0:
+        raise ValueError("empty entry")
+    for arg in entry:
+        if type(arg) is not str or _ARG.fullmatch(arg) is None:
+            raise ValueError("entry argument is not allowed")
+    return b"".join(line.encode("ascii") + b"\n" for line in ("entry", *entry))
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class Binding:
+    """What an approval binds and a run records. Every hash is 64 lower-case hex digits."""
+
+    commit: str
+    shape: str
+    settings: str
+    images: str
+    entry: str
+
+
+def binding_of(config: Config, shape_hash: str, commit: str) -> Binding:
+    """The binding of a configuration, a shape and a commit."""
+    return Binding(
+        commit=commit,
+        shape=shape_hash,
+        settings=settings_hash(config.export),
+        images=_sha256(images_bytes(config.image_digests)),
+        entry=_sha256(entry_bytes(config.run.entry)),
+    )
+
+
+def approve(
+    path: Path,
+    config: Config,
+    approved: Sequence[Cell],
+    *,
+    commit: str,
+    by: str,
+    now: datetime | None = None,
+) -> ledger.Entry:
+    """Append an approval of the shape `approved` under `config` for `commit`.
+
+    Raises LedgerError (the ledger refuses or cannot be read or written) or ValueError (a cell, the
+    images or the entry cannot be put in canonical form).
+    """
+    bound = binding_of(config, shape.shape_hash(approved), commit)
+    return ledger.append(
+        path,
+        direction="internal",
+        purpose="approval",
+        file="",
+        size=0,
+        sha256="",
+        commit=bound.commit,
+        image="",
+        decision="approved",
+        by=by,
+        now=now,
+        shape=bound.shape,
+        settings=bound.settings,
+        images=bound.images,
+        entry=bound.entry,
+    )
+
+
+def record_run(
+    path: Path,
+    config: Config,
+    data: bytes,
+    *,
+    file: str,
+    commit: str,
+    image: str,
+    approval: int,
+    by: str,
+    now: datetime | None = None,
+) -> ledger.Entry:
+    """Append the entry of a run on the real data: what ran, the export it produced, and the
+    approval it claims (0 for none). `config` is the configuration the run was started with.
+
+    The decision is `approved` exactly when the run follows from the claimed approval; it is
+    computed here and checked again by the ledger. An export that does not pass the rules is not
+    recorded as a run. Raises BindingError (`export_refused`, `image_not_approved`), LedgerError
+    or ValueError.
+    """
+    cells, findings = export.parse_export(data, config.export)
+    if findings:
+        raise BindingError("export_refused")
+    if image not in config.image_digests:
+        raise BindingError("image_not_approved")
+    entries = ledger.verify(path)
+    ran = binding_of(config, shape.shape_hash(cells), commit)
+    decision = "refused"
+    if type(approval) is int and 0 < approval < len(entries) + 1:
+        claimed = entries[approval - 1]
+        probe = _as_run(ran, approval)
+        if (
+            claimed.purpose == "approval"
+            and ledger.bind_code(probe, claimed, _used_before(entries, len(entries) + 1)) is None
+        ):
+            decision = "approved"
+    return ledger.append(
+        path,
+        direction="internal",
+        purpose="run",
+        file=file,
+        size=len(data),
+        sha256=_sha256(data),
+        commit=commit,
+        image=image,
+        decision=decision,
+        by=by,
+        now=now,
+        shape=ran.shape,
+        settings=ran.settings,
+        images=ran.images,
+        entry=ran.entry,
+        approval=approval,
+    )
+
+
+def _as_run(bound: Binding, approval: int) -> ledger.Entry:
+    """A run entry with only the fields `bind_code` compares; the others are placeholders."""
+    return ledger.Entry(
+        seq=0,
+        time="",
+        direction="internal",
+        purpose="run",
+        file="",
+        size=0,
+        sha256="",
+        commit=bound.commit,
+        image="",
+        decision="",
+        by="",
+        prev="",
+        shape=bound.shape,
+        settings=bound.settings,
+        images=bound.images,
+        entry=bound.entry,
+        approval=approval,
+    )
+
+
+def _used_before(entries: Sequence[ledger.Entry], seq: int) -> set[int]:
+    """Approvals claimed by an approved run before line `seq`."""
+    return {
+        e.approval for e in entries[: seq - 1] if e.purpose == "run" and e.decision == "approved"
+    }
+
+
+def check(
+    entries: Sequence[ledger.Entry], config: Config, data: bytes, cells: Sequence[Cell]
+) -> ledger.Entry:
+    """Return the approval that the export `data` (parsed into `cells`) follows from.
+
+    `entries` come from a ledger that verified. Raises BindingError with a code from CODES.
+    """
+    digest = _sha256(data)
+    runs = [e for e in entries if e.purpose == "run" and e.sha256 == digest]
+    if not runs:
+        raise BindingError("not_recorded")
+    run = runs[-1]  # the latest run that produced these bytes
+    if run.approval == 0:
+        raise BindingError("no_approval")
+    approval = entries[run.approval - 1]
+    code = ledger.bind_code(run, approval, _used_before(entries, run.seq))
+    if code is not None:
+        raise BindingError(code)
+    # The configuration now must still be the approved one: the rules just applied come from it.
+    now = binding_of(config, shape.shape_hash(cells), run.commit)
+    for name in ("settings", "images", "entry", "shape"):
+        if getattr(now, name) != getattr(approval, name):
+            raise BindingError(f"{name}_differs")
+    return approval
+
+
+__all__ = [
+    "CODES",
+    "Binding",
+    "BindingError",
+    "approve",
+    "binding_of",
+    "check",
+    "entry_bytes",
+    "images_bytes",
+    "record_run",
+]

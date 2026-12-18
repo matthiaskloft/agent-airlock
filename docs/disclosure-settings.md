@@ -108,13 +108,14 @@ The largest number of values in one export.
 
 ## Changing a setting
 
-A setting is part of what a person approves. The commands that show a shape or check an export
-print the settings and a hash of them. A change to `airlock.toml` therefore shows as a different
-hash at the next approval. Treat a changed hash like a changed shape: look at what changed and why
-before approving anything under it.
+A setting is part of what a person approves. The commands that show a shape, approve it or check
+an export print the settings and a hash of them. A change to `airlock.toml` therefore shows as a
+different hash at the next approval. Treat a changed hash like a changed shape: look at what
+changed and why before approving anything under it.
 
-Binding each approval to the settings hash, so that the gate refuses an export checked under
-other settings than the approved ones, is planned with the approval commands and not built yet.
+Each approval records the settings hash in the ledger. `airlock check` refuses an export whose run
+ran under other settings than the approved ones, and an export checked under other settings than
+the approved ones (`settings_differs`, see `docs/formats.md`, section 9).
 
 ## How much an accepted export can carry
 
@@ -127,11 +128,11 @@ only the review of what each cell means, and how often exports leave, limits tha
 
 ## What is shown and what is enforced
 
-The settings hash is shown, not yet enforced. The gate checks an export under whatever
-`airlock.toml` it is given: a changed file passes unless the person compares the settings line and
-hash with the approved ones. The same file holds the list of approved images, the entry command
-and the resource limits of a run, so a change there is equally unchecked until approvals are
-bound to it.
+Enforced: an export passes only if its run, and the `airlock.toml` at the check, have the
+settings, the image list and the entry command of the approval it claims (`docs/formats.md`,
+section 9). Not enforced: the resource limits of a run (`[run] memory` and `pids`), `[run] steps`,
+`[limits]` and `[hosts]` are not part of the approval; a change there is unchecked. The image list
+names images by digest; the gate does not inspect what is inside them.
 
 ## What the settings do not cover
 

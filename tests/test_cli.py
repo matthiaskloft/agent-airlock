@@ -1,17 +1,22 @@
-"""The command line end to end: shape on stand-in data, then check of a later export."""
+"""The command line end to end: shape and approve on stand-in data, then check of a later export."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from agent_airlock import cli, export, shape
+from agent_airlock import binding, cli, export, ledger, shape
+from agent_airlock.config import load_config
 
-CONFIG = """
+IMAGE = "sha256:" + "5e" * 32
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+CONFIG = f"""
 [project]
 name = "example"
 
@@ -27,6 +32,9 @@ entry = ["true"]
 steps = ["read", "export"]
 memory = "1g"
 pids = 64
+
+[image]
+digests = ["{IMAGE}"]
 """
 
 HEADER = "table\trow\tcolumn\tkind\tvalue\n"
@@ -34,6 +42,7 @@ PREVIEW = HEADER + "tab1\trow_a\tn\tn\t120\ntab1\trow_a\tslope\testimate\t1.234e
 REAL = HEADER + "tab1\trow_a\tn\tn\t3400\ntab1\trow_a\tslope\testimate\t-9.870e-01\n"
 EXTRA_LINE = REAL + "tab1\trow_b\tn\tn\t10\n"
 TOO_PRECISE = HEADER + "tab1\trow_a\tn\tn\t3400\ntab1\trow_a\tslope\testimate\t-9.8701e-01\n"
+T0 = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -62,24 +71,71 @@ def make_shape(project: Path) -> tuple[str, str]:
     return str(shape_file), shape.shape_hash(cells)
 
 
-def check(project: Path, real: str, shape_file: str, digest: str) -> int:
-    return run(project, "check", real, "--shape", shape_file, "--shape-hash", digest)
+def approve(project: Path, shape_file: str, digest: str, commit: str = COMMIT) -> int:
+    return run(
+        project,
+        "approve",
+        shape_file,
+        "--shape-hash",
+        digest,
+        "--commit",
+        commit,
+        "--ledger",
+        str(project / "ledger.jsonl"),
+        "--by",
+        "tester",
+    )
 
 
-def test_shape_then_matching_export_passes(
+def record(project: Path, text: str, approval: int = 1) -> ledger.Entry:
+    """What the planned `airlock run` does after a run: record it in the ledger."""
+    config = load_config(project / "airlock.toml")
+    return binding.record_run(
+        project / "ledger.jsonl",
+        config,
+        text.encode(),
+        file="export.tsv",
+        commit=COMMIT,
+        image=IMAGE,
+        approval=approval,
+        by="runner",
+    )
+
+
+def check(project: Path, real: str, *more: str) -> int:
+    return run(project, "check", real, "--ledger", str(project / "ledger.jsonl"), *more)
+
+
+def approved_run(project: Path, text: str) -> str:
+    """Shape and approve the preview, record a run that produced `text`; return its path."""
+    shape_file, digest = make_shape(project)
+    assert approve(project, shape_file, digest) == cli.EXIT_OK
+    record(project, text)
+    return write(project, "export.tsv", text)
+
+
+def test_approve_then_matching_export_passes(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     shape_file, digest = make_shape(project)
-    real = write(project, "export.tsv", REAL)
     capsys.readouterr()
-    assert check(project, real, shape_file, digest) == cli.EXIT_OK
+    assert approve(project, shape_file, digest) == cli.EXIT_OK
     out = capsys.readouterr().out
-    assert f"matches shape {digest}; all rules passed" in out
+    assert f"shape {digest}\n" in out
+    assert f"images\n{IMAGE}\nentry\ntrue\n" in out
+    assert out.endswith(f"commit {COMMIT}\napproval 1\n")
+    assert record(project, REAL).decision == "approved"
+    real = write(project, "export.tsv", REAL)
+    assert check(project, real) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert f"matches approval 1 (shape {digest}); all rules passed" in out
     settings = (
         "settings: count_mask_below=10 count_base=1 n_base=10 estimate_digits=4 max_lines=100\n"
     )
     settings_hash = hashlib.sha256(settings.encode("ascii")).hexdigest()
-    assert settings + f"settings {settings_hash}\nmatches shape {digest}" in out
+    assert settings + f"settings {settings_hash}\nmatches approval 1" in out
+    # check writes nothing: the ledger holds the approval and the run only.
+    assert len(ledger.verify(project / "ledger.jsonl")) == 2
 
 
 def test_shape_prints_settings_before_the_shape_hash(
@@ -93,65 +149,188 @@ def test_shape_prints_settings_before_the_shape_hash(
     assert re.fullmatch("shape [0-9a-f]{64}", lines[-1])
 
 
-def test_shape_file_with_other_hash_is_refused(project: Path) -> None:
+def test_approve_refuses_a_shape_file_with_another_hash(project: Path) -> None:
     shape_file, digest = make_shape(project)
-    real = write(project, "export.tsv", REAL)
     other = ("0" if digest[0] != "0" else "1") + digest[1:]
-    assert check(project, real, shape_file, other) == cli.EXIT_REFUSED
+    assert approve(project, shape_file, other) == cli.EXIT_REFUSED
+    assert not (project / "ledger.jsonl").exists()
 
 
-def test_swapped_shape_file_is_refused(project: Path) -> None:
+def test_approve_refuses_a_swapped_shape_file(project: Path) -> None:
     shape_file, digest = make_shape(project)
-    real = write(project, "export.tsv", EXTRA_LINE)
     Path(shape_file).write_bytes(Path(shape_file).read_bytes() + b"tab1\trow_b\tn\tn\t\n")
-    assert check(project, real, shape_file, digest) == cli.EXIT_REFUSED
+    assert approve(project, shape_file, digest) == cli.EXIT_REFUSED
+    assert not (project / "ledger.jsonl").exists()
 
 
 @pytest.mark.parametrize("bad", ["", "A" * 64, "a" * 63, "g" * 64])
-def test_malformed_shape_hash(project: Path, bad: str) -> None:
+def test_approve_refuses_a_malformed_shape_hash(project: Path, bad: str) -> None:
     shape_file, _ = make_shape(project)
-    real = write(project, "export.tsv", REAL)
-    assert check(project, real, shape_file, bad) == cli.EXIT_USAGE
+    assert approve(project, shape_file, bad) == cli.EXIT_USAGE
 
 
-def test_shape_hash_is_required(project: Path) -> None:
-    shape_file, _ = make_shape(project)
+@pytest.mark.parametrize("bad", ["", COMMIT.upper(), COMMIT[:39], COMMIT + "0"])
+def test_approve_refuses_a_malformed_commit(project: Path, bad: str) -> None:
+    shape_file, digest = make_shape(project)
+    assert approve(project, shape_file, digest, commit=bad) == cli.EXIT_USAGE
+
+
+def test_approve_refuses_a_malformed_name(project: Path) -> None:
+    shape_file, digest = make_shape(project)
+    args = ["approve", shape_file, "--shape-hash", digest, "--commit", COMMIT]
+    args += ["--ledger", str(project / "ledger.jsonl"), "--by", "Not A Name"]
+    assert run(project, *args) == cli.EXIT_USAGE
+
+
+def test_approve_refuses_an_invalid_shape_file(project: Path) -> None:
+    bad_shape = write(project, "approved.shape", "not a shape\n")
+    assert approve(project, bad_shape, "a" * 64) == cli.EXIT_REFUSED
+
+
+def test_approve_refuses_a_broken_ledger(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    shape_file, digest = make_shape(project)
+    (project / "ledger.jsonl").write_bytes(b"garbage\n")
+    capsys.readouterr()
+    assert approve(project, shape_file, digest) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: ledger: line 1: bad_json\n"
+
+
+@pytest.mark.parametrize("option", ["--shape-hash", "--commit", "--ledger", "--by"])
+def test_approve_options_are_required(project: Path, option: str) -> None:
+    shape_file, digest = make_shape(project)
+    args = {"--shape-hash": digest, "--commit": COMMIT}
+    args |= {"--ledger": str(project / "ledger.jsonl"), "--by": "tester"}
+    del args[option]
+    with pytest.raises(SystemExit):
+        run(project, "approve", shape_file, *(x for pair in args.items() for x in pair))
+
+
+def test_check_needs_a_ledger(project: Path) -> None:
     real = write(project, "export.tsv", REAL)
     with pytest.raises(SystemExit):
-        run(project, "check", real, "--shape", shape_file)
+        run(project, "check", real)
+
+
+def test_check_without_an_approval_is_refused(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = write(project, "export.tsv", REAL)
+    capsys.readouterr()
+    assert check(project, real) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: binding: not_recorded\n"
+    record(project, REAL, approval=0)
+    assert check(project, real) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: binding: no_approval\n"
+
+
+def test_check_refuses_an_export_of_another_run(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    approved_run(project, REAL)
+    other = write(project, "other.tsv", REAL.replace("3400", "3410"))
+    capsys.readouterr()
+    assert check(project, other) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: binding: not_recorded\n"
+
+
+def test_check_refuses_after_the_settings_changed(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = approved_run(project, REAL)
+    config = project / "airlock.toml"
+    config.write_bytes(config.read_bytes().replace(b"estimate_digits = 4", b"estimate_digits = 5"))
+    capsys.readouterr()
+    # The export no longer passes the rules; with rules that it does pass the binding refuses.
+    assert check(project, real) == cli.EXIT_REFUSED
+    config.write_bytes(CONFIG.replace("count_mask_below = 10", "count_mask_below = 20").encode())
+    capsys.readouterr()
+    assert check(project, real) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: binding: settings_differs\n"
+
+
+def test_check_refuses_after_the_entry_changed(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = approved_run(project, REAL)
+    config = project / "airlock.toml"
+    config.write_bytes(CONFIG.replace('entry = ["true"]', 'entry = ["false"]').encode())
+    capsys.readouterr()
+    assert check(project, real) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: binding: entry_differs\n"
+
+
+def test_check_refuses_after_the_images_changed(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = approved_run(project, REAL)
+    config = project / "airlock.toml"
+    more = f'digests = ["{IMAGE}", "sha256:{"7a" * 32}"]'
+    config.write_bytes(CONFIG.replace(f'digests = ["{IMAGE}"]', more).encode())
+    capsys.readouterr()
+    assert check(project, real) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: binding: images_differs\n"
 
 
 def test_oversized_export_is_refused_before_reading(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    shape_file, digest = make_shape(project)
     big = project / "export.tsv"
     big.write_bytes(b"x" * (export.max_bytes(100) + 1))
     capsys.readouterr()
-    assert check(project, str(big), shape_file, digest) == cli.EXIT_REFUSED
+    assert check(project, str(big)) == cli.EXIT_REFUSED
     assert "too_large" in capsys.readouterr().out
     assert run(project, "shape", str(big)) == cli.EXIT_REFUSED
 
 
-@pytest.mark.parametrize("text", [EXTRA_LINE, TOO_PRECISE, REAL.replace("slope", "other")])
-def test_export_that_differs_is_refused(
+@pytest.mark.parametrize("text", [EXTRA_LINE, REAL.replace("slope", "other")])
+def test_export_of_another_shape_is_refused(
     project: Path, text: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     shape_file, digest = make_shape(project)
-    capsys.readouterr()
+    assert approve(project, shape_file, digest) == cli.EXIT_OK
+    assert record(project, text).decision == "refused"
     real = write(project, "export.tsv", text)
-    assert check(project, real, shape_file, digest) == cli.EXIT_REFUSED
+    capsys.readouterr()
+    assert check(project, real, "--shape", shape_file) == cli.EXIT_REFUSED
     out = capsys.readouterr().out
-    assert "refused" in out
+    assert out.startswith("refused: binding: shape_differs\nrefused: ")
     assert "passed" not in out
     # Nothing from the refused file is shown.
-    assert "9.87" not in out and "3400" not in out
+    assert "3400" not in out and "9.87" not in out
 
 
-def test_invalid_shape_file_is_refused(project: Path) -> None:
-    real = write(project, "export.tsv", REAL)
-    bad_shape = write(project, "approved.shape", "not a shape\n")
-    assert check(project, real, bad_shape, "a" * 64) == cli.EXIT_REFUSED
+def test_export_that_breaks_a_rule_is_refused(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    approved_run(project, REAL)
+    real = write(project, "export.tsv", TOO_PRECISE)
+    capsys.readouterr()
+    assert check(project, real) == cli.EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert out == "refused: line 3: bad_value (value)\n"
+
+
+def test_a_second_run_on_one_approval_is_refused(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = approved_run(project, REAL)
+    second_text = REAL.replace("3400", "3410")
+    assert record(project, second_text).decision == "refused"
+    second = write(project, "second.tsv", second_text)
+    capsys.readouterr()
+    assert check(project, second) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: binding: approval_used\n"
+    # The first export still passes: its run used the approval, the second did not.
+    assert check(project, first) == cli.EXIT_OK
+
+
+def test_check_refuses_a_broken_ledger(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    real = approved_run(project, REAL)
+    path = project / "ledger.jsonl"
+    path.write_bytes(path.read_bytes().replace(b'"by":"tester"', b'"by":"other"'))
+    capsys.readouterr()
+    assert check(project, real) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out == "refused: ledger: line 2: bad_prev\n"
 
 
 def test_missing_config_is_a_usage_error(tmp_path: Path) -> None:
@@ -237,7 +416,7 @@ def test_symlinked_shape_and_config_are_not_read(project: Path) -> None:
     real = write(project, "export.tsv", REAL)
     link = project / "link.shape"
     symlink_or_skip(link, Path(shape_file))
-    assert check(project, real, str(link), digest) == cli.EXIT_USAGE
+    assert approve(project, str(link), digest) == cli.EXIT_USAGE
     config_link = project / "link.toml"
     config_link.symlink_to(project / "airlock.toml")
     assert cli.main(["--config", str(config_link), "shape", real]) == cli.EXIT_USAGE
@@ -253,3 +432,15 @@ def test_fifo_export_does_not_hang(project: Path) -> None:
     os.mkfifo(fifo)
     assert run(project, "shape", str(fifo)) == cli.EXIT_USAGE
     assert run(project, "ledger-verify", str(fifo)) == cli.EXIT_USAGE
+
+
+def test_approve_to_an_unwritable_ledger_is_a_usage_error(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shape_file, digest = make_shape(project)
+    args = ["approve", shape_file, "--shape-hash", digest, "--commit", COMMIT, "--by", "tester"]
+    capsys.readouterr()
+    assert run(project, *args, "--ledger", str(project / "absent" / "l.jsonl")) == cli.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.err == "cannot write the ledger file\n"
+    assert captured.out == ""

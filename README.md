@@ -4,8 +4,8 @@ Job submission for AI agents: the agent writes the code, never sees the confiden
 gets back only approved results.
 
 Status: **early. The gate's core is built and tested; nothing that touches real data exists
-yet.** Built: the export format and its checks, shapes, ledger, request check, the container
-command, `doctor` for Windows, a reference writer for R. Not built: `install`, `selftest`, preview
+yet.** Built: the export format and its checks, shapes, ledger, request check, the approval
+binding, the container command, `doctor` for Windows, a reference writer for R. Not built: `install`, `selftest`, preview
 and run, vault handling. No part has had a security review by a second person. Do not use it to
 protect real data.
 
@@ -34,10 +34,10 @@ The diagram is the design. What exists today is marked in the table; everything 
 | Part | Status | What it does or is to do |
 |---|---|---|
 | Runner | command built, start of a run planned | The container command is built and checked: one image, identified by its digest, no network, data read-only, one writable folder. Starting a run, fetching the code at a commit and placing the writable folder inside the vault are planned. |
-| Gate | built (core) | Checks each export against a shape that a person approved on stand-in data, and each value against rules for its kind (small counts masked, rounding). It shows what differs. No model takes part. Recording a person's approval is planned. |
+| Gate | built (core) | Checks each export against a shape that a person approved on stand-in data, and each value against rules for its kind (small counts masked, rounding). It shows what differs. No model takes part. A person's approval is recorded in the ledger with the commit, the shape, the settings, the image list and the entry command; an export passes only if the run that produced it matches that approval, and each approval serves one run. The image list names images; the gate cannot look inside them (see `docs/formats.md`, section 9, for what else the binding does not show). |
 | Agent zone | planned | Is to be where the agent works, unable to see the vault, start programs of the host or reach the container engine. Today `doctor` only reports some of these conditions on Windows. |
 | Vault | planned | Is to be an encrypted folder, open only during a run. |
-| Ledger | built | One line per file that crosses, in either direction, each line carrying the hash of the one before. Nothing writes to it yet but its own functions. |
+| Ledger | built | One line per file that crosses, per approval and per run, each line carrying the hash of the one before. `approve` writes approvals; runs are to be written by the planned `run`. |
 | Self-test | planned | Is to prove an installation with invented marker data; a host is to count as installed only after it passed. |
 
 ## What it does not protect against
@@ -69,11 +69,13 @@ confidential data never enter) and `airlock-runner-offline` (runs and gate; no n
 
 ## Commands
 
-Built: `doctor` (Windows), `shape`, `check`, `ledger-verify`. The others are planned.
+Built: `doctor` (Windows), `shape`, `approve`, `check`, `ledger-verify`. The others are planned.
 
 | Command | Does |
 |---|---|
 | `airlock doctor` | Built for Windows. Reports what the host has and lacks; issues only read commands (starting a command in a stopped WSL distribution starts it). |
+| `airlock approve` | Built. Records a person's approval of a shape, for one commit, under the settings, images and entry command in force, in the ledger. |
+| `airlock check` | Built. Passes an export only if the ledger holds a run that produced it and that follows from an unused approval. Releases nothing. |
 | `airlock install` | Sets the host up. Safe to run twice. Run by a person, not by an agent. |
 | `airlock selftest` | Proves the isolation with marker data. |
 | `airlock preview <commit>` | Runs a commit on stand-in data and asks for approval of the export's shape. |

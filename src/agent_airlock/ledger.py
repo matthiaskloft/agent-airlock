@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Set
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,6 +36,8 @@ PURPOSES = (
     "masked_log",
     "form",
     "selftest",
+    "approval",
+    "run",
 )
 DECISIONS = ("approved", "refused")
 _FIELDS = frozenset(
@@ -52,6 +55,22 @@ _FIELDS = frozenset(
         "by",
         "prev",
     }
+)
+# The four hashes an approval binds and a run records (section 9), each 64 lower-case hex digits.
+BINDING_FIELDS = ("shape", "settings", "images", "entry")
+_EXTRA_FIELDS: dict[str, frozenset[str]] = {
+    "approval": frozenset(BINDING_FIELDS),
+    "run": frozenset((*BINDING_FIELDS, "approval")),
+}
+# Why a run does not follow from the approval it names, in the order they are tested.
+BIND_CODES = (
+    "approval_refused",
+    "commit_differs",
+    "settings_differs",
+    "images_differs",
+    "entry_differs",
+    "shape_differs",
+    "approval_used",
 )
 
 
@@ -73,6 +92,19 @@ class Entry:
     decision: str
     by: str
     prev: str
+    # Only on entries with purpose `approval` or `run`; empty or 0 on every other entry.
+    shape: str = ""
+    settings: str = ""
+    images: str = ""
+    entry: str = ""
+    approval: int = 0  # run only: the seq of the approval the run claims, 0 for none
+
+
+def _fields_for(purpose: object) -> frozenset[str]:
+    """The keys an entry of this purpose has. An unknown purpose gets the base keys."""
+    if type(purpose) is str and purpose in _EXTRA_FIELDS:
+        return _FIELDS | _EXTRA_FIELDS[purpose]
+    return _FIELDS
 
 
 def _is_int(value: object) -> bool:
@@ -126,7 +158,74 @@ def _validate(obj: dict[str, Any]) -> str | None:
     prev = obj["prev"]
     if not _is_str(prev) or _HEX64.fullmatch(prev) is None:
         return "bad_prev"
+    if obj["purpose"] in _EXTRA_FIELDS:
+        return _validate_binding(obj)
     return None
+
+
+def _validate_binding(obj: dict[str, Any]) -> str | None:
+    """The rules for an approval or a run entry, on top of the base fields."""
+    for name in BINDING_FIELDS:
+        value = obj[name]
+        if not _is_str(value) or _HEX64.fullmatch(value) is None:
+            return "bad_binding"
+    if obj["direction"] != "internal":
+        return "bad_direction"
+    if obj["commit"] == "":
+        return "binding_without_commit"
+    if obj["purpose"] == "approval":
+        # The shape field names what was approved; there is no file and no single image.
+        if obj["file"] != "" or obj["size"] != 0:
+            return "bad_file"
+        if obj["image"] != "":
+            return "bad_image"
+        return None
+    if obj["file"] == "":
+        return "run_without_export"  # a run names the bytes of the export it produced
+    if obj["image"] == "":
+        return "run_without_image"
+    approval = obj["approval"]
+    if not _is_int(approval) or not 0 <= approval < obj["seq"]:
+        return "bad_approval"
+    return None
+
+
+def bind_code(run: Entry, approval: Entry, used: Set[int]) -> str | None:
+    """The first reason, from BIND_CODES, why `run` does not follow from `approval`, or None.
+
+    `used` holds the seq of every approval that an earlier approved run claimed: an approval is
+    used once (docs/formats.md, section 9).
+    """
+    if approval.decision != "approved":
+        return "approval_refused"
+    for name in ("commit", "settings", "images", "entry", "shape"):  # the order of BIND_CODES
+        if getattr(run, name) != getattr(approval, name):
+            return f"{name}_differs"
+    if approval.seq in used:
+        return "approval_used"
+    return None
+
+
+def _order(entry: Entry, entries: list[Entry] | tuple[Entry, ...], used: Set[int]) -> str | None:
+    """The rules between lines for a run entry: what it claims, and its decision."""
+    if entry.purpose != "run":
+        return None
+    code: str | None = "no_approval"
+    if entry.approval != 0:
+        claimed = entries[entry.approval - 1]  # 1 <= approval < seq, checked by _validate
+        if claimed.purpose != "approval":
+            return "bad_approval_ref"
+        code = bind_code(entry, claimed, used)
+    # The decision follows from the ledger, never from the writer: approved exactly when bound.
+    if entry.decision == "approved":
+        return code  # None when bound; otherwise why the run does not follow
+    if code is None:
+        return "run_decision"  # bound, yet recorded as refused
+    return None
+
+
+def _used(entries: list[Entry] | tuple[Entry, ...]) -> set[int]:
+    return {e.approval for e in entries if e.purpose == "run" and e.decision == "approved"}
 
 
 def _serialise(obj: dict[str, Any]) -> bytes:
@@ -160,6 +259,7 @@ def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
         last = data.count(b"\n") + 1
         raise LedgerError(f"line {last}: no_final_newline")
     entries: list[Entry] = []
+    used: set[int] = set()  # approvals claimed by an approved run so far
     prev = ZERO_HASH
     last_time = ""
     start = 0
@@ -176,7 +276,7 @@ def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
             obj = json.loads(line.decode("ascii"), object_pairs_hook=_no_duplicates)
         except (ValueError, RecursionError):
             raise LedgerError(f"line {number}: bad_json") from None
-        if not isinstance(obj, dict) or set(obj) != _FIELDS:
+        if not isinstance(obj, dict) or set(obj) != _fields_for(obj.get("purpose")):
             raise LedgerError(f"line {number}: bad_keys")
         code = _validate(obj)
         if code is not None:
@@ -191,7 +291,13 @@ def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
         if obj["time"] < last_time:
             raise LedgerError(f"line {number}: time_order")
         last_time = obj["time"]
-        entries.append(Entry(**obj))
+        entry = Entry(**obj)
+        code = _order(entry, entries, used)
+        if code is not None:
+            raise LedgerError(f"line {number}: {code}")
+        if entry.purpose == "run" and entry.decision == "approved":
+            used.add(entry.approval)
+        entries.append(entry)
         prev = hashlib.sha256(line).hexdigest()
     return tuple(entries), prev
 
@@ -236,9 +342,16 @@ def append(
     decision: str,
     by: str,
     now: datetime | None = None,
+    shape: str | None = None,
+    settings: str | None = None,
+    images: str | None = None,
+    entry: str | None = None,
+    approval: int | None = None,
 ) -> Entry:
     """Verify the ledger, validate the fields and append one line.
 
+    The binding fields (`shape`, `settings`, `images`, `entry`, and `approval` for a run) are given
+    exactly for the purposes `approval` and `run`, and left out otherwise.
     Raises LedgerError and nothing else, whatever the argument values.
     """
     if not isinstance(path, Path):
@@ -271,11 +384,24 @@ def append(
         "by": by,
         "prev": prev,
     }
+    extra: dict[str, object] = {
+        "shape": shape,
+        "settings": settings,
+        "images": images,
+        "entry": entry,
+        "approval": approval,
+    }
+    obj.update({key: value for key, value in extra.items() if value is not None})
+    if set(obj) != _fields_for(purpose):
+        raise LedgerError("bad_keys")
     code = _validate(obj)
     if code is not None:
         raise LedgerError(code)
     if entries and stamp < entries[-1].time:
         raise LedgerError("time_order")
+    code = _order(Entry(**obj), entries, _used(entries))
+    if code is not None:
+        raise LedgerError(code)
     line = _serialise(obj)
     if len(data) + len(line) > MAX_LEDGER_BYTES:
         raise LedgerError("too_large")  # the result could no longer be read
@@ -290,9 +416,12 @@ def append(
 
 
 __all__ = [
+    "BINDING_FIELDS",
+    "BIND_CODES",
     "Entry",
     "LedgerError",
     "append",
+    "bind_code",
     "file_sha256",
     "head",
     "verify",

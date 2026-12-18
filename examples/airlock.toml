@@ -15,3 +15,6 @@ entry = ["Rscript", "analysis.R"]
 steps = ["read", "prepare", "analyse", "export"]
 memory = "2g"
 pids = 128
+
+[image]
+digests = ["sha256:e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"]
