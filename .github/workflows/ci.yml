@@ -91,6 +91,18 @@ jobs:
           wheel=$(ls "$RUNNER_TEMP"/dist/*.whl)
           echo "WHEEL=$wheel" >> "$GITHUB_ENV"
           uv run python .github/runner_ci.py write-config "$wheel" "$RUNNER_TEMP/airlock.toml"
+      - name: How long useradd takes on this machine (for the record)
+        # Provisioning's useradd ran into its 60 second timeout in some runs. This times one of
+        # a throwaway user and shows, after 20 seconds, what it is waiting for.
+        continue-on-error: true
+        run: |
+          ( sleep 20; echo "-- processes after 20 seconds"; ps -eo pid,ppid,stat,etime,wchan:32,args \
+              | grep -E "useradd|sss|nscd|userdb|passwd|apt|dpkg|cloud-init|unattended" | grep -v grep ) &
+          start=$(date +%s)
+          code=0; sudo -n timeout 120 useradd --create-home --user-group --shell /bin/sh airlock-probe || code=$?
+          echo "useradd exit $code after $(( $(date +%s) - start )) seconds"
+          wait
+          sudo -n userdel -r airlock-probe || true
       - name: Provision (the Linux half, apply)
         run: uv run python .github/runner_ci.py provision "$RUNNER_TEMP/airlock.toml" "$WHEEL"
       - name: Provision again changes nothing that exists
