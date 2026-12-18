@@ -1001,7 +1001,7 @@ TABLE fits   50,000 rows = file (250) x condition (200), every combination
                                -1.000e+02 .. 1.000e+02          yes   17.46   SCIENTIFIC
     iterations    integer      0 .. 10000, unit none            yes   13.29   NOT MASKED (unit none)
     converged     logical                                       yes    1.58
-    max_rhat      double       0.900 .. 5.000                   yes   12.00
+    max_rhat      double       0.900 .. 5.000, also Inf, NaN    yes   12.00   SPECIAL Inf, NaN
     seconds       double       0.0 .. 3600.0                    yes   15.14
   units behind these values: not checked (no unit-count column in this table)
   room: 233.0 bits per row, 11.65 Mbit (1.46 MB) in all
@@ -1064,7 +1064,7 @@ TABLE fits   50,000 rows   failed rows 238 (all non-key cells NA: checked)
   cov_u01      min -2.207e-01  max 1.935e-01    NA 2,117  distinct 46,388
   iterations   min 4         max 10000    NA 238      distinct 611
   converged    TRUE 48,630   FALSE 1,132  NA 238
-  max_rhat     min 0.998     max 4.212    NA 238      distinct 1,204
+  max_rhat     min 0.998     max 4.212    NA 238      distinct 1,204   Inf 3   NaN 17
   seconds      min 0.4       max 912.7    NA 238      distinct 6,850
 
 TABLE per_condition   200 rows
@@ -1317,9 +1317,8 @@ airlock_count(x, mask_below, round_to)       # "masked", "0", or the rounded cou
 
 # Agent zone, after release: read the export back.
 airlock_export_read(path, schema)            # -> named list of data frames
-#   factors with the schema's levels (ordered where declared), logical, integer (double above
-#   2^31 - 1), numeric; NA as NA. A masked column becomes numeric with NA for masked cells, plus a
-#   logical column <name>_masked.
+#   column classes as in section 10.3, decided by the schema, never by the data. A masked
+#   column keeps its class, with NA for masked cells, plus a logical column <name>_masked.
 
 # JSON shims (records as nested lists, e.g. from jsonlite::fromJSON(simplifyVector = FALSE)).
 airlock_from_json(records, schema, root)     # -> named list of data frames for airlock_export_write
@@ -1340,27 +1339,149 @@ def draft_schema(tables: Mapping[str, "DataFrame | Mapping[str, Sequence]"], *,
 def read_schema(path: str | os.PathLike[str]) -> Schema: ...
 def write_export(tables: Mapping[str, "DataFrame | Mapping[str, Sequence]"],
                  schema: Schema, path: str | os.PathLike[str], *,
-                 underflow: Literal["error", "zero"] = "error") -> dict[str, int]: ...
+                 underflow: Literal["error", "zero"] = "error",
+                 nan_as_nan: Collection[str] = ()) -> dict[str, int]: ...
 #   returns, per "table.column", how many scientific values underflow = "zero" wrote as zero
+#   nan_as_nan: "table.column" names of double columns in which a float nan is written as NaN
+#   instead of NA (section 10.3); each must list NaN in `special`, or the writer stops
 def fill_failed(table: "DataFrame", schema: Schema, name: str, level: str = "failed") -> "DataFrame": ...
 def format_double(x: float, digits: int) -> str: ...                  # fixed
 def format_scientific(x: float, digits: int, min_exponent: int, max_exponent: int, *,
                       underflow: Literal["error", "zero"] = "error") -> str: ...
 def format_count(x: int, mask_below: int, round_to: int) -> str: ...
-def read_export(path: str | os.PathLike[str], schema: Schema) -> dict[str, "DataFrame"]: ...
+def read_export(path: str | os.PathLike[str], schema: Schema, *,
+                numpy: bool = False) -> dict[str, "DataFrame"]: ...   # dtypes: section 10.3
 def flatten_json(records: Sequence[Mapping[str, Any]], schema: Schema, root: str) -> dict[str, list[dict[str, Any]]]: ...
 def rebuild_json(tables: Mapping[str, "DataFrame"], schema: Schema, root: str) -> list[dict[str, Any]]: ...
 ```
 
 Behaviour as in R. Two Python points:
 
-- **Missing values.** `None`, `pandas.NA` and a float `nan` are all written as `NA`, because pandas
-  uses `nan` for missing. A Python writer therefore cannot produce `NaN`; R can (`NaN` is not
-  `NA` in R). Section 15.9.
-- `read_export` passes `keep_default_na=False` and explicit dtypes, so that a level such as `n/a`
-  (allowed: only the reserved spellings of 2.7 are refused) is not turned into a missing value.
+- **Missing values.** By default, `None`, `pandas.NA` and a float `nan` are all written as `NA`,
+  because pandas uses `nan` for missing. `nan_as_nan` writes `NaN` instead, column by column
+  (section 10.3).
+- `read_export` reads every field as text (`dtype=str`, `keep_default_na=False`) and converts
+  each column itself by its schema type, so that a level such as `n/a` (allowed: only the
+  reserved spellings of 2.7 are refused) is not turned into a missing value, and no column's dtype
+  depends on what the data holds.
 
-### 10.3 Starter template
+### 10.3 Missing and special values in R and Python
+
+The file has one spelling for each missing or special value, whatever language wrote it: `NA`,
+`NaN`, `Inf`, `-Inf` (section 3.5). The languages have more kinds of missing than the file, and
+they differ from each other. This section fixes, for both writers and both readers, which
+language value becomes which spelling and back.
+
+**What the file allows, once more.** `NA` is allowed by default in every non-key column
+(`na = true`) and never in a key column; `na = false` forbids it in a non-key column. `Inf`, `-Inf`
+and `NaN` exist only in `double` columns, and only those listed in the column's `special`. In
+every other type they have no spelling.
+
+**Writing, R.**
+
+| Column type | R value | Written as |
+|---|---|---|
+| any | `NA` (logical), `NA_integer_`, `NA_real_`, `NA_character_` | `NA` |
+| `logical` | `TRUE`, `FALSE` | `TRUE`, `FALSE` |
+| `logical` | `NaN`, a number, a string | writer error |
+| `integer` | an integer, or a whole-number double, in range | the number |
+| `integer` | `NaN`, `Inf`, `-Inf`, a fraction | writer error |
+| `double` | a finite number | its spelling (section 3.5) |
+| `double` | `NaN` (`is.nan(x)` is true) | `NaN`, if `NaN` is in `special`; otherwise writer error |
+| `double` | `Inf`, `-Inf` | `Inf`, `-Inf`, if listed in `special`; otherwise writer error |
+| `categorical` | a factor value or a string that is a level | the level |
+| `categorical` | a missing factor value; also the value of a level created with `addNA()`, which R prints as `<NA>` | `NA` |
+| `categorical` | a string that is not a level | writer error |
+| `text` | a string | the string (section 6) |
+| `text` | the string `"NA"` | writer error: it cannot be told from a missing value |
+
+In R, `is.na(NaN)` is true; the writer therefore tests `is.nan()` before `is.na()`, so that `NaN`
+and `NA_real_` are never confused.
+
+**Writing, Python.** Which Python values count as missing depends on the column's storage:
+
+| Storage | Missing value it can hold |
+|---|---|
+| numpy `float64` | `nan` only (`None` and `pandas.NA` become `nan` when stored) |
+| numpy `int64`, numpy `bool` | none; a missing value turns the column into `float64` or `object` |
+| nullable `Int64`, `boolean`, `Float64`, `string` | `pandas.NA` (the mask); `Float64` can also hold a `nan` as a value, distinct from the mask |
+| `category` | a missing value (code -1) |
+| `object` or plain lists | `None`, `pandas.NA`, `nan`, each as given |
+
+| Column type | Python value | Written as |
+|---|---|---|
+| any | `None`, `pandas.NA`, a masked entry of a nullable array, a missing entry of a `category` | `NA` |
+| any | `pandas.NaT`, a `datetime`, `date` or `timedelta` | writer error: dates and times are not supported |
+| `logical` | `True`, `False`, `numpy.True_`, `numpy.False_` | `TRUE`, `FALSE` |
+| `logical` | a float `nan` (an `object` or `float64` column holding booleans and `nan`) | `NA` |
+| `integer` | `int`, numpy integer, or a whole-number float, in range | the number |
+| `integer` | a float `nan` (a numpy integer column with missing values has become `float64`) | `NA` |
+| `integer` | `inf`, `-inf`, a fraction | writer error |
+| `double` | a finite number | its spelling |
+| `double` | a float `nan` (`float("nan")`, `numpy.nan`, or a `nan` value of a `Float64` array) | `NA` by default; `NaN` if the column is named in `nan_as_nan` |
+| `double` | `numpy.inf`, `-numpy.inf`, `float("inf")` | `Inf`, `-Inf`, if listed in `special`; otherwise writer error |
+| `categorical` | a string that is a level | the level |
+| `categorical` | a float `nan` | `NA` |
+| `text` | a string; `None`, `pandas.NA`, `nan` | the string; `NA` |
+| `text` | the string `"NA"` | writer error |
+
+**When `NaN` is written from Python.** Only when the author names the column in the writer
+argument `nan_as_nan`, and only in a `double` column that lists `NaN` in `special` (otherwise the
+writer stops before writing anything). In such a column:
+
+- a float `nan` is written `NaN`;
+- `None`, `pandas.NA` and a masked entry of a `Float64` array are still written `NA`.
+
+So a column can carry both `NA` and `NaN` from Python only if its storage can hold both: a
+nullable `Float64` column (the mask for `NA`, a `nan` value for `NaN`) or an `object` column
+(`None` for `NA`, `nan` for `NaN`). A numpy `float64` column named in `nan_as_nan` holds no
+`NA` at all: every `nan` in it becomes `NaN`. Why an argument and not the dtype alone: whether
+pandas keeps a `nan` value in a `Float64` array apart from its mask has changed between pandas
+versions and is configurable, so the dtype alone would make the file depend on the pandas version.
+The argument makes the author's intent explicit; the writer's product check pins the pandas
+version it was tested with. This resolves the asymmetry noted in section 15.9.
+
+**Refusal of values a column does not allow.** A value a column does not allow is refused twice:
+by the writer before the file is written (the writer stops with an error naming the table, column
+and row, and writes no file), and by the gate if the file is written another way:
+
+| Value | Where it is not allowed | Gate finding |
+|---|---|---|
+| `NA` | a column with `na = false`, or any key column | `na_not_allowed` |
+| `Inf`, `-Inf`, `NaN` | a `double` column that does not list it in `special` | `special_not_allowed` |
+| `Inf`, `-Inf`, `NaN` | any column that is not `double` | `bad_spelling` (no such spelling in the type) |
+| a missing value written any other way (`na`, `N/A`, `None`, `null`, `<NA>`, an empty field) | anywhere | `bad_spelling`, or `empty_field` for an empty field |
+
+**Reading, R** (`airlock_export_read`). The class of each column is decided by the schema, never
+by the data, so the same schema always gives the same classes:
+
+| Column type | R class | `NA` | Special values |
+|---|---|---|---|
+| `logical` | `logical` | `NA` | none |
+| `integer` | `integer` if `min` and `max` both lie within ±(2^31 - 1), otherwise `numeric` | `NA_integer_` or `NA_real_` | none |
+| `double` | `numeric` | `NA_real_` | `NaN`, `Inf`, `-Inf` |
+| `categorical` | `factor` with the schema's levels, `ordered` where declared; no `NA` level | missing factor value | none |
+| `text` | `character` | `NA_character_` | none |
+
+**Reading, Python** (`read_export`). Always the nullable dtypes, so that an integer or logical
+column with `NA` never becomes `float64` or `object`, and the dtype does not depend on whether a
+given export happens to contain `NA`:
+
+| Column type | pandas dtype | `NA` | Special values |
+|---|---|---|---|
+| `logical` | `boolean` | `pandas.NA` | none |
+| `integer` | `Int64` | `pandas.NA` | none |
+| `double` | `Float64` | `pandas.NA` (the mask) | `NaN` as a `nan` value outside the mask; `Inf`, `-Inf` as `inf`, `-inf`. The array is built from values and mask directly, so the two stay apart |
+| `categorical` | `CategoricalDtype(levels, ordered)` | missing (code -1) | none |
+| `text` | `string` | `pandas.NA` | none |
+
+A masked unit-count column is `Int64` with `pandas.NA` for masked cells, plus a `boolean` column
+`<name>_masked`. A key column is never missing. `read_export` with `numpy=True` instead returns
+numpy-backed columns for code that needs them, and then states the losses in its documentation:
+`NA` and `NaN` both become `nan`, and integer and logical columns with `NA` become `float64` and
+`object`.
+
+### 10.4 Starter template
 
 `templates/export-v2/` (planned) holds:
 
@@ -1525,7 +1646,8 @@ columns = [
     min = -100, max = 100, min_exponent = -8, max_exponent = 1 },
   { name = "iterations", type = "integer", min = 0, max = 10000, unit = "none" },
   { name = "converged", type = "logical" },
-  { name = "max_rhat", type = "double", min = 0.9, max = 5, digits = 3 },
+  { name = "max_rhat", type = "double", min = 0.9, max = 5, digits = 3,
+    special = ["Inf", "NaN"] },
   { name = "seconds", type = "double", min = 0, max = 3600, digits = 1 },
 ]
 
@@ -1546,6 +1668,17 @@ columns = [
 `n_failed` counts fits, not people: `unit = "none"`, never masked. In v1 it would have been a
 `count`, masked when 1 to 9.
 
+Missing and special values in these rows: `NA` in row `1 3` (failed) and in the standard error
+and covariance of the singular fit in row `1 2`, allowed because every non-key column has `na = true` by
+default; the keys `file` and `condition` can never be `NA`. `max_rhat` lists `Inf` and `NaN` in
+`special`: in row `1 4`, all chains of the variance parameter were constant, so R-hat is `NaN`
+(0/0); in row `1 5`, one chain was constant and the others not, so it is `Inf`. From R these come
+as `NaN` and `Inf` directly. From Python, `Inf` comes from `numpy.inf`, and `NaN` needs
+`nan_as_nan=["fits.max_rhat"]` (section 10.3); a failed fit's `NA` then has to be `None` or
+`pandas.NA`, so the column is built as `Float64`. In any other `double` column of this table,
+`NaN` or `Inf` would be refused by the writer and by the gate (`special_not_allowed`). The export
+summary view (section 8.2) counts them separately from `NA`: `NA 238`, `Inf 3`, `NaN 17`.
+
 The singular fit in row `1 2` has a variance estimated as exactly zero, written `0.000e+00`. A
 variance of `4e-10` (exponent -10, below `min_exponent = -8`) would be refused by the gate; the
 writer stops on it unless the author passes `underflow = "zero"`, which writes `0.000e+00` and
@@ -1560,6 +1693,8 @@ file  condition  status    b0      b1       ...  se_b0   se_b1   ...  var_u0    
 1     1          ok        0.4987  -1.2031  ...  0.0311  0.0420  ...  2.315e-02  -4.107e-03  23          TRUE       1.004     12.4
 1     2          singular  0.5120  NA       ...  0.0298  NA      ...  0.000e+00  NA          41          FALSE      1.390     18.0
 1     3          failed    NA      NA       ...  NA      NA      ...  NA         NA          NA          NA         NA        NA
+1     4          singular  0.4871  1.0094   ...  0.0322  0.0457  ...  0.000e+00  NA          60          FALSE      NaN       20.3
+1     5          ok        0.5003  -1.2210  ...  0.0306  0.0431  ...  1.004e-02  2.218e-03   37          FALSE      Inf       15.6
 ...
 250   200        ok        0.5011  -1.1987  ...  0.0305  0.0417  ...  8.660e-07  1.290e-05   19          TRUE       1.002     11.9
 @table  per_condition
@@ -1898,11 +2033,18 @@ open decision 14 (the alternative is seeded generators written with the standard
    gate's parser accepts them; values at range edges, negative zero, ties in rounding, masking
    edges, failed rows, `min_units`; for `scientific`: carries into the next exponent, both
    exponent bounds and one step outside, underflow with and without `underflow = "zero"`, and
-   values for which the platform's C library writes three exponent digits; `airlock_schema_draft` output is refused until the `TODO`s
+   values for which the platform's C library writes three exponent digits; every row of the R
+   tables of section 10.3, in both directions (`NA_integer_`, `NA_real_`, `NaN`, `Inf`, a factor
+   with an `addNA()` level, `NA_character_`, the string `"NA"` refused), and refusal before
+   writing of `NA` in an `na = false` column and of an unlisted special value; `airlock_schema_draft` output is refused until the `TODO`s
    are replaced, then accepted.
 9. **Python writer and JSON shims.** Product check (Python is always present): Python writes the
    three examples, the gate accepts them; JSON round trip of example 11(c) gives back the
-   records; R and Python write the same bytes for the same data frames, in both notations, for
+   records; every row of the Python tables of section 10.3 in both directions, for numpy-backed,
+   nullable (`Int64`, `boolean`, `Float64`, `string`), `category` and `object` columns, with
+   `nan_as_nan` on and off, and `pandas.NaT` refused; `read_export` returns the dtypes of 10.3
+   whether or not a column holds `NA`; R and Python write the same bytes for the same data
+   frames, in both notations, for
    the fixed value list of section 3.5 (a cross-writer check, which is also where platform
    rounding differences would show; run on Linux in CI and on Windows by the maintainer).
 10. **Removal of v1**, examples, templates, README and AGENTS status lines.
@@ -2069,12 +2211,15 @@ anywhere, but a person may copy it, or tell the agent what to change after readi
 at export, which the agent will notice, is itself information about the real data. The draft
 marks the view "COMPUTED FROM REAL DATA"; the rest is a rule for people.
 
-### 15.9 Python's `NaN` is not R's `NaN`
+### 15.9 Python's `NaN` is not R's `NaN` (resolved)
 
 Decision 2 maps `double` to Python `float` and lists `NaN` as a special value. In pandas, a float
-`nan` means missing; in R, `NaN` and `NA` differ. The Python writer writes `nan` as `NA` (section
-10.2), so a column that allows `NaN` can only be filled with it from R. Minor, but the two
-languages are not symmetric here.
+`nan` means missing; in R, `NaN` and `NA` differ. The first version of this draft only stated that
+a Python writer could not produce `NaN`. Section 10.3 now resolves it: by default the Python
+writer writes `nan` as `NA`, and the argument `nan_as_nan` writes `NaN` in named columns that
+list it in `special`; the Python reader keeps `NA` and `NaN` apart in `Float64` columns. What
+remains is a rule for authors, not a gap: a Python column can carry both values only in storage
+that can hold both (`Float64` or `object`).
 
 ### 15.10 Text, even shown in full, is not checked
 
