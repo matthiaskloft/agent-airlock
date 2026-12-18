@@ -437,11 +437,13 @@ def test_the_write_access_step_comes_after_every_write_of_the_kit() -> None:
     assert chmod and chmod[-1] > max(writes)
 
 
-def test_running_again_repairs_a_loose_file() -> None:
+def test_an_installed_kit_with_a_loose_file_is_refused_not_repaired() -> None:
     world, host = provisioned()
-    world.loose.add(f"{linux.KIT_PIN_PATH}")
-    assert provision(host, apply=True)[0] == 0
-    assert world.loose == set() and statuses(host)["kit_installed"] == "ok"
+    world.loose.add(f"{linux.VENV}/bin/airlock")
+    before = host.changing_calls()
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and "cannot be trusted" in "\n".join(out)
+    assert host.changing_calls() == before and world.loose  # nothing changed
 
 
 def test_doctor_finds_an_unmounted_output_area_missing() -> None:

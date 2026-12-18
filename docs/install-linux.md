@@ -122,7 +122,7 @@ shared range would let another user's containers and the runner's share ids.
 | 10 | `<root> dd of=/usr/local/bin/airlock conv=excl`, then `<root> chmod 0755 /usr/local/bin/airlock` | the launcher is absent |
 | 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1 | |
 | 12 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
-| 13 | `<root> chmod -R go-w /opt/airlock /etc/airlock`, last | something was just written, or `find` (as in `kit_installed`) shows a file of the kit that is not root's alone |
+| 13 | `<root> chmod -R go-w /opt/airlock /etc/airlock`, last | the kit, config or launcher was just written |
 
 ### Never overwritten
 
@@ -130,7 +130,9 @@ Every file is first checked at plan time. If it is absent it is written. If it h
 the bytes provisioning would write it is kept. Anything else (other content, unreadable)
 refuses the whole provisioning before the first change. `dd conv=excl` opens with `O_EXCL`,
 so a file that appeared after the plan makes its step fail (exit 2) and stay untouched. An
-installed kit with a different pin is refused; upgrading the kit is not supported yet.
+installed kit with a different pin is refused; upgrading the kit is not supported yet. An
+installed kit with a file that is not root's alone (the `find` of `kit_installed`) is refused
+too, never repaired: the runner user could have changed it, and the pin covers only the wheel.
 
 Running provisioning again is safe: it writes nothing that exists. It does run `apt-get`
 again, which may upgrade packages.

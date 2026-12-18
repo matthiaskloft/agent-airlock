@@ -288,7 +288,6 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
     page = ASSUMED_PAGE
     unit_missing = config_missing = launcher_missing = True
     kit_missing = wheel_missing = True
-    loose = True  # some file of the kit is not root's alone
     pin = linux.kit_pin(settings.wheel, settings.wheel_sha256)
     if fresh:
         plan.notes.append(f"page size assumed to be {ASSUMED_PAGE} until the host can be read")
@@ -321,8 +320,17 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         if code not in (0, 1):
             raise InstallRefusedError(f"cannot check whether {wheel_path} exists")
         wheel_missing = code == 1
-        found_loose = host.run(list(root(*linux.find_loose())))
-        loose = found_loose.returncode != 0 or found_loose.stdout != b""
+        if not kit_missing:
+            # An installed kit with a file others could write cannot be trusted: the pin covers
+            # the wheel, not the virtual environment built from it. Never repaired in place.
+            loose = host.run(list(root(*linux.find_loose())))
+            if loose.returncode != 0 or loose.stdout != b"":
+                raise InstallRefusedError(
+                    "a file of the installed kit is not root's alone or can be written by others;"
+                    " the kit cannot be trusted. Remove /opt/airlock, /etc/airlock and"
+                    " /usr/local/bin/airlock by hand (docs/install-linux.md, removal) and"
+                    " provision again"
+                )
         if (
             not wheel_missing
             and host.run(
@@ -441,11 +449,10 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
     )
     if kit_missing:
         plan.steps.append(_write(target, "record the installed kit", linux.KIT_PIN_PATH, pin))
-    if kit_missing or config_missing or launcher_missing or loose:
+    if kit_missing or config_missing or launcher_missing:
         # After every write, the pin included: venv, pip and dd create files under the umask
         # of the calling root process (observed on GitHub's Ubuntu machine: the kit's own
-        # script writable by the runner user). Also planned when a file of the kit is loose
-        # now, so running provisioning again repairs an interrupted one.
+        # script writable by the runner user). The doctor checks the result.
         plan.steps.append(
             Step(
                 "take write access to the kit's files from everyone but root (last)",
