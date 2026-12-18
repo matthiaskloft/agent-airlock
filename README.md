@@ -66,7 +66,9 @@ way to keep the agent out. Planned, none built:
 | HPC | Apptainer, from the same image | the cluster's protected storage | the agent is never on the cluster |
 
 On Windows the two WSL distributions are named for their rule: `airlock-agents-nodata` (agent work;
-confidential data never enter) and `airlock-runner-offline` (runs and gate; no network).
+confidential data never enter) and `airlock-runner-offline` (runs and gate). Only the run
+container in it has no network; the instance itself has network during install and between runs,
+and all WSL 2 instances share one virtual machine.
 
 ## Commands
 

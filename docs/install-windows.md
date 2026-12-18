@@ -10,7 +10,7 @@ written and tested against a fake host; neither has been run against a real WSL 
 | Instance | Default name | Holds |
 |---|---|---|
 | agent zone | `airlock-agents-nodata` | the agent's work; no data, no Windows drives, no Windows programs |
-| runner | `airlock-runner-offline` | rootless Podman for runs; no network inside a run |
+| runner | `airlock-runner-offline` | rootless Podman for runs; the run container has no network, the instance has network during install and between runs |
 
 The names, the two users and the image come from `[hosts.windows]` in the project's
 `airlock.toml`.
@@ -36,14 +36,16 @@ yourself, from the distribution's own release page; the kit does not suggest one
 ## 2 Download the image yourself
 
 `install` never downloads anything (the kit makes no network access). Download the file named
-in `url`, then compare its hash with the pin:
+in `url` into a folder of your choice, then compare its hash with the pin. Without
+`--image-file` the dry run prints this download line with the pinned url; the url may hold only
+letters, digits and `. _ ~ / : + -`, so the line means the same in `cmd.exe` and PowerShell:
 
 ```powershell
-curl.exe --fail --location --output C:\Airlock\image.tar https://images.example.org/invented-linux.tar
+curl.exe --fail --location --output image.tar https://images.example.org/invented-linux.tar
 ```
 
 ```powershell
-(Get-FileHash C:\Airlock\image.tar -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash image.tar -Algorithm SHA256).Hash.ToLower()
 ```
 
 `install` checks the hash again when it plans and once more right before each import, and
@@ -78,19 +80,21 @@ It prints the plan again and asks you to type both instance names, separated by 
 it before the first change.
 
 Commands it runs, in this order, for the agent instance and then the runner instance
-(`<name>`, `<user>`, `<folder>` and `<image>` from the configuration and the flags; every value
-is checked against a strict pattern first, and every command is an argument list, never a shell
-string):
+(`<name>`, `<user>`, `<folder>` and `<image>` from the configuration and the flags). Every value
+is checked against a strict pattern first. Every command is an argument list; on Windows it is
+started without a shell, and inside an instance with `wsl.exe ... --exec`, which runs it without
+the instance's shell. (With `wsl.exe ... -- <command>` the rest of the line would be handed to
+the instance's default shell, which would expand `$`, quotes and globs.)
 
 | # | Command | Instance |
 |---|---|---|
 | 1 | `wsl.exe --import <name> <folder>\<name> <image> --version 2` | both |
-| 2 | `wsl.exe -d <name> -u root -- useradd --create-home --user-group --shell /bin/sh <user>` | both |
-| 3 | `wsl.exe -d <name> -u root -- env DEBIAN_FRONTEND=noninteractive apt-get update` | runner |
-| 4 | `wsl.exe -d <name> -u root -- env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends podman uidmap` | runner |
-| 5 | `wsl.exe -d <name> -u root -- usermod --add-subuids 100000-165535 --add-subgids 100000-165535 <user>`, only if `grep -q -e ^<user>: /etc/subuid` exits with a code other than 0 | runner |
-| 6 | `wsl.exe -d <name> -u root -- tee /etc/wsl.conf` (file below on standard input) | both |
-| 7 | `wsl.exe -d <name> -u root -- tee /etc/agent-airlock-instance` (marker below) | both |
+| 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>` | both |
+| 3 | `wsl.exe -d <name> -u root --exec env DEBIAN_FRONTEND=noninteractive apt-get update` | runner |
+| 4 | `wsl.exe -d <name> -u root --exec env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends podman uidmap` | runner |
+| 5 | `wsl.exe -d <name> -u root --exec usermod --add-subuids 100000-165535 --add-subgids 100000-165535 <user>`, only if `grep -q -e ^<user>: /etc/subuid` exits 1 (exit 0: skipped; any other code stops install) | runner |
+| 6 | `wsl.exe -d <name> -u root --exec tee /etc/wsl.conf` (file below on standard input) | both |
+| 7 | `wsl.exe -d <name> -u root --exec tee /etc/agent-airlock-instance` (marker below) | both |
 | 8 | `wsl.exe --terminate <name>` (so that `wsl.conf` applies at the next start) | both |
 
 Then it runs `doctor`; install succeeds only if every check is `ok`.
@@ -120,8 +124,13 @@ role=agent            (or role=runner)
 ```
 
 If a step fails, install stops, removes nothing and exits with code 2. The instance may then be
-partly made; a new install refuses it (it has no marker or is not intact). Remove it by hand
-(section 7) and run install again.
+partly made; a new install refuses it (it has no marker or is not intact). Install then prints,
+for exactly the instances it touched, the removal commands of section 7; it never runs them.
+Remove them by hand and run install again. The same lines are printed when the final `doctor`
+is not all `ok`, and when a later install refuses an existing instance.
+
+`doctor` counts a user with no `sudo` on its `PATH` as having no sudo (a minimal image often has
+none); where `sudo` exists, `sudo -n true` must exit 1 as before.
 
 Exit codes: 0 done (or dry run printed), 1 refused, 2 a step could not run.
 
@@ -133,20 +142,27 @@ uv run airlock selftest --image sha256:<64 hex>
 
 The image must be one of `[image] digests`, present in the runner instance's Podman (`--pull=never`)
 and contain `sh`, `cat`, `printf`, `grep`, `id` and `wget` (a small one such as BusyBox does).
-Each check prints `ok` or `failed`, its name and a reason. A check that cannot be made fails.
-Exit code 0 only if every check is `ok`.
+Each check prints one of three outcomes, its name and a reason:
+
+- `ok`: the probe ran and observed the protected state. Nothing else is ever `ok`.
+- `failed`: the probe ran and observed the protection missing.
+- `not_run`: the probe could not run (a command that did not start, timed out or printed
+  something unexpected). Never `ok`.
+
+Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none failed but one is
+`not_run`.
 
 | Check | `ok` when |
 |---|---|
 | `agent_no_windows_drives` | `doctor` finds automount off and no drive mounted in the agent instance |
-| `agent_no_windows_programs` | as the agent user, `true` runs; `doctor` finds interop off in `wsl.conf`; `cmd.exe /c exit 0` and `powershell.exe ... exit 0` both fail; and every `WSLInterop*` entry in `/proc/sys/fs/binfmt_misc` reads `disabled` |
+| `agent_no_windows_programs` | `doctor` finds interop off in `wsl.conf`; as the agent user, `/proc/sys/fs/binfmt_misc` can be listed and holds `register` and `status` (it is mounted); and either its `status` reads `disabled`, or every `WSLInterop*` entry reads `disabled` (or there is none). Not mounted is `not_run`: the handlers are kernel-wide on the virtual machine all instances share. No Windows program is started: with drives unmounted and the Windows path not appended, starting one fails whether or not interop works, so it would prove nothing |
 | `container_no_network` | inside the run container (the exact `runner.podman_argv` command, in the runner instance): `/proc/net/dev` lists only `lo`, `/proc/net/route` has no route, and `wget` to `192.0.2.1` fails |
 | `container_unprivileged` | the process is uid and gid 65534, `CapEff` and `CapPrm` are all zero, `NoNewPrivs` is 1 |
-| `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv` |
-| `selftest_cleanup` | the temporary folder in the runner instance is gone afterwards |
+| `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv`, and the export read back holds the secret |
+| `selftest_cleanup` | afterwards `test -e` on the temporary folder exits exactly 1 (absent); exit 0 is `failed`, anything else `not_run` |
 | `gate_refuses_bad_export` | the gate refuses an invented export with an unmasked count of 1 |
 | `gate_accepts_good_export` | the gate accepts an invented export under the project's own rules and matches it to its shape |
-| `secret_not_in_refusal_or_ledger` | the export with the secret, written in the data zone, is refused, and the secret appears neither in the refusal text nor in the ledger |
+| `secret_not_in_refusal_or_ledger` | the export with the secret, written in the data zone, is refused, and the secret appears neither in the refusal text (produced by the command line's own printing function) nor in the ledger |
 | `ledger_verifies` | a temporary ledger with the self-test's entries verifies, and a changed line is detected |
 
 The secret is a fresh random string of letters for each run (invented, never real data). All
@@ -184,7 +200,7 @@ downloaded image if you no longer need it.
 ## What was tested and what was not
 
 Tested (unit tests with a fake host, `tests/test_windows_install.py`, `tests/test_selftest.py`,
-`tests/test_cli_install.py`):
+`tests/test_cli_install.py`, `tests/test_host_command.py`):
 
 - the dry-run output and that no changing command runs without `--apply` and the typed
   confirmation;
@@ -194,7 +210,14 @@ Tested (unit tests with a fake host, `tests/test_windows_install.py`, `tests/tes
   WSL, existing instances without marker, with a wrong marker or not intact, a case-only name
   clash, an existing folder;
 - that the written `wsl.conf` passes the real `doctor` parser;
-- the self-test logic for every check, including the ways each can fail.
+- the self-test logic for every check, including the ways each can fail, and for every check
+  that a probe which does not start gives `not_run`, never `ok`;
+- that every command inside an instance uses `--exec`;
+- on Windows (CI), that every argument list install and selftest build survives the round trip
+  through `subprocess.list2cmdline` and `CommandLineToArgvW` unchanged;
+- `RealHost`: output above 8 MiB per stream, a timeout and a missing program all give code 127;
+  the image hash is read with the checks of `read_limited` (no link, same file at `lstat` and
+  `fstat`, size limit).
 
 Product checks (real producer, real consumer; CI, `tests/product/test_selftest_podman.py`): the
 container, gate and ledger checks of `selftest` with real rootless Podman on Linux, without WSL.
@@ -208,13 +231,18 @@ Not tested:
   documentation.
 - The `/proc/mounts` drive check (type `drvfs`, or `9p` with `aname=drvfs`) has not been checked
   against a real instance.
-- Whether `wsl.exe --import` creates a missing target folder (documentation says so).
+- Whether `wsl.exe --import` creates a missing target folder (neither Microsoft's command
+  reference nor WSL's usage text says).
+- That `wsl.exe` splits its own command line by the rules of `CommandLineToArgvW` before
+  passing the arguments after `--exec` on. `--exec` itself is taken from WSL's usage text
+  ("without using the default Linux shell"), not observed.
 - Whether rootless Podman works in the runner instance without systemd (no `[boot] systemd`
   is written); `doctor` reports `runner_podman_rootless` either way.
-- What `doctor` reports for `*_user_no_sudo` when the image has no `sudo` at all
-  (`wsl.exe` then fails to start the command; its exit code is not established).
-- What `wsl.exe` returns when `cmd.exe` cannot be found inside the instance; any non-zero code
-  counts as "not started".
+- Whether `/proc/sys/fs/binfmt_misc` is mounted in an instance with interop off. If it is not,
+  `agent_no_windows_programs` is always `not_run` and the self-test cannot pass; that would need
+  a different probe.
+- The exit code of `wsl.exe` when the command after `--exec` cannot be started. Every check
+  treats any unexpected code as "not run".
 - The only real output observed: on WSL 2.6.3 with no instances, `wsl.exe --list --quiet` exits 0
   with empty output, and `wsl.exe --version` prints UTF-16 without a byte order mark, with a
   label in the user's language before the number.

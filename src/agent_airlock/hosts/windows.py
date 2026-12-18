@@ -53,6 +53,8 @@ _IDS_RE = re.compile(r"(0|[1-9][0-9]{0,9})( (0|[1-9][0-9]{0,9}))*\n?", re.ASCII)
 # A Windows drive mount in /proc/mounts: type drvfs, or 9p served as drvfs (WSL's documented
 # form; not yet checked against a real instance). Other 9p mounts of WSL are not drives.
 _DRVFS_OPTION = re.compile(r"(?:^|[,;])aname=drvfs(?:[,;]|$)")
+# Run as the checked user with `sh -c`: prints present or absent, exits 0.
+SUDO_PROBE = "if command -v sudo >/dev/null 2>&1; then echo present; else echo absent; fi"
 
 
 @dataclass(frozen=True)
@@ -129,7 +131,7 @@ def _listed_versions(run: Runner) -> dict[str, list[str]] | None:
 
 
 def _inside(name: str, user: str, command: Sequence[str]) -> list[str]:
-    return [_WSL, "-d", name, "-u", user, "--", *command]
+    return [_WSL, "-d", name, "-u", user, "--exec", *command]
 
 
 def _conf_text_strict(text: str) -> bool:
@@ -298,6 +300,15 @@ class _Host:
         if self.user_exists() != OK:
             return self.user_exists()
         if not self._groups_unprivileged():
+            return WRONG
+        # Whether the user finds a sudo at all. The script is a fixed text; its answer is one
+        # of two fixed words, so a failure of wsl.exe itself can never read as "absent".
+        probe = self.run(_inside(self.dist, self.user, ["sh", "-c", SUDO_PROBE]))
+        if probe.returncode != 0:
+            return WRONG
+        if probe.stdout == b"absent\n":
+            return OK  # no sudo on the user's PATH
+        if probe.stdout != b"present\n":
             return WRONG
         result = self.run(_inside(self.dist, self.user, ["sudo", "-n", "true"]))
         # Exit code 1 is what sudo gives when it needs a password; any other code could be a

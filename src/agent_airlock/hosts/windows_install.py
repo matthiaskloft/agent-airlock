@@ -43,13 +43,23 @@ _SEGMENT = r"[A-Za-z0-9_()-](?:[A-Za-z0-9 _.()-]{0,62}[A-Za-z0-9_()-])?"
 _WINDOWS_PATH = re.compile(rf"[A-Za-z]:\\(?:{_SEGMENT}\\){{0,30}}{_SEGMENT}", re.ASCII)
 _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}", re.ASCII)
+# The pinned url again, here as the guard of the printed download line: no character that
+# cmd.exe or PowerShell treats specially (no %, $, &, quotes, spaces, backtick, parentheses).
+_SAFE_URL = re.compile(r"https://[a-z0-9.-]{1,253}(?::[0-9]{1,5})?/[A-Za-z0-9._~/+-]{1,1000}")
 
 AGENT = "agent"
 RUNNER = "runner"
 
 
 class InstallRefusedError(Exception):
-    """Install cannot go on. The message is a fixed text, never host output."""
+    """Install cannot go on. The message is a fixed text, never host output.
+
+    `remove` names instances the owner has to remove by hand before install can go on.
+    """
+
+    def __init__(self, message: str, remove: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.remove = remove
 
 
 @dataclass(frozen=True)
@@ -58,6 +68,7 @@ class Step:
 
     title: str
     argv: tuple[str, ...]
+    instance: str = ""  # the instance the step changes
     stdin: bytes | None = None
     writes: str | None = None  # the file the command writes, for the person reading the plan
     timeout: int = 60
@@ -121,7 +132,7 @@ def valid_windows_path(path: str) -> bool:
 
 
 def _inside(name: str, user: str, *command: str) -> tuple[str, ...]:
-    return (WSL, "-d", name, "-u", user, "--", *command)
+    return (WSL, "-d", name, "-u", user, "--exec", *command)
 
 
 def _role_checks(checks: Sequence[Check], role: str) -> bool:
@@ -136,6 +147,7 @@ def _instance_steps(
         Step(
             f"create instance {name} from image {image.name}",
             (WSL, "--import", name, folder, image_file, "--version", "2"),
+            instance=name,
             timeout=IMPORT_TIMEOUT,
             image_check=(image_file, image.sha256),
         ),
@@ -268,13 +280,14 @@ def make_plan(
         seen = host.run(list(_inside(name, "root", "cat", MARKER_PATH)))
         if seen.returncode != 0 or seen.stdout != marker(name, role):
             raise InstallRefusedError(
-                f"{name} exists but was not made by this kit; it is not touched"
-                " (see docs/install-windows.md, removal)"
+                f"{name} exists but has no marker of this kit (perhaps a failed install);"
+                " it is not touched",
+                remove=(name,),
             )
         if not _role_checks(checks, role):
             raise InstallRefusedError(
-                f"{name} was made by this kit but doctor finds it not intact; it is not touched"
-                " (see docs/install-windows.md, removal)"
+                f"{name} was made by this kit but doctor finds it not intact; it is not touched",
+                remove=(name,),
             )
         plan.notes.append(f"{name} exists, was made by this kit and is intact; kept")
 
@@ -289,10 +302,16 @@ def make_plan(
         raise InstallRefusedError("the pinned image is not valid")
     if image_file is None:
         shown_file = "<image file>"
+        if _SAFE_URL.fullmatch(image.url) is None:
+            raise InstallRefusedError("the pinned image url is not allowed")
+        # Every character of this line means the same in cmd.exe and in PowerShell: the url
+        # and the file name hold only letters, digits and . _ ~ / : + -.
         plan.manual += [
-            "download the pinned image yourself; install never downloads:",
-            "  " + display(["curl.exe", "--fail", "--location", "--output", shown_file, image.url]),
-            f"then pass --image-file <image file>; its SHA-256 must be {image.sha256}",
+            "download the pinned image yourself; install never downloads. In the folder you"
+            " choose, run:",
+            "  curl.exe --fail --location --output image.tar " + image.url,
+            "then pass --image-file with the full path of image.tar;"
+            f" its SHA-256 must be {image.sha256}",
         ]
     else:
         if not valid_windows_path(image_file):
@@ -331,28 +350,59 @@ def confirmation_text(windows_host: WindowsHost) -> str:
     return f"{windows_host.agent_distribution} {windows_host.runner_distribution}"
 
 
-def _execute(plan: Plan, host: Host, out: Callable[[str], None]) -> int:
+def removal_lines(names: Sequence[str], instances_dir: str) -> list[str]:
+    """How to remove instances by hand. Printed only; install never runs these."""
+    if not names:
+        return []
+    lines = [
+        "remove: to start again, remove by hand what install made (this destroys the instance"
+        " and all it holds; there is no undo; docs/install-windows.md, removal):"
+    ]
+    for name in names:
+        lines.append(f"remove:   {display([WSL, '--unregister', name])}")
+        folder = str(PureWindowsPath(instances_dir) / name)
+        lines.append(f"remove:   then delete the folder {folder} if it is still there")
+    return lines
+
+
+def _execute(
+    plan: Plan, host: Host, out: Callable[[str], None], instances_dir: str
+) -> tuple[int, list[str]]:
+    """Run the steps; return the exit code and the instances touched so far."""
+    touched: list[str] = []
+
+    def stop(code: int, message: str) -> tuple[int, list[str]]:
+        out("nothing was removed.")
+        for line in removal_lines(touched, instances_dir):
+            out(line)
+        out(message)
+        return code, touched
+
     for number, step in enumerate(plan.steps, start=1):
         if step.image_check is not None:
             path, expected = step.image_check
             if host.sha256(path) != expected:
-                out(f"refused: step {number}: the image file changed; nothing more is done")
-                return EXIT_REFUSED
+                return stop(EXIT_REFUSED, f"refused: step {number}: the image file changed")
         if step.unless is not None:
-            probe = host.run(list(step.unless))
-            if probe.returncode == 0:
+            probe = host.run(list(step.unless)).returncode
+            if probe == 0:
                 out(f"skipped: step {number}: {step.title}")
                 continue
+            if probe != 1:  # 1: the condition is false; anything else: no answer
+                return stop(
+                    EXIT_USAGE,
+                    f"failed: step {number}: its condition could not be checked"
+                    f" (exit code {probe})",
+                )
+        if step.instance and step.instance not in touched:
+            touched.append(step.instance)
         done = host.run(list(step.argv), stdin=step.stdin, timeout=step.timeout)
         if done.returncode != 0:
-            out(f"failed: step {number}: {step.title}: exit code {done.returncode}")
-            out(
-                "nothing was removed; an instance may be partly made and a new install will"
-                " refuse it. See docs/install-windows.md, removal."
+            return stop(
+                EXIT_USAGE, f"failed: step {number}: {step.title}: exit code {done.returncode}"
             )
-            return EXIT_USAGE
         out(f"done: step {number}: {step.title}")
-    return EXIT_OK
+    return EXIT_OK, touched
 
 
 def install(
@@ -369,6 +419,8 @@ def install(
     try:
         plan = make_plan(windows_host, host, image_file=image_file, instances_dir=instances_dir)
     except InstallRefusedError as err:
+        for line in removal_lines(err.remove, instances_dir):
+            out(line)
         out(f"refused: {err}")
         return EXIT_REFUSED
     if not apply:
@@ -388,13 +440,18 @@ def install(
         if typed.strip() != expected:
             out("refused: the confirmation did not match; nothing was changed")
             return EXIT_REFUSED
-        code = _execute(plan, host, out)
+        code, touched = _execute(plan, host, out, instances_dir)
         if code != EXIT_OK:
             return code
+    else:
+        touched = []
     checks = _doctor(windows_host, host)
     for check in checks:
         out(f"{check.status:<8}{check.name}")
     if tuple(c.name for c in checks) != CHECK_NAMES or any(c.status != windows.OK for c in checks):
+        # A new install refuses instances that are not intact; say how to start again.
+        for line in removal_lines(touched, instances_dir):
+            out(line)
         out("refused: doctor does not find every check ok")
         return EXIT_REFUSED
     out("install: done; run `airlock selftest` next")

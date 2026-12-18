@@ -90,7 +90,7 @@ comes with the approval commands; until then the line is shown, not checked.
 defaults to empty). The two distribution names must differ also when case is ignored (WSL ignores
 it); neither user may be `root`. `[hosts.windows.image]` is optional inside `[hosts.windows]`;
 if present, all three keys are required: `url` matches
-`https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/%+-]{1,1000}`.
+`https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/+-]{1,1000}`.
 Interface, module `agent_airlock.config`:
 
 ```python
@@ -412,7 +412,7 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 | `agent_automount_off` | `/etc/wsl.conf` there has `[automount] enabled = false` |
 | `agent_interop_off` | it has `[interop] enabled = false` and `appendWindowsPath = false` |
 | `agent_user_exists` | `id -u <agent_user>` exits 0 there and prints a decimal number above 0 (uid 0: `wrong`) |
-| `agent_user_no_sudo` | the user exists with a uid above 0; `id -nG <agent_user>` exits 0 and names none of `root`, `sudo`, `admin`, `wheel`, `adm`, `docker`, `podman`, `lxd`, `incus`; `id -G <agent_user>` and `id -g <agent_user>` exit 0 and print decimal ids none of which is 0 (gid 0 is `wrong` whatever the group is called); and, as that user, `sudo -n true` exits 1 |
+| `agent_user_no_sudo` | the user exists with a uid above 0; `id -nG <agent_user>` exits 0 and names none of `root`, `sudo`, `admin`, `wheel`, `adm`, `docker`, `podman`, `lxd`, `incus`; `id -G <agent_user>` and `id -g <agent_user>` exit 0 and print decimal ids none of which is 0 (gid 0 is `wrong` whatever the group is called); and, as that user, `sh -c` with the fixed script `SUDO_PROBE` exits 0 and prints exactly `absent` (no `sudo` on the user's `PATH`: `ok`) or exactly `present`, and then `sudo -n true` exits 1; any other answer is `wrong` |
 | `agent_drives_not_mounted` | `ls -A /mnt` exits 0, and for every entry that is a single ASCII letter `ls -A /mnt/<letter>` exits 0 with empty output; and `cat /proc/mounts` exits 0 with at least one line, every line has at least four space-separated fields, and no line has filesystem type `drvfs`, or type `9p` with an option `aname=drvfs` (wherever it is mounted). Any other exit code, a missing `/mnt` or a non-empty drive folder is `wrong`. The `/proc/mounts` pattern is taken from WSL's documented behaviour (WSL's own 9p mounts, such as its driver folders, have other `aname` values and are not flagged); it has not yet been checked against a real instance |
 | `runner_distribution_exists` | as above for the runner distribution |
 | `runner_distribution_wsl2` | as above |
@@ -423,8 +423,10 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 Rules: `wsl.exe` prints UTF-16 little endian, sometimes with a byte order mark and null bytes;
 decode it as such. Never read message texts: use exit codes, the distribution names, the last
 column of `--list --verbose`, and the output of commands run inside a distribution (UTF-8).
-Commands inside a distribution are run as `wsl.exe -d <name> -u <user> -- <command...>` with `root`
-as the user unless the table says otherwise. Every command is passed as a list; no shell string is
+Commands inside a distribution are run as `wsl.exe -d <name> -u <user> --exec <command...>` with
+`root` as the user unless the table says otherwise; `--exec` runs the command without the
+distribution's shell (with `--` the rest of the line would go to that shell). Every command is
+passed as a list; no shell string is
 built from configuration values. A drive letter taken from the output of `ls` is checked against
 `[A-Za-z]` before use.
 
@@ -443,7 +445,8 @@ What the checks establish, and what they do not:
 
 - `agent_automount_off` and `agent_interop_off` read the file `/etc/wsl.conf`, not the state of
   a running instance; the file applies at the next start of the distribution.
-- `*_user_no_sudo`: `sudo -n true` failing shows that this user cannot run sudo without a
+- `*_user_no_sudo`: no `sudo` on the user's `PATH` says nothing about a `sudo` elsewhere (a
+  set-uid program is not looked for). `sudo -n true` failing shows that this user cannot run sudo without a
   password. It does not rule out a restricted sudoers rule for some other command, `su` with a
   known password, or any other route to root (a set-uid program, a writable system file).
 - `agent_drives_not_mounted` covers drives mounted at the time of the check.
@@ -464,7 +467,9 @@ class Host(Protocol):
     def exists(self, path: str) -> bool: ...
     def sha256(self, path: str) -> str | None: ...   # regular file only; None otherwise
 
-class RealHost: ...        # subprocess without a shell; a timeout or OSError gives code 127
+class RealHost: ...        # subprocess without a shell; a timeout, OSError or more than
+                           # MAX_OUTPUT (8 MiB) on stdout or stderr gives code 127; sha256
+                           # reads with the checks of read_limited (files.sha256_limited)
 ```
 
 Module `agent_airlock.hosts.windows_install`:
@@ -490,7 +495,9 @@ Module `agent_airlock.selftest` (host-independent) and `agent_airlock.hosts.wind
 ```python
 @dataclass(frozen=True)
 class Result:
-    name: str; status: str; reason: str     # status "ok" or "failed"; reason a fixed text
+    name: str; status: str; reason: str     # "ok", "failed" or "not_run"; reason a fixed text
+
+def exit_code(results: Sequence[Result]) -> int: ...  # 0 all ok, 1 one failed, 2 else
 
 def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -> list[Result]: ...
 def container_checks(config: Config, host: Host, prefix: Sequence[str], image_digest: str,

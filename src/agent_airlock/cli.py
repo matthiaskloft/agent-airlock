@@ -108,7 +108,7 @@ def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
     )
     for result in results:
         print(f"{result.status:<8}{result.name}: {result.reason}")
-    return EXIT_OK if all(r.status == selftest_checks.OK for r in results) else EXIT_REFUSED
+    return selftest_checks.exit_code(results)
 
 
 def cmd_shape(config: Config, args: argparse.Namespace) -> int:

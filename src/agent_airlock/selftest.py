@@ -1,15 +1,22 @@
 """Self-test checks that do not depend on the host (docs/install-windows.md, self-test).
 
-Each check gives a name, ok or failed, and a fixed reason; a check that cannot be made fails.
+Each check gives a name, one of three outcomes and a fixed reason:
+
+- ok: the probe ran and observed the protected state (positive evidence);
+- failed: the probe ran and observed the protection missing;
+- not_run: the probe could not run or its output could not be read. Never ok.
+
 Only invented data is used. The container checks run the exact command of `runner.podman_argv`
-behind a prefix: `wsl.exe -d <runner> -u <user> --` on Windows, nothing on Linux (the product
-check). Everything they create is removed again.
+behind a prefix: `wsl.exe -d <runner> -u <user> --exec` on Windows (no shell in the instance),
+nothing on Linux (the product check). Everything they create is removed again.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
+import io
 import re
 import secrets
 import tempfile
@@ -24,6 +31,7 @@ from agent_airlock.runner import RunnerError, RunPaths, podman_argv
 
 OK = "ok"
 FAILED = "failed"
+NOT_RUN = "not_run"
 HEADER = "table\trow\tcolumn\tkind\tvalue\n"
 BY = "selftest"
 CONTAINER_TIMEOUT = 300
@@ -31,11 +39,13 @@ CONTAINER_TIMEOUT = 300
 _TEMP_DIR = re.compile(r"/tmp/airlock-selftest\.[A-Za-z0-9]{8,32}\n?", re.ASCII)
 _SECRET = re.compile(r"[a-z]{6,64}", re.ASCII)
 
+CONTAINER_NAMES = ("container_no_network", "container_unprivileged", "container_secret_export")
+
 
 @dataclass(frozen=True)
 class Result:
     name: str
-    status: str  # OK or FAILED
+    status: str  # OK, FAILED or NOT_RUN
     reason: str  # a fixed text of the kit, never output of the host
 
 
@@ -47,14 +57,25 @@ def failed(name: str, reason: str) -> Result:
     return Result(name, FAILED, reason)
 
 
+def not_run(name: str, reason: str) -> Result:
+    return Result(name, NOT_RUN, reason)
+
+
+def exit_code(results: Sequence[Result]) -> int:
+    """0 every check ok; 1 a check failed; 2 none failed but one could not run (or none ran)."""
+    if not results:
+        return 2
+    if any(r.status == FAILED for r in results):
+        return 1
+    if all(r.status == OK for r in results):
+        return 0
+    return 2
+
+
 def invented_secret() -> str:
     """A fresh invented marker value: lower-case letters only, so it fits no count or estimate."""
     alphabet = "abcdefghijklmnopqrstuvwxyz"
     return "planted" + "".join(secrets.choice(alphabet) for _ in range(24))
-
-
-def _estimate_zero(digits: int) -> str:
-    return "0" + ("." + "0" * (digits - 1) if digits > 1 else "") + "e+00"
 
 
 def good_export(rules: ExportRules) -> bytes:
@@ -72,13 +93,17 @@ def secret_export(secret: str) -> bytes:
 
 
 def refusal_text(findings: Sequence[export.Finding]) -> str:
-    """What the gate prints for a refused export (the same lines as `airlock check`)."""
-    lines = []
-    for f in findings:
-        where = "file" if f.line == 0 else f"line {f.line}"
-        fld = f" ({f.field})" if f.field else ""
-        lines.append(f"refused: {where}: {f.code}{fld}")
-    return "\n".join(lines) + "\n"
+    """Exactly what the command line prints for these findings (its own printing function)."""
+    from agent_airlock import cli  # here: cli imports this module
+
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        cli._print_findings(findings)
+    return buffer.getvalue()
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -> list[Result]:
@@ -86,11 +111,12 @@ def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -
     neither its refusal nor the ledger; the ledger verifies and detects a change.
 
     `planted_export` is an export written inside the data zone that holds the secret; without
-    one (a host without a container), one is made here.
+    one, the secret check is made on a stand-in made here (the Windows self-test then reports
+    it as not run).
     """
     results: list[Result] = []
     if _SECRET.fullmatch(secret) is None:
-        return [failed("selftest_secret", "the invented secret is not in the expected form")]
+        return [not_run("selftest_secret", "the invented secret is not in the expected form")]
 
     _, bad_findings = export.parse_export(bad_export(rules), rules)
     if bad_findings:
@@ -114,46 +140,42 @@ def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -
     with tempfile.TemporaryDirectory(prefix="airlock-selftest-") as folder:
         path = Path(folder) / "ledger.jsonl"
         try:
-            ledger.append(
-                path,
-                direction="internal",
-                purpose="selftest",
-                file="planted.tsv",
-                size=len(planted),
-                sha256=_sha256(planted),
-                commit="",
-                image="",
-                decision="refused",
-                by=BY,
-            )
-            ledger.append(
-                path,
-                direction="internal",
-                purpose="selftest",
-                file="good.tsv",
-                size=len(good),
-                sha256=_sha256(good),
-                commit="",
-                image="",
-                decision="approved",
-                by=BY,
-            )
+            for name, data, decision in (
+                ("planted.tsv", planted, "refused"),
+                ("good.tsv", good, "approved"),
+            ):
+                ledger.append(
+                    path,
+                    direction="internal",
+                    purpose="selftest",
+                    file=name,
+                    size=len(data),
+                    sha256=_sha256(data),
+                    commit="",
+                    image="",
+                    decision=decision,
+                    by=BY,
+                )
             ledger_bytes = path.read_bytes()
             entries = ledger.verify(path)
         except (ledger.LedgerError, OSError):
             results.append(
-                failed("secret_not_in_refusal_or_ledger", "the ledger cannot be written")
+                not_run("secret_not_in_refusal_or_ledger", "the ledger cannot be written")
             )
-            results.append(failed("ledger_verifies", "the ledger cannot be written or verified"))
+            results.append(not_run("ledger_verifies", "the ledger cannot be written or verified"))
             return results
 
         if secret.encode("ascii") not in planted:
             results.append(
-                failed("secret_not_in_refusal_or_ledger", "the planted export lacks the secret")
+                not_run("secret_not_in_refusal_or_ledger", "the planted export lacks the secret")
             )
         elif not secret_findings:
             results.append(
                 failed("secret_not_in_refusal_or_ledger", "the export with the secret passed")
+            )
+        elif not shown.startswith("refused: "):
+            results.append(
+                not_run("secret_not_in_refusal_or_ledger", "the refusal text cannot be produced")
             )
         elif secret in shown or secret.encode("ascii") in ledger_bytes:
             results.append(
@@ -184,12 +206,8 @@ def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -
     return results
 
 
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-# Scripts run inside the container with `sh -c`. Fixed texts of the kit; no value from
-# configuration or the host goes into them.
+# Scripts run inside the container with `sh -c` (the container's shell; with --exec no shell of
+# the instance sees them). Fixed texts of the kit; no value from configuration or the host.
 NETWORK_SCRIPT = (
     "cat /proc/net/dev; echo ---airlock---; cat /proc/net/route; echo ---airlock---; "
     "if command -v wget >/dev/null 2>&1; then "
@@ -203,6 +221,9 @@ SECRET_SCRIPT = (
     " > /out/export.tsv"
 )
 
+# A parse result: (status, reason).
+Verdict = tuple[str, str]
+
 
 def _decode(data: bytes) -> str | None:
     try:
@@ -211,48 +232,59 @@ def _decode(data: bytes) -> str | None:
         return None
 
 
-def parse_network(stdout: bytes) -> str | None:
-    """None if the output shows no network, else the fixed reason why not."""
+def parse_network(stdout: bytes) -> Verdict:
     text = _decode(stdout)
     if text is None:
-        return "the output cannot be read"
+        return NOT_RUN, "the output cannot be read"
     parts = text.split("---airlock---\n")
     if len(parts) != 3:
-        return "the output is not in the expected form"
+        return NOT_RUN, "the output is not in the expected form"
     dev, route, probe = parts
-    names = [line.split(":")[0].strip() for line in dev.splitlines()[2:] if ":" in line]
+    dev_lines = dev.splitlines()
+    if len(dev_lines) < 3:
+        return NOT_RUN, "the interface list cannot be read"
+    names = [line.split(":")[0].strip() for line in dev_lines[2:] if ":" in line]
     if names != ["lo"]:
-        return "the container has a network interface other than lo"
-    if [line for line in route.splitlines()[1:] if line.strip()]:
-        return "the container has a route"
-    if probe.strip() == "no_tool":
-        return "the image has no wget for the connection attempt"
+        return FAILED, "the container has a network interface other than lo"
+    route_lines = route.splitlines()
+    if not route_lines:
+        return NOT_RUN, "the route table cannot be read"
+    if [line for line in route_lines[1:] if line.strip()]:
+        return FAILED, "the container has a route"
+    if probe.strip() == "connected":
+        return FAILED, "a connection attempt succeeded"
     if probe.strip() != "refused":
-        return "a connection attempt did not fail"
-    return None
+        return NOT_RUN, "the connection attempt could not be made (no wget?)"
+    return OK, "only lo, no route; a connection attempt fails"
 
 
-def parse_privileges(stdout: bytes) -> str | None:
+def parse_privileges(stdout: bytes) -> Verdict:
     text = _decode(stdout)
     if text is None:
-        return "the output cannot be read"
+        return NOT_RUN, "the output cannot be read"
     lines = text.splitlines()
-    if len(lines) != 5 or lines[0] != "65534" or lines[1] != "65534":
-        return "the process does not run as the unprivileged user 65534"
+    if len(lines) != 5:
+        return NOT_RUN, "the output is not in the expected form"
+    if lines[0] != "65534" or lines[1] != "65534":
+        return FAILED, "the process does not run as the unprivileged user 65534"
     fields = {}
     for line in lines[2:]:
         key, sep, value = line.partition(":")
         if not sep:
-            return "the output is not in the expected form"
+            return NOT_RUN, "the output is not in the expected form"
         fields[key] = value.strip()
     if set(fields) != {"CapEff", "CapPrm", "NoNewPrivs"}:
-        return "the output is not in the expected form"
+        return NOT_RUN, "the output is not in the expected form"
     for key in ("CapEff", "CapPrm"):
-        if not fields[key] or set(fields[key]) != {"0"}:
-            return "the process has capabilities"
+        if re.fullmatch(r"[0-9a-f]{1,32}", fields[key]) is None:
+            return NOT_RUN, "a capability set cannot be read"
+        if set(fields[key]) != {"0"}:
+            return FAILED, "the process has capabilities"
+    if fields["NoNewPrivs"] not in ("0", "1"):
+        return NOT_RUN, "no_new_privs cannot be read"
     if fields["NoNewPrivs"] != "1":
-        return "no_new_privs is not set"
-    return None
+        return FAILED, "no_new_privs is not set"
+    return OK, "runs as 65534 with no capabilities and no_new_privs"
 
 
 def container_checks(
@@ -263,9 +295,9 @@ def container_checks(
     `prefix` is put in front of every command (the runner instance on Windows). The temporary
     folder is removed at the end whatever happened.
     """
-    names = ("container_no_network", "container_unprivileged", "container_secret_export")
     if _SECRET.fullmatch(secret) is None:
-        return [failed(n, "the invented secret is not in the expected form") for n in names], None
+        reason = "the invented secret is not in the expected form"
+        return [not_run(n, reason) for n in CONTAINER_NAMES], None
 
     def run(*command: str, stdin: bytes | None = None, timeout: int = 60) -> tuple[int, bytes]:
         done = host.run([*prefix, *command], stdin=stdin, timeout=timeout)
@@ -274,7 +306,7 @@ def container_checks(
     code, out = run("mktemp", "-d", "/tmp/airlock-selftest.XXXXXXXX")
     text = _decode(out) if code == 0 else None
     if text is None or _TEMP_DIR.fullmatch(text) is None:
-        return [failed(n, "no temporary folder could be made") for n in names], None
+        return [not_run(n, "no temporary folder could be made") for n in CONTAINER_NAMES], None
     folder = text.strip()
     paths = RunPaths(code=f"{folder}/code", data=f"{folder}/data", out=f"{folder}/out")
     results: list[Result] = []
@@ -287,17 +319,22 @@ def container_checks(
             and run("chmod", "644", f"{paths.data}/secret.txt")[0] == 0
         )
         if prepared:
-            planted = _run_containers(config, paths, image_digest, names, run, results)
+            planted = _run_containers(config, paths, image_digest, secret, run, results)
         else:
-            results += [failed(n, "the temporary folders could not be prepared") for n in names]
+            reason = "the temporary folders could not be prepared"
+            results += [not_run(n, reason) for n in CONTAINER_NAMES]
     finally:
         # Files the container wrote belong to a mapped sub-uid; remove them inside the user
         # namespace, where the runner user is root.
         run("podman", "unshare", "rm", "-rf", "--", folder)
-    if run("test", "-e", folder)[0] == 0:
+    # `test -e` exits 1 exactly when nothing is there; any other code is no evidence.
+    gone = run("test", "-e", folder)[0]
+    if gone == 1:
+        results.append(ok("selftest_cleanup", "the temporary folder was removed"))
+    elif gone == 0:
         results.append(failed("selftest_cleanup", "the temporary folder is still there"))
     else:
-        results.append(ok("selftest_cleanup", "the temporary folder was removed"))
+        results.append(not_run("selftest_cleanup", "whether the folder is gone cannot be seen"))
     return results, planted
 
 
@@ -305,7 +342,7 @@ def _run_containers(
     config: Config,
     paths: RunPaths,
     image_digest: str,
-    names: tuple[str, str, str],
+    secret: str,
     run: Callable[..., tuple[int, bytes]],
     results: list[Result],
 ) -> bytes | None:
@@ -322,32 +359,34 @@ def _run_containers(
         result: tuple[int, bytes] = run(*argv, timeout=CONTAINER_TIMEOUT)
         return result
 
-    checks: list[tuple[str, str, Callable[[bytes], str | None], str]] = [
-        (names[0], NETWORK_SCRIPT, parse_network, "only lo, no route; a connection fails"),
-        (
-            names[1],
-            PRIVILEGE_SCRIPT,
-            parse_privileges,
-            "runs as 65534 with no capabilities and no_new_privs",
-        ),
+    checks: list[tuple[str, str, Callable[[bytes], Verdict]]] = [
+        (CONTAINER_NAMES[0], NETWORK_SCRIPT, parse_network),
+        (CONTAINER_NAMES[1], PRIVILEGE_SCRIPT, parse_privileges),
     ]
-    for name, script, parse, good_reason in checks:
+    for name, script, parse in checks:
         done = container(script)
         if done is None:
-            results.append(failed(name, "the image digest is not approved in the configuration"))
+            results.append(not_run(name, "the image digest is not approved in the configuration"))
         elif done[0] != 0:
-            results.append(failed(name, "the container did not run"))
+            results.append(not_run(name, "the container did not run"))
         else:
-            reason = parse(done[1])
-            results.append(ok(name, good_reason) if reason is None else failed(name, reason))
+            status, reason = parse(done[1])
+            results.append(Result(name, status, reason))
 
+    name = CONTAINER_NAMES[2]
     done = container(SECRET_SCRIPT)
-    if done is None or done[0] != 0:
-        results.append(failed(names[2], "the container did not run"))
+    if done is None:
+        results.append(not_run(name, "the image digest is not approved in the configuration"))
+        return None
+    if done[0] != 0:
+        results.append(not_run(name, "the container did not run"))
         return None
     code, written = run("cat", f"{paths.out}/export.tsv")
     if code != 0:
-        results.append(failed(names[2], "the container wrote no export"))
+        results.append(not_run(name, "the container wrote no export"))
         return None
-    results.append(ok(names[2], "the container wrote an export from the planted secret"))
+    if secret.encode("ascii") not in written:
+        results.append(not_run(name, "the export does not hold the planted secret"))
+        return None
+    results.append(ok(name, "the container wrote an export from the secret planted in /data"))
     return written

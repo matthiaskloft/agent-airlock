@@ -1,0 +1,137 @@
+"""`RealHost` with harmless local commands (the Python running the tests), and argv quoting."""
+
+from __future__ import annotations
+
+import ctypes
+import dataclasses
+import hashlib
+import sys
+from pathlib import Path
+
+import pytest
+from test_windows_install import HOST, IMAGE_FILE, SHA, World, make
+
+from agent_airlock import selftest
+from agent_airlock.config import Config, ExportRules, RunSettings
+from agent_airlock.files import ReadError, sha256_limited
+from agent_airlock.hosts import command
+from agent_airlock.hosts import windows_install as wi
+from agent_airlock.hosts.command import NOT_STARTED, RealHost
+from agent_airlock.runner import RunPaths, podman_argv
+
+PY = sys.executable
+
+
+def script(tmp_path: Path, text: str) -> str:
+    path = tmp_path / "probe.py"
+    path.write_text(text, encoding="ascii")
+    return str(path)
+
+
+def test_run_passes_stdin_and_returns_output_and_code(tmp_path: Path) -> None:
+    s = script(
+        tmp_path,
+        "import sys\ndata = sys.stdin.buffer.read()\n"
+        "sys.stdout.buffer.write(data[::-1])\nsys.stderr.write('e')\nsys.exit(3)\n",
+    )
+    done = RealHost().run([PY, s], stdin=b"abc")
+    assert (done.returncode, done.stdout, done.stderr) == (3, b"cba", b"e")
+
+
+def test_run_without_stdin_gets_end_of_file(tmp_path: Path) -> None:
+    s = script(tmp_path, "import sys\nprint(len(sys.stdin.read()))\n")
+    assert RealHost().run([PY, s]).stdout.strip() == b"0"
+
+
+def test_output_above_the_cap_is_not_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(command, "MAX_OUTPUT", 1000)
+    s = script(tmp_path, "import sys\nsys.stdout.write('x' * 100000)\n")
+    assert RealHost().run([PY, s]) == command.CommandResult(NOT_STARTED, b"", b"")
+
+
+def test_timeout_is_not_started(tmp_path: Path) -> None:
+    s = script(tmp_path, "import time\ntime.sleep(30)\n")
+    assert RealHost().run([PY, s], timeout=1).returncode == NOT_STARTED
+
+
+def test_missing_program_is_not_started(tmp_path: Path) -> None:
+    assert RealHost().run([str(tmp_path / "no-such-program")]).returncode == NOT_STARTED
+
+
+def test_sha256_of_a_regular_file(tmp_path: Path) -> None:
+    path = tmp_path / "image.tar"
+    path.write_bytes(b"invented image")
+
+    expected = hashlib.sha256(b"invented image").hexdigest()
+    assert RealHost().sha256(str(path)) == expected
+    assert sha256_limited(path, 100) == expected
+
+
+def test_sha256_refuses_folders_links_and_large_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "image.tar"
+    path.write_bytes(b"x" * 50)
+    assert RealHost().sha256(str(tmp_path)) is None
+    assert RealHost().sha256(str(tmp_path / "absent")) is None
+    with pytest.raises(ReadError):
+        sha256_limited(path, 49)
+    monkeypatch.setattr(command, "MAX_IMAGE_BYTES", 10)
+    assert RealHost().sha256(str(path)) is None
+    link = tmp_path / "link.tar"
+    try:
+        link.symlink_to(path)
+    except OSError:
+        return  # this platform cannot make a link here
+    monkeypatch.setattr(command, "MAX_IMAGE_BYTES", 100)
+    assert RealHost().sha256(str(link)) is None
+
+
+# --- quoting ---------------------------------------------------------------------------------
+
+
+def _all_argv() -> list[list[str]]:
+    """Every argv install and selftest pass to the host, with values from the tests."""
+    host = make(World())
+    plan = wi.make_plan(HOST, host, image_file=IMAGE_FILE, instances_dir="C:\\Air lock\\inst")
+    commands = [list(step.argv) for step in plan.steps]
+    commands += [list(step.unless) for step in plan.steps if step.unless]
+    config = Config(
+        name="example",
+        export=ExportRules(
+            max_lines=1, estimate_digits=4, n_base=10, count_base=1, count_mask_below=10
+        ),
+        runs_per_day=0,
+        run=RunSettings(entry=("true",), steps=("run",), memory="256m", pids=64),
+        image_digests=("sha256:" + "1f" * 32,),
+        windows=HOST,
+    )
+    paths = RunPaths(code="/tmp/a/code", data="/tmp/a/data", out="/tmp/a/out")
+    prefix = ["wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec"]
+    for text in (selftest.NETWORK_SCRIPT, selftest.PRIVILEGE_SCRIPT, selftest.SECRET_SCRIPT):
+        run = dataclasses.replace(config.run, entry=("sh", "-c", text))
+        argv = podman_argv(dataclasses.replace(config, run=run), paths, config.image_digests[0])
+        commands.append(prefix + argv)
+    assert SHA  # the plan above verified the pinned hash
+    return commands
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CommandLineToArgvW is Windows only")
+def test_every_argv_survives_windows_quoting() -> None:
+    """subprocess joins argv with list2cmdline; the program splits it again with the rules of
+    CommandLineToArgvW. Each argument must come back unchanged (wsl.exe is assumed to split
+    its command line by these rules; not checked against wsl.exe itself)."""
+    split = ctypes.windll.shell32.CommandLineToArgvW  # type: ignore[attr-defined]
+    split.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    split.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    free = ctypes.windll.kernel32.LocalFree  # type: ignore[attr-defined]
+    for argv in _all_argv():
+        count = ctypes.c_int()
+        result = split(command.display(argv), ctypes.byref(count))
+        try:
+            back = [result[i] for i in range(count.value)]
+        finally:
+            free(result)
+        assert back == argv

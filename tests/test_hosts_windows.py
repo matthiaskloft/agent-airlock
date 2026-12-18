@@ -9,7 +9,13 @@ from dataclasses import dataclass, field, replace
 import pytest
 
 from agent_airlock.config import WindowsHost
-from agent_airlock.hosts.windows import CHECK_NAMES, CommandResult, doctor, real_runner
+from agent_airlock.hosts.windows import (
+    CHECK_NAMES,
+    SUDO_PROBE,
+    CommandResult,
+    doctor,
+    real_runner,
+)
 
 AGENT_D = "lab-agents"
 RUNNER_D = "lab-runner"
@@ -62,6 +68,7 @@ class Fake:
     agent_gids: CommandResult = field(default_factory=lambda: ok(b"1000 100\n"))
     agent_gid: CommandResult = field(default_factory=lambda: ok(b"1000\n"))
     agent_sudo: CommandResult = field(default_factory=fail)
+    agent_probe: CommandResult = field(default_factory=lambda: ok(b"present\n"))
     agent_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
     agent_mnt: CommandResult = field(default_factory=lambda: ok(b"c\nwsl\nwslg\n"))
     agent_drive: CommandResult = field(default_factory=ok)
@@ -70,6 +77,7 @@ class Fake:
     runner_gids: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     runner_gid: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     runner_sudo: CommandResult = field(default_factory=fail)
+    runner_probe: CommandResult = field(default_factory=lambda: ok(b"present\n"))
     runner_podman: CommandResult = field(default_factory=lambda: ok(PODMAN_OK))
     bom: bool = True
     rows: list[tuple[str, str, str]] = field(
@@ -91,7 +99,7 @@ class Fake:
             if self.verbose is not None:
                 return self.verbose
             return ok(u16(listing(self.rows, self.header), self.bom))
-        if a[:2] == ["wsl.exe", "-d"] and a[3] == "-u" and a[5] == "--":
+        if a[:2] == ["wsl.exe", "-d"] and a[3] == "-u" and a[5] == "--exec":
             return self._inside(a[2], a[6:])
         return fail(99)
 
@@ -109,6 +117,8 @@ class Fake:
             return self.agent_gid if agent else self.runner_gid
         if cmd == ["cat", "/proc/mounts"] and agent:
             return self.agent_mounts
+        if cmd == ["sh", "-c", SUDO_PROBE]:
+            return self.agent_probe if agent else self.runner_probe
         if cmd == ["sudo", "-n", "true"]:
             return self.agent_sudo if agent else self.runner_sudo
         if cmd == ["ls", "-A", "/mnt"]:
@@ -497,6 +507,7 @@ ALLOWED_INSIDE = [
     ["id", "-G", "{user}"],
     ["id", "-g", "{user}"],
     ["cat", "/proc/mounts"],
+    ["sh", "-c", SUDO_PROBE],
     ["sudo", "-n", "true"],
     ["ls", "-A", "/mnt"],
     ["ls", "-A", "/mnt/c"],
@@ -519,14 +530,14 @@ def test_only_read_only_commands_are_issued() -> None:
             assert call[:2] == ["wsl.exe", "-d"], call
             assert call[2] in {AGENT_D, RUNNER_D}
             assert call[3] == "-u"
-            assert call[5] == "--"
+            assert call[5] == "--exec"
             cmd = call[6:]
             assert any(
                 cmd == [p.format(user=u) for p in allowed]
                 for allowed in ALLOWED_INSIDE
                 for u in (AGENT_U, RUNNER_U)
             ), call
-            if cmd[0] in {"sudo", "podman"}:
+            if cmd[0] in {"sudo", "podman", "sh"}:
                 assert call[4] in {AGENT_U, RUNNER_U}
             else:
                 assert call[4] == "root"
@@ -577,3 +588,21 @@ def test_mounts_unclear_is_wrong(result: CommandResult) -> None:
 def test_other_9p_mounts_are_not_drives() -> None:
     line = "x /y 9p rw,aname=drvfsx;path=x 0 0\n"
     assert drives(Fake(agent_mounts=ok((MOUNTS + line).encode()))) == "ok"
+
+
+def test_no_sudo_binary_counts_as_no_sudo() -> None:
+    s = statuses(Fake(agent_probe=ok(b"absent\n"), runner_probe=ok(b"absent\n")))
+    assert s["agent_user_no_sudo"] == "ok" and s["runner_user_no_sudo"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "probe", [fail(127), fail(1), ok(b""), ok(b"absent"), ok(b"maybe\n"), ok(b"absent\nx\n")]
+)
+def test_sudo_probe_that_did_not_answer_is_not_ok(probe: CommandResult) -> None:
+    s = statuses(Fake(agent_probe=probe, agent_sudo=fail(1)))
+    assert s["agent_user_no_sudo"] == "wrong"
+
+
+def test_privileged_group_is_wrong_even_without_sudo() -> None:
+    s = statuses(Fake(agent_probe=ok(b"absent\n"), agent_groups=ok(b"alice sudo\n")))
+    assert s["agent_user_no_sudo"] == "wrong"

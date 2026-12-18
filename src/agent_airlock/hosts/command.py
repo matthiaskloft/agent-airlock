@@ -1,20 +1,27 @@
 """The one interface through which `install` and `selftest` touch the host.
 
-Every command is an argument list; no shell is ever started and no shell string is built. Tests
+Every command is an argument list and is started without a shell on Windows; no shell string
+is built. Inside a WSL instance commands are started with `wsl.exe ... --exec`, which runs them
+without the instance's shell (with `--` the rest of the line would go to that shell). Tests
 substitute a fake that records the calls and returns recorded outputs.
 """
 
 from __future__ import annotations
 
-import hashlib
 import subprocess
+import threading
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol
 
+from agent_airlock.files import ReadError, sha256_limited
 from agent_airlock.hosts.windows import CommandResult
 
-# Return code reported when a command could not be started or timed out.
+# Return code reported when a command could not be started, timed out or printed too much.
 NOT_STARTED = 127
+# Most bytes kept from each of stdout and stderr; a command that prints more is stopped.
+MAX_OUTPUT = 8 * 1024 * 1024
+# Largest image file that is hashed.
+MAX_IMAGE_BYTES = 16 * 1024 * 1024 * 1024
 
 
 class Host(Protocol):
@@ -33,6 +40,20 @@ class Host(Protocol):
         ...
 
 
+def _drain(
+    stream: IO[bytes], keep: list[bytes], over: threading.Event, proc: subprocess.Popen[bytes]
+) -> None:
+    """Read a stream to its end, keeping at most MAX_OUTPUT bytes; set `over` beyond that."""
+    size = 0
+    while chunk := stream.read(1 << 16):
+        if size + len(chunk) > MAX_OUTPUT:
+            over.set()
+            proc.kill()
+            continue  # keep reading so the process is not blocked on a full pipe
+        keep.append(chunk)
+        size += len(chunk)
+
+
 class RealHost:
     """The real host: subprocess without a shell, and the local file system."""
 
@@ -40,33 +61,53 @@ class RealHost:
         self, argv: list[str], *, stdin: bytes | None = None, timeout: int = 60
     ) -> CommandResult:
         try:
-            done = subprocess.run(
+            proc = subprocess.Popen(
                 list(argv),
-                input=stdin if stdin is not None else b"",
-                capture_output=True,
-                timeout=timeout,
-                check=False,
+                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-        except (subprocess.TimeoutExpired, OSError):
+        except (OSError, ValueError):
             return CommandResult(NOT_STARTED, b"", b"")
-        return CommandResult(done.returncode, done.stdout, done.stderr)
+        assert proc.stdout is not None and proc.stderr is not None
+        out: list[bytes] = []
+        err: list[bytes] = []
+        over = threading.Event()
+        readers = [
+            threading.Thread(target=_drain, args=(proc.stdout, out, over, proc), daemon=True),
+            threading.Thread(target=_drain, args=(proc.stderr, err, over, proc), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+        try:
+            if stdin is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin)
+                    proc.stdin.close()
+                except OSError:
+                    pass  # the process ended early; its return code tells
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            for reader in readers:
+                reader.join(timeout=5)
+            return CommandResult(NOT_STARTED, b"", b"")
+        for reader in readers:
+            reader.join(timeout=5)
+        if over.is_set() or any(reader.is_alive() for reader in readers):
+            return CommandResult(NOT_STARTED, b"", b"")
+        return CommandResult(code, b"".join(out), b"".join(err))
 
     def exists(self, path: str) -> bool:
         p = Path(path)
         return p.exists() or p.is_symlink()
 
     def sha256(self, path: str) -> str | None:
-        p = Path(path)
-        if p.is_symlink() or not p.is_file():
-            return None
-        digest = hashlib.sha256()
         try:
-            with p.open("rb") as handle:
-                while chunk := handle.read(1 << 20):
-                    digest.update(chunk)
-        except OSError:
+            return sha256_limited(Path(path), MAX_IMAGE_BYTES)
+        except ReadError:
             return None
-        return digest.hexdigest()
 
 
 def display(argv: list[str]) -> str:

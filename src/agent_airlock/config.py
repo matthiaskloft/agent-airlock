@@ -86,9 +86,10 @@ _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
 _ENTRY_ARG = "[\\x20-\\x7e]{1,4096}"
 _IMAGE_NAME = "[a-z0-9][a-z0-9._-]{0,63}"
-# https only, a plain lower-case host name, no user part, no query and no fragment.
+# https only, a plain lower-case host name, no user part, no query, no fragment and no %
+# (a printed download line must mean the same in cmd.exe and PowerShell).
 _IMAGE_URL = (
-    "https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/%+-]{1,1000}"
+    "https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/+-]{1,1000}"
 )
 _HEX64 = "[0-9a-f]{64}"
 

@@ -1,17 +1,21 @@
-"""`selftest`: gate and ledger checks for real, container and agent checks against a fake host."""
+"""`selftest`: gate and ledger checks for real, container and agent checks against a fake host.
+
+Rule under test: ok needs positive evidence; a probe that could not run is not_run, never ok.
+"""
 
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from collections.abc import Callable
 
 import pytest
 from fakehost import FakeHost, fail, ok, u16
 
+from agent_airlock import export
 from agent_airlock import selftest as st
 from agent_airlock.config import Config, ExportRules, RunSettings, WindowsHost
 from agent_airlock.hosts import windows_selftest as ws
-from agent_airlock.hosts.windows import CommandResult
+from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 
 DIGEST = "sha256:" + "1f" * 32
 RULES = ExportRules(max_lines=1, estimate_digits=4, n_base=10, count_base=5, count_mask_below=10)
@@ -30,6 +34,18 @@ NET_OK = (
     b"Iface\tDestination\tGateway\n---airlock---\nrefused\n"
 )
 PRIV_OK = b"65534\n65534\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nNoNewPrivs:\t1\n"
+NOT_STARTED = CommandResult(127, b"", b"")
+Respond = Callable[[tuple[str, ...], bytes | None], CommandResult | None]
+
+
+# --- outcomes and exit code ------------------------------------------------------------------
+
+
+def test_exit_code() -> None:
+    assert st.exit_code([st.ok("a", "")]) == 0
+    assert st.exit_code([st.ok("a", ""), st.not_run("b", "")]) == 2
+    assert st.exit_code([st.not_run("b", ""), st.failed("c", "")]) == 1
+    assert st.exit_code([]) == 2
 
 
 # --- gate and ledger, for real ---------------------------------------------------------------
@@ -58,13 +74,19 @@ def test_gate_checks_fit_any_allowed_rules(rules: ExportRules) -> None:
     assert all(r.status == "ok" for r in st.gate_checks(rules, SECRET, None))
 
 
-def test_planted_export_without_the_secret_fails() -> None:
+def test_planted_export_without_the_secret_is_not_run() -> None:
     results = {r.name: r for r in st.gate_checks(RULES, SECRET, st.good_export(RULES))}
+    assert results["secret_not_in_refusal_or_ledger"].status == "not_run"
+
+
+def test_planted_export_that_passes_the_gate_fails() -> None:
+    passing = st.good_export(RULES).replace(b"selftest\tall", b"selftest\t" + SECRET.encode())
+    results = {r.name: r for r in st.gate_checks(RULES, SECRET, passing)}
     assert results["secret_not_in_refusal_or_ledger"].status == "failed"
 
 
-def test_bad_secret_form_fails_closed() -> None:
-    assert [r.status for r in st.gate_checks(RULES, "Not Allowed!", None)] == ["failed"]
+def test_bad_secret_form_is_not_run() -> None:
+    assert [r.status for r in st.gate_checks(RULES, "Not Allowed!", None)] == ["not_run"]
 
 
 def test_invented_secret_has_the_expected_form() -> None:
@@ -73,43 +95,62 @@ def test_invented_secret_has_the_expected_form() -> None:
     assert st._SECRET.fullmatch(first)
 
 
-def test_refusal_text_holds_codes_not_values() -> None:
-    from agent_airlock import export
+def test_refusal_text_is_the_command_lines_own_output(capsys: pytest.CaptureFixture[str]) -> None:
+    from agent_airlock import cli
 
     _, findings = export.parse_export(st.secret_export(SECRET), RULES)
     text = st.refusal_text(findings)
+    cli._print_findings(findings)
+    assert text == capsys.readouterr().out
     assert "bad_value" in text and SECRET not in text
 
 
 # --- parsing container output ----------------------------------------------------------------
 
 
-def test_parse_network_accepts_only_lo_no_route_and_refused() -> None:
-    assert st.parse_network(NET_OK) is None
-    assert st.parse_network(NET_OK.replace(b"    lo:", b"  eth0: 1\n    lo:")) is not None
-    assert st.parse_network(NET_OK.replace(b"Gateway\n", b"Gateway\neth0\t0\t1\n")) is not None
-    assert st.parse_network(NET_OK.replace(b"refused", b"connected")) is not None
-    assert st.parse_network(NET_OK.replace(b"refused", b"no_tool")) is not None
-    assert st.parse_network(b"garbage") is not None
-    assert st.parse_network(b"\xff") is not None
+@pytest.mark.parametrize(
+    ("raw", "status"),
+    [
+        (NET_OK, "ok"),
+        (NET_OK.replace(b"    lo:", b"  eth0: 1\n    lo:"), "failed"),
+        (NET_OK.replace(b"Gateway\n", b"Gateway\neth0\t0\t1\n"), "failed"),
+        (NET_OK.replace(b"refused", b"connected"), "failed"),
+        (NET_OK.replace(b"refused", b"no_tool"), "not_run"),
+        (NET_OK.replace(b"refused\n", b""), "not_run"),
+        (b"garbage", "not_run"),
+        (b"\xff", "not_run"),
+        (b"---airlock---\n---airlock---\nrefused\n", "not_run"),
+    ],
+)
+def test_parse_network(raw: bytes, status: str) -> None:
+    assert st.parse_network(raw)[0] == status
 
 
-def test_parse_privileges() -> None:
-    assert st.parse_privileges(PRIV_OK) is None
-    assert st.parse_privileges(PRIV_OK.replace(b"65534\n65534", b"0\n0")) is not None
-    assert st.parse_privileges(PRIV_OK.replace(b"CapEff:\t0000", b"CapEff:\t00a0")) is not None
-    assert st.parse_privileges(PRIV_OK.replace(b"NoNewPrivs:\t1", b"NoNewPrivs:\t0")) is not None
-    assert st.parse_privileges(PRIV_OK.replace(b"CapPrm", b"CapBnd")) is not None
-    assert st.parse_privileges(b"") is not None
+@pytest.mark.parametrize(
+    ("raw", "status"),
+    [
+        (PRIV_OK, "ok"),
+        (PRIV_OK.replace(b"65534\n65534", b"0\n0"), "failed"),
+        (PRIV_OK.replace(b"CapEff:\t0000", b"CapEff:\t00a0"), "failed"),
+        (PRIV_OK.replace(b"NoNewPrivs:\t1", b"NoNewPrivs:\t0"), "failed"),
+        (PRIV_OK.replace(b"CapPrm", b"CapBnd"), "not_run"),
+        (PRIV_OK.replace(b"CapEff:\t0000000000000000", b"CapEff:\t"), "not_run"),
+        (b"", "not_run"),
+    ],
+)
+def test_parse_privileges(raw: bytes, status: str) -> None:
+    assert st.parse_privileges(raw)[0] == status
 
 
 # --- container checks against a fake runner instance -----------------------------------------
+
+PREFIX = ("wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec")
 
 
 class Runner:
     """Answers the commands of the container checks; the prefix is stripped first."""
 
-    def __init__(self, prefix: tuple[str, ...], **faults: CommandResult) -> None:
+    def __init__(self, prefix: tuple[str, ...] = PREFIX, **faults: CommandResult) -> None:
         self.prefix = prefix
         self.faults = faults
         self.removed = False
@@ -132,81 +173,111 @@ class Runner:
             if script == st.NETWORK_SCRIPT:
                 return self.faults.get("network", ok(NET_OK))
             if script == st.PRIVILEGE_SCRIPT:
-                return ok(PRIV_OK)
+                return self.faults.get("privileges", ok(PRIV_OK))
             if script == st.SECRET_SCRIPT:
-                return ok()
+                return self.faults.get("secret", ok())
         if cmd == ("cat", f"{FOLDER}/out/export.tsv"):
-            return ok(st.secret_export(SECRET))
+            return self.faults.get("export", ok(st.secret_export(SECRET)))
         if cmd == ("podman", "unshare", "rm", "-rf", "--", FOLDER):
             self.removed = True
             return ok()
         if cmd == ("test", "-e", FOLDER):
-            return fail(1) if self.removed else ok()
+            return self.faults.get("gone", fail(1) if self.removed else ok())
         return None
 
 
-PREFIX = ("wsl.exe", "-d", "lab-runner", "-u", "bob", "--")
+def containers(runner: Runner, digest: str = DIGEST) -> tuple[dict[str, str], bytes | None]:
+    results, planted = st.container_checks(
+        CONFIG, FakeHost(responders=[runner]), list(PREFIX), digest, SECRET
+    )
+    return {r.name: r.status for r in results}, planted
 
 
 def test_container_checks_pass_and_clean_up() -> None:
-    runner = Runner(PREFIX)
-    host = FakeHost(responders=[runner])
-    results, planted = st.container_checks(CONFIG, host, list(PREFIX), DIGEST, SECRET)
-    assert [(r.name, r.status) for r in results] == [
-        ("container_no_network", "ok"),
-        ("container_unprivileged", "ok"),
-        ("container_secret_export", "ok"),
-        ("selftest_cleanup", "ok"),
-    ]
+    runner = Runner()
+    statuses, planted = containers(runner)
+    assert statuses == {
+        "container_no_network": "ok",
+        "container_unprivileged": "ok",
+        "container_secret_export": "ok",
+        "selftest_cleanup": "ok",
+    }
     assert planted == st.secret_export(SECRET)
     assert runner.removed
 
 
-def test_container_checks_clean_up_when_a_container_fails() -> None:
-    runner = Runner(PREFIX, network=fail(125))
-    results, _ = st.container_checks(
-        CONFIG, FakeHost(responders=[runner]), list(PREFIX), DIGEST, SECRET
-    )
-    assert {r.name: r.status for r in results}["container_no_network"] == "failed"
+@pytest.mark.parametrize(
+    ("fault", "check"),
+    [
+        ("network", "container_no_network"),
+        ("privileges", "container_unprivileged"),
+        ("secret", "container_secret_export"),
+    ],
+)
+def test_a_container_that_does_not_start_is_not_run(fault: str, check: str) -> None:
+    runner = Runner(**{fault: NOT_STARTED})
+    statuses, _ = containers(runner)
+    assert statuses[check] == "not_run"
     assert runner.removed
 
 
-def test_container_checks_fail_on_an_unapproved_image() -> None:
-    runner = Runner(PREFIX)
-    other = "sha256:" + "2e" * 32
-    results, planted = st.container_checks(
-        CONFIG, FakeHost(responders=[runner]), list(PREFIX), other, SECRET
-    )
+def test_an_export_without_the_secret_is_not_run() -> None:
+    # What a shell outside the container would have done: expand the secret to nothing.
+    empty = st.HEADER.encode() + b"selftest\tall\tgroup\tcount\t\n"
+    statuses, planted = containers(Runner(export=ok(empty)))
+    assert statuses["container_secret_export"] == "not_run"
     assert planted is None
-    assert [r.status for r in results[:3]] == ["failed"] * 3
+
+
+def test_an_unreadable_export_is_not_run() -> None:
+    statuses, planted = containers(Runner(export=NOT_STARTED))
+    assert statuses["container_secret_export"] == "not_run" and planted is None
+
+
+def test_unapproved_image_is_not_run() -> None:
+    runner = Runner()
+    statuses, planted = containers(runner, "sha256:" + "2e" * 32)
+    assert planted is None
+    assert [statuses[n] for n in st.CONTAINER_NAMES] == ["not_run"] * 3
     assert runner.removed
 
 
 @pytest.mark.parametrize("out", [b"/tmp/other\n", b"/tmp/airlock-selftest.a/../x\n", b""])
-def test_container_checks_refuse_an_odd_temporary_folder(out: bytes) -> None:
+def test_odd_temporary_folder_is_not_run(out: bytes) -> None:
     host = FakeHost(responders=[lambda argv, _: ok(out)])
     results, planted = st.container_checks(CONFIG, host, list(PREFIX), DIGEST, SECRET)
-    assert planted is None and all(r.status == "failed" for r in results)
+    assert planted is None and all(r.status == "not_run" for r in results)
     assert len(host.calls) == 1  # nothing else was run, nothing was removed
 
 
-def test_container_checks_report_a_failed_cleanup() -> None:
-    runner = Runner(PREFIX, test=ok())
-    results, _ = st.container_checks(
-        CONFIG, FakeHost(responders=[runner]), list(PREFIX), DIGEST, SECRET
-    )
-    assert results[-1] == st.failed("selftest_cleanup", "the temporary folder is still there")
+def test_folders_that_cannot_be_prepared_are_not_run() -> None:
+    runner = Runner(mkdir=NOT_STARTED)
+    statuses, _ = containers(runner)
+    assert [statuses[n] for n in st.CONTAINER_NAMES] == ["not_run"] * 3
+    assert runner.removed
+
+
+@pytest.mark.parametrize(
+    ("gone", "status"), [(ok(), "failed"), (NOT_STARTED, "not_run"), (fail(2), "not_run")]
+)
+def test_cleanup_needs_evidence(gone: CommandResult, status: str) -> None:
+    statuses, _ = containers(Runner(gone=gone))
+    assert statuses["selftest_cleanup"] == status
 
 
 # --- the Windows selftest as a whole ---------------------------------------------------------
 
 CONF = b"[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n"
 PODMAN_OK = json.dumps({"host": {"security": {"rootless": True}}}).encode()
+BINFMT_LIST = b"WSLInterop\nregister\nstatus\n"
 
 
 def windows_responder(
-    interop: bytes = b"disabled\ninterpreter /init\n", start_program: bool = False
-) -> object:
+    *,
+    status: CommandResult | None = None,
+    interop: CommandResult | None = None,
+    listing: CommandResult | None = None,
+) -> Respond:
     def respond(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
         if argv == ("wsl.exe", "--version"):
             return ok(u16("2.6.3\r\n"))
@@ -218,6 +289,7 @@ def windows_responder(
             )
         if argv[:2] != ("wsl.exe", "-d"):
             return None
+        assert argv[5] == "--exec"
         cmd = argv[6:]
         if cmd == ("cat", "/etc/wsl.conf"):
             return ok(CONF)
@@ -229,30 +301,29 @@ def windows_responder(
             return ok(cmd[2].encode() + b"\n")
         if cmd[0] == "id":
             return ok(b"1000\n")
-        if cmd[0] == "sudo":
-            return fail(1)
+        if cmd == ("sh", "-c", SUDO_PROBE):
+            return ok(b"absent\n")
         if cmd == ("ls", "-A", "/mnt"):
             return ok(b"wsl\n")
         if cmd[:2] == ("podman", "info"):
             return ok(PODMAN_OK)
-        if cmd == ("true",):
-            return ok()
-        if cmd[0] in ("cmd.exe", "powershell.exe"):
-            return ok() if start_program else fail(1)
         if cmd == ("ls", "-A", ws.BINFMT):
-            return ok(b"WSLInterop\nregister\nstatus\n")
+            return listing or ok(BINFMT_LIST)
+        if cmd == ("cat", f"{ws.BINFMT}/status"):
+            return status or ok(b"enabled\n")
         if cmd == ("cat", f"{ws.BINFMT}/WSLInterop"):
-            return ok(interop)
+            return interop or ok(b"disabled\ninterpreter /init\n")
         return None
 
     return respond
 
 
-def run_windows(**kwargs: object) -> dict[str, str]:
-    host = FakeHost(responders=[windows_responder(**kwargs), Runner(PREFIX)])  # type: ignore[list-item]
+def run_windows(*first: Respond, **kwargs: CommandResult) -> dict[str, str]:
+    host = FakeHost(responders=[*first, windows_responder(**kwargs), Runner()])
     results = ws.selftest(CONFIG, host, DIGEST, SECRET)
     for argv, _ in host.calls:
         assert "--unregister" not in argv and "--import" not in argv
+        assert "cmd.exe" not in argv and "powershell.exe" not in argv
     return {r.name: r.status for r in results}
 
 
@@ -273,33 +344,61 @@ def test_windows_selftest_all_ok() -> None:
     assert set(statuses.values()) == {"ok"}, statuses
 
 
-def test_windows_selftest_fails_when_interop_is_enabled() -> None:
-    assert run_windows(interop=b"enabled\n")["agent_no_windows_programs"] == "failed"
+def test_globally_disabled_binfmt_is_ok() -> None:
+    assert run_windows(status=ok(b"disabled\n"))["agent_no_windows_programs"] == "ok"
 
 
-def test_windows_selftest_fails_when_a_windows_program_starts() -> None:
-    assert run_windows(start_program=True)["agent_no_windows_programs"] == "failed"
+def test_no_interop_handler_registered_is_ok() -> None:
+    listing = ok(b"register\nstatus\n")
+    assert run_windows(listing=listing)["agent_no_windows_programs"] == "ok"
 
 
-def test_windows_selftest_without_a_runner_fails_the_data_zone_checks() -> None:
+def test_enabled_interop_handler_fails() -> None:
+    assert run_windows(interop=ok(b"enabled\n"))["agent_no_windows_programs"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"listing": NOT_STARTED},
+        {"listing": ok(b"")},  # binfmt_misc not mounted: nothing can be concluded
+        {"listing": ok(b"WSLInterop\n")},
+        {"listing": ok(b"register\nstatus\nbad name\n")},
+        {"status": NOT_STARTED},
+        {"status": ok(b"maybe\n")},
+        {"interop": NOT_STARTED},
+        {"interop": ok(b"")},
+    ],
+)
+def test_interop_probe_that_could_not_look_is_not_run(kwargs: dict[str, CommandResult]) -> None:
+    assert run_windows(**kwargs)["agent_no_windows_programs"] == "not_run"
+
+
+def test_without_a_runner_the_data_zone_checks_are_not_run() -> None:
     def no_podman(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
         return fail(127) if "podman" in argv else None
 
-    host = FakeHost(responders=[no_podman, windows_responder()])  # type: ignore[list-item]
-    statuses = {r.name: r.status for r in ws.selftest(CONFIG, host, DIGEST, SECRET)}
-    assert statuses["container_no_network"] == "failed"
-    assert statuses["secret_not_in_refusal_or_ledger"] == "failed"
+    statuses = run_windows(no_podman)
+    assert statuses["container_no_network"] == "not_run"
+    assert statuses["secret_not_in_refusal_or_ledger"] == "not_run"
     assert statuses["gate_accepts_good_export"] == "ok"
 
 
-def test_windows_selftest_fails_drives_when_doctor_does() -> None:
+def test_drives_fail_when_doctor_sees_a_drive() -> None:
     def drive(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
-        return (
-            ok(b"C:\\ /mnt/c 9p rw,aname=drvfs;path=C:\\ 0 0\n")
-            if argv[6:] == ("cat", "/proc/mounts")
-            else None
-        )
+        if argv[6:] == ("cat", "/proc/mounts"):
+            return ok(b"C:\\ /mnt/c 9p rw,aname=drvfs;path=C:\\ 0 0\n")
+        return None
 
-    host = FakeHost(responders=[drive, windows_responder(), Runner(PREFIX)])  # type: ignore[list-item]
-    statuses = {r.name: r.status for r in ws.selftest(replace(CONFIG), host, DIGEST, SECRET)}
-    assert statuses["agent_no_windows_drives"] == "failed"
+    assert run_windows(drive)["agent_no_windows_drives"] == "failed"
+
+
+def test_drives_not_run_when_the_agent_instance_is_missing() -> None:
+    def gone(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if argv == ("wsl.exe", "--list", "--quiet"):
+            return ok(u16("lab-runner\r\n"))
+        return None
+
+    statuses = run_windows(gone)
+    assert statuses["agent_no_windows_drives"] == "not_run"
+    assert statuses["agent_no_windows_programs"] == "not_run"
