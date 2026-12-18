@@ -397,8 +397,9 @@ def test_output_that_is_not_plain_files_is_refused_and_removed(
 
 
 def test_the_inode_cap_holds_inside(image_digest: str, folders: Folders) -> None:
+    # touch, not a redirection: a failed redirection of a built-in ends a non-interactive sh.
     script = (
-        f"i=0; while [ $i -lt {OUT_ENTRIES + 10} ]; do : > /out/f$i 2>/dev/null || break; "
+        f"i=0; while [ $i -lt {OUT_ENTRIES + 10} ]; do touch /out/f$i 2>/dev/null || break; "
         "i=$((i+1)); done; echo $i"
     )
     result = run_in_container(image_digest, folders, script)

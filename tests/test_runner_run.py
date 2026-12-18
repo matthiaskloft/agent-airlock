@@ -318,14 +318,14 @@ def test_no_other_run(calls: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class FakeFs:
-    def __init__(self, blocks: int, files: int, frsize: int = 4096) -> None:
+    def __init__(self, blocks: int, files: int, frsize: int = 1024) -> None:
         self.f_blocks = blocks
         self.f_frsize = frsize
         self.f_files = files
 
 
 def fake_statvfs(monkeypatch: pytest.MonkeyPatch, total: int, files: int = 64) -> None:
-    monkeypatch.setattr(os, "statvfs", lambda _path: FakeFs(total // 4096, files), raising=False)
+    monkeypatch.setattr(os, "statvfs", lambda _path: FakeFs(total // 1024, files), raising=False)
 
 
 def test_output_area_within_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -961,7 +961,9 @@ def test_interrupt_during_the_run_leaves_the_output_untouched(
     with_partial_output(monkeypatch, run_paths)
     with pytest.raises(KeyboardInterrupt):
         runner.run_container(config(time_limit=1000), run_paths, DIGEST, podman=FAKE)
-    assert removed(calls)
+    lines = logged(calls)
+    assert any(line.startswith("rm --force --time=0 --ignore airlock-run-") for line in lines)
+    assert any(line.startswith("container exists airlock-run-") for line in lines)
     refused_next(monkeypatch, run_paths)
 
 
