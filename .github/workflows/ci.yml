@@ -135,7 +135,8 @@ jobs:
             sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
               HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" "$@"
           }
+          install -m 0644 .github/runner_ci.py /tmp/runner_ci.py
+          cd /tmp  # the checkout is not readable by the runner user
           as_runner podman pull "$AIRLOCK_TEST_IMAGE"
           digest="sha256:$(as_runner podman image inspect --format '{{.Id}}' "$AIRLOCK_TEST_IMAGE")"
-          install -m 0644 .github/runner_ci.py /tmp/runner_ci.py
-          cd /tmp && as_runner /opt/airlock/venv/bin/python -I /tmp/runner_ci.py selftest "$digest"
+          as_runner /opt/airlock/venv/bin/python -I /tmp/runner_ci.py selftest "$digest"
