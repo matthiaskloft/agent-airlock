@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_airlock import binding
 from agent_airlock.config import (
     ConfigError,
     ExportRules,
@@ -23,6 +24,9 @@ n_base = 10
 count_base = 1
 count_mask_below = 10
 
+[limits]
+runs_per_day = 0
+
 [run]
 entry = ["tool", "render", "main.qmd"]
 steps = ["read", "prepare", "export"]
@@ -36,11 +40,8 @@ log_size = "1m"
 """
 
 FULL = (
-    BASE
+    BASE.replace("runs_per_day = 0", "runs_per_day = 3")
     + """
-[limits]
-runs_per_day = 3
-
 [image]
 digests = ["sha256:"""
     + "a" * 64
@@ -178,9 +179,6 @@ def test_refused(old: str, new: str) -> None:
 @pytest.mark.parametrize(
     "extra",
     [
-        "[limits]\nruns_per_day = -1\n",
-        "[limits]\nruns_per_day = true\n",
-        "[limits]\n",
         '[image]\ndigests = ["sha256:abc"]\n',
         '[image]\ndigests = ["sha256:' + "A" * 64 + '"]\n',
         '[image]\ndigests = ["sha256:' + "a" * 64 + '", "sha256:' + "a" * 64 + '"]\n',
@@ -194,7 +192,15 @@ def test_optional_tables_refused(extra: str) -> None:
         parse_config(BASE + extra)
 
 
-@pytest.mark.parametrize("missing", ["[project]", "[export]", "[run]"])
+@pytest.mark.parametrize(
+    "new", ["runs_per_day = -1", "runs_per_day = true", "", 'runs_per_day = "2"']
+)
+def test_limits_refused(new: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_config(BASE.replace("runs_per_day = 0", new))
+
+
+@pytest.mark.parametrize("missing", ["[project]", "[export]", "[limits]", "[run]"])
 def test_required_tables(missing: str) -> None:
     text = BASE.replace(missing, "[unused]")
     with pytest.raises(ConfigError):
@@ -334,3 +340,16 @@ def test_run_limits_parsed() -> None:
     run = parse_config(BASE).run
     assert (run.cpus, run.time_limit, run.output_size, run.log_size) == ("2", 3600, "64m", "1m")
     assert run.output_entries == 10000
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("name", ["templates/airlock.toml", "examples/airlock.toml"])
+def test_shipped_configurations_load_and_are_complete(name: str) -> None:
+    """Both load, and both have what an approval binds and a run needs: an image list too."""
+
+    config = load_config(ROOT / name)
+    assert len(config.image_digests) >= 1
+    bound = binding.binding_of(config, "11" * 32, "0" * 40)
+    assert all(len(getattr(bound, f)) == 64 for f in ("settings", "images", "run", "limits"))

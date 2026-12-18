@@ -15,6 +15,9 @@ n_base = 10
 count_base = 1
 count_mask_below = 10
 
+[limits]
+runs_per_day = 2
+
 [run]
 entry = ["tool"]
 steps = ["read"]
