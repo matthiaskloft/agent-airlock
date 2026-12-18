@@ -74,8 +74,11 @@ def test_tmpfs_size_is_rounded_down_to_pages(size: int, page: int, expected: int
 def test_launcher_runs_the_kit_with_the_fixed_config() -> None:
     text = linux.launcher().decode()
     assert text.startswith("#!/bin/sh\n")
-    assert f'exec {linux.VENV}/bin/airlock --config {linux.CONFIG_PATH} "$@"\n' in text
-    assert 'XDG_RUNTIME_DIR="/run/user/$(id -u)"' in text
+    assert f'{linux.VENV}/bin/airlock --config {linux.CONFIG_PATH} "$@"\n' in text
+    # A clean environment: only the search path, HOME, LANG and the runtime folder.
+    assert "exec /usr/bin/env -i PATH=" in text
+    assert 'XDG_RUNTIME_DIR="/run/user/$uid"' in text and 'HOME="$home"' in text
+    assert text.count("exec ") == 1
 
 
 def test_delegation_drop_in() -> None:

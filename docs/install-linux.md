@@ -160,13 +160,17 @@ WantedBy=multi-user.target
 case "${1-}" in
   ""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;
 esac
-XDG_RUNTIME_DIR="/run/user/$(id -u)"
-export XDG_RUNTIME_DIR
-exec /opt/airlock/venv/bin/airlock --config /etc/airlock/airlock.toml "$@"
+uid=$(/usr/bin/id -u)
+home=$(/usr/bin/getent passwd "$uid" | /usr/bin/cut -d: -f6)
+exec /usr/bin/env -i PATH=<fixed> HOME="$home" LANG=C.UTF-8 \
+  XDG_RUNTIME_DIR="/run/user/$uid" /opt/airlock/venv/bin/airlock --config /etc/airlock/airlock.toml "$@"
 ```
 
 The launcher refuses an option before the subcommand, so no second `--config` can replace the
-fixed one. `XDG_RUNTIME_DIR` is set because a command started by `wsl.exe --exec` has no login
+fixed one. It starts the kit in a clean environment: no variable of the caller's (such as
+`PYTHONPATH` or `XDG_CONFIG_HOME`) reaches the kit or Podman. On GitHub's Ubuntu machine,
+`sudo` passed on the caller's `XDG_CONFIG_HOME`, and Podman then read another user's
+configuration. `XDG_RUNTIME_DIR` is set because a command started by `wsl.exe --exec` has no login
 session, and rootless Podman needs the runtime folder that lingering keeps.
 
 ## 4 The launcher on Windows
@@ -198,7 +202,7 @@ issues only read commands.
 | `subids` | the user has one range of at least 65536 in each of `/etc/subuid` and `/etc/subgid`, overlapping no other entry |
 | `linger` | `/var/lib/systemd/linger/<user>` exists |
 | `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
-| `podman_rootless` | `podman info` as the user shows rootless, cgroup v2 and the cgroup manager `systemd` (so each container's scope is made under the user's systemd manager, whose delegated controllers `cgroup_delegated` checks). Its `cgroupControllers` are not used: Podman reads them from the cgroup of the process that asks, which under `sudo` or `wsl.exe --exec` is the caller's |
+| `podman_rootless` | `podman info` as the user, in a clean environment (`env -i` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`), shows rootless, cgroup v2 and the cgroup manager `systemd` (so each container's scope is made under the user's systemd manager, whose delegated controllers `cgroup_delegated` checks). Its `cgroupControllers` are not used: Podman reads them from the cgroup of the process that asks, which under `sudo` or `wsl.exe --exec` is the caller's |
 | `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
 | `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, and the wheel still has the pinned hash |
 

@@ -100,7 +100,7 @@ jobs:
         continue-on-error: true
         run: |
           uid=$(id -u "$RUNNER_USER")
-          sudo -n -H -u "$RUNNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" podman info \
+          sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/bin:/bin HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" XDG_RUNTIME_DIR="/run/user/$uid" podman info \
             --format 'rootless={{.Host.Security.Rootless}} cgroup={{.Host.CgroupsVersion}} manager={{.Host.CgroupManager}} controllers={{.Host.CgroupControllers}}'
           sudo -n -H -u "$RUNNER_USER" -- cat /proc/self/cgroup
           cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
@@ -128,7 +128,11 @@ jobs:
         run: |
           set -u
           uid=$(id -u "$RUNNER_USER")
-          as_runner() { sudo -n -H -u "$RUNNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }
+          # A clean environment: GitHub's runner sets XDG_CONFIG_HOME, which sudo passes on.
+          as_runner() {
+            sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+              HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" "$@"
+          }
           as_runner podman pull "$AIRLOCK_TEST_IMAGE"
           digest="sha256:$(as_runner podman image inspect --format '{{.Id}}' "$AIRLOCK_TEST_IMAGE")"
           install -m 0644 .github/runner_ci.py /tmp/runner_ci.py

@@ -25,7 +25,15 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from agent_airlock.hosts.windows import MISSING, OK, WRONG, Check, CommandResult, wsl_exec
+from agent_airlock.hosts.windows import (
+    FIXED_PATH,
+    MISSING,
+    OK,
+    WRONG,
+    Check,
+    CommandResult,
+    wsl_exec,
+)
 
 KIT_DIR = "/opt/airlock"
 VENV = KIT_DIR + "/venv"
@@ -71,6 +79,7 @@ CHECK_NAMES: tuple[str, ...] = (
 _USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}", re.ASCII)
 _UID_RE = re.compile(r"([1-9][0-9]{0,9})\n?", re.ASCII)
 _PODMAN_VERSION = re.compile(r"podman version ([0-9]{1,4})\.([0-9]{1,4})\.[0-9]{1,6}\S*\n?")
+_HOME = re.compile(r"/[A-Za-z0-9._/-]{0,200}", re.ASCII)
 _STAT_FS = re.compile(r"([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20})\n?", re.ASCII)
 _STAT_DIR = re.compile(r"([0-9]{1,10}) ([0-7]{1,4})\n?", re.ASCII)
 WHEEL_NAME = re.compile(r"agent_airlock-[0-9][0-9A-Za-z.+]{0,40}-py3-none-any\.whl", re.ASCII)
@@ -156,15 +165,18 @@ def output_unit(size: int, entries: int, uid: int | str, gid: int | str) -> byte
 def launcher() -> bytes:
     return (
         "#!/bin/sh\n"
-        "# Written by agent-airlock install. Runs the kit with its fixed configuration and the\n"
-        "# runtime folder rootless podman needs (a command started by wsl.exe has none).\n"
+        "# Written by agent-airlock install. Runs the kit with its fixed configuration in a clean\n"
+        "# environment: nothing of the caller's (PYTHONPATH, XDG_CONFIG_HOME, ...) reaches it,\n"
+        "# only the search path, HOME from the password file and the runtime folder rootless\n"
+        "# podman needs (a command started by wsl.exe has none).\n"
         "# The subcommand must come first: no option before it can replace the configuration.\n"
         'case "${1-}" in\n'
         '  ""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;\n'
         "esac\n"
-        'XDG_RUNTIME_DIR="/run/user/$(id -u)"\n'
-        "export XDG_RUNTIME_DIR\n"
-        f'exec {VENV}/bin/airlock --config {CONFIG_PATH} "$@"\n'
+        "uid=$(/usr/bin/id -u)\n"
+        'home=$(/usr/bin/getent passwd "$uid" | /usr/bin/cut -d: -f6)\n'
+        f'exec /usr/bin/env -i PATH={FIXED_PATH} HOME="$home" LANG=C.UTF-8 \\\n'
+        f'  XDG_RUNTIME_DIR="/run/user/$uid" {VENV}/bin/airlock --config {CONFIG_PATH} "$@"\n'
     ).encode("ascii")
 
 
@@ -273,6 +285,14 @@ class _Doctor:
                 self._uid = parse_uid(done.stdout) if done.returncode == 0 else None
         return self._uid if isinstance(self._uid, int) else None
 
+    def home(self) -> str | None:
+        """The user's home folder from the password file (getent), or None."""
+        done = self._ok(self.t.root("getent", "passwd", self.t.user))
+        fields = done.stdout.decode("ascii", "replace").rstrip("\n").split(":")
+        if done.returncode != 0 or len(fields) != 7 or _HOME.fullmatch(fields[5]) is None:
+            return None
+        return fields[5]
+
     def user_exists(self) -> str:
         if not valid_user(self.t.user):
             return WRONG
@@ -325,9 +345,22 @@ class _Doctor:
         uid = self.uid()
         if uid is None:
             return MISSING
+        home = self.home()
+        if home is None:
+            return WRONG
+        # A clean environment, as the launcher gives the kit: the caller's XDG_CONFIG_HOME and
+        # the like must not decide which configuration podman reads.
         done = self._ok(
             self.t.as_user(
-                "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "podman", "info", "--format", "json"
+                "env",
+                "-i",
+                f"PATH={FIXED_PATH}",
+                f"HOME={home}",
+                f"XDG_RUNTIME_DIR=/run/user/{uid}",
+                "podman",
+                "info",
+                "--format",
+                "json",
             )
         )
         if done.returncode != 0:
