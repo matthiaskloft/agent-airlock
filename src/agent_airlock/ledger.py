@@ -159,12 +159,17 @@ def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
     if not data.endswith(b"\n"):
         last = data.count(b"\n") + 1
         raise LedgerError(f"line {last}: no_final_newline")
-    lines = data.split(b"\n")[:-1]
     entries: list[Entry] = []
     prev = ZERO_HASH
     last_time = ""
-    for number, raw in enumerate(lines, start=1):
-        line = raw + b"\n"
+    start = 0
+    number = 0
+    # One line at a time: a file of nothing but line feeds must not become a huge list first.
+    while start < len(data):
+        end = data.index(b"\n", start) + 1  # found: the data ends with a line feed
+        line = data[start:end]
+        start = end
+        number += 1
         if not line.isascii():
             raise LedgerError(f"line {number}: not_ascii")
         try:

@@ -458,3 +458,12 @@ def test_append_refuses_to_grow_past_the_read_limit(
     monkeypatch.setattr(ledger, "MAX_LEDGER_BYTES", 2 * size)
     add(p, 1)
     assert len(verify(p)) == 2
+
+
+def test_a_flood_of_line_feeds_is_refused_at_the_first_line(tmp_path: Path) -> None:
+    p = tmp_path / "l.jsonl"
+    p.write_bytes(b"\n" * 4_000_000)
+    with pytest.raises(LedgerError, match=r"^line 1: bad_json$"):
+        verify(p)
+    with pytest.raises(LedgerError, match=r"^line 1: bad_json$"):
+        head(p)
