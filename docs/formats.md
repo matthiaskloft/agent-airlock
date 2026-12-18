@@ -421,10 +421,11 @@ limit the host cannot reach is no limit.
 
 **Run time.** Podman's `--timeout` is the first stop: conmon kills the container at the limit. If
 podman has not ended `GRACE_SECONDS` (30) after the limit, the kit kills podman itself (the
-backstop). A run that ended with a non-zero code at or after the limit, or that the kit killed, is
-`timed_out`; its output folder is emptied. The kit's clock starts before podman's, so a run that
-fails on its own in the short window between the limit on the kit's clock and podman's is also
-`timed_out`: this fails closed.
+backstop). A run that ended with a non-zero code at or after `EARLY_SECONDS` (2) before the limit,
+or that the kit killed, is `timed_out`; its output folder is emptied. The margin is needed because
+conmon may end the run before the kit's own clock reaches the limit (seen in CI: a 3 s run ended
+by podman, exit 255, before the kit counted 3 s; probably conmon's whole-second timer). So a run
+that fails on its own within 2 seconds of the limit is also `timed_out`: this fails closed.
 
 **Removal on every path.** However podman ended (on its own, killed by the kit, or its client died
 early while conmon kept the container running), the kit removes the container by name

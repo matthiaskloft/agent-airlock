@@ -47,6 +47,10 @@ _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLL
 
 # Seconds the kit waits beyond the time limit before it kills podman itself (the backstop).
 GRACE_SECONDS = 30
+# conmon's timer may fire before the limit on the kit's clock (seen in CI: a 3 s run ended by
+# podman before the kit counted 3 s). A run that ends non-zero within this many seconds of the
+# limit is taken as timed out: fails closed.
+EARLY_SECONDS = 2
 # Seconds any other podman call (info, rm) may take.
 PODMAN_CALL_SECONDS = 60
 # `podman info` output is read up to this many bytes.
@@ -469,10 +473,12 @@ def supervise(
     limit, the kit kills podman. Then, on every path, the container is removed by name: a podman
     client that ended early may have left conmon and the container running.
 
-    A run that ends with a non-zero code at or after the limit, or that the kit killed, is timed
-    out. This also covers a run that failed on its own between the limit on the kit's clock and
-    podman's (the kit's clock starts first): it fails closed. Raises RunnerError
-    (`container_not_started` for podman's codes 125 to 127, `cleanup_failed`, `podman_hung`).
+    A run that ends with a non-zero code at or after `EARLY_SECONDS` before the limit, or that
+    the kit killed, is timed out: conmon's timer may fire a little early. This also takes a run
+    that failed on its own shortly before the limit as timed out: it fails closed.
+
+    Raises RunnerError (`container_not_started` for podman's codes 125 to 127, `cleanup_failed`,
+    `podman_hung`).
     """
     started = time.monotonic()
     proc, out, err = _start(argv, log_bytes)
@@ -490,7 +496,7 @@ def supervise(
     _force_remove(podman, name)
     out.join(GRACE_SECONDS)
     err.join(GRACE_SECONDS)
-    timed_out = backstop or (code != 0 and elapsed >= time_limit)
+    timed_out = backstop or (code != 0 and elapsed >= time_limit - EARLY_SECONDS)
     if not timed_out and code in NOT_STARTED_CODES:
         raise RunnerError("container_not_started")
     stdout, stdout_truncated = out.result()

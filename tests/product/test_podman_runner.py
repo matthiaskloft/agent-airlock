@@ -252,7 +252,7 @@ def test_sleeping_container_is_killed_at_the_time_limit(
         time_limit=3,
     )
     elapsed = time.monotonic() - started
-    assert result.outcome == "timed_out", explain(result)
+    assert result.outcome == "timed_out", f"after {elapsed:.2f} s: " + explain(result)
     assert not result.backstop, "podman's --timeout did not stop the run; the kit's backstop did"
     assert elapsed < 3 + 25, f"the run took {elapsed:.0f} s"
     assert text(result).strip() == "started"

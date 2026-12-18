@@ -74,6 +74,10 @@ def main() -> int:
         # podman --timeout: the container is killed after the limit; podman exits non-zero.
         time.sleep(int(option(args, "--timeout=")) + 0.2)
         return 137
+    if mode == "early":
+        # conmon's timer fired a little before the limit on the kit's clock.
+        time.sleep(max(int(option(args, "--timeout=")) - 0.5, 0))
+        return 255
     if mode == "hang":
         time.sleep(600)
         return 0

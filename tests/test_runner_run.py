@@ -106,6 +106,14 @@ def test_podman_timeout_is_a_timed_out_run(calls: Path, monkeypatch: pytest.Monk
     assert f"rm --force --time=0 --ignore {NAME}" in logged(calls)
 
 
+def test_podman_ending_the_run_a_little_early_is_timed_out(
+    calls: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_PODMAN_MODE", "early")
+    result = supervise(time_limit=3)
+    assert result.outcome == "timed_out" and result.exit_code == 255
+
+
 def test_backstop_kills_a_hanging_podman(calls: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_PODMAN_MODE", "hang")
     monkeypatch.setattr(runner, "GRACE_SECONDS", 1)
