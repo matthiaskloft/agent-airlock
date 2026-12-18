@@ -492,3 +492,13 @@ def test_only_read_only_commands_are_issued() -> None:
 
 def test_real_runner_exists() -> None:
     assert callable(real_runner)
+
+
+def test_conf_default_section_is_not_ok() -> None:
+    # configparser hands the keys of [DEFAULT] to every section; WSL does not.
+    from agent_airlock.hosts import windows as w
+
+    for name in ("DEFAULT", "default", "Default"):
+        text = f"[{name}]\nenabled=false\nappendWindowsPath=false\n[automount]\n[interop]\n"
+        assert w._conf_text_strict(text) is False
+    assert w._conf_text_strict("[automount]\nenabled=false\n") is True

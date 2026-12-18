@@ -7,6 +7,9 @@ from collections.abc import Sequence
 from agent_airlock import rules
 from agent_airlock.export import Cell
 
+# A table is drawn as a grid only if it has at most this many grid positions per cell.
+MAX_EMPTY_FACTOR = 4
+
 
 def _printable(text: str) -> str:
     return "".join(ch if " " <= ch <= "~" else "?" for ch in text)
@@ -23,19 +26,22 @@ def _shown(cell: Cell) -> str:
 
 def render_text(cells: Sequence[Cell]) -> str:
     """One aligned text table per table, in file order. Printable ASCII and line feeds only."""
-    tables: dict[str, tuple[list[str], list[str], dict[tuple[str, str], str]]] = {}
+    # dicts as ordered sets: order of first appearance, membership in constant time
+    tables: dict[str, tuple[dict[str, None], dict[str, None], dict[tuple[str, str], str]]] = {}
     for cell in cells:
-        rows, columns, values = tables.setdefault(cell.table, ([], [], {}))
-        if cell.row not in rows:
-            rows.append(cell.row)
-        if cell.column not in columns:
-            columns.append(cell.column)
+        rows, columns, values = tables.setdefault(cell.table, ({}, {}, {}))
+        rows[cell.row] = None
+        columns[cell.column] = None
         values[(cell.row, cell.column)] = _shown(cell)
 
     blocks: list[str] = []
     for table, (rows, columns, values) in tables.items():
-        grid = [["", *columns]]
-        grid += [[row, *(values.get((row, col), "") for col in columns)] for row in rows]
+        if len(rows) * len(columns) > MAX_EMPTY_FACTOR * len(values):
+            # Mostly empty: a grid would be rows times columns large for few cells.
+            grid = [["", "", ""], *([row, col, text] for (row, col), text in values.items())]
+        else:
+            grid = [["", *columns]]
+            grid += [[row, *(values.get((row, col), "") for col in columns)] for row in rows]
         grid = [[_printable(text) for text in line] for line in grid]
         widths = [max(len(line[i]) for line in grid) for i in range(len(grid[0]))]
         text_lines = [_printable(table)]

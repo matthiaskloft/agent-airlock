@@ -203,7 +203,9 @@ def render_text(cells: Sequence[Cell]) -> str: ...
 
 One block per table, in file order: the table name, then its rows and columns as an aligned text
 table in order of first appearance. Estimates are shown in plain decimal notation, `NA` as `NA`,
-missing cells as empty. Labels are shown in double quotes (`"NA"`, `"1.000"`, `"Group A"`), so
+missing cells as empty. A table
+with more than four grid positions per cell is shown as a list instead, one line per cell with
+row, column and value, so that a sparse table cannot grow into a huge grid. Labels are shown in double quotes (`"NA"`, `"1.000"`, `"Group A"`), so
 that a label cannot be taken for a number, for a missing estimate or for two cells. The output contains only printable ASCII and line feeds.
 
 ## 4 Number rules

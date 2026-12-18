@@ -140,6 +140,8 @@ def _conf_text_strict(text: str) -> bool:
             if match is None:
                 return False
             name = match.group(1)
+            if name.lower() == "default":
+                return False  # configparser would hand its keys to every other section
             key: tuple[str, str] = (name, "")
             section = name
         else:
