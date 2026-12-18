@@ -230,10 +230,12 @@ How a launch is judged, from what real WSL 2 showed (WSL 3.0.5, kernel 6.18):
 - **refused, interop off** (observed): exit 1, nothing on standard output, and on standard
   error `<3>WSL (<pid> - ) ERROR: UtilAcceptVsock:<line>: accept4 failed 110`. The kernel's
   `WSLInterop` handler is still enabled, so WSL's `/init` runs as the interpreter and waits
-  for the Windows side, which never connects (110 is ETIMEDOUT). Only this exact form counts.
+  for the Windows side, which never connects (110 is ETIMEDOUT); it took 10 s. Only this exact
+  form counts.
 - **refused, no handler** (not observed on any host yet): `Exec format error` and nothing on
   standard output: the kernel has no handler for Windows programs at all.
-- **started**: exit 0; `whoami.exe` prints `<machine>\<user>`.
+- **started**: exit 0; `whoami.exe` prints `<machine>\<user>` (observed in the counter-test:
+  1 s).
 - anything else, a timeout included: `not_run`.
 
 Before the checks the self-test prints `info` lines, which are not checks: the drive script's
@@ -311,7 +313,13 @@ Real hosts (CI):
   mounted and the `WSLInterop` handler is still **enabled**.
 - **Windows half** (`windows-install`, same machine): install in apply mode from a pinned
   Ubuntu 24.04 image with the counter-test, doctor, and both parts of the self-test. The job
-  must pass in full: no check is tolerated. Results are in the pull request.
+  must pass in full: no check is tolerated. Observed: the counter-test started `whoami.exe` as
+  the agent user before lockdown (exit 0, 1 s); after lockdown the same file was refused with
+  `UtilAcceptVsock ... accept4 failed 110` (exit 1, 10 s); the agent user's
+  `mount -t drvfs C:` exited 32 and left no mount; the `WSLInterop` handler was enabled. There,
+  Windows PowerShell started from PowerShell 7 could not autoload
+  `Get-AuthenticodeSignature` (it inherits PowerShell 7's `PSModulePath`), so the signature
+  check imports the security module by its absolute path.
 
 Not tested:
 
