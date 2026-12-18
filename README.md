@@ -41,7 +41,7 @@ The diagram is the design. What exists today is marked in the table; everything 
 | Agent zone | planned | Is to be where the agent works, unable to see the vault, start programs of the host or reach the container engine. Today `doctor` only reports some of these conditions on Windows. |
 | Vault | planned | Is to be an encrypted folder, open only during a run. |
 | Ledger | built | One line per file that crosses, per approval and per run, each line carrying the hash of the one before. `approve` writes approvals; runs are to be written by the planned `run`. |
-| Self-test | written, not yet run on a real host | Proves an installation with invented marker data: no Windows drives or programs in the agent instance, no network and no privileges in the container, a planted secret stays out of a refused export's output and the ledger, the gate and the ledger work. A host is to count as installed only after it passed. See `docs/install-windows.md` and `docs/install-linux.md`. |
+| Self-test | run in CI on real hosts (GitHub's Ubuntu and Windows machines, WSL 3.0.5) | Checks an installation with invented marker data, one named check at a time: no Windows drives or programs in the agent instance, no network and no privileges in the container, a planted secret stays out of everything the kit prints or keeps, and the owner's `shape`, `approve`, `check` and `ledger-verify` work through the installed launcher. On a default Windows host it is not all green today: WSL's own shares (`/mnt/wsl`, WSLg) are found and wait for an owner decision. What a green run proves and what it does not: `docs/install-windows.md`, section 9. See `docs/install-windows.md` and `docs/install-linux.md`. |
 
 ## Limits of a run
 
@@ -87,7 +87,7 @@ not for this tool.
 ## Hosts
 
 One image and one gate everywhere. A host supplies a container runtime, an encrypted folder and a
-way to keep the agent out. Planned, none built:
+way to keep the agent out. Built so far: the runner host on Windows (two WSL instances, rootless Podman) and on Linux (rootless Podman), with `install`/`provision`, `doctor` and `selftest`, tested in CI on real machines. Vaults and the other hosts are planned:
 
 | Host | Runtime | Vault | Agent zone |
 |---|---|---|---|
@@ -105,8 +105,9 @@ and all WSL 2 instances share one virtual machine.
 
 Built: `doctor`, `shape`, `approve`, `check`, `ledger-verify`. Written, run only in CI so far:
 `install` (Windows), `provision` (Linux) and `selftest`. The others are planned. On Windows
-`airlock` is a launcher: `shape`, `check` and `ledger-verify` run inside the runner instance,
-where the kit, the ledger and the output area live.
+`airlock` is a launcher: `shape`, `check`, `ledger-verify` and `clear` run inside the runner
+instance, where the kit, the ledger and the output area live; `approve` is refused there until
+it is decided where approvals are made from.
 
 | Command | Does |
 |---|---|
@@ -115,7 +116,8 @@ where the kit, the ledger and the output area live.
 | `airlock check` | Built. Passes an export only if the ledger holds a run that produced it and that follows from an unused approval; the binding holds only while the ledger and configuration paths are fixed outside the agent's reach and the agent cannot run `approve`. Releases nothing. |
 | `airlock install` | Windows. Creates the two WSL instances from a pinned image, then runs the Linux half inside the runner instance. A dry run unless `--apply`; never removes or overwrites anything; safe to run twice. Run by a person, not by an agent. Guide: `docs/install-windows.md`. |
 | `airlock provision` | Linux. The Linux half on a plain Linux machine: the runner user, rootless Podman with cgroup delegation, a capped output area, the kit from a pinned wheel. Same rules as `install`. Guide: `docs/install-linux.md`. |
-| `airlock selftest` | Proves the isolation with invented marker data, one named check at a time; the runner part runs on the runner host. Run by a person. |
+| `airlock selftest` | Checks the installation with invented marker data, one named check at a time; the runner part runs on the runner host. Run by a person. What it proves and what it does not: `docs/install-windows.md`, section 9. |
+| `airlock clear` | After an interrupted run or self-test: removes containers of runs and empties the output area, under the run lock. Forwarded on Windows. |
 | `airlock preview <commit>` | Runs a commit on stand-in data and asks for approval of the export's shape. |
 | `airlock run <commit>` | Runs a commit on the real data. |
 

@@ -116,7 +116,8 @@ is still on (a new instance starts with the image's defaults; `wsl.conf` applies
 next start). Install starts the launch probe there as the agent user, exactly as the self-test
 does later (see section 5), and expects it to start. It writes the result to
 `/etc/agent-airlock-probe` in the agent instance (`dd conv=excl`, root's, readable by all):
-`counter_test <started|refused_vsock|refused_no_handler|not_run> sha256=<probe's SHA-256>`.
+`counter_test <started|refused_vsock|refused_no_handler|not_run> sha256=<probe's SHA-256>`,
+then sets it to `root:root 0644` explicitly.
 The step never stops install, whatever it finds, so the instance is locked down exactly as
 before: `wsl.conf` and the restart follow. Without a verified probe (section 5) install is
 refused before the first change. A kept agent instance gets no counter-test: it cannot be
@@ -154,21 +155,51 @@ instance=<name>
 role=agent            (or role=runner)
 ```
 
-If a step fails, install stops, removes nothing and exits with code 2. The instance may then be
-partly made; a new install refuses it (it has no marker or is not intact). Install then prints,
-for exactly the instances it touched, the removal commands of section 7; it never runs them.
-Remove them by hand and run install again. The same lines are printed when the final `doctor`
-is not all `ok`, and when a later install refuses an existing instance.
+If a step fails, install stops, removes nothing and exits with code 2. What happens next
+depends on the instance:
+
+- An instance **this very run created** holds nothing yet. Install prints, for exactly those
+  instances, the removal commands of section 7; it never runs them. Remove them and run
+  install again.
+- An instance that **existed before this run** (kept as intact) is never offered for removal:
+  the runner instance holds the ledger. Install says "run install again once the cause is
+  fixed". A transient failure (a network error during `apt-get update`, say) on an intact pair
+  is fixed by running install again; on a re-run `apt-get` runs only when a required package is
+  not installed (`dpkg-query` shows each as `ii`).
+- A later install that refuses an existing instance (no marker, or not intact) points to
+  `airlock doctor` to see what differs, and to section 7 only for an instance that holds
+  nothing of value.
+
+Every file install writes inside an instance (`/etc/wsl.conf`, the marker, the probe record)
+is given owner and mode explicitly (`chown root:root`, `chmod 0644`) right after it is
+written; root's umask under `wsl.exe --exec` was `0022` on GitHub's machine, but nothing relies
+on it. `doctor` checks owner and mode of each (`*_wsl_files_owned`).
 
 The runner instance starts systemd: the output area is a systemd mount unit, and rootless
 Podman needs the user's systemd manager for cgroup delegation. With systemd, `/etc/fstab` is read
-by systemd itself whatever `mountFsTab` says. `mountFsTab` stays `false`, nothing is put in
-`/etc/fstab`, and `doctor` checks that no drive is mounted in either instance by reading
-`/proc/mounts`, which covers any mount. `doctor` checks `[boot] systemd = true` for the runner
-(`runner_systemd_on`), and automount and interop off for both instances.
+by systemd itself whatever `mountFsTab` says. `mountFsTab` stays `false` and nothing is put in
+`/etc/fstab`.
 
-`doctor` counts a user with no `sudo` on its `PATH` as having no sudo (a minimal image often has
-none); where `sudo` exists, `sudo -n true` must exit 1 as before.
+What `doctor` checks in each instance, beyond the instance and the user existing:
+
+| Check | `ok` when |
+|---|---|
+| `*_automount_off`, `*_interop_off`, `runner_systemd_on` | the keys in `/etc/wsl.conf` say so (kept for a clear reason when one is wrong) |
+| `*_wsl_conf_exact` | `/etc/wsl.conf` is byte for byte the file install writes (above): no other section or key, `[user] default` is the instance's user, no `[boot] command`, `mountFsTab = false` |
+| `*_default_user` | a plain `wsl.exe -d <instance> --exec /usr/bin/id -u` (no `-u`) runs as the instance's user, not root: who a session actually is, not only what the file says |
+| `*_wsl_files_owned` | `/etc/wsl.conf` and the marker are regular files, `root:root`, mode exactly `0644`; the agent's probe record likewise when it exists |
+| `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. **Not covered:** a `NOPASSWD` rule for one other command, `su` with a known password, set-uid programs, `pkexec`. The image install uses has no password for the user, so `su` and `sudo` with a password fail; nothing tests the others |
+| `*_drives_not_mounted` | no `drvfs` mount and no `9p` mount with `aname=drvfs` in `/proc/mounts` (the old check, kept as its own line) |
+| `*_no_shared_mounts` | **every** line of `/proc/mounts` is on an allow-list of expected mounts by mount point and type (the root file system, `/proc`, `/sys` and its parts, `/dev` and its parts, `/run`, `/run/user/<uid>`, cgroup2, `binfmt_misc`, WSL's kernel modules and headers, the runner's `/srv/airlock/out` tmpfs in the runner only). Anything else is reported by name: a 9p of any `aname`, virtiofs, drvfs, CIFS or NFS; `/mnt/wsl` (a tmpfs shared by every instance, writable by all); `/mnt/wslg` and `/tmp/.X11-unix` (WSLg); `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (folders of Windows) |
+
+**Every default WSL 2 instance fails `*_no_shared_mounts` today.** On GitHub's machine (WSL
+3.0.5) both instances showed `/mnt/wsl` (agent user could write in it), WSLg's mounts and the
+X socket, and the read-only 9p share `/usr/lib/wsl/drivers`. What to do about them is an owner
+decision (see the pull request); until then `doctor` reports them as `wrong` and install
+leaves them out of its "intact" decision and prints an `open:` line, so a host with such a share
+is never all green. What the check does **not** cover: the network namespace, which every WSL 2
+instance shares (a listener on `localhost` in one instance is reachable from the others and from
+Windows; abstract Unix sockets too), and anything that is not a mount.
 
 Exit codes: 0 done (or dry run printed), 1 refused, 2 a step could not run.
 
@@ -199,18 +230,20 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 
 | Check | `ok` when |
 |---|---|
-| `agent_no_windows_drives` | `doctor` finds automount off and no drive mounted in the agent instance, and the agent user's own attempts fail: a fixed script run as the agent user finds no folder `/mnt/<letter>` it can list anything in, and its `mount -t drvfs C: <new folder>` leaves that folder no mount point (`mountpoint -q`). Visible or mounted is `failed`; a missing `mount`, `mountpoint` or `mktemp`, or any other answer, is `not_run` |
-| `agent_no_windows_programs` | `doctor` finds interop off in `wsl.conf`, and the agent user's start of the launch probe is refused (below). Started is `failed`; anything but the two known refusals is `not_run` |
-| `agent_programs_counter_test` | `/etc/agent-airlock-probe` shows that at install, before lockdown, the same probe (same SHA-256) started as the agent user in this instance. Missing (an instance made before this check) or for another `whoami.exe` (Windows updated it) is `not_run`; a probe that did not start at install is `failed`, because then a refusal proves nothing |
+| `agent_no_windows_drives` | `doctor` finds automount off and no drive mounted in the agent instance, and a fixed script run as the agent user finds no folder `/mnt/<letter>` it can list anything in. Visible is `failed`; any other answer `not_run`. **Not attempted:** a mount as root (the agent user has no root, which `agent_user_no_sudo` checks); the agent user's own `mount -t drvfs` was removed, because it is refused for non-root whether or not drives could be mounted, so it proved nothing |
+| `agent_cannot_write_mnt_wsl` | the agent user cannot create a file in `/mnt/wsl` (or it does not exist). On every default WSL host it can (observed): this check is `failed` until the owner decides how to close `/mnt/wsl` |
+| `agent_no_windows_programs` | `doctor` finds interop off in `wsl.conf`, and the agent user's start of the launch probe is refused (below). Started is `failed`; anything but the observed refusal is `not_run` |
+| `agent_programs_counter_test` | `/etc/agent-airlock-probe` shows that at install, before lockdown, the probe started as the agent user in this instance. A record for another `whoami.exe` hash (Windows updated it since) is still `ok`, with a note: the counter-test showed this instance could start a Windows program then, which is what makes the refusal meaningful. Missing record is `not_run`; a probe that did not start at install is `failed` |
 | `agent_probe_cleanup` | the probe's folder in the agent instance was removed (`rm -rf` exits 0) |
+| `runner_no_windows_programs`, `runner_probe_cleanup` | the same launch attempted as the runner user in the runner instance: refused, and its folder removed |
 | `container_no_network` | inside the run container (the exact `runner.podman_argv` command, in the runner instance): `/proc/net/dev` lists only `lo`, `/proc/net/route` has no route, and `wget` to `192.0.2.1` fails |
 | `container_unprivileged` | the process is uid and gid 65534, `CapEff` and `CapPrm` are all zero, `NoNewPrivs` is 1 |
 | `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv`, and the export read back holds the secret |
-| `selftest_cleanup` | afterwards `test -e` on the temporary folder exits exactly 1 (absent); exit 0 is `failed`, anything else `not_run` |
-| `gate_refuses_bad_export` | the gate refuses an invented export with an unmasked count of 1 |
-| `gate_accepts_good_export` | the gate accepts an invented export under the project's own rules and matches it to its shape |
-| `secret_not_in_refusal_or_ledger` | the export with the secret, written in the data zone, is refused, and the secret appears neither in the refusal text (produced by the command line's own printing function) nor in the ledger |
-| `ledger_verifies` | a temporary ledger with the self-test's entries verifies, and a changed line is detected |
+| `selftest_cleanup` | afterwards `test -e` on the temporary folder exits exactly 1 (absent); exit 0 is `failed`, anything else `not_run`. Each container is also removed by name, after a timeout too |
+| `gate_refuses_bad_export` | the installed launcher's `airlock check` refuses an invented export with an unmasked count of 1 |
+| `gate_accepts_approved_export` | through the installed launcher, with the installed configuration: `airlock shape` gives a binding hash, `airlock approve` (with a typed `yes`) records the approval, the run is recorded with the library's `binding.record_run` (there is no `run` command yet), and `airlock check` accepts the export under that approval. The ledger is a temporary file in a folder the self-test makes, not `/var/lib/airlock` |
+| `secret_not_in_kit_output` | the export with the secret, written in the data zone, is refused by `airlock check`, and the secret is in none of: the standard output and error of every kit command the self-test ran, the ledger, the shape file, and what the secret's container printed (what `run_container` keeps) |
+| `ledger_verifies` | `airlock ledger-verify` passes the self-test's ledger and refuses a copy with a changed earlier line. A changed last line only gives another head, which only a head kept elsewhere would reveal |
 
 **The launch probe.** It is the host's own `%SystemRoot%\System32\whoami.exe` (harmless: it
 prints the user's name). Before use it must be a PE file of at most 1 MiB whose Authenticode
@@ -231,7 +264,8 @@ How a launch is judged, from what real WSL 2 showed (WSL 3.0.5, kernel 6.18):
   error `<3>WSL (<pid> - ) ERROR: UtilAcceptVsock:<line>: accept4 failed 110`. The kernel's
   `WSLInterop` handler is still enabled, so WSL's `/init` runs as the interpreter and waits
   for the Windows side, which never connects (110 is ETIMEDOUT); it took 10 s. Only this exact
-  form counts.
+  form counts, and only if it took at least 5 s: a refusal sooner than `/init`'s wait was never
+  observed and is `not_run`.
 - The whole standard error must be that one record. It is a log record of WSL's own `/init`
   (ASCII, never translated, not `wsl.exe`'s UTF-16 output), read only for its fixed shape and
   the errno 110 in it. A kernel with no handler at all would fail with ENOEXEC, which WSL
@@ -239,10 +273,12 @@ How a launch is judged, from what real WSL 2 showed (WSL 3.0.5, kernel 6.18):
   and such a launch is `not_run`.
 - **started**: exit 0; `whoami.exe` prints `<machine>\<user>` (observed in the counter-test:
   1 s).
-- anything else, a timeout included: `not_run`.
+- anything else, a timeout or stall included, and `Exec format error` with any exit code:
+  `not_run`. Only the two outcomes above were observed on real WSL.
 
-Before the checks the self-test prints `info` lines, which are not checks: the drive script's
-answer, the launch's verdict, exit code and duration with the last lines of its standard
+Before the checks the self-test prints `info` lines, which are not checks: the agent
+instance's mounts that are not on the allow-list, the drive script's answer, the `/mnt/wsl`
+write attempt, each launch's verdict, exit code and duration with the last lines of its standard
 error, and the state of the kernel's `WSLInterop` binfmt handler. That handler is kernel-wide
 and stays enabled with interop off (observed), so it decides nothing.
 
@@ -258,7 +294,10 @@ Install is safe to run again. For each instance that already exists, it reads
 `doctor` finds it intact: every agent check for the agent instance, and every check of the
 Windows half for the runner instance. Otherwise the whole install is refused before any change.
 In a kept runner instance the Linux half runs again and changes only what is missing, so a
-Linux half that failed can be finished by running install again. An
+Linux half that failed can be finished by running install again; `apt-get` runs only if a
+required package is missing. The counter-test is not repeated in a kept agent instance (it
+cannot be once interop is off), and it does not need to be: a later Windows update of
+`whoami.exe` does not make the record stale (see the check's row above). An
 instance whose name differs only in case is refused as well (WSL ignores case). Install never
 unregisters, overwrites or removes anything.
 
@@ -281,6 +320,63 @@ wsl.exe --unregister airlock-runner-offline
 `--unregister` deletes the instance's virtual disk. Then delete the instance's folder under
 `%LOCALAPPDATA%\agent-airlock\wsl\` (or your `--instances-dir`) if it is still there, and the
 downloaded image if you no longer need it.
+
+## 8 After an interruption: clearing a stuck state
+
+Ctrl-C ends any command with a message, not a traceback (exit code 2). Then:
+
+1. Run `airlock doctor` to see the state.
+2. `install` (and `provision`) interrupted: run it again. It changes only what is missing.
+   An instance it created in that run and that is not intact is refused; remove only such an
+   instance (section 7), never the runner instance once it holds a ledger.
+3. A run or the self-test interrupted: the output area may be non-empty or a container
+   `airlock-run-*` may be left, and every later run is refused. Run:
+
+```powershell
+uv run airlock clear
+```
+
+It is forwarded into the runner instance and, under the same lock a run holds (so never
+during a run), removes every container named `airlock-run-<16 hex digits>` (confirmed gone),
+then empties `/srv/airlock/out` as a run does. It touches nothing else. Output in the area was
+never checked, so nothing that could have been released is lost.
+
+A time limit on a command inside an instance is enforced there (`timeout` from coreutils),
+not only by killing `wsl.exe`, so the command itself ends.
+
+## 9 What a fully green self-test proves, and what it does not
+
+At the moment it ran, a self-test with every check `ok` shows:
+
+- The agent user lists no Windows drive under `/mnt` and `doctor` finds no drive mount and
+  automount off.
+- The agent user's start of a signed Windows program is refused, and the same start worked in
+  that instance before lockdown (so the refusal is meaningful); the runner user's is refused.
+- Both instances' `wsl.conf` are exactly what install wrote, a plain session runs as the
+  instance's user, the files install wrote are root's with the expected modes.
+- The run container has no network interface but `lo`, no route, no privilege (uid 65534, no
+  capabilities, no new privileges), and it can read `/data` and write `/out`.
+- The installed launcher with the installed configuration refuses a bad export, refuses the
+  export carrying a planted secret without printing or recording it anywhere the kit keeps,
+  accepts an approved export with a recorded run, and its ledger check finds a changed line.
+
+It does not show:
+
+- Anything about WSL's own shares while `*_no_shared_mounts` and `agent_cannot_write_mnt_wsl`
+  are `failed` (today on every default host, so today no Windows host is fully green), nor
+  about the shared network namespace (localhost listeners, abstract sockets, the Windows host
+  over the network), which no check covers.
+- That the agent user cannot become root by other means than `sudo` and privileged groups
+  (`su`, set-uid programs, a `NOPASSWD` rule for one command); root in any instance can reach
+  the other instances' disks.
+- That the ledger and configuration an owner uses are out of the agent's reach, that `approve`
+  is run only by a person, or that a `run` happened (there is no `run` command; the self-test
+  records one through the library). It used a temporary ledger, not `/var/lib/airlock`.
+- That the project's `airlock.toml` is the installed one (see `project_config_is_installed`),
+  or that the pins in it were set by the owner rather than an agent.
+- Anything inside the image beyond `sh`, `cat`, `printf`, `grep`, `id` and `wget` behaving.
+- That it still holds later: a Windows update, a WSL update or a change by root can undo any
+  of it. Run the self-test again after each.
 
 ## What was tested and what was not
 
@@ -314,9 +410,15 @@ Real hosts (CI):
   1 as success; the only one that does is `sudo -n true`, and only after a fixed probe has shown
   that `sudo` exists. With interop off in `wsl.conf` (automount off did apply), `binfmt_misc` is
   mounted and the `WSLInterop` handler is still **enabled**.
-- **Windows half** (`windows-install`, same machine): install in apply mode from a pinned
-  Ubuntu 24.04 image with the counter-test, doctor, and both parts of the self-test. The job
-  must pass in full: no check is tolerated. Observed: the counter-test started `whoami.exe` as
+- **Windows half** (`windows-install`, same machine): exactly the owner's commands:
+  `airlock install --apply` from a pinned Ubuntu 24.04 image (with the counter-test), the
+  pinned test image pulled into the runner user's store by its manifest digest, `airlock
+  doctor` and `airlock selftest --image <pin>` (agent part from Windows, runner part forwarded
+  through the launcher). Every check must be `ok` except exactly the open ones, which must be
+  found: `agent_no_shared_mounts`, `runner_no_shared_mounts` and `agent_cannot_write_mnt_wsl`
+  (WSL's own shares, owner decision pending). Observed there: both share checks `wrong` for
+  `/mnt/wsl`, WSLg and `/usr/lib/wsl`; the agent user wrote into `/mnt/wsl` (mode `1777`); the
+  runner user's launch refused like the agent's; root's umask `0022`. Observed: the counter-test started `whoami.exe` as
   the agent user before lockdown (exit 0, 1 s); after lockdown the same file was refused with
   `UtilAcceptVsock ... accept4 failed 110` (exit 1, 10 s); the agent user's
   `mount -t drvfs C:` exited 32 and left no mount; the `WSLInterop` handler was enabled. There,
@@ -332,9 +434,24 @@ Not tested:
 
 Known limits:
 
+- WSL shares, by default and outside install's control: `/mnt/wsl` (a tmpfs every instance
+  mounts, writable by every user: a channel between the agent instance and the runner instance),
+  WSLg (`/mnt/wslg`, the X socket in `/tmp/.X11-unix`; to the reviewer's knowledge also the
+  clipboard and windows on the owner's desktop; untested), the read-only Windows folders under
+  `/usr/lib/wsl`, and **one network namespace for all instances**: a program listening on
+  `localhost` in the runner instance is reachable from the agent instance, abstract Unix sockets
+  are shared, and the Windows host is reachable over the network. `doctor` reports the mounts;
+  nothing reports the network. Closing them is an owner decision (see the pull request).
 - The runner instance has network during install (`apt-get`) and between runs; only the run
   container has none. All WSL 2 instances share one virtual machine and kernel, and root in any
   instance can reach the others' disks: the agent user must have no way to root.
+- The output area is a tmpfs: when WSL stops the runner instance (idle, `--terminate`, a
+  reboot) its content is gone. See the pull request for what CI observed.
+- The installed configuration is not updated by install: a changed `airlock.toml` makes install
+  refuse, and `doctor` shows `project_config_is_installed` as `wrong`. How to apply a change is
+  an owner decision.
+- `approve` is refused on Windows: a ledger written there would never be read by `check` in the
+  runner instance. Where approvals are made from is an owner decision.
 - Package versions installed by `apt-get` are not pinned; the image and the kit are.
 - Between the last hash check and `wsl.exe --import` the file could in principle be swapped by
   something else running as you.

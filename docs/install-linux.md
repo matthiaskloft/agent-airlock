@@ -31,19 +31,27 @@ not find `/usr/sbin` programs such as `useradd` otherwise; observed on WSL 3.0.5
 What this means for the zones:
 
 - The runner user can run the kit but cannot change it, its configuration or the launcher.
-  It can write only the output area and the ledger folder. `venv`, `pip` and `dd` create
-  files under the umask of the calling root process, so provisioning takes write access from
-  group and others explicitly (the last step of phase B, after every write), and `doctor` checks it (on GitHub's Ubuntu
-  machine the kit's own script was writable by the runner user before this step existed).
+  It can write only the output area and the ledger folder. Every file and folder provisioning
+  writes gets its owner and mode explicitly (`install -d -m`, `chown`, `chmod` right after each
+  `dd`), never from the umask of the calling root process; `pip` writes the kit's venv, from
+  which write access for group and others is then taken (`chmod -R go-w`). `doctor` checks
+  owner and mode of each file and folder (`install_files_owned`, below), and the real-host CI
+  job proves it finds a loosened systemd drop-in (a world-writable drop-in would be root at the
+  next start of the user manager).
 - The output area is capped by the kernel: its size is the project's `output_size` rounded down
   to whole pages (a tmpfs rounds up), and its inode count is `output_entries`. A tmpfs reports
   both exactly, as the runner's `check_output_area` reads them with `statvfs`. It is emptied
   when the host stops, so an unexported run is lost rather than kept.
-- On a Windows host, the agent instance gets none of this. It cannot reach the runner
-  instance's files: they are separate instances, with no drives mounted and interop off.
+- On a Windows host, the agent instance gets none of this: install mounts nothing of the
+  runner instance into it, and no test shows more than that. WSL itself shares `/mnt/wsl`
+  between all instances (writable by every user: a channel between them), WSLg's sockets, and
+  one network namespace (a listener on `localhost` in one instance is reachable from the others);
+  see [install-windows.md](install-windows.md), Known limits.
   **Caveat:** all WSL 2 instances share one virtual machine and kernel. Their disks appear as
   block devices to root in any instance. The separation therefore holds only while the agent
-  user has no way to root, which is what `doctor`'s `agent_user_no_sudo` checks.
+  user has no way to root. `doctor`'s `agent_user_no_sudo` checks part of that: no privileged
+  group, and no `sudo` or one that needs a password. It does not check `su`, set-uid programs,
+  `pkexec` or a `NOPASSWD` rule for one other command.
 
 ## 2 Prerequisites
 
@@ -77,7 +85,10 @@ airlock provision --apply --wheel ./agent_airlock-0.1.0-py3-none-any.whl
 
 The dry run reads the host and prints every command and every file in order, changing
 nothing. `--apply` prints phase A and asks you to type the runner user's name; anything else
-stops it before the first change. After phase A it reads the host again, prints phase B with
+stops it before the first change. Every refusal is decided before the first change, in the
+dry run as in `--apply`, also when the runner user does not exist yet (then every file the
+plan would write is read first, and a unit or launcher that exists without its user is
+refused). After phase A it reads the host again, prints phase B with
 the user's real uid and runs it. Then it runs the doctor of section 5; it succeeds only if
 every check is `ok`. Exit codes: 0 done, 1 refused, 2 a step could not run.
 
@@ -212,13 +223,33 @@ issues only read commands.
 | `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
 | `podman_rootless` | `podman info` as the user, in a clean environment started in `/` (`env -i -C /` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`; Podman changes into the current folder, which the user may not enter), shows rootless, cgroup v2, the cgroup manager `systemd` (each container's scope is made under the user's systemd manager) and the controllers `cpu`, `memory`, `pids` |
 | `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
-| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o ( ! -type l -perm /022 ) ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone; a symbolic link's own mode means nothing, so links are checked for their owner only) |
+| `install_files_owned` | each file and folder provisioning writes has exactly its owner and mode: the delegate drop-in folder `0755` and file `0644`, the output unit `0644`, `/opt/airlock` and its `wheels` folder `0755`, the wheel `0644`, `/etc/airlock` `0755`, its config and pin `0644`, the launcher `0755` (all `root:root`), and the ledger folder `/var/lib/airlock` the runner user's, `0700` |
+| `project_config_is_installed` | (Linux `airlock doctor` only; on Windows the same line at the end) the project's `airlock.toml` given with `--config` is byte for byte `/etc/airlock/airlock.toml`. `wrong` means `check` and the self-test use other values than the project shows |
+| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o ( ! -type l -perm /022 ) ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone; a symbolic link's own mode means nothing, so links are checked for their owner only). The venv's contents are not compared with the wheel: a file changed by root inside the venv is not found |
 
 ## 6 Self-test of the runner host
 
-`airlock selftest --image sha256:<64 hex>` runs on the runner host as the runner user. On
-Windows the launcher forwards it, after the agent instance's checks. The Linux product checks
-run the same code (`selftest.runner_selftest`).
+`airlock selftest --image sha256:<64 hex>` runs on the runner host as the runner user,
+through the launcher (`sudo -u <user> -H /usr/local/bin/airlock selftest --image ...`, with the
+user's `XDG_RUNTIME_DIR`), and checks the host of `[hosts.linux] user`. On Windows the launcher
+forwards it, after the agent instance's checks. The Linux product checks run the same code
+(`selftest.runner_selftest`).
+
+The image must be in the runner user's own Podman store, and its ID in `[image] digests`
+**before** provisioning (the configuration is installed then and not changed later). An owner
+pins the image ID, then after provisioning pulls the image by its manifest digest as the
+runner user, and compares:
+
+```sh
+sudo -u <user> -H env XDG_RUNTIME_DIR=/run/user/$(id -u <user>) podman pull docker.io/library/busybox@sha256:<manifest digest>
+sudo -u <user> -H env XDG_RUNTIME_DIR=/run/user/$(id -u <user>) podman image inspect --format '{{.Id}}' docker.io/library/busybox@sha256:<manifest digest>
+```
+
+The second line must print the ID pinned in `[image] digests` (without `sha256:`). The image
+ID is the digest of the image's configuration, which the registry's manifest names, so it is
+known before the pull. On Windows the same two commands run as `wsl.exe -d <runner instance> -u
+<runner user> --exec env XDG_RUNTIME_DIR=/run/user/<uid> podman ...`. CI pins busybox 1.37.0
+for linux/amd64 this way (`.github/runner_ci.py`).
 
 | Check | `ok` when |
 |---|---|
@@ -226,7 +257,13 @@ run the same code (`selftest.runner_selftest`).
 | `runner_output_area_capped` | the runner's own `check_output_area` accepts `/srv/airlock/out` with the project's `output_size` and `output_entries` (empty, capped size and inode count, neither reported as zero) |
 | `runner_run_container` | the runner's own `run_container` (with `check_podman`, `check_no_run` and the run lock) runs a container with the project's `[run]` limits, invented code and an empty data folder; the run finishes with exit 0, its output passes `check_output`, and the output area is emptied again afterwards. Any refusal of the runner is `failed` |
 | `runner_limits_enforced` | inside that container, the fixed script reads its own cgroup: `memory.max` is `memory` in bytes, `memory.swap.max` is 0, `pids.max` is `pids`, and `cpu.max` is `<cpus × 100000> 100000`; anything else is `failed` |
-| `container_*`, `selftest_cleanup`, `gate_*`, `secret_not_in_refusal_or_ledger`, `ledger_verifies` | as in [install-windows.md](install-windows.md#5-self-test), with the container started on this host |
+| `container_*`, `selftest_cleanup`, `gate_*`, `secret_not_in_kit_output`, `ledger_verifies` | as in [install-windows.md](install-windows.md#5-self-test), with the container started on this host |
+
+After an interruption, `airlock clear` (as the runner user, through the launcher) removes left
+containers of runs and empties the output area: see
+[install-windows.md](install-windows.md#8-after-an-interruption-clearing-a-stuck-state). What a
+fully green self-test proves and what it does not:
+[install-windows.md](install-windows.md#9-what-a-fully-green-self-test-proves-and-what-it-does-not).
 
 ## 7 Removal (by hand; there is no command)
 

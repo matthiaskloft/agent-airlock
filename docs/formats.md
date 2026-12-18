@@ -975,11 +975,29 @@ class Host(Protocol):
     def exists(self, path: str) -> bool: ...
     def sha256(self, path: str) -> str | None: ...   # regular file only; None otherwise
     def make_folder(self, path: str) -> bool: ...    # only if nothing is at the path
+    def read_bytes(self, path: str, limit: int) -> bytes | None: ...  # regular file of at
+                                                     # most `limit` bytes; None otherwise
 
 class RealHost: ...        # subprocess without a shell; a timeout, OSError or more than
                            # MAX_OUTPUT (8 MiB) on stdout or stderr gives code 127; sha256
-                           # reads with the checks of read_limited (files.sha256_limited)
+                           # reads with the checks of read_limited (files.sha256_limited).
+                           # A command inside an instance (after windows.wsl_exec's fixed
+                           # `env PATH=...`) or behind `sudo -n` runs under coreutils'
+                           # `timeout --kill-after=10 <limit>` (`command.bounded`), so the
+                           # limit ends the command itself; its 124 or 137 gives code 127.
+                           # Standard input is written by a thread, inside the time limit.
 ```
+
+Module `agent_airlock.runner` also has `clear_stuck(out, entries)` (`airlock clear`): under
+the run lock, removes every container named `airlock-run-<16 hex>` (each confirmed gone), then
+gives the output folder mode 0700 back and empties it with `clear_output`.
+
+Module `agent_airlock.hosts.windows` reads `/proc/mounts` through `unexpected_mounts(text,
+extra)`, which returns `"<mount point> <type> (<what>)"` for every line not on
+`EXPECTED_MOUNTS` / `EXPECTED_MOUNT_PATTERNS` (a backslash in a mount point is never expected);
+`wsl_conf(default_user, systemd=)` is the exact file install writes and `*_wsl_conf_exact`
+compares; `owned_probe(path, mode, kind, owner)` is the `find -maxdepth 0 -type k -user o
+-group o -perm mode -print` both doctors use for owner and mode.
 
 Module `agent_airlock.hosts.plan`: `Step` (a command with optional standard input, a condition
 `unless` that must exit 1 for the step to run, a requirement on its output, or a folder to
