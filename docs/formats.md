@@ -381,6 +381,7 @@ def run_container(config: Config, paths: RunPaths, image_digest: str,
                   *, podman: Sequence[str] = ("podman",)) -> RunResult: ...
 def check_podman(podman: Sequence[str], run: RunSettings) -> None: ...
 def check_no_run(podman: Sequence[str]) -> None: ...
+def run_lock() -> ContextManager[None]: ...         # one run at a time, across processes
 def check_output_area(out: Path, limit: int, entries: int) -> int: ...   # the folder's mode
 def supervise(argv: Sequence[str], podman: Sequence[str], name: str,
               time_limit: int, log_bytes: int) -> RunResult: ...
@@ -412,10 +413,10 @@ copying the host's proxy variables into the container. `name` is `airlock-run-<1
 | Memory, no swap | `memory` | `--memory`, `--memory-swap` (cgroup `memory.max`, `memory.swap.max`) | the `memory` controller is delegated; at most 3/4 of the host's memory |
 | Processes | `pids` | `--pids-limit` (cgroup `pids.max`) | the `pids` controller is delegated |
 | CPU | `cpus` | `--cpus` (cgroup `cpu.max`) | the `cpu` controller is delegated; at most 3/4 of the host's CPUs |
-| Run time | `time_limit` | podman `--timeout` (conmon kills the container); the kit's backstop | — |
+| Run time | `time_limit` | podman `--timeout` (conmon kills the container); the kit's backstop | â€” |
 | Output size | `output_size` | the file system that holds the output folder; `check_output`; `read_output` | `check_output_area` |
 | Output entries | `output_entries` | the inode count of that file system; `check_output`; `clear_output` | `check_output_area` |
-| Messages | `log_size` | `--log-driver=passthrough`; the kit keeps at most `log_size` of each stream | — |
+| Messages | `log_size` | `--log-driver=passthrough`; the kit keeps at most `log_size` of each stream | â€” |
 
 **Host check (`check_podman`, `check_no_run`).** Reads `podman info --format json` (at most
 `INFO_LIMIT` bytes): podman 4.3 or later (`--userns=keep-id:uid=,gid=` arrived in 4.3.0,
@@ -433,6 +434,16 @@ reports; that the kernel then holds each limit is shown by the product checks in
 (`podman ps --all --quiet --filter name=^airlock-run-`): a container left by an earlier run (its
 kit was killed, or its removal failed) may still write to an output folder. So only one run at a
 time per runner.
+
+**One run at a time (`run_lock`).** Those checks alone would let two runs started together both
+pass them before either container exists, and then share an output folder. `run_container`
+therefore takes a runner-wide lock first: an exclusive, non-blocking `flock` on
+`$XDG_RUNTIME_DIR/agent-airlock-run.lock` (the user's runtime folder, the same per-user scope as
+rootless podman's containers; opened without following a link). It holds the lock from before
+`check_no_run` and `check_output_area` until the output has been checked or emptied. A second run
+meanwhile is refused (`other_run_present`); without a runtime folder or `flock` the kit refuses to
+start (`run_lock_unavailable`). The kernel drops the lock when the process ends, also when it is
+killed; a container it leaves behind is then caught by `check_no_run`.
 
 **Run time.** Podman's `--timeout` is the first stop: conmon kills the container at the limit. If
 podman has not ended `GRACE_SECONDS` (30) after the limit, the kit kills podman itself (the
@@ -508,7 +519,7 @@ messages; nothing reaches the agent zone but an export that passed the gate.
 **Output size and entries.** Rootless podman cannot cap the size of a bound folder, and a tmpfs
 inside the container is gone when the run ends. The caps therefore come from the host:
 `check_output_area` refuses to start unless the output folder is an empty folder (not a link) on
-a file system whose total size (`statvfs`: `f_blocks × f_frsize`) is at most `output_size` and
+a file system whose total size (`statvfs`: `f_blocks Ã— f_frsize`) is at most `output_size` and
 whose inode count (`f_files`) is at most `output_entries`, for example a tmpfs mounted for the run
 with `size=` and `nr_inodes=`. A file system that reports no size or no inode count is refused
 (`output_area_unbounded`): Linux reports 0 for a tmpfs without a size or inode limit and for a
@@ -571,7 +582,8 @@ not start, or its clean-up failed: for a command, exit code 2 (could not run).
 | `no_cgroup_v2` | the host does not use cgroup v2 |
 | `controller_not_delegated` | `cpu`, `memory` or `pids` is not delegated to the user |
 | `memory_above_host`, `cpus_above_host` | `memory` or `cpus` is above three quarters of what the host has |
-| `other_run_present` | a container named `airlock-run-*` exists |
+| `other_run_present` | another run holds the run lock, or a container named `airlock-run-*` exists |
+| `run_lock_unavailable` | no absolute `$XDG_RUNTIME_DIR`, no `flock`, or the lock file cannot be opened (for example it is a link) |
 | `reserved_exit_code` | podman ended with 125, 126 or 127: podman or the container, which cannot be told apart |
 | `output_area_missing`, `output_area_not_folder`, `output_area_not_empty`, `output_area_unreadable` | the output folder is absent, not a folder (or a link), not empty, or cannot be read |
 | `output_area_unchecked` | the platform has no `statvfs` |

@@ -22,10 +22,10 @@ the real data in a protected place. Only results that pass a fixed check come ba
  code, stand-in data,       installed where the agent           encrypted vault
  public metadata            cannot write                        runner: container, no network,
                                                                 data read-only
-   commit + request  ────►  validate, fetch code at commit ──►  run
-   preview on stand-in ──►  a person approves the SHAPE
+   commit + request  â”€â”€â”€â”€â–º  validate, fetch code at commit â”€â”€â–º  run
+   preview on stand-in â”€â”€â–º  a person approves the SHAPE
      data (same image)        of the output
-   export  ◄──────────────  shape check, number rules,   ◄────  export, log
+   export  â—„â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€  shape check, number rules,   â—„â”€â”€â”€â”€  export, log
                             ledger, a person's "yes"
 ```
 
@@ -47,7 +47,8 @@ kernel or by podman. Before each run the kit refuses to start unless podman repo
 limits need: rootless podman 4.3 or later on cgroup v2, with the `cpu`, `memory` and `pids`
 controllers delegated to the user; memory and CPUs at most three quarters of the host's
 (checked on the runner at run time, so the same config can be refused on another machine); no
-other run's container present; and an output folder on a file system no larger than the output
+other run in progress (a lock held for the whole run) and no other run's container present; and
+an output folder on a file system no larger than the output
 cap and with no more inodes than the entry cap. Each limit has a fixed range so that it cannot
 be set so high that it is off in effect (256 GiB memory, 4096 processes, 64 CPUs, 10 s to one
 day, 1 GiB output, 100000 output entries, 1 MiB kept messages per stream). The checks in

@@ -42,6 +42,16 @@ GOOD_INFO: dict[str, object] = {
 linux_only = pytest.mark.skipif(sys.platform == "win32", reason="the runner host is POSIX")
 
 
+@pytest.fixture(autouse=True)
+def runtime_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """The user's runtime folder, for the run lock, outside tmp_path (many tests use that as the
+    output folder). Its own patch: survives monkeypatch.undo()."""
+    folder = tmp_path_factory.mktemp("runtime")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_RUNTIME_DIR", str(folder))
+        yield folder
+
+
 @pytest.fixture
 def calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     log = tmp_path / "calls.log"
@@ -979,3 +989,73 @@ def test_reserved_code_leaves_no_output(
         runner.run_container(config(), run_paths, DIGEST, podman=FAKE)
     assert type(caught.value) is RunnerError
     assert list(Path(run_paths.out).iterdir()) == []
+
+
+# --- the run lock -----------------------------------------------------------------------------
+
+
+@linux_only
+def test_run_refused_while_another_process_holds_the_lock(
+    run_paths: RunPaths, calls: Path, monkeypatch: pytest.MonkeyPatch, runtime_dir: Path
+) -> None:
+    import fcntl
+
+    fake_statvfs(monkeypatch, 1024)
+    with open(runtime_dir / runner.RUN_LOCK_NAME, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(RunnerError, match="other_run_present"):
+            runner.run_container(config(), run_paths, DIGEST, podman=FAKE)
+    assert not started(calls)
+    assert runner.run_container(config(), run_paths, DIGEST, podman=FAKE).outcome == "finished"
+
+
+@linux_only
+def test_the_lock_is_held_from_the_checks_to_the_end_of_the_run(
+    run_paths: RunPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two runs started together cannot both pass the checks: the second is refused while the
+    # first is between its checks and its output check.
+    fake_statvfs(monkeypatch, 1024)
+    seen: list[str] = []
+    real_supervise = runner.supervise
+    real_check_output = runner.check_output
+
+    def second_run() -> None:
+        try:
+            runner.run_container(config(), run_paths, DIGEST, podman=FAKE)
+        except RunnerError as err:
+            seen.append(str(err))
+
+    def supervising(*args: Any) -> runner.RunResult:
+        second_run()
+        return real_supervise(*args)
+
+    def checking(*args: Any) -> None:
+        second_run()
+        real_check_output(*args)
+
+    monkeypatch.setattr(runner, "supervise", supervising)
+    monkeypatch.setattr(runner, "check_output", checking)
+    assert runner.run_container(config(), run_paths, DIGEST, podman=FAKE).outcome == "finished"
+    assert seen == ["other_run_present", "other_run_present"]
+
+
+@pytest.mark.parametrize("folder", [None, "", "relative/runtime"])
+def test_run_lock_needs_an_absolute_runtime_folder(
+    monkeypatch: pytest.MonkeyPatch, folder: str | None
+) -> None:
+    if folder is None:
+        monkeypatch.delenv("XDG_RUNTIME_DIR")
+    else:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", folder)
+    with pytest.raises(RunnerError, match="run_lock_unavailable"), runner.run_lock():
+        pass
+
+
+@linux_only
+def test_run_lock_never_follows_a_link(runtime_dir: Path, tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.write_bytes(b"")
+    (runtime_dir / runner.RUN_LOCK_NAME).symlink_to(target)
+    with pytest.raises(RunnerError, match="run_lock_unavailable"), runner.run_lock():
+        pass

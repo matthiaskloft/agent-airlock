@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
+import importlib
 import json
 import os
 import re
@@ -28,7 +29,7 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
@@ -81,6 +82,10 @@ HOST_SHARE = (3, 4)
 # invoked, 127 the command was not found. The container may also exit with them itself; the two
 # cannot be told apart. Either way the run counts as could not run and its output is discarded.
 RESERVED_CODES = (125, 126, 127)
+
+# The lock that lets only one run at a time on a runner, in the user's runtime folder
+# ($XDG_RUNTIME_DIR, the same per-user scope as rootless podman's containers).
+RUN_LOCK_NAME = "agent-airlock-run.lock"
 
 OUTCOMES = ("finished", "failed", "timed_out", "output_refused")
 
@@ -628,6 +633,39 @@ def supervise(
     )
 
 
+@contextlib.contextmanager
+def run_lock() -> Iterator[None]:
+    """Hold the runner-wide lock: one run at a time, across processes. Raises RunnerError.
+
+    An exclusive, non-blocking `flock` on RUN_LOCK_NAME in $XDG_RUNTIME_DIR. Another run holding
+    it: `other_run_present`. No runtime folder, no `flock` (not POSIX), or a lock file that cannot
+    be opened without following a link: `run_lock_unavailable`. The kernel drops the lock when
+    the process ends, also when it is killed.
+    """
+    try:
+        fcntl: Any = importlib.import_module("fcntl")
+    except ImportError:
+        raise RunnerError("run_lock_unavailable") from None
+    folder = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not folder.startswith("/"):
+        raise RunnerError("run_lock_unavailable")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.path.join(folder, RUN_LOCK_NAME), flags, 0o600)
+    except OSError:
+        raise RunnerError("run_lock_unavailable") from None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RunnerError("other_run_present") from None
+        except OSError:
+            raise RunnerError("run_lock_unavailable") from None
+        yield
+    finally:
+        os.close(fd)  # also releases the lock
+
+
 def _discard(out: Path, mode: int, entries: int) -> None:
     restore_output_root(out, mode)
     clear_output(out, entries)
@@ -645,12 +683,22 @@ def run_container(
     untouched and the next run is refused until a person has cleared it. A result with outcome
     `timed_out` or `output_refused` is a refusal; its output folder has been emptied. A result
     with outcome `finished` or `failed` has output that passed `check_output`.
+
+    The runner-wide lock (`run_lock`) is held from before the checks for another run's container
+    and for an empty output folder until the output is checked or emptied: two runs can never
+    pass those checks together, or share an output folder.
     """
     name = "airlock-run-" + secrets.token_hex(8)
     argv = podman_argv(config, paths, image_digest, name)
+    with run_lock():
+        return _locked_run(config, argv, podman, name, Path(paths.out))
+
+
+def _locked_run(
+    config: Config, argv: list[str], podman: Sequence[str], name: str, out: Path
+) -> RunResult:
     run = config.run
     output_bytes = size_bytes(run.output_size)
-    out = Path(paths.out)
     check_podman(podman, run)
     check_no_run(podman)
     mode = check_output_area(out, output_bytes, run.output_entries)
