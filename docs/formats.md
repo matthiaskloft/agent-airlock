@@ -38,7 +38,7 @@ name = "example"                      # [a-z0-9][a-z0-9_-]{0,39}
 [export]
 count_mask_below = 10                 # counts from 1 to this minus 1 must be masked, 2 to 1000000
 count_base = 1                        # exact counts must be a multiple of this, 1 to 1000000
-n_base = 10                           # n must be a multiple of this, 2 to 1000000
+n_base = 10                           # n must be a multiple of this, 1 to 1000000
 estimate_digits = 4                   # significant digits, 1 to 8
 max_lines = 2000                      # data lines, 1 to 100000
 
@@ -67,7 +67,7 @@ advice on choosing them is in `docs/disclosure-settings.md`. The ranges above ar
 they only make sure that no protection can be switched off (module constants
 `MIN_COUNT_MASK_BELOW`, `MIN_N_BASE`, `MIN_COUNT_BASE`, `MIN_ESTIMATE_DIGITS`,
 `MAX_ESTIMATE_DIGITS`, `MIN_LINES`, `MAX_LINES`, `MAX_BASE` in `agent_airlock.config`).
-`count_mask_below` must be a multiple of `count_base`, so that a count at or above
+`count_mask_below` must be a multiple of `count_base` and of `n_base`, so that a count at or above
 `count_mask_below` cannot round to a number below it; a configuration where it is not is refused.
 
 The settings are shown where a person approves. `settings_text(rules)` is the one line
@@ -143,7 +143,7 @@ carry information:
 | Kind | Allowed |
 |---|---|
 | `count` | the word `masked`; or `0`; or `[1-9][0-9]{0,8}` with a value of at least `count_mask_below` that is a multiple of `count_base` (`count_base` 1: exact counts). Counts from 1 to `count_mask_below - 1` have no number spelling: they are written as `masked`, never rounded up into a number |
-| `n` | `0`, or `[1-9][0-9]{0,8}`, and a multiple of `n_base` |
+| `n` | the same rule as `count`, with `n_base` in place of `count_base`: the word `masked`; or `0`; or `[1-9][0-9]{0,8}` with a value of at least `count_mask_below` that is a multiple of `n_base`. A sample size from 1 to `count_mask_below - 1` is written as `masked` |
 | `estimate` | `NA`, or scientific notation with exactly `estimate_digits` significant digits: an optional `-`, one digit `1` to `9`, a `.` and `estimate_digits - 1` digits (the `.` is left out when `estimate_digits` is 1), `e`, a sign `+` or `-`, and exactly two digits. Zero is written with the digit `0`, zeros after the point, `e+00` and no minus sign. `e-00` is not allowed. Examples for 4 digits: `1.234e-02`, `-9.870e+01`, `0.000e+00` |
 | `label` | `[A-Za-z0-9][A-Za-z0-9_. :-]{0,63}`, no space at the end, no two spaces in a row |
 
@@ -241,7 +241,7 @@ Module `agent_airlock.rules`:
 
 ```python
 def count_allowed(value: str, mask_below: int, base: int) -> bool: ...
-def n_allowed(value: str, base: int) -> bool: ...
+def n_allowed(value: str, mask_below: int, base: int) -> bool: ...
 def estimate_allowed(value: str, digits: int) -> bool: ...
 def label_allowed(value: str) -> bool: ...
 def estimate_to_plain(value: str) -> str: ...     # for rendering; value already allowed

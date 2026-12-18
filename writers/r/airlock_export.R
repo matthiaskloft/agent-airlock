@@ -4,22 +4,21 @@
 # functions (airlock_estimate, airlock_n, airlock_count, airlock_label) make only the one allowed
 # spelling of each value and stop with an error for input they cannot spell, so such a mistake
 # shows up where the file is written. airlock_cell and airlock_write check names, kinds,
-# printable ASCII and duplicates, and require counts to come from airlock_count; they do not
-# check any other value against its kind: a cell built by hand (say kind "n" with value "7") is
+# printable ASCII and duplicates, and require counts and sample sizes to come from airlock_count and airlock_n; they do not
+# check any other value against its kind: a cell built by hand (say kind "estimate" with value "7") is
 # written as given, and the gate refuses the file. The gate always checks the file again; this
 # writer is not a substitute for it.
 #
 #   source("airlock_export.R")
 #   cells <- list(
 #     airlock_cell("model", "slope", "estimate", "estimate", airlock_estimate(b, 4)),
-#     airlock_cell("model", "all", "n", "n", airlock_n(nrow(d), 10)),
+#     airlock_cell("model", "all", "n", "n", airlock_n(nrow(d), 10, 10)),
 #     airlock_cell("model", "all", "label", "label", airlock_label("Linear model"))
 #   )
 #   airlock_write(cells, "export.tsv")
 #
 # The digits and bases passed here must be the values of the project's configuration file.
-# n: airlock_n(x, base) gives the nearest multiple of base, halves rounded up, and stops on a
-# number that is not whole.
+# n: airlock_n(x, mask_below, base) follows the same rule as a count, with its own base.
 # Counts: airlock_count(x, mask_below, base) gives the word masked for 1 to mask_below - 1,
 # 0 for 0, and for mask_below and above the nearest multiple of base (half up); base 1 gives the
 # exact count. mask_below must be a multiple of base. Run times are reported as estimates.
@@ -99,30 +98,6 @@ airlock_estimate <- function(x, digits) {
   sprintf("%se%s%02d", parts[1L], sign, abs(exponent))
 }
 
-.airlock_multiple <- function(x, base, what) {
-  base <- .airlock_whole(base, "base", 1)
-  if (length(x) != 1L || !is.numeric(x) || is.na(x) || !is.finite(x)) {
-    .airlock_stop(what, " must be one finite number")
-  }
-  if (x < 0) {
-    .airlock_stop(what, " must not be negative")
-  }
-  if (x != floor(x)) {
-    .airlock_stop(what, " must be a whole number")
-  }
-  # Half up, as in airlock_count (round() in R rounds halves to even).
-  rounded <- floor(as.numeric(x) / base + 0.5) * base
-  if (rounded > 999999999) {
-    .airlock_stop(what, " has more than nine digits")
-  }
-  # Never scientific notation: 100000, not 1e+05.
-  sprintf("%.0f", rounded)
-}
-
-airlock_n <- function(x, base) {
-  .airlock_multiple(x, base, "n")
-}
-
 airlock_label <- function(x) {
   x <- .airlock_string(x, "a label")
   codes <- .airlock_codes(x)
@@ -137,32 +112,43 @@ airlock_label <- function(x) {
   x
 }
 
-airlock_count <- function(x, mask_below, base) {
+# Counts and sample sizes follow one rule: masked for 1 to mask_below - 1, 0 for 0, and from
+# mask_below on the nearest multiple of base (half up; round() in R rounds halves to even).
+.airlock_units <- function(x, mask_below, base, what, class) {
   mask_below <- .airlock_whole(mask_below, "mask_below", 1)
   base <- .airlock_whole(base, "base", 1)
   if (mask_below %% base != 0) {
     .airlock_stop("mask_below must be a multiple of base")
   }
   if (length(x) != 1L || !is.numeric(x) || is.na(x) || !is.finite(x)) {
-    .airlock_stop("a count must be one finite number")
+    .airlock_stop(what, " must be one finite number")
   }
   if (x != floor(x) || x < 0 || x > 999999999) {
-    .airlock_stop("a count must be a whole number from 0 to 999999999")
+    .airlock_stop(what, " must be a whole number from 0 to 999999999")
   }
   if (x >= 1 && x < mask_below) {
-    return(structure("masked", class = "airlock_count"))
+    return(structure("masked", class = class))
   }
-  # Half up. Since mask_below is a multiple of base, a count at or above mask_below never
-  # rounds below it, and a masked count is never rounded up into a number.
+  # Since mask_below is a multiple of base, a value at or above mask_below never rounds below
+  # it, and a masked value is never rounded up into a number.
   rounded <- floor(as.numeric(x) / base + 0.5) * base
   if (rounded > 999999999) {
-    .airlock_stop("a count has more than nine digits after rounding")
+    .airlock_stop(what, " has more than nine digits after rounding")
   }
-  structure(sprintf("%.0f", rounded), class = "airlock_count")
+  # Never scientific notation: 100000, not 1e+05.
+  structure(sprintf("%.0f", rounded), class = class)
 }
 
-# `value` is the text made by one of the functions above, for the same `kind`. A count must
-# come from airlock_count, which knows mask_below and base.
+airlock_count <- function(x, mask_below, base) {
+  .airlock_units(x, mask_below, base, "a count", "airlock_count")
+}
+
+airlock_n <- function(x, mask_below, base) {
+  .airlock_units(x, mask_below, base, "n", "airlock_n")
+}
+
+# `value` is the text made by one of the functions above, for the same `kind`. A count or n must
+# come from airlock_count or airlock_n, which know mask_below and base.
 airlock_cell <- function(table, row, column, kind, value) {
   .airlock_cell(table, row, column, kind, value, FALSE)
 }
@@ -178,10 +164,11 @@ airlock_cell <- function(table, row, column, kind, value) {
   if (!(kind %in% c("count", "n", "estimate", "label"))) {
     .airlock_stop("kind is not allowed")
   }
-  if (identical(kind, "count")) {
-    # The cell does not know mask_below or base, so only a value made by airlock_count is accepted.
-    if (!made_here && !inherits(value, "airlock_count")) {
-      .airlock_stop("a count value must be made with airlock_count")
+  if (kind %in% c("count", "n")) {
+    # The cell does not know mask_below or base, so only a value made by airlock_count or
+    # airlock_n is accepted.
+    if (!made_here && !inherits(value, paste0("airlock_", kind))) {
+      .airlock_stop("a count or n value must be made with airlock_count or airlock_n")
     }
     value <- unclass(value)
   }

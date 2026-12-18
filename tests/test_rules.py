@@ -18,9 +18,9 @@ HOSTILE = [
 ]
 
 
-@pytest.mark.parametrize("value", ["0", "10", "990", "123456780"])
+@pytest.mark.parametrize("value", ["0", "10", "990", "123456780", "masked"])
 def test_n_allowed(value: str) -> None:
-    assert rules.n_allowed(value, 10)
+    assert rules.n_allowed(value, 10, 10)
 
 
 @pytest.mark.parametrize(
@@ -46,12 +46,12 @@ def test_n_allowed(value: str) -> None:
     ],
 )
 def test_n_refused(value: str) -> None:
-    assert not rules.n_allowed(value, 10)
+    assert not rules.n_allowed(value, 10, 10)
 
 
 @pytest.mark.parametrize("base", [0, -1, True])
 def test_bad_base_refused(base: int) -> None:
-    assert not rules.n_allowed("10", base)
+    assert not rules.n_allowed("10", 10, base)
 
 
 @pytest.mark.parametrize(
@@ -131,7 +131,7 @@ def test_estimate_to_plain() -> None:
 def test_never_raise(value: str) -> None:
     for digits in range(-1, 10):
         rules.estimate_allowed(value, digits)
-    rules.n_allowed(value, 10)
+    rules.n_allowed(value, 10, 10)
     rules.label_allowed(value)
     rules.estimate_to_plain(value)
     rules.count_allowed(value, 10, 1)
@@ -170,3 +170,11 @@ def test_count_base() -> None:
     assert rules.count_allowed("15", 10, 0) is False
     assert rules.count_allowed("15", 10, -5) is False
     assert rules.count_allowed("15", 10, True) is False  # type: ignore[arg-type]  # bool is refused
+
+
+@pytest.mark.parametrize("value", ["1", "2", "5", "9"])
+def test_small_n_has_no_number_spelling(value: str) -> None:
+    # Base 1 would make every whole number a multiple: only the mask keeps these out.
+    assert not rules.n_allowed(value, 10, 1)
+    assert rules.n_allowed("10", 10, 1)
+    assert rules.n_allowed("0", 10, 1)

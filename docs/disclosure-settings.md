@@ -37,14 +37,12 @@ Use `count` for anything that counts units of the data, also when it feels like 
 number of institutions in a category is a `count`. A number that does not count units of the data,
 such as how many of twenty repetitions failed, is an `estimate`.
 
-**The kind decides the protection.** Masking applies to kind `count` only. An `n` is rounded to a
-multiple of `n_base` but never masked, and an `estimate` is neither masked nor rounded to a base.
-The gate cannot tell which kind a number should have: a small group count written as an `n` or an
-`estimate` passes. The commands that show an export print the kind of every cell
-(`count:masked`, `n:20`, `estimate:20000`); whoever approves a shape must read the kinds, not
-only the values. A project should set `n_base` no smaller than `count_mask_below`, so that an
-`n` cannot show a group smaller than a count could; the kit does not enforce this yet (a pending
-decision).
+**The kind decides the protection.** Masking applies to the kinds `count` and `n`: a group
+size from 1 to `count_mask_below - 1` leaves as the word `masked` under either kind. An
+`estimate` is neither masked nor rounded to a base, and the gate cannot tell that a number
+written as an `estimate` is really a group size. The commands that show an export print the
+kind of every cell (`count:masked`, `n:20`, `estimate:20000`); whoever approves a shape must
+read the kinds, not only the values, and ask why a whole number is an `estimate`.
 
 ## The settings
 
@@ -77,12 +75,15 @@ Counts that are written as numbers must be multiples of this value. 1 means exac
 
 ### `n_base`
 
-Sample sizes must be multiples of this value.
+Sample sizes of at least `count_mask_below` must be multiples of this value; smaller ones are
+masked like counts.
 
-- The reason is the same as for `count_base`: exact sizes of slightly different samples can be
-  subtracted.
-- The kit refuses 1, which would mean exact sizes. If your data owner allows exact sample sizes,
-  2 is the smallest setting; say so in the record of your decision.
+- The reason for rounding is the same as for `count_base`: exact sizes of slightly different
+  samples can be subtracted.
+- 1 means exact sample sizes. Choose it only if your data owner allows them, and say so in the
+  record of your decision.
+- `count_mask_below` must be a multiple of `n_base`, so that a sample size at or above the
+  threshold never rounds to a number below it.
 
 ### `estimate_digits`
 

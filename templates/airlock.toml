@@ -13,7 +13,8 @@ count_mask_below = 10
 # Exact counts are rounded to a multiple of this; 1 means exact counts. count_mask_below must be
 # a multiple of it. Data owner's decision.
 count_base = 1
-# Sample sizes (kind n) are rounded to a multiple of this. Data owner's decision.
+# Sample sizes (kind n) below count_mask_below are masked like counts; the others are rounded
+# to a multiple of this. count_mask_below must be a multiple of it. Data owner's decision.
 n_base = 10
 # Significant digits of every estimate. Data owner's decision.
 estimate_digits = 4

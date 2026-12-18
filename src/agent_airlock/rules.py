@@ -38,17 +38,14 @@ def count_allowed(value: str, mask_below: int, base: int) -> bool:
     return number == 0 or (number >= mask_below and number % base == 0)
 
 
-def _multiple_allowed(value: str, base: int) -> bool:
-    if type(value) is not str or not _is_int(base) or base < 1:
-        return False
-    if re.fullmatch(_WHOLE, value) is None:
-        return False
-    return int(value) % base == 0
+def n_allowed(value: str, mask_below: int, base: int) -> bool:
+    """Whether `value` is an allowed spelling of a sample size.
 
-
-def n_allowed(value: str, base: int) -> bool:
-    """`0` or a whole number without leading zeros, at most nine digits, a multiple of `base`."""
-    return _multiple_allowed(value, base)
+    The same rule as for a count, with its own base: `masked` for 1 to `mask_below - 1`, `0`,
+    or a multiple of `base` that is at least `mask_below`. A small group must not leave as a
+    number because it was called a sample size.
+    """
+    return count_allowed(value, mask_below, base)
 
 
 def estimate_allowed(value: str, digits: int) -> bool:

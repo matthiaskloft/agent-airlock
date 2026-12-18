@@ -98,7 +98,8 @@ def test_load(tmp_path: Path) -> None:
         ("estimate_digits = 4", "estimate_digits = 0"),
         ("estimate_digits = 4", "estimate_digits = 9"),
         ("count_mask_below = 10", "count_mask_below = 1"),
-        ("n_base = 10", "n_base = 1"),
+        ("n_base = 10", "n_base = 3"),
+        ("n_base = 10", "n_base = 20"),
         ("n_base = 10", "n_base = 1000001"),
         ("count_base = 1", "count_base = 0"),
         ("count_base = 1", "count_base = 1000001"),
@@ -178,15 +179,22 @@ def test_bad_value_message_does_not_echo() -> None:
         ("estimate_digits = 4", "estimate_digits = 1"),
         ("estimate_digits = 4", "estimate_digits = 8"),
         ("n_base = 10", "n_base = 2"),
-        ("n_base = 10", "n_base = 1000000"),
+        ("n_base = 10", "n_base = 1"),
+        ("n_base = 10", "n_base = 5"),
         ("count_base = 1", "count_base = 5"),
         ("count_base = 1", "count_base = 10"),
-        ("count_mask_below = 10", "count_mask_below = 2"),
         ("count_mask_below = 10", "count_mask_below = 1000000"),
     ],
 )
 def test_limits_inclusive(old: str, new: str) -> None:
     parse_config(BASE.replace(old, new, 1))
+
+
+def test_smallest_mask_needs_a_base_that_divides_it() -> None:
+    small = BASE.replace("count_mask_below = 10", "count_mask_below = 2", 1)
+    with pytest.raises(ConfigError):
+        parse_config(small)  # n_base is still 10
+    parse_config(small.replace("n_base = 10", "n_base = 2", 1))
 
 
 WIN = (

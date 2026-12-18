@@ -41,15 +41,19 @@ ESTIMATES: tuple[tuple[str, str, float | None], ...] = (
 )
 # name, R expression, expected text
 WHOLE: tuple[tuple[str, str, str], ...] = (
-    ("n_big", "airlock_n(100000, N_BASE)", "100000"),
-    ("n_zero", "airlock_n(0, N_BASE)", "0"),
-    ("n_small", "airlock_n(4, N_BASE)", "0"),
-    ("n_rounded", "airlock_n(1234567, N_BASE)", "1234570"),
-    ("n_int", "airlock_n(250L, N_BASE)", "250"),
-    ("n_max", "airlock_n(999999990, N_BASE)", "999999990"),
-    ("n_half_up", "airlock_n(25, N_BASE)", "30"),
-    ("n_half_up_odd", "airlock_n(15, N_BASE)", "20"),
-    ("n_below_half", "airlock_n(24, N_BASE)", "20"),
+    ("n_big", "airlock_n(100000, COUNT_MASK_BELOW, N_BASE)", "100000"),
+    ("n_zero", "airlock_n(0, COUNT_MASK_BELOW, N_BASE)", "0"),
+    ("n_small", "airlock_n(4, COUNT_MASK_BELOW, N_BASE)", "masked"),
+    ("n_one", "airlock_n(1, COUNT_MASK_BELOW, N_BASE)", "masked"),
+    ("n_nine", "airlock_n(9, COUNT_MASK_BELOW, N_BASE)", "masked"),
+    ("n_threshold", "airlock_n(10, COUNT_MASK_BELOW, N_BASE)", "10"),
+    ("n_just_above", "airlock_n(14, COUNT_MASK_BELOW, N_BASE)", "10"),
+    ("n_rounded", "airlock_n(1234567, COUNT_MASK_BELOW, N_BASE)", "1234570"),
+    ("n_int", "airlock_n(250L, COUNT_MASK_BELOW, N_BASE)", "250"),
+    ("n_max", "airlock_n(999999990, COUNT_MASK_BELOW, N_BASE)", "999999990"),
+    ("n_half_up", "airlock_n(25, COUNT_MASK_BELOW, N_BASE)", "30"),
+    ("n_half_up_odd", "airlock_n(15, COUNT_MASK_BELOW, N_BASE)", "20"),
+    ("n_below_half", "airlock_n(24, COUNT_MASK_BELOW, N_BASE)", "20"),
 )
 # name, R expression, expected text (mask_below 10, base 1: exact counts)
 COUNTS: tuple[tuple[str, str, str], ...] = (
@@ -292,12 +296,13 @@ ERRORS: tuple[tuple[str, str], ...] = (
     ("label_na", "airlock_label(NA_character_)"),
     ("label_too_long", 'airlock_label(strrep("a", 65))'),
     ("label_non_ascii", 'airlock_label("caf\\u00e9")'),
-    ("n_negative", "airlock_n(-10, 10)"),
-    ("n_nan", "airlock_n(NaN, 10)"),
-    ("n_na", "airlock_n(NA, 10)"),
-    ("n_ten_digits", "airlock_n(1e10, 10)"),
-    ("n_fraction", "airlock_n(2.5, 10)"),
-    ("n_half_fraction", "airlock_n(24.9, 10)"),
+    ("n_negative", "airlock_n(-10, 10, 10)"),
+    ("n_nan", "airlock_n(NaN, 10, 10)"),
+    ("n_na", "airlock_n(NA, 10, 10)"),
+    ("n_ten_digits", "airlock_n(1e10, 10, 10)"),
+    ("n_fraction", "airlock_n(2.5, 10, 10)"),
+    ("n_half_fraction", "airlock_n(24.9, 10, 10)"),
+    ("n_mask_not_multiple", "airlock_n(20, 10, 3)"),
     ("count_na", "airlock_count(NA, 10, 1)"),
     ("count_nan", "airlock_count(NaN, 10, 1)"),
     ("count_inf", "airlock_count(Inf, 10, 1)"),
@@ -361,7 +366,7 @@ def test_write_takes_linear_time_for_many_cells(rscript: str, tmp_path: Path) ->
     """100000 cells: the earlier quadratic writer took about two minutes, a linear one seconds."""
     body = (
         "cells <- lapply(seq_len(100000), function(i) "
-        'airlock_cell("t", paste0("r", i), "c", "n", airlock_n(i, N_BASE)))\n'
+        'airlock_cell("t", paste0("r", i), "c", "n", airlock_n(i, COUNT_MASK_BELOW, N_BASE)))\n'
         "airlock_write(cells, out)\n"
     )
     script, out = tmp_path / "driver.R", tmp_path / "export.tsv"

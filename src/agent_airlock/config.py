@@ -57,7 +57,7 @@ class Config:
 # decision. They only make sure that no protection can be switched off (no masking, no rounding,
 # unbounded digits or lines). Policy advice lives in docs/disclosure-settings.md.
 MIN_COUNT_MASK_BELOW = 2
-MIN_N_BASE = 2
+MIN_N_BASE = 1
 MIN_COUNT_BASE = 1
 MIN_ESTIMATE_DIGITS = 1
 MAX_ESTIMATE_DIGITS = 8
@@ -170,6 +170,8 @@ def parse_config(text: str) -> Config:
     # A count at or above count_mask_below must not round to a number below it.
     if rules.count_mask_below % rules.count_base != 0:
         raise ConfigError("export.count_mask_below is not a multiple of export.count_base")
+    if rules.count_mask_below % rules.n_base != 0:
+        raise ConfigError("export.count_mask_below is not a multiple of export.n_base")
 
     runs_per_day = 0
     limits = _table(data, "limits", required=False)

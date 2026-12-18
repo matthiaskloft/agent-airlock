@@ -145,7 +145,7 @@ def value_allowed(kind: str, value: str, export_rules: ExportRules) -> bool:
     if kind == "count":
         return rules.count_allowed(value, export_rules.count_mask_below, export_rules.count_base)
     if kind == "n":
-        return rules.n_allowed(value, export_rules.n_base)
+        return rules.n_allowed(value, export_rules.count_mask_below, export_rules.n_base)
     if kind == "estimate":
         return rules.estimate_allowed(value, export_rules.estimate_digits)
     if kind == "label":

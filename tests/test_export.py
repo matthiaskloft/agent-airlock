@@ -243,6 +243,14 @@ def test_n_base() -> None:
     assert codes(HEADER + line("t", "r", "c", "n", "15"), export_rules) == []
 
 
+def test_small_n_must_be_masked() -> None:
+    export_rules = replace(RULES, n_base=1)
+    assert codes(HEADER + line("t", "r", "c", "n", "7"), export_rules) == [
+        (2, "bad_value", "value")
+    ]
+    assert codes(HEADER + line("t", "r", "c", "n", "masked"), export_rules) == []
+
+
 def test_findings_in_line_order_and_no_echo() -> None:
     data = (
         HEADER
