@@ -413,10 +413,10 @@ copying the host's proxy variables into the container. `name` is `airlock-run-<1
 | Memory, no swap | `memory` | `--memory`, `--memory-swap` (cgroup `memory.max`, `memory.swap.max`) | the `memory` controller is delegated; at most 3/4 of the host's memory |
 | Processes | `pids` | `--pids-limit` (cgroup `pids.max`) | the `pids` controller is delegated |
 | CPU | `cpus` | `--cpus` (cgroup `cpu.max`) | the `cpu` controller is delegated; at most 3/4 of the host's CPUs |
-| Run time | `time_limit` | podman `--timeout` (conmon kills the container); the kit's backstop | â€” |
+| Run time | `time_limit` | podman `--timeout` (conmon kills the container); the kit's backstop | — |
 | Output size | `output_size` | the file system that holds the output folder; `check_output`; `read_output` | `check_output_area` |
 | Output entries | `output_entries` | the inode count of that file system; `check_output`; `clear_output` | `check_output_area` |
-| Messages | `log_size` | `--log-driver=passthrough`; the kit keeps at most `log_size` of each stream | â€” |
+| Messages | `log_size` | `--log-driver=passthrough`; the kit keeps at most `log_size` of each stream | — |
 
 **Host check (`check_podman`, `check_no_run`).** Reads `podman info --format json` (at most
 `INFO_LIMIT` bytes): podman 4.3 or later (`--userns=keep-id:uid=,gid=` arrived in 4.3.0,
@@ -519,7 +519,7 @@ messages; nothing reaches the agent zone but an export that passed the gate.
 **Output size and entries.** Rootless podman cannot cap the size of a bound folder, and a tmpfs
 inside the container is gone when the run ends. The caps therefore come from the host:
 `check_output_area` refuses to start unless the output folder is an empty folder (not a link) on
-a file system whose total size (`statvfs`: `f_blocks Ã— f_frsize`) is at most `output_size` and
+a file system whose total size (`statvfs`: `f_blocks × f_frsize`) is at most `output_size` and
 whose inode count (`f_files`) is at most `output_entries`, for example a tmpfs mounted for the run
 with `size=` and `nr_inodes=`. A file system that reports no size or no inode count is refused
 (`output_area_unbounded`): Linux reports 0 for a tmpfs without a size or inode limit and for a
