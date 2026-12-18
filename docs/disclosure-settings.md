@@ -115,7 +115,8 @@ changed and why before approving anything under it.
 
 Each approval records the settings hash in the ledger. `airlock check` refuses an export whose run
 ran under other settings than the approved ones, and an export checked under other settings than
-the approved ones (`settings_differs`, see `docs/formats.md`, section 9).
+the approved ones (`settings_differs`, see `docs/formats.md`, section 9). This holds only if the
+agent zone cannot write the ledger.
 
 ## How much an accepted export can carry
 
@@ -128,11 +129,17 @@ only the review of what each cell means, and how often exports leave, limits tha
 
 ## What is shown and what is enforced
 
-Enforced: an export passes only if its run, and the `airlock.toml` at the check, have the
-settings, the image list and the entry command of the approval it claims (`docs/formats.md`,
-section 9). Not enforced: the resource limits of a run (`[run] memory` and `pids`), `[run] steps`,
-`[limits]` and `[hosts]` are not part of the approval; a change there is unchecked. The image list
-names images by digest; the gate does not inspect what is inside them.
+Checked by `airlock check`, provided the agent zone cannot write the ledger: the run entry of
+the export, and the `airlock.toml` in force at the check, must have the settings, the image list
+and the whole `[run]` section (entry command, steps and limits) of the approval the run claims
+(`docs/formats.md`, section 9).
+
+Not checked:
+- That a run happened as its ledger entry says. There is no `run` command yet, so nothing records
+  real runs or proves which image, code, data folder or limits were really used.
+- Who wrote the ledger. Its place, who may write it and a stored head are open decisions.
+- `[project]`, `[limits]` and `[hosts]`, which are not part of the approval.
+- What is inside the images. The image list names images by digest only.
 
 ## What the settings do not cover
 
