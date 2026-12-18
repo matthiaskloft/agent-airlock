@@ -5,6 +5,10 @@ name: wsl-trial
 
 on:
   pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"  # weekly: WSL and the Windows image change under us
   workflow_dispatch:
 
 permissions:
@@ -118,13 +122,42 @@ jobs:
         run: >-
           uv run python .github/runner_ci.py expect agent_no_shared_mounts,runner_no_shared_mounts --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
-      - name: Self-test, agent part (from Windows; /mnt/wsl is open)
+      - name: Owner and mode of what install wrote (the doctor checks them; for the record)
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($d in "airlock-agents-nodata", "airlock-runner-offline") {
+            wsl.exe -d $d -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/wsl.conf /etc/agent-airlock /etc/agent-airlock-probe
+          }
+          wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock
+      - name: The pinned test image into the runner user's store (the owner's step after install)
+        shell: pwsh
+        run: uv run python .github/runner_ci.py windows-pull-image "$env:RUNNER_TEMP\airlock.toml"
+      - name: Self-test, exactly as the owner runs it (/mnt/wsl is open)
         if: always()
         shell: pwsh
         run: >-
           uv run python .github/runner_ci.py expect agent_cannot_write_mnt_wsl --
-          uv run python .github/runner_ci.py windows-agent-selftest "$env:RUNNER_TEMP\airlock.toml"
-      - name: Self-test, runner part (inside the runner instance)
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
+          --image (uv run python .github/runner_ci.py image-id id)
+      - name: The output area across a stop of the runner instance (finding 11; information)
         if: always()
+        continue-on-error: true
         shell: pwsh
-        run: uv run python .github/runner_ci.py windows-runner-selftest "$env:RUNNER_TEMP\airlock.toml"
+        run: |
+          $r = "airlock-runner-offline"
+          $uid = (wsl.exe -d $r -u runner --exec id -u)
+          "== write a file into the output area"
+          wsl.exe -d $r -u runner --exec /bin/sh -c "echo x > /srv/airlock/out/marker; ls -la /srv/airlock/out"
+          "== idle 40 s with no process in the instance, then its state"
+          Start-Sleep 40; wsl.exe --list --verbose
+          wsl.exe -d $r -u runner --exec /bin/sh -c "ls -la /srv/airlock/out; findmnt /srv/airlock/out"
+          "== terminate, start cold, and look at once"
+          wsl.exe --terminate $r; "terminate exit $LASTEXITCODE"
+          wsl.exe -d $r -u runner --exec /bin/sh -c "ls -ld /run/user/$uid; ls -la /srv/airlock/out; findmnt /srv/airlock/out"
+          "== doctor right after a cold start"
+          wsl.exe --terminate $r
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor; "doctor exit $LASTEXITCODE"
+          "== airlock clear (forwarded), then the output area"
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" clear; "clear exit $LASTEXITCODE"
+          wsl.exe -d $r -u runner --exec /bin/ls -la /srv/airlock/out

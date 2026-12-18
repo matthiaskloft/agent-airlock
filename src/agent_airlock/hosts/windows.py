@@ -132,7 +132,7 @@ EXPECTED_MOUNT_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"/run/user/[1-9][0-9]{0,9}", re.ASCII), ("tmpfs",)),
     (re.compile(r"/run/credentials/[A-Za-z0-9@._:-]{1,128}", re.ASCII), ("tmpfs", "ramfs")),
     # WSL's own read-only kernel modules and headers (disks of the WSL installation).
-    (re.compile(r"/lib/modules/[A-Za-z0-9._+-]{1,128}", re.ASCII), ("overlay",)),
+    (re.compile(r"(?:/usr)?/lib/modules/[A-Za-z0-9._+-]{1,128}", re.ASCII), ("overlay",)),
     (re.compile(r"/usr/src/linux-headers-[A-Za-z0-9._+-]{1,128}", re.ASCII), ("ext4",)),
 )
 _SHARE_TYPES = ("9p", "drvfs", "virtiofs", "cifs", "smb3", "nfs", "nfs4")

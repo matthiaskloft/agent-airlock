@@ -7,10 +7,10 @@ only).
 
 Usage:
   runner_ci.py write-config <wheel> <out.toml> [<image url> <image sha256>]
-  runner_ci.py selftest <image digest>                  (Linux, as the runner user, inside)
   runner_ci.py windows-agent-selftest <config.toml>
   runner_ci.py probe-signature                         (what the probe's check sees)
-  runner_ci.py windows-runner-selftest <config.toml>    (selftest inside the runner instance)
+  runner_ci.py windows-pull-image <config.toml>         (the pinned image, as the owner pulls it)
+  runner_ci.py image-id ref|id                          (the pinned test image)
   runner_ci.py expect <open checks, comma-separated or -> -- <command...>
 
 `expect` runs an owner's command, prints all it printed, and passes only if every check line
@@ -20,7 +20,6 @@ Usage:
 
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import os
 import re
@@ -28,14 +27,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-from agent_airlock import selftest
 from agent_airlock.config import Config, load_config
 from agent_airlock.hosts import (
-    linux,
-    linux_install,
     windows,
     windows_probe,
-    windows_selftest,
 )
 from agent_airlock.hosts.command import RealHost
 
@@ -76,7 +71,18 @@ runner_user = "runner"
 [hosts.kit]
 wheel = "{wheel}"
 sha256 = "{sha}"
+
+[image]
+# busybox 1.37.0 for linux/amd64, pinned before install as an owner pins it: the image ID
+# (the digest of its configuration), which `podman image inspect --format {{{{.Id}}}}` shows
+# after `podman pull docker.io/library/busybox@sha256:aa0fa572...` (the manifest digest).
+digests = ["sha256:6829467b9c16a1c6e24da47133fdfd63f0a297a39d39e3d642c3454b2d03ceb2"]
 """
+TEST_IMAGE_REF = (
+    "docker.io/library/busybox@sha256:"
+    "aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a"
+)
+TEST_IMAGE_ID = "sha256:6829467b9c16a1c6e24da47133fdfd63f0a297a39d39e3d642c3454b2d03ceb2"
 IMAGE = """
 [hosts.windows.image]
 name = "ubuntu-noble-wsl"
@@ -93,31 +99,22 @@ def show(done: windows.CommandResult) -> None:
         print(f"   err | {line}")
 
 
-def windows_runner_selftest(config: Config, host: RealHost) -> int:
-    """Copy this script into the runner instance and run its `selftest` there, as the runner
-    user, with the kit installed in the instance (the launcher's own Python)."""
+def windows_pull_image(config: Config, host: RealHost) -> int:
+    """The owner's step after install (docs/install-windows.md): pull the pinned image into the
+    runner user's own Podman store inside the runner instance, by its manifest digest, and
+    compare its ID with the pin in [image] digests."""
     win = config.windows
-    root = ["wsl.exe", "-d", win.runner_distribution, "-u", "root", "--exec"]
     user = ["wsl.exe", "-d", win.runner_distribution, "-u", win.runner_user, "--exec"]
-    show(
-        host.run(
-            [*root, "dd", "of=/tmp/runner_ci.py", "status=none"], stdin=Path(__file__).read_bytes()
-        )
-    )
     uid = host.run([*user, "id", "-u"]).stdout.decode().strip()
     env = ["env", f"XDG_RUNTIME_DIR=/run/user/{uid}"]
-    image = "docker.io/library/busybox:stable"
-    print("== podman pull, as the runner user")
-    show(host.run([*user, *env, "podman", "pull", image], timeout=600))
-    found = host.run([*user, *env, "podman", "image", "inspect", "--format", "{{.Id}}", image])
-    digest = "sha256:" + found.stdout.decode().strip()
-    print(f"== selftest inside {win.runner_distribution} with {digest}")
-    inner = host.run(
-        [*user, *env, f"{linux.VENV}/bin/python", "-I", "/tmp/runner_ci.py", "selftest", digest],
-        timeout=900,
+    print(f"== podman pull {TEST_IMAGE_REF}, as {win.runner_user}")
+    show(host.run([*user, *env, "podman", "pull", TEST_IMAGE_REF], timeout=600))
+    found = host.run(
+        [*user, *env, "podman", "image", "inspect", "--format", "{{.Id}}", TEST_IMAGE_REF]
     )
-    show(inner)
-    return inner.returncode
+    image_id = "sha256:" + found.stdout.decode().strip()
+    print(f"== image ID {image_id}; pinned {TEST_IMAGE_ID}")
+    return 0 if image_id == TEST_IMAGE_ID and image_id in config.image_digests else 1
 
 
 def probe_signature(host: RealHost) -> int:
@@ -185,38 +182,13 @@ def main(argv: list[str]) -> int:
         Path(args[1]).write_text(text, encoding="utf-8", newline="\n")
         print(text)
         return 0
-    if command == "selftest":
-        import pwd
-
-        config = load_config(Path(linux.CONFIG_PATH))
-        assert config.kit is not None
-        user = pwd.getpwuid(os.geteuid()).pw_name
-        output_size, output_entries = linux_install.run_limits(config.run)
-        expected = linux.Expected(output_size, output_entries, config.kit.wheel, config.kit.sha256)
-        # CI only: the image is pulled fresh, so its digest cannot be in the fixed config.
-        config = dataclasses.replace(config, image_digests=(args[0],))
-        results = selftest.runner_selftest(
-            config,
-            host,
-            args[0],
-            selftest.invented_secret(),
-            linux.caller_target(user, user, is_root=False),
-            expected,
-        )
-        for result in results:
-            print(f"{result.status:<8}{result.name}: {result.reason}")
-        return selftest.exit_code(results)
     if command == "probe-signature":
         return probe_signature(host)
-    if command == "windows-agent-selftest":
-        results = windows_selftest.agent_selftest(
-            load_config(Path(args[0])), host, note=lambda line: print(f"info    {line}")
-        )
-        for result in results:
-            print(f"{result.status:<8}{result.name}: {result.reason}")
-        return selftest.exit_code(results)
-    if command == "windows-runner-selftest":
-        return windows_runner_selftest(load_config(Path(args[0])), host)
+    if command == "windows-pull-image":
+        return windows_pull_image(load_config(Path(args[0])), host)
+    if command == "image-id":
+        print(TEST_IMAGE_REF if args[0] == "ref" else TEST_IMAGE_ID)
+        return 0
     print(f"unknown command {command}", file=sys.stderr)
     return 2
 

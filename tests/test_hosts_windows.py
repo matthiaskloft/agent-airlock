@@ -223,6 +223,10 @@ def test_wsl_shares_as_observed_are_reported() -> None:
         ("none /srv/airlock/out tmpfs rw 0 0", "/srv/airlock/out tmpfs (not on the list)"),
         ("none /run/user/1000/x tmpfs rw 0 0", "/run/user/1000/x tmpfs (not on the list)"),
         ("none /a\\040b tmpfs rw 0 0", "/a\\040b tmpfs (not on the list)"),
+        # observed on Ubuntu 24.04 under WSL 3.0.5: the kernel's modules, by both paths
+        ("none /usr/lib/modules/6.18.58.1-microsoft-standard-WSL2 overlay rw 0 0", None),
+        ("none /lib/modules/6.18.58.1-microsoft-standard-WSL2 overlay rw 0 0", None),
+        ("none /usr/lib/modules/x tmpfs rw 0 0", "/usr/lib/modules/x tmpfs (not on the list)"),
     ],
 )
 def test_allow_list_reports_every_other_mount(line: str, what: str | None) -> None:

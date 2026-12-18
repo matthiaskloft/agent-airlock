@@ -137,7 +137,7 @@ def _linux_settings(config: Config, args: argparse.Namespace) -> linux_install.S
     )
 
 
-def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
+def cmd_doctor(config: Config, args: argparse.Namespace) -> int:
     if sys.platform == "win32":
         checks = windows.doctor(config.windows, windows.real_runner, _expected(config))
     else:
@@ -149,7 +149,48 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
         checks = linux.doctor(target, windows.real_runner, _expected(config))
     for check in checks:
         print(f"{check.status:<8}{check.name}")
-    return EXIT_OK if all(c.status == "ok" for c in checks) else EXIT_REFUSED
+    drift = config_drift(config, args.config)
+    print(f"{drift:<8}project_config_is_installed")
+    if drift != "ok":
+        print(DRIFT_TEXT.format(path=args.config, installed=linux.CONFIG_PATH))
+    ok = drift == "ok" and all(c.status == "ok" for c in checks)
+    return EXIT_OK if ok else EXIT_REFUSED
+
+
+DRIFT_TEXT = (
+    "note    the project's configuration ({path}) is not the installed one ({installed}):"
+    " `check`, `shape`, `ledger-verify` and the self-test's runner part use the installed one."
+    " A changed configuration is not applied by install yet (an owner decision is pending);"
+    " until then, put back the installed version or see docs/install-windows.md, Known limits."
+)
+
+
+def installed_config(config: Config) -> bytes | None:
+    """The bytes of the runner's installed configuration, or None if they cannot be read."""
+    if sys.platform != "win32":
+        try:
+            return Path(linux.CONFIG_PATH).read_bytes()
+        except OSError:
+            return None
+    win = config.windows
+    done = RealHost().run(
+        [*windows.wsl_exec(win.runner_distribution, win.runner_user), "cat", linux.CONFIG_PATH],
+        timeout=60,
+    )
+    return done.stdout if done.returncode == 0 else None
+
+
+def config_drift(config: Config, path: Path) -> str:
+    """ok when the project's airlock.toml is byte for byte the installed one; wrong when it
+    differs; missing when either cannot be read."""
+    try:
+        project = Path(path).read_bytes()
+    except OSError:
+        return "missing"
+    installed = installed_config(config)
+    if installed is None:
+        return "missing"
+    return "ok" if installed == project else "wrong"
 
 
 def default_instances_dir() -> str | None:
@@ -356,6 +397,13 @@ def _confirmed() -> bool:
     return answer.strip() == "yes"
 
 
+APPROVE_ON_WINDOWS = (
+    "refused: on Windows, approve would write a ledger on Windows that `check` inside the runner"
+    " instance never reads. Where approvals are made from on Windows is an owner decision not"
+    " yet taken; nothing was written."
+)
+
+
 def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     """Record a person's approval of a shape, for one commit, under the configuration now."""
     for value, pattern, text in (
@@ -534,6 +582,9 @@ def entry() -> int:
 def _entry(argv: list[str]) -> int:
     if sys.platform == "win32":
         args = build_parser().parse_args(argv)  # bad arguments end here, with exit code 2
+        if args.command == "approve":
+            print(APPROVE_ON_WINDOWS)
+            return EXIT_REFUSED
         if args.command in FORWARDED:
             try:
                 config = load_config(args.config)
@@ -546,6 +597,8 @@ def _entry(argv: list[str]) -> int:
                 for i, a in enumerate(argv)
                 if a == args.command and argv[i - 1 : i] != ["--config"]
             )
+            if config_drift(config, args.config) == "wrong":
+                print(DRIFT_TEXT.format(path=args.config, installed=linux.CONFIG_PATH))
             return _forward(config, argv[at:])
     return main(argv)
 

@@ -687,3 +687,13 @@ def test_clear_touches_nothing_named_otherwise(
     monkeypatch.setattr(runner, "clear_output", lambda *_a: pytest.fail("must not clear"))
     with pytest.raises(runner.RunnerError, match="cleanup_failed"):
         runner.clear_stuck(tmp_path, 10)
+
+
+def test_approve_from_the_windows_launcher_is_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    argv = ["approve", "x.shape", "--binding-hash", "0" * 64, "--commit", "0" * 40]
+    argv += ["--ledger", "l.jsonl", "--by", "alice"]
+    assert cli._entry(argv) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out.startswith("refused: on Windows, approve")

@@ -91,10 +91,11 @@ def print_steps(steps: Sequence[Step], out: Callable[[str], None], first: int = 
         if step.require is not None:
             out(f"  then its output must show {step.require_text}")
         if step.stdin is not None:
+            what = f"writes {step.writes}" if step.writes else "reads from its standard input"
             if not step.shown_stdin:
-                out(f"  writes {step.writes}: {len(step.stdin)} bytes")
+                out(f"  {what}: {len(step.stdin)} bytes")
                 continue
-            out(f"  writes {step.writes}:")
+            out(f"  {what}:")
             for line in step.stdin.decode("utf-8", "replace").splitlines():
                 out(f"    | {line}")
 

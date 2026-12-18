@@ -81,7 +81,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      AIRLOCK_TEST_IMAGE: docker.io/library/busybox:stable
       RUNNER_USER: airlock
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,8 +153,30 @@ jobs:
             sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
               HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" "$@"
           }
-          install -m 0644 .github/runner_ci.py /tmp/runner_ci.py
+          ci() { "$GITHUB_WORKSPACE/.venv/bin/python" "$GITHUB_WORKSPACE/.github/runner_ci.py" "$@"; }
+          ref=$(ci image-id ref); pinned=$(ci image-id id)
           cd /tmp  # the checkout is not readable by the runner user
-          as_runner podman pull "$AIRLOCK_TEST_IMAGE"
-          digest="sha256:$(as_runner podman image inspect --format '{{.Id}}' "$AIRLOCK_TEST_IMAGE")"
-          as_runner /opt/airlock/venv/bin/python -I /tmp/runner_ci.py selftest "$digest"
+          # The owner's step after provision: the pinned image into the runner user's store.
+          as_runner podman pull "$ref"
+          got="sha256:$(as_runner podman image inspect --format '{{.Id}}' "$ref")"
+          test "$got" = "$pinned" || { echo "image ID $got, pinned $pinned"; exit 1; }
+          # Exactly the owner's command, as the runner user, through the installed launcher.
+          ci expect - -- sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+            HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
+            /usr/local/bin/airlock selftest --image "$pinned"
+      - name: Owner and mode of what provision wrote (doctor checks them; for the record)
+        if: always()
+        run: |
+          sudo -n stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount \
+            /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf \
+            /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 \
+            /usr/local/bin/airlock /var/lib/airlock
+          echo "root's umask: $(sudo -n sh -c umask)"
+      - name: Doctor checks owner and mode (a loose drop-in must be found)
+        run: |
+          drop=/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf
+          sudo -n chmod 0666 "$drop"
+          code=0; uv run airlock --config "$RUNNER_TEMP/airlock.toml" doctor > "$RUNNER_TEMP/d.txt" || code=$?
+          sudo -n chmod 0644 "$drop"
+          cat "$RUNNER_TEMP/d.txt"
+          grep -E "^(wrong|failed) +install_files_owned" "$RUNNER_TEMP/d.txt" && test "$code" != 0
