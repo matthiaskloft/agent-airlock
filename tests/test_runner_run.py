@@ -447,7 +447,7 @@ def test_hostile_output_is_refused_removed_and_the_next_run_starts(
 
 @linux_only
 @pytest.mark.parametrize("hang", [False, True])
-def test_failed_removal_after_a_timeout_still_empties_the_output(
+def test_failed_removal_leaves_the_output_untouched_and_reported(
     run_paths: RunPaths, monkeypatch: pytest.MonkeyPatch, hang: bool
 ) -> None:
     fake_statvfs(monkeypatch, 1024)
@@ -459,9 +459,14 @@ def test_failed_removal_after_a_timeout_still_empties_the_output(
         monkeypatch.setenv("FAKE_PODMAN_RM_CODE", "1")
     monkeypatch.setattr(runner, "check_output_area", lambda _out, _limit: 0o755)
     (Path(run_paths.out) / "partial").write_bytes(b"x")
-    with pytest.raises(RunnerError, match=r"cleanup_failed|podman_hung"):
+    # The container may still be running: the kit does not touch a tree it may be changing.
+    with pytest.raises(RunnerError, match="cleanup_failed"):
         runner.run_container(config(time_limit=1), run_paths, DIGEST, podman=FAKE)
-    assert list(Path(run_paths.out).iterdir()) == []
+    assert [p.name for p in Path(run_paths.out).iterdir()] == ["partial"]
+    monkeypatch.undo()
+    fake_statvfs(monkeypatch, 1024)
+    with pytest.raises(RunnerError, match="output_area_not_empty"):
+        runner.run_container(config(), run_paths, DIGEST, podman=FAKE)
 
 
 @linux_only
@@ -474,3 +479,27 @@ def test_could_not_start_leaves_no_output(
     with pytest.raises(RunnerError, match="container_not_started"):
         runner.run_container(config(), run_paths, DIGEST, podman=FAKE)
     assert list(Path(run_paths.out).iterdir()) == []
+
+
+@linux_only
+def test_clear_output_refuses_a_changed_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A climb that does not arrive at the folder recorded on the way down stops the clean-up.
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "f").write_bytes(b"x")
+    real_fstat = os.fstat
+    calls = {"n": 0}
+
+    def shifted(fd: int) -> os.stat_result:
+        calls["n"] += 1
+        info = real_fstat(fd)
+        if calls["n"] > 2:  # every fstat after the way down
+            return os.stat_result((info.st_mode, info.st_ino + 1, *tuple(info)[2:]))
+        return info
+
+    monkeypatch.setattr(os, "fstat", shifted)
+    with pytest.raises(RunnerError, match="cleanup_failed"):
+        runner.clear_output(tmp_path)
+    monkeypatch.undo()
+    assert (tmp_path / "a").exists()  # nothing removed above the changed level

@@ -432,8 +432,10 @@ early while conmon kept the container running), the kit removes the container by
 pipes the container still holds. Podman's exit codes 125, 126 and 127 mean the container did not
 run (podman failed, the command cannot be invoked, the command was not found): `RunnerError`
 `container_not_started`, not `failed`, and the output folder is emptied. If the removal fails or
-hangs, or anything else in the run fails, `run_container` still empties the output folder and
-raises `RunnerError`; nothing in the folder may then be read.
+hangs, the container may still be running and changing the folder: the kit leaves it untouched
+and raises `cleanup_failed`. Nothing in it may be read, and the next run is refused
+(`output_area_not_empty`) until a person has cleared it. On any other failure the folder is
+emptied and `RunnerError` raised.
 
 **A hostile output folder.** The container user maps to the host user who owns the output folder,
 so a run can take the permissions away from `/out` and from folders in it, and can nest folders
@@ -442,7 +444,11 @@ run and restores them afterwards (`restore_output_root`); `check_output` refuses
 any folder it cannot read and any path too long to walk; and `clear_output` walks the tree one open
 folder at a time by names relative to it (no recursion, no path length limit, links removed and
 never followed), giving each folder its permissions back before it empties it. The next run then
-finds an empty folder.
+finds an empty folder. The clean-up runs only once the container's removal is confirmed, and it
+still checks its own way: each folder's permissions are changed only if it is the same folder
+(device and inode, not a link) right before and right after, and each climb back up must arrive at
+the folder recorded on the way down; otherwise it stops with `cleanup_failed`, so it never acts
+outside the output folder.
 
 **Output size.** Rootless podman cannot cap the size of a bound folder, and a tmpfs inside the
 container is gone when the run ends. The cap therefore comes from the host: `check_output_area`

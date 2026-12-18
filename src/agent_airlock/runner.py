@@ -60,6 +60,8 @@ REQUIRED_CONTROLLERS = ("cpu", "memory", "pids")
 NOT_STARTED_CODES = (125, 126, 127)
 
 OUTCOMES = ("finished", "failed", "timed_out", "output_refused")
+# Codes of a removal of the container that failed or hung: the container may still run.
+_REMOVAL_FAILED = ("cleanup_failed", "podman_hung")
 
 
 class RunnerError(Exception):
@@ -359,6 +361,10 @@ def check_output(out: Path, limit: int) -> None:
         raise RunnerError("output_unreadable") from None
 
 
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
 def _empty_level(fd: int) -> str | None:
     """Remove files and empty folders in the open folder `fd`; return a folder left, if any."""
     with os.scandir(fd) as entries:
@@ -368,8 +374,15 @@ def _empty_level(fd: int) -> str | None:
             os.unlink(name, dir_fd=fd)  # a file or a link; a link is removed, never followed
             continue
         # The container may leave a folder without permissions; the host user owns it (through
-        # the user mapping) and gives them back. It is a folder (lstat), not a link.
+        # the user mapping) and gives them back. os.chmod with dir_fd follows a link, so the
+        # entry is checked to be a folder right before and to be the same one right after.
+        before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISDIR(before.st_mode):
+            raise RunnerError("cleanup_failed")
         os.chmod(name, 0o700, dir_fd=fd)
+        after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISDIR(after.st_mode) or _identity(after) != _identity(before):
+            raise RunnerError("cleanup_failed")
         try:
             os.rmdir(name, dir_fd=fd)
         except OSError as err:
@@ -385,7 +398,10 @@ def clear_output(out: Path) -> None:
     Holds against a folder the container made hostile: no link is followed, permissions are
     given back, and the tree is walked one open folder at a time by names relative to it, so
     neither the depth of the tree nor the length of a path limits it (no recursion, one open
-    folder at a time). Call it only once the container is gone, after `restore_output_root`.
+    folder at a time). Each climb back up is checked against the folder recorded on the way
+    down, so the walk cannot leave the output folder. Call it only once the removal of the
+    container has been confirmed (nothing else changes the tree meanwhile), after
+    `restore_output_root`.
     """
     if os.scandir not in os.supports_fd or os.open not in os.supports_dir_fd:
         raise RunnerError("cleanup_failed")
@@ -393,22 +409,27 @@ def clear_output(out: Path) -> None:
         fd = os.open(out, _DIR_FLAGS)
     except OSError:
         raise RunnerError("cleanup_failed") from None
-    names: list[str] = []
+    # The way down: for each level, the child's name and the identity of the folder holding it.
+    down: list[tuple[str, tuple[int, int]]] = []
     try:
         while True:
             child = _empty_level(fd)
             if child is not None:
+                here = _identity(os.fstat(fd))
                 opened = os.open(child, _DIR_FLAGS, dir_fd=fd)
                 os.close(fd)
                 fd = opened
-                names.append(child)
+                down.append((child, here))
                 continue
-            if not names:
+            if not down:
                 break
             parent = os.open("..", _DIR_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = parent
-            os.rmdir(names.pop(), dir_fd=fd)
+            name, expected = down.pop()
+            if _identity(os.fstat(fd)) != expected:
+                raise RunnerError("cleanup_failed")  # the tree changed: never walk outside it
+            os.rmdir(name, dir_fd=fd)
         if os.listdir(out):
             raise RunnerError("cleanup_failed")
     except (OSError, RecursionError):
@@ -516,9 +537,12 @@ def run_container(
             config.run.time_limit,
             size_bytes(config.run.log_size),
         )
-    except RunnerError:
-        # The container may not be gone (its removal failed): clear what can be cleared and
-        # report could not run either way.
+    except RunnerError as err:
+        if str(err) in _REMOVAL_FAILED:
+            # The container may still be running and changing the folder: it is left untouched
+            # (a later run is refused, output_area_not_empty) and nothing in it may be read.
+            raise RunnerError("cleanup_failed") from None
+        # The container is gone or never started: empty the folder, report could not run.
         try:
             _discard(out, mode)
         except RunnerError:
