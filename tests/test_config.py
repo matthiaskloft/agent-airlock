@@ -31,6 +31,7 @@ pids = 512
 cpus = "2"
 time_limit = 3600
 output_size = "64m"
+output_entries = 10000
 log_size = "1m"
 """
 
@@ -143,6 +144,11 @@ def test_load(tmp_path: Path) -> None:
         ('cpus = "2"', 'cpus = "2 "'),
         ('cpus = "2"\n', ""),
         ("time_limit = 3600", "time_limit = 0"),
+        ("time_limit = 3600", "time_limit = 9"),
+        ("output_entries = 10000", "output_entries = 15"),
+        ("output_entries = 10000", "output_entries = 100001"),
+        ("output_entries = 10000", 'output_entries = "10000"'),
+        ("output_entries = 10000\n", ""),
         ("time_limit = 3600", "time_limit = 86401"),
         ("time_limit = 3600", "time_limit = true"),
         ("time_limit = 3600", "time_limit = 60.0"),
@@ -327,3 +333,4 @@ def test_size_bytes(text: str, expected: int) -> None:
 def test_run_limits_parsed() -> None:
     run = parse_config(BASE).run
     assert (run.cpus, run.time_limit, run.output_size, run.log_size) == ("2", 3600, "64m", "1m")
+    assert run.output_entries == 10000

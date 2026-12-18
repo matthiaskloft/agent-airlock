@@ -16,6 +16,7 @@ SETTINGS = RunSettings(
     cpus="2",
     time_limit=3600,
     output_size="64m",
+    output_entries=10000,
     log_size="1m",
 )
 
@@ -282,13 +283,13 @@ def test_cpus_in_argv(cpus: str) -> None:
     assert f"--cpus={cpus}" in argv(config=make_config(run=settings(cpus=cpus)))
 
 
-@pytest.mark.parametrize("limit", [0, -1, 86401, 604800, True, 1.5, "60"])
+@pytest.mark.parametrize("limit", [0, -1, 1, 9, 86401, 604800, True, 1.5, "60"])
 def test_bad_time_limit(limit: object) -> None:
     with pytest.raises(RunnerError, match="bad_time_limit"):
         argv(config=make_config(run=settings(time_limit=limit)))
 
 
-@pytest.mark.parametrize("limit", [1, 86400])
+@pytest.mark.parametrize("limit", [10, 86400])
 def test_time_limit_in_argv(limit: int) -> None:
     assert f"--timeout={limit}" in argv(config=make_config(run=settings(time_limit=limit)))
 
@@ -299,6 +300,17 @@ def test_time_limit_in_argv(limit: int) -> None:
 def test_bad_output_size(size: object) -> None:
     with pytest.raises(RunnerError, match="bad_output_size"):
         argv(config=make_config(run=settings(output_size=size)))
+
+
+@pytest.mark.parametrize("entries", [0, 15, 100001, True, 16.0, "64"])
+def test_bad_output_entries(entries: object) -> None:
+    with pytest.raises(RunnerError, match="bad_output_entries"):
+        argv(config=make_config(run=settings(output_entries=entries)))
+
+
+@pytest.mark.parametrize("entries", [16, 100000])
+def test_output_entries_bounds_accepted(entries: int) -> None:
+    argv(config=make_config(run=settings(output_entries=entries)))
 
 
 @pytest.mark.parametrize("size", ["", "8", "0k", "2m", "1025k", "65m", "1g", 1024])

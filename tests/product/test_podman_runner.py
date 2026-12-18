@@ -5,8 +5,8 @@ not installed on every machine); with AIRLOCK_REQUIRE=1 a missing podman, image 
 failure, not a skip. AIRLOCK_TEST_IMAGE names the image (default: a small public one); it is
 resolved to the local image ID, which is what the runner passes (`sha256:<id>`).
 
-The output folder is a tmpfs of OUT_SIZE mounted with sudo: the size cap comes from the host
-(docs/formats.md, section 7), and this is how a host provides it.
+The output folder is a tmpfs of OUT_SIZE and OUT_ENTRIES inodes mounted with sudo: the caps
+come from the host (docs/formats.md, section 7), and this is how a host provides them.
 """
 
 import dataclasses
@@ -34,6 +34,7 @@ DATA_TEXT = "invented data file"
 CODE_TEXT = "invented code file"
 OUT_SIZE = "2m"
 OUT_BYTES = 2 * 1024 * 1024
+OUT_ENTRIES = 4096
 SETTINGS = RunSettings(
     entry=("sh", "-c", "true"),
     steps=("run",),
@@ -42,6 +43,7 @@ SETTINGS = RunSettings(
     cpus="0.5",
     time_limit=120,
     output_size=OUT_SIZE,
+    output_entries=OUT_ENTRIES,
     log_size="64k",
 )
 OUT_HINT = (
@@ -79,6 +81,13 @@ def sudo(*args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(["sudo", "-n", *args], capture_output=True, check=False, timeout=60)
 
 
+def mount_tmpfs(where: Path, options: str) -> None:
+    owner = f"mode=0755,uid={os.getuid()},gid={os.getgid()},nosuid,nodev"
+    mounted = sudo("mount", "-t", "tmpfs", "-o", f"{options},{owner}", "tmpfs", str(where))
+    if mounted.returncode != 0:
+        missing("cannot mount a tmpfs for the output folder (needs sudo without a password)")
+
+
 @pytest.fixture
 def folders(tmp_path: Path) -> Iterator[Folders]:
     made = Folders(tmp_path / "code", tmp_path / "data", tmp_path / "out")
@@ -89,10 +98,7 @@ def folders(tmp_path: Path) -> Iterator[Folders]:
     (made.code / "main.txt").write_text(CODE_TEXT + "\n", encoding="ascii")
     for file in (made.data / "sample.txt", made.code / "main.txt"):
         file.chmod(0o644)
-    options = f"size={OUT_SIZE},mode=0755,uid={os.getuid()},gid={os.getgid()},nosuid,nodev"
-    mounted = sudo("mount", "-t", "tmpfs", "-o", options, "tmpfs", str(made.out))
-    if mounted.returncode != 0:
-        missing("cannot mount a tmpfs for the output folder (needs sudo without a password)")
+    mount_tmpfs(made.out, f"size={OUT_SIZE},nr_inodes={OUT_ENTRIES}")
     try:
         yield made
     finally:
@@ -249,12 +255,12 @@ def test_sleeping_container_is_killed_at_the_time_limit(
         image_digest,
         folders,
         "echo started; echo partial > /out/partial.txt; sleep 600",
-        time_limit=3,
+        time_limit=10,
     )
     elapsed = time.monotonic() - started
     assert result.outcome == "timed_out", f"after {elapsed:.2f} s: " + explain(result)
     assert not result.backstop, "podman's --timeout did not stop the run; the kit's backstop did"
-    assert elapsed < 3 + 25, f"the run took {elapsed:.0f} s"
+    assert elapsed < 10 + 25, f"the run took {elapsed:.0f} s"
     assert text(result).strip() == "started"
     exists = subprocess.run(
         ["podman", "container", "exists", result.name], capture_output=True, timeout=60
@@ -288,6 +294,118 @@ def test_run_refused_when_out_is_not_capped(
     with pytest.raises(RunnerError, match="output_area_too_large"):
         run_container(cfg, paths, image_digest)
     assert list(uncapped.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("options", "code"),
+    [
+        # Linux reports no size (f_blocks 0) for a tmpfs without a size: it would be unbounded.
+        (f"size=0,nr_inodes={OUT_ENTRIES}", "output_area_unbounded"),
+        # ... and no inode count (f_files 0) for one without an inode limit.
+        (f"size={OUT_SIZE},nr_inodes=0", "output_area_unbounded"),
+        # A size cap alone leaves the kernel's default inode count, far above output_entries.
+        (f"size={OUT_SIZE}", "output_area_too_many_entries"),
+    ],
+    ids=["no_size", "no_inode_limit", "default_inodes"],
+)
+def test_run_refused_on_an_unbounded_tmpfs(
+    image_digest: str, folders: Folders, tmp_path: Path, options: str, code: str
+) -> None:
+    unbounded = tmp_path / "unbounded"
+    unbounded.mkdir()
+    mount_tmpfs(unbounded, options)
+    try:
+        cfg = dataclasses.replace(
+            config("echo never > /out/never.txt"), image_digests=(image_digest,)
+        )
+        paths = RunPaths(
+            code=folders.code.as_posix(), data=folders.data.as_posix(), out=unbounded.as_posix()
+        )
+        with pytest.raises(RunnerError, match=code):
+            run_container(cfg, paths, image_digest)
+        assert list(unbounded.iterdir()) == []
+    finally:
+        sudo("umount", str(unbounded))
+
+
+def test_run_refused_while_another_run_container_exists(
+    image_digest: str, folders: Folders
+) -> None:
+    # A container left by an earlier run (its kit killed, say) may still write to /out.
+    name = "airlock-run-" + secrets.token_hex(8)
+    created = subprocess.run(
+        ["podman", "create", "--name", name, image_digest, "true"], capture_output=True, timeout=60
+    )
+    assert created.returncode == 0, created.stderr.decode("utf-8", "replace")
+    try:
+        with pytest.raises(RunnerError, match="other_run_present"):
+            run_in_container(image_digest, folders, "echo never > /out/never.txt")
+    finally:
+        subprocess.run(["podman", "rm", "--force", name], capture_output=True, timeout=60)
+    assert list(folders.out.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "exit 125",
+        "exit 126",
+        "exit 127",
+        "no-such-command-x7",  # sh itself exits 127
+    ],
+)
+def test_reserved_exit_codes_are_could_not_run(
+    image_digest: str, folders: Folders, script: str
+) -> None:
+    # The container's own 125 to 127 cannot be told from podman's: both are could not run, and
+    # the output is discarded.
+    with pytest.raises(RunnerError, match="reserved_exit_code"):
+        run_in_container(image_digest, folders, "echo x > /out/left.txt; " + script)
+    assert list(folders.out.iterdir()) == []
+
+
+def test_reserved_code_of_podman_itself(image_digest: str, folders: Folders) -> None:
+    # An entry that is not in the image: the OCI runtime cannot start it.
+    cfg = dataclasses.replace(config("true"), image_digests=(image_digest,))
+    cfg = dataclasses.replace(cfg, run=dataclasses.replace(cfg.run, entry=("/no/such/tool-x7",)))
+    paths = RunPaths(
+        code=folders.code.as_posix(), data=folders.data.as_posix(), out=folders.out.as_posix()
+    )
+    with pytest.raises(RunnerError, match="reserved_exit_code"):
+        run_container(cfg, paths, image_digest)
+    assert list(folders.out.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "echo x > /out/f && chmod 4755 /out/f",  # set-user-id
+        "echo x > /out/f && chmod 0666 /out/f",  # other-write
+        "mkdir /out/d && chmod 1777 /out/d",  # sticky, other-write
+        "mkfifo /out/pipe",
+        "echo x > /out/a && ln /out/a /out/b",  # a hard link
+        "ln -s /data/sample.txt /out/link",
+    ],
+    ids=["setuid", "world_writable", "sticky", "fifo", "hard_link", "symlink"],
+)
+def test_output_that_is_not_plain_files_is_refused_and_removed(
+    image_digest: str, folders: Folders, script: str
+) -> None:
+    result = run_in_container(image_digest, folders, script)
+    assert result.outcome == "output_refused", explain(result)
+    assert list(folders.out.iterdir()) == []
+
+
+def test_the_inode_cap_holds_inside(image_digest: str, folders: Folders) -> None:
+    script = (
+        f"i=0; while [ $i -lt {OUT_ENTRIES + 10} ]; do : > /out/f$i 2>/dev/null || break; "
+        "i=$((i+1)); done; echo $i"
+    )
+    result = run_in_container(image_digest, folders, script)
+    assert result.outcome == "finished", explain(result)
+    made = int(text(result).strip())
+    assert made < OUT_ENTRIES, f"{made} files made under an inode cap of {OUT_ENTRIES}"
+    assert len(list(folders.out.iterdir())) == made
 
 
 def test_pid_limit_holds(image_digest: str, folders: Folders) -> None:

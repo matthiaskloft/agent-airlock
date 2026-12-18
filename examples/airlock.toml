@@ -18,4 +18,5 @@ pids = 128
 cpus = "2"
 time_limit = 1800
 output_size = "16m"
+output_entries = 4096
 log_size = "1m"

@@ -30,6 +30,7 @@ pids = 64
 cpus = "1"
 time_limit = 600
 output_size = "16m"
+output_entries = 1000
 log_size = "256k"
 """
 

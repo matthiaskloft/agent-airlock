@@ -2,7 +2,9 @@
 
 FAKE_PODMAN_INFO: the JSON printed by `info` (default: a host where every limit holds).
 FAKE_PODMAN_LOG: a file each call appends its arguments to.
-FAKE_PODMAN_RM_CODE: the exit code of `rm`.
+FAKE_PODMAN_RM_CODE: the exit code of `rm`; FAKE_PODMAN_RM_MODE=hang makes it hang.
+FAKE_PODMAN_EXISTS_CODE: the exit code of `container exists` (default 1: no such container).
+FAKE_PODMAN_PS: what `ps` prints (default: nothing, no container).
 FAKE_PODMAN_MODE: what `run` does: ok, fail, spew, timeout, hang, write, hostile, deep, code.
 FAKE_PODMAN_CODE: the exit code of `run` in mode code.
 """
@@ -59,6 +61,11 @@ def main() -> int:
         if os.environ.get("FAKE_PODMAN_RM_MODE") == "hang":
             time.sleep(600)
         return int(os.environ.get("FAKE_PODMAN_RM_CODE", "0"))
+    if args[:2] == ["container", "exists"]:
+        return int(os.environ.get("FAKE_PODMAN_EXISTS_CODE", "1"))
+    if args[0] == "ps":
+        sys.stdout.write(os.environ.get("FAKE_PODMAN_PS", ""))
+        return 0
     mode = os.environ.get("FAKE_PODMAN_MODE", "ok")
     if mode == "ok":
         sys.stdout.write("hello\n")

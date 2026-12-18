@@ -38,6 +38,7 @@ class RunSettings:
     cpus: str
     time_limit: int
     output_size: str
+    output_entries: int
     log_size: str
 
 
@@ -83,7 +84,7 @@ CPUS_PATTERN = "(?:0|[1-9][0-9]{0,2})(?:\\.[0-9]{1,2})?"
 SIZE_PATTERN = "[1-9][0-9]{0,5}[kmg]"
 # Ranges of the [run] limits. Not policy: inside them every value is the project's decision. They
 # only make sure that no limit is set so high that it is switched off in effect. The runner also
-# refuses memory or CPUs above what the host has.
+# refuses memory or CPUs above three quarters of what the host has.
 MIB = 1024 * 1024
 MIN_MEMORY_BYTES = 16 * MIB
 MAX_MEMORY_BYTES = 256 * 1024 * MIB
@@ -91,10 +92,15 @@ MIN_PIDS = 16
 MAX_PIDS = 4096
 MIN_CPU_HUNDREDTHS = 1  # 0.01 CPUs
 MAX_CPU_HUNDREDTHS = 64 * 100  # 64 CPUs
-MIN_TIME_LIMIT = 1
+# At least 10 s: the runner counts a non-zero end within 2 s of the limit as timed out
+# (runner.EARLY_SECONDS), which must leave room for a run that simply failed.
+MIN_TIME_LIMIT = 10
 MAX_TIME_LIMIT = 24 * 3600
 MIN_OUTPUT_BYTES = 1024
 MAX_OUTPUT_BYTES = 1024 * MIB
+# Files and folders in /out (the inodes of its file system): bounds the kit's walks of it.
+MIN_OUTPUT_ENTRIES = 16
+MAX_OUTPUT_ENTRIES = 100000
 # The kit keeps the run's stdout and stderr in memory, each up to log_size. They are raw output
 # of the container: for the data zone's own record, never for the agent.
 MIN_LOG_BYTES = 1024
@@ -195,6 +201,11 @@ def limit_problem(run: RunSettings) -> str | None:
         return "time_limit"
     if not _size_in(run.output_size, SIZE_PATTERN, MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES):
         return "output_size"
+    if (
+        type(run.output_entries) is not int
+        or not MIN_OUTPUT_ENTRIES <= run.output_entries <= MAX_OUTPUT_ENTRIES
+    ):
+        return "output_entries"
     if not _size_in(run.log_size, SIZE_PATTERN, MIN_LOG_BYTES, MAX_LOG_BYTES):
         return "log_size"
     return None
@@ -253,7 +264,17 @@ def parse_config(text: str) -> Config:
     _keys(
         run,
         "run",
-        {"entry", "steps", "memory", "pids", "cpus", "time_limit", "output_size", "log_size"},
+        {
+            "entry",
+            "steps",
+            "memory",
+            "pids",
+            "cpus",
+            "time_limit",
+            "output_size",
+            "output_entries",
+            "log_size",
+        },
     )
     settings = RunSettings(
         entry=_str_list(run, "run", "entry", _ENTRY_ARG, non_empty=True, unique=False),
@@ -263,6 +284,7 @@ def parse_config(text: str) -> Config:
         cpus=_str(run, "run", "cpus", CPUS_PATTERN),
         time_limit=_int(run, "run", "time_limit", MIN_TIME_LIMIT, MAX_TIME_LIMIT),
         output_size=_str(run, "run", "output_size", SIZE_PATTERN),
+        output_entries=_int(run, "run", "output_entries", MIN_OUTPUT_ENTRIES, MAX_OUTPUT_ENTRIES),
         log_size=_str(run, "run", "log_size", SIZE_PATTERN),
     )
     problem = limit_problem(settings)
