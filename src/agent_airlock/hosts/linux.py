@@ -184,9 +184,12 @@ KIT_PATHS = (KIT_DIR, CONFIG_DIR, LAUNCHER)  # root's alone: the runner user wri
 
 
 def find_loose() -> tuple[str, ...]:
-    """Prints the first path of the kit not owned by root or writable by group or others."""
-    return ("find", *KIT_PATHS, "(", "!", "-user", "root", "-o", "-perm", "/022", ")", "-print",
-            "-quit")  # fmt: skip
+    """Prints the first path of the kit not owned by root or writable by group or others.
+
+    A symbolic link's own mode is always 0777 and means nothing (the virtual environment has
+    links such as bin/python), so links are checked for their owner only."""
+    return ("find", *KIT_PATHS, "(", "!", "-user", "root", "-o", "(", "!", "-type", "l",
+            "-perm", "/022", ")", ")", "-print", "-quit")  # fmt: skip
 
 
 def kit_pin(wheel: str, sha256: str) -> bytes:
