@@ -5,7 +5,16 @@ from __future__ import annotations
 
 import pytest
 from fakehost import FakeHost
-from wslprobe import ENVIRON, PROBE_DATA, PROBE_SHA, PROBE_SRC, STARTED, VSOCK_ERROR, windows_side
+from wslprobe import (
+    ENVIRON,
+    POWERSHELL,
+    PROBE_DATA,
+    PROBE_SHA,
+    PROBE_SRC,
+    STARTED,
+    VSOCK_ERROR,
+    windows_side,
+)
 
 from agent_airlock.hosts import windows_probe as wp
 
@@ -74,3 +83,16 @@ def test_records() -> None:
     assert wp.read_record(text) == (wp.STARTED, PROBE_SHA)
     assert wp.read_record(text + b"more") is None
     assert wp.read_record(b"counter_test started sha256=" + b"A" * 64 + b"\n") is None
+
+
+def test_the_signature_check_never_uses_psmodulepath() -> None:
+    """Started from PowerShell 7, Windows PowerShell could not autoload the security module
+    (observed on GitHub's windows-latest); the module comes from its absolute path instead."""
+    argv = wp.signature_argv(POWERSHELL, PROBE_SRC)
+    assert argv[:4] == [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command"]
+    module = (
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules\\"
+        "Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1"
+    )
+    assert argv[4].startswith(f"Import-Module -Name '{module}'; ")
+    assert "Microsoft.PowerShell.Security\\Get-AuthenticodeSignature" in argv[4]

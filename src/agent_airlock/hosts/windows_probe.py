@@ -94,9 +94,19 @@ def _powershell(environ: Mapping[str, str]) -> str | None:
 
 def signature_argv(powershell: str, path: str) -> list[str]:
     """Prints `<Status>|<signer subject>` of the file's Authenticode signature (embedded or
-    catalog). The path holds no quote: probe_source allows none."""
+    catalog). Neither path holds a quote: SystemRoot allows none.
+
+    The security module is imported by its absolute path next to powershell.exe, never found
+    through PSModulePath: started from PowerShell 7, Windows PowerShell inherits PowerShell 7's
+    PSModulePath and cannot load it (observed on GitHub's windows-latest:
+    CouldNotAutoloadMatchingModule), and a module planted on that path could answer instead."""
+    module = (
+        powershell.rsplit("\\", 1)[0]
+        + "\\Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1"
+    )
     script = (
-        f"$s = Get-AuthenticodeSignature -LiteralPath '{path}'; "
+        f"Import-Module -Name '{module}'; "
+        f"$s = Microsoft.PowerShell.Security\\Get-AuthenticodeSignature -LiteralPath '{path}'; "
         "[string]$s.Status + '|' + [string]$s.SignerCertificate.Subject"
     )
     return [powershell, "-NoProfile", "-NonInteractive", "-Command", script]
