@@ -40,6 +40,9 @@ class Step:
     timeout: int = 60
     # Run only if this read command exits with 1; 0 skips the step, anything else stops.
     unless: tuple[str, ...] | None = None
+    # With `unless`: exit 0 skips the step only if this accepts the command's output.
+    unless_output: Callable[[bytes], bool] | None = None
+    unless_text: str = ""  # what `unless_output` demands, for the person reading the plan
     # Before running: the file at this path of the host must still have this SHA-256.
     image_check: tuple[str, str] | None = None
     # After running: the step counts as done only if this accepts its standard output.
@@ -80,7 +83,9 @@ def print_steps(steps: Sequence[Step], out: Callable[[str], None], first: int = 
             for line in step.shown:
                 out(f"  {line}")
             continue
-        if step.unless is not None:
+        if step.unless is not None and step.unless_output is not None:
+            out(f"  only if this does not show {step.unless_text}: {display(list(step.unless))}")
+        elif step.unless is not None:
             out(f"  only if this exits with 1: {display(list(step.unless))}")
         out(f"  run: {display(list(step.argv))}")
         if step.require is not None:
@@ -141,7 +146,10 @@ def run_steps(
                     EXIT_REFUSED, touched, f"refused: step {number}: the image file changed"
                 )
         if step.unless is not None:
-            probe = host.run(list(step.unless)).returncode
+            asked = host.run(list(step.unless))
+            probe = asked.returncode
+            if probe == 0 and step.unless_output is not None:
+                probe = 0 if step.unless_output(asked.stdout) else 1
             if probe == 0:
                 out(f"skipped: step {number}: {step.title}")
                 continue

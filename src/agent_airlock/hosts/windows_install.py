@@ -53,8 +53,8 @@ WSL = "wsl.exe"
 # Oldest WSL release accepted. 2.0.0 is the first release line of WSL from the Store that is
 # still supported; earlier ones lack `--version` or behave differently. Owner to confirm.
 MIN_WSL_VERSION = (2, 0, 0)
-MARKER_PATH = "/etc/agent-airlock-instance"
-CONF_PATH = "/etc/wsl.conf"
+MARKER_PATH = windows.MARKER_PATH
+CONF_PATH = windows.CONF_PATH
 
 IMPORT_TIMEOUT = 900
 
@@ -74,30 +74,27 @@ RUNNER = "runner"
 
 
 def wsl_conf(default_user: str, *, systemd: bool = False) -> bytes:
-    """The /etc/wsl.conf of an instance, in the form `doctor` accepts.
+    """The /etc/wsl.conf of an instance (windows.wsl_conf); doctor compares it byte for byte."""
+    try:
+        return windows.wsl_conf(default_user, systemd=systemd)
+    except ValueError:
+        raise InstallRefusedError("user name is not allowed") from None
 
-    The runner's starts systemd (`systemd=True`): the output area is a systemd mount unit, and
-    rootless podman needs the user's systemd manager for cgroup delegation. With systemd, fstab
-    is read by systemd itself whatever mountFsTab says; mountFsTab stays false, nothing is put
-    in /etc/fstab, and doctor's drive check reads /proc/mounts, which covers any mount.
-    """
-    if windows._USER_RE.fullmatch(default_user) is None or default_user == "root":
-        raise InstallRefusedError("user name is not allowed")
-    boot = "[boot]\nsystemd = true\n\n" if systemd else ""
-    return (
-        "# Written by agent-airlock install. Changing it can undo the isolation.\n"
-        f"{boot}"
-        "[automount]\n"
-        "enabled = false\n"
-        "mountFsTab = false\n"
-        "\n"
-        "[interop]\n"
-        "enabled = false\n"
-        "appendWindowsPath = false\n"
-        "\n"
-        "[user]\n"
-        f"default = {default_user}\n"
-    ).encode("ascii")
+
+def own_steps(name: str, path: str, mode: str = "0644") -> list[Step]:
+    """Owner and mode of a file install wrote, set explicitly: never left to root's umask."""
+    return [
+        Step(
+            f"make {path} in {name} root's",
+            _inside(name, "root", "chown", "root:root", path),
+            instance=name,
+        ),
+        Step(
+            f"set the mode of {path} in {name} to {mode}",
+            _inside(name, "root", "chmod", mode, path),
+            instance=name,
+        ),
+    ]
 
 
 def marker(name: str, role: str) -> bytes:
@@ -137,7 +134,11 @@ def _role_checks(checks: Sequence[Check], role: str) -> bool:
     if role == RUNNER:
         mine = [c for c in checks if c.name in windows.WINDOWS_RUNNER_CHECKS]
     else:
-        mine = [c for c in checks if c.name.startswith(role + "_")]
+        mine = [
+            c
+            for c in checks
+            if c.name.startswith(role + "_") and c.name not in windows.SHARE_CHECKS
+        ]
     return bool(mine) and all(c.status == windows.OK for c in mine)
 
 
@@ -167,8 +168,18 @@ def counter_test(name: str, user: str, probe: windows_probe.Probe) -> Step:
             ),
             stdin=windows_probe.record(verdict, probe),
         )
-        if wrote.returncode != 0:
-            out("  warning: the counter-test could not be recorded; selftest will say not_run")
+        owned = wrote.returncode == 0 and all(
+            host.run(list(_inside(name, "root", *command))).returncode == 0
+            for command in (
+                ("chown", "root:root", windows_probe.RECORD_PATH),
+                ("chmod", "0644", windows_probe.RECORD_PATH),
+            )
+        )
+        if not owned:
+            out(
+                "  warning: the counter-test could not be recorded as root's, mode 0644;"
+                " selftest will say not_run"
+            )
 
     return Step(
         f"counter-test: start {windows_probe.PROBE_NAME} as {user} in {name} while interop is"
@@ -182,8 +193,8 @@ def counter_test(name: str, user: str, probe: windows_probe.Probe) -> Step:
             " /tmp/airlock-probe.<random> (mktemp -d, dd conv=excl, sha256sum must agree)",
             f"starts: {display([WSL, '-d', name, '-u', user, '--exec', '<folder>/whoami.exe'])}",
             "removes the folder (rm -rf), then writes"
-            f" {windows_probe.RECORD_PATH} in {name} (dd conv=excl):"
-            f" counter_test <result> sha256={probe.sha256}",
+            f" {windows_probe.RECORD_PATH} in {name} (dd conv=excl, then chown root:root and"
+            f" chmod 0644): counter_test <result> sha256={probe.sha256}",
         ),
     )
 
@@ -224,6 +235,7 @@ def _instance_steps(
             writes=f"{CONF_PATH} in {name}",
             instance=name,
         ),
+        *own_steps(name, CONF_PATH),
         Step(
             f"mark {name} as made by agent-airlock",
             _inside(name, "root", "tee", MARKER_PATH),
@@ -231,6 +243,7 @@ def _instance_steps(
             writes=f"{MARKER_PATH} in {name}",
             instance=name,
         ),
+        *own_steps(name, MARKER_PATH),
         Step(
             f"stop {name} so that {CONF_PATH} applies at its next start",
             (WSL, "--terminate", name),
@@ -313,13 +326,14 @@ def make_plan(
         if seen.returncode != 0 or seen.stdout != marker(name, role):
             raise InstallRefusedError(
                 f"{name} exists but has no marker of this kit (perhaps a failed install);"
-                " it is not touched",
-                remove=(name,),
+                " it is not touched. If you know it holds nothing you need,"
+                " docs/install-windows.md (removal) says how to remove it by hand"
             )
         if not _role_checks(checks, role):
             raise InstallRefusedError(
-                f"{name} was made by this kit but doctor finds it not intact; it is not touched",
-                remove=(name,),
+                f"{name} was made by this kit but doctor finds it not intact; it is not touched."
+                " Run `airlock doctor` to see what differs; never remove an instance that holds"
+                " the ledger (docs/install-windows.md, removal)"
             )
         plan.notes.append(f"{name} exists, was made by this kit and is intact; kept")
 
@@ -407,13 +421,21 @@ def confirmation_text(windows_host: WindowsHost) -> str:
     return f"{windows_host.agent_distribution} {windows_host.runner_distribution}"
 
 
+def created_instances(plan: Plan, touched: Sequence[str]) -> list[str]:
+    """The instances this very run created (its `wsl.exe --import` step ran): only these hold
+    nothing yet and may be offered for removal."""
+    made = [s.argv[2] for s in plan.steps if s.argv[:2] == (WSL, "--import")]
+    return [name for name in touched if name in made]
+
+
 def removal_lines(names: Sequence[str], instances_dir: str) -> list[str]:
-    """How to remove instances by hand. Printed only; install never runs these."""
+    """How to remove instances this run created, by hand. Printed only; install never runs
+    these. An instance that existed before is never offered: it may hold the ledger."""
     if not names:
         return []
     lines = [
-        "remove: to start again, remove by hand what install made (this destroys the instance"
-        " and all it holds; there is no undo; docs/install-windows.md, removal):"
+        "remove: if you want to start again, remove by hand what this run created; it holds"
+        " nothing yet (there is no undo; docs/install-windows.md, removal):"
     ]
     for name in names:
         lines.append(f"remove:   {display([WSL, '--unregister', name])}")
@@ -487,9 +509,16 @@ def install(
             runner_target(windows_host), host, settings, out, first=len(plan.steps) + 1
         )
         touched += [t for t in done.touched if t not in touched]
+    created = created_instances(plan, touched)
     if done.code != EXIT_OK:
         out("nothing was removed.")
-        for line in removal_lines(touched, instances_dir):
+        kept = [name for name in touched if name not in created]
+        if kept:
+            out(
+                f"kept instances ({' '.join(kept)}) are not removed and must not be: run install"
+                " again once the cause is fixed; it changes only what is missing"
+            )
+        for line in removal_lines(created, instances_dir):
             out(line)
         out(done.message)
         return done.code
@@ -497,11 +526,19 @@ def install(
     for check in checks:
         out(f"{check.status:<8}{check.name}")
     complete = tuple(c.name for c in checks) == ALL_CHECK_NAMES
-    if not complete or any(c.status != windows.OK for c in checks):
-        # A new install refuses instances that are not intact; say how to start again.
-        for line in removal_lines(touched, instances_dir):
+    needed = [c for c in checks if c.name not in windows.SHARE_CHECKS]
+    if not complete or any(c.status != windows.OK for c in needed):
+        for line in removal_lines(created, instances_dir):
             out(line)
         out("refused: doctor does not find every check ok")
         return EXIT_REFUSED
+    open_shares = [c.name for c in checks if c.name in windows.SHARE_CHECKS and c.status != "ok"]
+    if open_shares:
+        out(
+            "open: WSL itself mounts shares in the instances that install cannot remove"
+            f" ({' '.join(open_shares)}): WSLg, /mnt/wsl, Windows folders. They stay until the"
+            " owner decides (docs/install-windows.md, known limits); doctor and selftest"
+            " report them"
+        )
     out("install: done; run `airlock selftest` next")
     return EXIT_OK

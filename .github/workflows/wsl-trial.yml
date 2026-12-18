@@ -103,14 +103,27 @@ jobs:
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" install --apply
           --image-file "$env:RUNNER_TEMP\ubuntu.tar.gz" --wheel $env:WHEEL
           --instances-dir "$env:RUNNER_TEMP\airlock\wsl"
-      - name: Doctor
+      - name: Root's umask under wsl.exe --exec (information)
         if: always()
         shell: pwsh
-        run: uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
-      - name: Self-test, agent part (from Windows)
+        run: |
+          foreach ($d in "airlock-agents-nodata", "airlock-runner-offline") {
+            "$d umask:"; wsl.exe -d $d -u root --exec /bin/sh -c umask
+            "$d mounts:"; wsl.exe -d $d -u root --exec /bin/cat /proc/mounts
+            "$d /mnt/wsl:"; wsl.exe -d $d -u root --exec /bin/ls -ld /mnt/wsl
+          }
+      - name: Doctor (WSL's own shares are open and must be found; all else ok)
         if: always()
         shell: pwsh
-        run: uv run python .github/runner_ci.py windows-agent-selftest "$env:RUNNER_TEMP\airlock.toml"
+        run: >-
+          uv run python .github/runner_ci.py expect agent_no_shared_mounts,runner_no_shared_mounts --
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+      - name: Self-test, agent part (from Windows; /mnt/wsl is open)
+        if: always()
+        shell: pwsh
+        run: >-
+          uv run python .github/runner_ci.py expect agent_cannot_write_mnt_wsl --
+          uv run python .github/runner_ci.py windows-agent-selftest "$env:RUNNER_TEMP\airlock.toml"
       - name: Self-test, runner part (inside the runner instance)
         if: always()
         shell: pwsh

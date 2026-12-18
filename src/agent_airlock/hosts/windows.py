@@ -27,6 +27,10 @@ CHECK_NAMES: tuple[str, ...] = (
     "agent_user_exists",
     "agent_user_no_sudo",
     "agent_drives_not_mounted",
+    "agent_wsl_conf_exact",
+    "agent_default_user",
+    "agent_wsl_files_owned",
+    "agent_no_shared_mounts",
     "runner_distribution_exists",
     "runner_distribution_wsl2",
     "runner_automount_off",
@@ -35,7 +39,15 @@ CHECK_NAMES: tuple[str, ...] = (
     "runner_user_exists",
     "runner_user_no_sudo",
     "runner_drives_not_mounted",
+    "runner_wsl_conf_exact",
+    "runner_default_user",
+    "runner_wsl_files_owned",
+    "runner_no_shared_mounts",
 )
+# Mounts that WSL itself puts into every instance and that install cannot remove (WSLg,
+# /mnt/wsl, the Windows driver folder): reported, never part of "intact" (owner decision
+# pending, docs/install-windows.md, known limits).
+SHARE_CHECKS = ("agent_no_shared_mounts", "runner_no_shared_mounts")
 # The checks of what the Linux half set up in the runner instance (hosts/linux.py), reported
 # here with the prefix runner_. linux.CHECK_NAMES without user_exists, which is checked above
 # (a copy: linux imports this module; a test keeps the two equal).
@@ -49,10 +61,13 @@ LINUX_CHECK_NAMES: tuple[str, ...] = (
     "podman_rootless",
     "output_area",
     "kit_installed",
+    "install_files_owned",
 )
 # What the Windows half alone makes of the runner instance: these must be ok for install to
 # keep an existing runner instance and run the Linux half in it again.
-WINDOWS_RUNNER_CHECKS = tuple(n for n in CHECK_NAMES if n.startswith("runner_"))
+WINDOWS_RUNNER_CHECKS = tuple(
+    n for n in CHECK_NAMES if n.startswith("runner_") and n not in SHARE_CHECKS
+)
 ALL_CHECK_NAMES = CHECK_NAMES + tuple("runner_" + n for n in LINUX_CHECK_NAMES)
 
 _DISTRIBUTION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
@@ -77,6 +92,128 @@ _IDS_RE = re.compile(r"(0|[1-9][0-9]{0,9})( (0|[1-9][0-9]{0,9}))*\n?", re.ASCII)
 # A Windows drive mount in /proc/mounts: type drvfs, or 9p served as drvfs (WSL's documented
 # form; not yet checked against a real instance). Other 9p mounts of WSL are not drives.
 _DRVFS_OPTION = re.compile(r"(?:^|[,;])aname=drvfs(?:[,;]|$)")
+# Files install writes in each instance (root's, mode 0644). The probe record exists only in
+# an agent instance made by an install that ran the counter-test.
+CONF_PATH = "/etc/wsl.conf"
+MARKER_PATH = "/etc/agent-airlock-instance"
+RECORD_PATH = "/etc/agent-airlock-probe"
+
+# The mounts an instance may have: what WSL 2 itself mounts for the system (observed in
+# /proc/mounts on WSL 3.0.5 with automount and interop off; systemd adds the kernel's own
+# file systems). An allow-list by mount point and type: any other mount is reported, among them
+# every share with Windows (9p of any aname, drvfs, virtiofs: drives, /usr/lib/wsl/drivers),
+# the tmpfs /mnt/wsl that all instances share, WSLg (/mnt/wslg, /tmp/.X11-unix) and the GPU
+# libraries WSL lays over from Windows (/usr/lib/wsl/lib).
+EXPECTED_MOUNTS: dict[str, tuple[str, ...]] = {
+    "/": ("ext4",),
+    "/init": ("rootfs",),
+    "/dev": ("devtmpfs",),
+    "/dev/pts": ("devpts",),
+    "/dev/shm": ("tmpfs",),
+    "/dev/mqueue": ("mqueue",),
+    "/dev/hugepages": ("hugetlbfs",),
+    "/sys": ("sysfs",),
+    "/sys/fs/cgroup": ("cgroup2",),
+    "/sys/kernel/debug": ("debugfs",),
+    "/sys/kernel/tracing": ("tracefs",),
+    "/sys/kernel/config": ("configfs",),
+    "/sys/kernel/security": ("securityfs",),
+    "/sys/fs/fuse/connections": ("fusectl",),
+    "/sys/fs/bpf": ("bpf",),
+    "/sys/fs/pstore": ("pstore",),
+    "/proc": ("proc",),
+    "/proc/sys/fs/binfmt_misc": ("binfmt_misc", "autofs"),
+    "/run": ("tmpfs",),
+    "/run/lock": ("tmpfs",),
+    "/run/shm": ("tmpfs",),
+    "/run/user": ("tmpfs",),
+}
+EXPECTED_MOUNT_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"/run/user/[1-9][0-9]{0,9}", re.ASCII), ("tmpfs",)),
+    (re.compile(r"/run/credentials/[A-Za-z0-9@._:-]{1,128}", re.ASCII), ("tmpfs", "ramfs")),
+    # WSL's own read-only kernel modules and headers (disks of the WSL installation).
+    (re.compile(r"/lib/modules/[A-Za-z0-9._+-]{1,128}", re.ASCII), ("overlay",)),
+    (re.compile(r"/usr/src/linux-headers-[A-Za-z0-9._+-]{1,128}", re.ASCII), ("ext4",)),
+)
+_SHARE_TYPES = ("9p", "drvfs", "virtiofs", "cifs", "smb3", "nfs", "nfs4")
+_WSL_SHARES = (
+    ("/mnt/wslg", "WSLg"),
+    ("/tmp/.X11-unix", "WSLg X socket"),
+    ("/mnt/wsl", "shared by all instances"),
+    ("/usr/lib/wsl", "from Windows"),
+)
+
+
+def unexpected_mounts(text: str, extra: Sequence[tuple[str, str]] = ()) -> list[str] | None:
+    """Every mount of /proc/mounts not on the allow-list, as `<point> <type> (<what>)`; None if
+    the text is not a mount table. `extra` adds (point, type) pairs, such as the output area."""
+    found: list[str] = []
+    lines = text.splitlines()
+    if not lines:
+        return None
+    for line in lines:
+        fields = line.split(" ")
+        if len(fields) != 6:
+            return None
+        point, kind = fields[1], fields[2]
+        allowed = EXPECTED_MOUNTS.get(point, ())
+        allowed += tuple(t for p, t in extra if p == point)
+        if not allowed:
+            allowed = next((t for r, t in EXPECTED_MOUNT_PATTERNS if r.fullmatch(point)), ())
+        if kind in allowed and "\\" not in point:
+            continue
+        what = next(
+            (label for root, label in _WSL_SHARES if point == root or point.startswith(root + "/")),
+            "a share" if kind in _SHARE_TYPES or kind.startswith("fuse") else "not on the list",
+        )
+        shown = "".join(c if " " < c <= "~" else "?" for c in point)[:120]
+        found.append(f"{shown} {kind[:32]} ({what})")
+    return found
+
+
+def wsl_conf(default_user: str, *, systemd: bool = False) -> bytes:
+    """The /etc/wsl.conf install writes, byte for byte; doctor compares the file with it.
+
+    The runner's starts systemd (`systemd=True`): the output area is a systemd mount unit, and
+    rootless podman needs the user's systemd manager for cgroup delegation. With systemd, fstab
+    is read by systemd itself whatever mountFsTab says; mountFsTab stays false, nothing is put
+    in /etc/fstab, and the mount checks read /proc/mounts, which covers any mount.
+    """
+    if _USER_RE.fullmatch(default_user) is None or default_user == "root":
+        raise ValueError("user name is not allowed")
+    boot = "[boot]\nsystemd = true\n\n" if systemd else ""
+    return (
+        "# Written by agent-airlock install. Changing it can undo the isolation.\n"
+        f"{boot}"
+        "[automount]\n"
+        "enabled = false\n"
+        "mountFsTab = false\n"
+        "\n"
+        "[interop]\n"
+        "enabled = false\n"
+        "appendWindowsPath = false\n"
+        "\n"
+        "[user]\n"
+        f"default = {default_user}\n"
+    ).encode("ascii")
+
+
+def owned_probe(path: str, mode: str, kind: str = "f", owner: str = "root") -> tuple[str, ...]:
+    """A find that prints `path` exactly when it is of this type, owned by `owner` (user and
+    group) and has exactly this mode; exits 1 if the path does not exist. Links are not
+    followed."""
+    return ("find", path, "-maxdepth", "0", "-type", kind, "-user", owner, "-group", owner,
+            "-perm", mode, "-print")  # fmt: skip
+
+
+def owned_status(done: CommandResult, path: str, *, optional: bool = False) -> str:
+    if done.returncode == 1:
+        return OK if optional else MISSING
+    if done.returncode != 0:
+        return WRONG
+    return OK if done.stdout == f"{path}\n".encode() else WRONG
+
+
 # Run as the checked user with `sh -c`: prints present or absent, exits 0.
 SUDO_PROBE = "if command -v sudo >/dev/null 2>&1; then echo present; else echo absent; fi"
 
@@ -100,7 +237,7 @@ class Check:
 def real_runner(argv: Sequence[str]) -> CommandResult:
     """Run a command without a shell. Timeout or OSError give return code 127."""
     try:
-        done = subprocess.run(list(argv), capture_output=True, timeout=30, check=False)
+        done = subprocess.run(list(argv), capture_output=True, timeout=60, check=False)
     except (subprocess.TimeoutExpired, OSError):
         return CommandResult(127, b"", b"")
     return CommandResult(done.returncode, done.stdout, done.stderr)
@@ -265,6 +402,7 @@ class _Host:
         self.user_valid = _USER_RE.fullmatch(user) is not None
         self._exists: str | None = None
         self._user_exists: str | None = None
+        self.uid = 0
 
     def distribution_exists(self) -> str:
         if self._exists is None:
@@ -312,6 +450,8 @@ class _Host:
                     match = None if text is None else _UID_RE.fullmatch(text)
                     ok = match is not None and int(match.group(1)) > 0
                     self._user_exists = OK if ok else WRONG
+                    if match is not None:
+                        self.uid = int(match.group(1))
         return self._user_exists
 
     def _groups_unprivileged(self) -> bool:
@@ -356,6 +496,61 @@ class _Host:
         # Exit code 1 is what sudo gives when it needs a password; any other code could be a
         # failure of wsl.exe itself and does not prove that sudo is refused.
         return OK if result.returncode == 1 else WRONG
+
+    def conf_exact(self, *, systemd: bool) -> str:
+        """/etc/wsl.conf holds exactly what install writes: no other section or key (such as
+        [user] default = root or [boot] command) can be in it."""
+        if (blocked := self._usable()) is not None:
+            return blocked
+        if not self.user_valid or self.user == "root":
+            return WRONG
+        result = self.run(_inside(self.dist, "root", ["cat", CONF_PATH]))
+        if result.returncode != 0:
+            return MISSING
+        return OK if result.stdout == wsl_conf(self.user, systemd=systemd) else WRONG
+
+    def default_user(self) -> str:
+        """Who a plain `wsl.exe -d <instance>` session runs as: the checked user, never root."""
+        if self.user_exists() != OK:
+            return self.user_exists()
+        result = self.run([_WSL, "-d", self.dist, "--exec", "/usr/bin/id", "-u"])
+        if result.returncode != 0:
+            return WRONG
+        return OK if result.stdout == f"{self.uid}\n".encode() else WRONG
+
+    def files_owned(self, *, probe_record: bool) -> str:
+        """The files install writes in the instance are root's, mode 0644 (never left to the
+        umask)."""
+        if (blocked := self._usable()) is not None:
+            return blocked
+        wanted = [(CONF_PATH, False), (MARKER_PATH, False)]
+        if probe_record:
+            wanted.append((RECORD_PATH, True))
+        statuses = [
+            owned_status(
+                self.run(_inside(self.dist, "root", owned_probe(path, "0644"))),
+                path,
+                optional=optional,
+            )
+            for path, optional in wanted
+        ]
+        return _combine(*statuses)
+
+    def mounts(self) -> list[str] | None:
+        """Mounts not on the allow-list, None if /proc/mounts cannot be read."""
+        result = self.run(_inside(self.dist, "root", ["cat", "/proc/mounts"]))
+        if result.returncode != 0:
+            return None
+        text = _decode_utf8(result.stdout)
+        return None if text is None else unexpected_mounts(text, self.extra_mounts)
+
+    def no_shared_mounts(self) -> str:
+        if (blocked := self._usable()) is not None:
+            return blocked
+        found = self.mounts()
+        return WRONG if found is None or found else OK
+
+    extra_mounts: tuple[tuple[str, str], ...] = ()
 
     def drives_not_mounted(self) -> str:
         if (blocked := self._usable()) is not None:
@@ -425,6 +620,7 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
         versions,
         shares_distribution=same,
     )
+    runner.extra_mounts = (("/srv/airlock/out", "tmpfs"),)
     if not installed:
         statuses = [MISSING] * len(CHECK_NAMES)
     else:
@@ -437,6 +633,10 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             agent.user_exists(),
             agent.no_sudo(),
             agent.drives_not_mounted(),
+            agent.conf_exact(systemd=False),
+            agent.default_user(),
+            agent.files_owned(probe_record=True),
+            agent.no_shared_mounts(),
             runner.distribution_exists(),
             runner.wsl2(),
             runner.conf_status([("automount", "enabled")]),
@@ -445,5 +645,9 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             runner.user_exists(),
             runner.no_sudo(),
             runner.drives_not_mounted(),
+            runner.conf_exact(systemd=True),
+            runner.default_user(),
+            runner.files_owned(probe_record=False),
+            runner.no_shared_mounts(),
         ]
     return tuple(Check(n, s) for n, s in zip(CHECK_NAMES, statuses, strict=True))

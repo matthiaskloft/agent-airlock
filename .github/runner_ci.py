@@ -11,6 +11,11 @@ Usage:
   runner_ci.py windows-agent-selftest <config.toml>
   runner_ci.py probe-signature                         (what the probe's check sees)
   runner_ci.py windows-runner-selftest <config.toml>    (selftest inside the runner instance)
+  runner_ci.py expect <open checks, comma-separated or -> -- <command...>
+
+`expect` runs an owner's command, prints all it printed, and passes only if every check line
+(`<status> <name>`) is ok except exactly the named open ones, which must not be ok: a known gap
+(WSL's own shares, owner decision pending) stays visible in the log and is proved to be found.
 """
 
 from __future__ import annotations
@@ -18,6 +23,8 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -139,8 +146,36 @@ def probe_signature(host: RealHost) -> int:
     return 0
 
 
+_CHECK_LINE = re.compile(r"(ok|failed|not_run|missing|wrong) +([a-z0-9_]+)(:.*)?")
+
+
+def expect(open_names: set[str], command: list[str]) -> int:
+    done = subprocess.run(command, capture_output=True, check=False)
+    text = done.stdout.decode("utf-8", "replace")
+    print(text, end="")
+    print(done.stderr.decode("utf-8", "replace"), end="", file=sys.stderr)
+    seen: dict[str, str] = {}
+    for line in text.splitlines():
+        match = _CHECK_LINE.fullmatch(line.strip())
+        if match is not None:
+            seen[match.group(2)] = match.group(1)
+    bad = [n for n, s in seen.items() if s != "ok" and n not in open_names]
+    unseen = [n for n in open_names if n not in seen]
+    closed = [n for n in open_names if seen.get(n) == "ok"]
+    print(f"== exit {done.returncode}; {len(seen)} checks")
+    print(f"== open as expected (tolerated, visible): {sorted(open_names) or 'none'}")
+    if bad or unseen or closed or not seen:
+        print(f"== FAILED: not ok {bad}; expected open but absent {unseen}; now ok {closed}")
+        return 1
+    return 0
+
+
 def main(argv: list[str]) -> int:
     command, args = argv[0], argv[1:]
+    if command == "expect":
+        names = set() if args[0] == "-" else set(args[0].split(","))
+        assert args[1] == "--"
+        return expect(names, args[2:])
     host = RealHost()
     if command == "write-config":
         wheel = Path(args[0])

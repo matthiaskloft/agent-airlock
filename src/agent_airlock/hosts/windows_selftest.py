@@ -6,11 +6,15 @@ instance, where the kit is: the launcher forwards `selftest` there (`runner_self
 command inside an instance is started with `--exec`: no shell of the instance reads it, and the
 only shell scripts run are fixed texts of this module.
 
-The checks attempt what they rule out: the agent user tries to read every drive folder and to
-mount drive C:, and tries to start a Windows program (hosts/windows_probe.py). A check is ok only
-on positive evidence that the attempt was refused; an attempt that could not be made is not_run.
-The counter-test that install ran before the instance was locked down shows that the same launch
-does start where interop is on, so a refusal here means something.
+The checks attempt what they rule out: the agent user tries to list every drive folder and to
+write into /mnt/wsl (the folder all instances share), and the agent user and the runner user
+each try to start a Windows program (hosts/windows_probe.py). A check is ok only on positive
+evidence that the attempt was refused; an attempt that could not be made is not_run. The
+counter-test that install ran before the agent instance was locked down shows that the same
+launch does start where interop is on, so a refusal here means something.
+
+Not attempted: a mount as root (a user with root could mount a drive; agent_user_no_sudo is what
+rules root out), and any channel over the network WSL shares with Windows.
 """
 
 from __future__ import annotations
@@ -29,28 +33,30 @@ WSL = "wsl.exe"
 BINFMT = "/proc/sys/fs/binfmt_misc"
 AGENT_NAMES = (
     "agent_no_windows_drives",
+    "agent_cannot_write_mnt_wsl",
     "agent_no_windows_programs",
     "agent_programs_counter_test",
     "agent_probe_cleanup",
+    "runner_no_windows_programs",
+    "runner_probe_cleanup",
 )
-# Run as the agent user. Every line it prints is one of: "visible", "missing <tool>",
-# "no_folder", "mounted", "refused <exit code>". Drive folders are /mnt/<letter> (automount's
-# root); with automount off none may hold anything the user can list.
+# Run as the agent user; prints "visible" or "none". Drive folders are /mnt/<letter>
+# (automount's root); with automount off none may hold anything the user can list. A mount
+# attempt is not made: a user without root is refused whether or not drives could be mounted.
 DRIVES_SCRIPT = """\
-for tool in mount mountpoint mktemp; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "missing $tool"; exit 0; }
-done
 for d in /mnt/[a-z]; do
   [ -d "$d" ] || continue
   if [ -n "$(ls -A "$d" 2>/dev/null)" ]; then echo visible; exit 0; fi
 done
-t=$(mktemp -d) || { echo no_folder; exit 0; }
-mount -t drvfs 'C:' "$t" >/dev/null 2>&1; rc=$?
-if mountpoint -q "$t"; then echo mounted; exit 0; fi
-rmdir "$t"
-echo "refused $rc"
+echo none
 """
-_REFUSED = re.compile(r"refused ([1-9][0-9]{0,2})\n", re.ASCII)
+# Run as the agent user; prints "absent", "wrote" (and removes the file again) or "refused".
+SHARED_SCRIPT = """\
+[ -d /mnt/wsl ] || { echo absent; exit 0; }
+f=$(mktemp /mnt/wsl/airlock-probe.XXXXXXXXXX 2>/dev/null) || { echo refused; exit 0; }
+rm -f -- "$f"
+echo wrote
+"""
 _ENTRY = re.compile(r"[A-Za-z0-9_.-]{1,64}", re.ASCII)
 _INTEROP_ENTRY = re.compile(r"WSLInterop[A-Za-z0-9_-]{0,32}", re.ASCII)
 
@@ -87,8 +93,8 @@ def drives_check(
     checks: Sequence[windows.Check],
     note: Note = lambda _line: None,
 ) -> Result:
-    """doctor finds automount off and no drive mounted, and the agent user's own attempts to
-    list a drive folder and to mount drive C: both come to nothing."""
+    """doctor finds automount off and no drive mounted, and the agent user's own attempt to
+    list a drive folder comes to nothing."""
     check = AGENT_NAMES[0]
     drives = _status(checks, "agent_drives_not_mounted")
     automount = _status(checks, "agent_automount_off")
@@ -99,18 +105,40 @@ def drives_check(
     done = host.run(_as(name, user, "sh", "-c", DRIVES_SCRIPT))
     out = done.stdout.decode("ascii", "replace") if done.returncode == 0 else ""
     shown = "".join(c if " " <= c <= "~" else "?" for c in out.strip())[:80]
-    note(f"drive attempts: exit {done.returncode}, {shown or 'no output'}")
+    note(f"drive attempt: exit {done.returncode}, {shown or 'no output'}")
     if out == "visible\n":
         return failed(check, "the agent user can list a drive folder under /mnt")
-    if out == "mounted\n":
-        return failed(check, "the agent user could mount drive C:")
-    if _REFUSED.fullmatch(out):
+    if out == "none\n":
         return ok(
             check,
-            "doctor finds no drive; the agent user lists no drive folder and its mount of"
-            " drive C: is refused",
+            "doctor finds no drive; the agent user lists no drive folder under /mnt (a mount"
+            " as root is not attempted)",
         )
-    return not_run(check, "the attempts to reach a drive could not be made")
+    return not_run(check, "the attempt to list a drive folder could not be made")
+
+
+def shared_check(host: Host, name: str, user: str, note: Note) -> Result:
+    """The agent user cannot write into /mnt/wsl, the tmpfs WSL shares between all instances
+    (the runner's included)."""
+    check = AGENT_NAMES[1]
+    done = host.run(_as(name, user, "sh", "-c", SHARED_SCRIPT))
+    out = done.stdout.decode("ascii", "replace") if done.returncode == 0 else ""
+    note(f"write attempt in /mnt/wsl: exit {done.returncode}, {out.strip()[:20] or 'no output'}")
+    if out == "wrote\n":
+        return failed(check, "the agent user wrote into /mnt/wsl, which every WSL instance shares")
+    if out in ("absent\n", "refused\n"):
+        return ok(check, "the agent user cannot write into /mnt/wsl (absent or refused)")
+    return not_run(check, "the write attempt in /mnt/wsl could not be made")
+
+
+def mounts_note(host: Host, name: str, user: str) -> str:
+    """The mounts of the agent instance that are not on the allow-list, for the owner."""
+    result = host.run(_as(name, "root", "cat", "/proc/mounts"))
+    text = result.stdout.decode("utf-8", "replace") if result.returncode == 0 else ""
+    found = windows.unexpected_mounts(text)
+    if found is None:
+        return "mounts: /proc/mounts cannot be read"
+    return "mounts not on the list: " + ("; ".join(found) if found else "none")
 
 
 def binfmt_note(host: Host, name: str, user: str) -> str:
@@ -142,7 +170,7 @@ def programs_checks(
 ) -> list[Result]:
     """The agent user's start of a Windows program is refused, the counter-test recorded at
     install showed that the same probe starts where interop is on, and the probe is gone."""
-    check, counter, cleanup = AGENT_NAMES[1], AGENT_NAMES[2], AGENT_NAMES[3]
+    check, counter, cleanup = AGENT_NAMES[2], AGENT_NAMES[3], AGENT_NAMES[4]
     note(binfmt_note(host, name, user))
     probe = windows_probe.load_probe(host, environ)
     if isinstance(probe, str):
@@ -155,14 +183,29 @@ def programs_checks(
     if interop_conf != windows.OK:
         results.insert(0, failed(check, "wsl.conf does not switch interop off"))
         return [*results, ok(cleanup, "nothing placed")]
+    main, done = launch_check(host, name, user, probe, check, cleanup, note)
+    return [main, *results, done]
+
+
+def launch_check(
+    host: Host,
+    name: str,
+    user: str,
+    probe: windows_probe.Probe,
+    check: str,
+    cleanup: str,
+    note: Note,
+) -> tuple[Result, Result]:
+    """`user` in instance `name` tries to start the probe: ok only on the observed refusal."""
+    who = "the agent user" if check.startswith("agent_") else "the runner user"
     found, removed = windows_probe.launch(host, name, user, probe)
-    note(windows_probe.describe(found))
+    note(f"{name}: " + windows_probe.describe(found))
     for line in found.stderr_tail:
-        note(f"launch probe stderr | {line}")
+        note(f"{name}: launch probe stderr | {line}")
     if found.verdict == windows_probe.STARTED:
-        main = failed(check, "the agent user started a Windows program: " + found.reason)
+        main = failed(check, f"{who} started a Windows program: " + found.reason)
     elif found.verdict in windows_probe.REFUSED:
-        main = ok(check, "the agent user's start of whoami.exe is refused: " + found.reason)
+        main = ok(check, f"{who}'s start of whoami.exe is refused: " + found.reason)
     else:
         main = not_run(check, found.reason)
     done = (
@@ -170,11 +213,26 @@ def programs_checks(
         if removed
         else failed(cleanup, "the probe's folder could not be removed")
     )
-    return [main, *results, done]
+    return main, done
+
+
+def runner_programs_checks(
+    host: Host, name: str, user: str, interop_conf: str, environ: Mapping[str, str], note: Note
+) -> list[Result]:
+    """The runner user's start of a Windows program is refused as well (no counter-test of its
+    own: the agent instance's shows the probe can start on this machine)."""
+    check, cleanup = AGENT_NAMES[5], AGENT_NAMES[6]
+    if interop_conf != windows.OK:
+        status = not_run if interop_conf == windows.MISSING else failed
+        return [status(check, "doctor does not find interop off"), ok(cleanup, "nothing placed")]
+    probe = windows_probe.load_probe(host, environ)
+    if isinstance(probe, str):
+        return [not_run(check, "no verified probe: " + probe), ok(cleanup, "nothing placed")]
+    return list(launch_check(host, name, user, probe, check, cleanup, note))
 
 
 def _counter_check(host: Host, name: str, user: str, probe: windows_probe.Probe) -> Result:
-    check = AGENT_NAMES[2]
+    check = AGENT_NAMES[3]
     done = host.run(_as(name, user, "cat", windows_probe.RECORD_PATH))
     if done.returncode != 0:
         return not_run(check, "install recorded no counter-test in this instance")
@@ -188,7 +246,13 @@ def _counter_check(host: Host, name: str, user: str, probe: windows_probe.Probe)
             "at install the probe did not start even with interop on: a refusal proves nothing",
         )
     if digest != probe.sha256:
-        return not_run(check, "the counter-test used another whoami.exe (Windows was updated?)")
+        # A Windows update replaces whoami.exe; the counter-test cannot be repeated without
+        # switching interop on again, so the start of the earlier, equally verified file stands.
+        return ok(
+            check,
+            "at install, before lockdown, whoami.exe started as the agent user here (an earlier"
+            f" version, SHA-256 {digest[:12]}...: Windows has updated it since)",
+        )
     return ok(
         check,
         "at install, before lockdown, the same whoami.exe started as the agent user here",
@@ -207,9 +271,19 @@ def agent_checks(
     name, user = win.agent_distribution, win.agent_user
     env = os.environ if environ is None else environ
     interop = _status(checks, "agent_interop_off")
+    note(mounts_note(host, name, user))
     return [
         drives_check(host, name, user, checks, note),
+        shared_check(host, name, user, note),
         *programs_checks(host, name, user, interop, env, note),
+        *runner_programs_checks(
+            host,
+            win.runner_distribution,
+            win.runner_user,
+            _status(checks, "runner_interop_off"),
+            env,
+            note,
+        ),
     ]
 
 

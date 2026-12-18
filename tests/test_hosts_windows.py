@@ -10,10 +10,13 @@ import pytest
 from agent_airlock.config import WindowsHost
 from agent_airlock.hosts.windows import (
     CHECK_NAMES,
+    SHARE_CHECKS,
     SUDO_PROBE,
     CommandResult,
     doctor,
     real_runner,
+    unexpected_mounts,
+    wsl_conf,
 )
 
 AGENT_D = "lab-agents"
@@ -22,19 +25,38 @@ AGENT_U = "alice"
 RUNNER_U = "bob"
 HOST = WindowsHost(AGENT_D, RUNNER_D, AGENT_U, RUNNER_U)
 
-GOOD_CONF = (
-    "[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n"
-)
+# What install writes, byte for byte (the runner's starts systemd).
+GOOD_CONF = wsl_conf(AGENT_U).decode()
+GOOD_RUNNER_CONF = wsl_conf(RUNNER_U, systemd=True).decode()
+# Hand-made variants for the key checks; none is the exact file, so wsl_conf_exact is wrong.
+KEY_CONF = "[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n"
 GOOD_CONF_TAIL = "[interop]\nenabled=false\nappendWindowsPath=false\n"
-# The runner instance starts systemd (hosts/linux.py needs it); everything else is the same.
-GOOD_RUNNER_CONF = "[boot]\nsystemd = true\n\n" + GOOD_CONF
-# Invented, in the form WSL documents: its own 9p mounts with other anames are not drives.
+# Only mounts on the allow-list: an instance without WSL's shares (a host where the owner has
+# switched them off; not the default).
 MOUNTS = (
-    "none / ext4 rw,relatime 0 0\n"
-    "proc /proc proc rw,nosuid,nodev,noexec 0 0\n"
-    "drivers /usr/lib/wsl/drivers 9p ro,relatime,aname=drivers;fmask=222,trans=fd 0 0\n"
-    "none /mnt/wslg tmpfs rw,relatime 0 0\n"
+    "/dev/sdd / ext4 rw,relatime,discard,errors=remount-ro,data=ordered 0 0\n"
+    "rootfs /init rootfs ro,size=1999360k,nr_inodes=499840 0 0\n"
+    "none /dev devtmpfs rw,nosuid,relatime,size=1999360k,nr_inodes=499840,mode=755 0 0\n"
+    "proc /proc proc rw,nosuid,nodev,noexec,noatime 0 0\n"
+    "none /run/user tmpfs rw,nosuid,nodev,noexec,noatime,mode=755 0 0\n"
+    "cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate 0 0\n"
 )
+# As real WSL 3.0.5 showed them with automount and interop off (the WSL trial in CI): WSL's
+# own shares are there in every instance.
+OBSERVED_MOUNTS = MOUNTS + (
+    "none /mnt/wsl tmpfs rw,relatime 0 0\n"
+    "drivers /usr/lib/wsl/drivers 9p ro,nosuid,nodev,noatime,aname=drivers;fmask=222;dmask=222,"
+    "cache=0x5,access=client,msize=65536,trans=fd,rfd=8,wfd=8 0 0\n"
+    "none /mnt/wslg tmpfs rw,relatime 0 0\n"
+    "/dev/sdd /mnt/wslg/distro ext4 ro,relatime,discard,errors=remount-ro,data=ordered 0 0\n"
+    "none /usr/lib/wsl/lib overlay rw,nosuid,nodev,noatime,lowerdir=/gpu_lib_packaged:"
+    "/gpu_lib_inbox,upperdir=/gpu_lib/rw/upper,workdir=/gpu_lib/rw/work,uuid=on 0 0\n"
+    "none /tmp/.X11-unix tmpfs ro,relatime 0 0\n"
+)
+FILES = {
+    AGENT_D: {"/etc/wsl.conf", "/etc/agent-airlock-instance", "/etc/agent-airlock-probe"},
+    RUNNER_D: {"/etc/wsl.conf", "/etc/agent-airlock-instance"},
+}
 
 
 def u16(text: str, bom: bool = True) -> bytes:
@@ -82,6 +104,14 @@ class Fake:
     runner_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
     runner_mnt: CommandResult = field(default_factory=lambda: ok(b"wsl\n"))
     runner_drive: CommandResult = field(default_factory=ok)
+    # A plain `wsl.exe -d <instance> --exec id -u`: who the default user is.
+    agent_default: CommandResult = field(default_factory=lambda: ok(b"1000\n"))
+    runner_default: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
+    # Paths that are root's with mode 0644; a path in `loose` exists with another mode.
+    files: dict[str, set[str]] = field(
+        default_factory=lambda: {k: set(v) for k, v in FILES.items()}
+    )
+    loose: set[str] = field(default_factory=set)
     bom: bool = True
     rows: list[tuple[str, str, str]] = field(
         default_factory=lambda: [(AGENT_D, "Running", "2"), (RUNNER_D, "Stopped", "2")]
@@ -102,6 +132,8 @@ class Fake:
             if self.verbose is not None:
                 return self.verbose
             return ok(u16(listing(self.rows, self.header), self.bom))
+        if a[:2] == ["wsl.exe", "-d"] and a[3:] == ["--exec", "/usr/bin/id", "-u"]:
+            return self.agent_default if a[2] == AGENT_D else self.runner_default
         if a[:2] == ["wsl.exe", "-d"] and a[3] == "-u" and a[5] == "--exec":
             assert a[6:8] == [
                 "/usr/bin/env",
@@ -132,6 +164,13 @@ class Fake:
             return self.agent_mnt if agent else self.runner_mnt
         if cmd[:2] == ["ls", "-A"] and len(cmd) == 3 and cmd[2].startswith("/mnt/"):
             return self.agent_drive if agent else self.runner_drive
+        if cmd[0] == "find" and cmd[2:] == [
+            "-maxdepth", "0", "-type", "f", "-user", "root", "-group", "root", "-perm", "0644",
+            "-print",
+        ]:  # fmt: skip
+            if cmd[1] in self.loose:
+                return ok()
+            return ok(f"{cmd[1]}\n".encode()) if cmd[1] in self.files[dist] else fail(1)
         return fail(98)
 
 
@@ -150,9 +189,91 @@ def test_all_ok() -> None:
 
 
 def test_check_names_fixed() -> None:
-    assert len(CHECK_NAMES) == 16
+    assert len(CHECK_NAMES) == 24
     assert CHECK_NAMES[0] == "wsl_installed"
-    assert CHECK_NAMES[-1] == "runner_drives_not_mounted"
+    assert CHECK_NAMES[-1] == "runner_no_shared_mounts"
+    assert SHARE_CHECKS == ("agent_no_shared_mounts", "runner_no_shared_mounts")
+
+
+def test_wsl_shares_as_observed_are_reported() -> None:
+    """Real WSL puts /mnt/wsl, WSLg and Windows folders into every instance: not all green."""
+    s = statuses(Fake(agent_mounts=ok(OBSERVED_MOUNTS.encode())))
+    assert s["agent_no_shared_mounts"] == "wrong"
+    assert all(v == "ok" for k, v in s.items() if k != "agent_no_shared_mounts")
+    found = unexpected_mounts(OBSERVED_MOUNTS)
+    assert found == [
+        "/mnt/wsl tmpfs (shared by all instances)",
+        "/usr/lib/wsl/drivers 9p (from Windows)",
+        "/mnt/wslg tmpfs (WSLg)",
+        "/mnt/wslg/distro ext4 (WSLg)",
+        "/usr/lib/wsl/lib overlay (from Windows)",
+        "/tmp/.X11-unix tmpfs (WSLg X socket)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("line", "what"),
+    [
+        ("x /data 9p rw,aname=other;path=x 0 0", "/data 9p (a share)"),
+        ("x /srv/v virtiofs rw 0 0", "/srv/v virtiofs (a share)"),
+        ("C: /mnt/c drvfs rw 0 0", "/mnt/c drvfs (a share)"),
+        ("x /opt/f fuse.sshfs rw 0 0", "/opt/f fuse.sshfs (a share)"),
+        ("none /var/tmp tmpfs rw 0 0", "/var/tmp tmpfs (not on the list)"),
+        ("/dev/sde / ext4 rw 0 0", None),  # the root again: allowed
+        ("none /srv/airlock/out tmpfs rw 0 0", "/srv/airlock/out tmpfs (not on the list)"),
+        ("none /run/user/1000/x tmpfs rw 0 0", "/run/user/1000/x tmpfs (not on the list)"),
+        ("none /a\\040b tmpfs rw 0 0", "/a\\040b tmpfs (not on the list)"),
+    ],
+)
+def test_allow_list_reports_every_other_mount(line: str, what: str | None) -> None:
+    found = unexpected_mounts(MOUNTS + line + "\n")
+    assert found == ([] if what is None else [what])
+
+
+def test_output_area_allowed_only_in_the_runner_instance() -> None:
+    line = "none /srv/airlock/out tmpfs rw,size=1m 0 0\n"
+    s = statuses(
+        Fake(agent_mounts=ok((MOUNTS + line).encode()), runner_mounts=ok((MOUNTS + line).encode()))
+    )
+    assert s["agent_no_shared_mounts"] == "wrong"
+    assert s["runner_no_shared_mounts"] == "ok"
+
+
+@pytest.mark.parametrize("result", [fail(1), ok(b""), ok(b"short\n"), ok(b"\xff\n")])
+def test_mount_table_unclear_is_wrong(result: CommandResult) -> None:
+    assert statuses(Fake(agent_mounts=result))["agent_no_shared_mounts"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "conf",
+    [
+        GOOD_CONF.replace("[user]\ndefault = alice\n", ""),  # no default user: root
+        GOOD_CONF.replace("default = alice", "default = root"),
+        GOOD_CONF + "\n[boot]\ncommand = mount -t drvfs C: /srv/c\n",
+        GOOD_CONF.replace("mountFsTab = false", "mountFsTab = true"),
+        GOOD_CONF + "# a comment\n",
+    ],
+)
+def test_wsl_conf_must_be_exactly_what_install_writes(conf: str) -> None:
+    s = statuses(Fake(agent_conf=ok(conf.encode())))
+    assert s["agent_wsl_conf_exact"] == "wrong"
+
+
+@pytest.mark.parametrize("found", [ok(b"0\n"), ok(b"1001\n"), ok(b""), fail(1)])
+def test_default_user_must_be_the_checked_user(found: CommandResult) -> None:
+    assert statuses(Fake(agent_default=found))["agent_default_user"] == "wrong"
+
+
+def test_files_install_writes_must_be_roots_with_mode_0644() -> None:
+    s = statuses(Fake(loose={"/etc/wsl.conf"}))
+    assert s["agent_wsl_files_owned"] == "wrong" and s["runner_wsl_files_owned"] == "wrong"
+    none = Fake()
+    none.files[RUNNER_D].discard("/etc/agent-airlock-instance")
+    assert statuses(none)["runner_wsl_files_owned"] == "missing"
+    no_record = Fake()
+    no_record.files[AGENT_D].discard("/etc/agent-airlock-probe")
+    assert statuses(no_record)["agent_wsl_files_owned"] == "ok"  # optional: older installs
+    assert statuses(Fake(loose={"/etc/agent-airlock-probe"}))["agent_wsl_files_owned"] == "wrong"
 
 
 def test_wsl_absent_runs_nothing_else() -> None:
@@ -195,16 +316,20 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
     (
         "agent_automount_off",
         Fake(agent_conf=ok(b"[automount]\nenabled = true\n" + GOOD_CONF_TAIL.encode())),
-        set(),
+        {"agent_wsl_conf_exact"},
     ),
     (
         "agent_interop_off",
         Fake(agent_conf=ok(b"[automount]\nenabled=false\n[interop]\nenabled=false\n")),
-        set(),
+        {"agent_wsl_conf_exact"},
     ),
-    ("agent_user_exists", Fake(agent_id=fail(1)), {"agent_user_no_sudo"}),
+    ("agent_user_exists", Fake(agent_id=fail(1)), {"agent_user_no_sudo", "agent_default_user"}),
     ("agent_user_no_sudo", Fake(agent_sudo=ok()), set()),
     ("agent_drives_not_mounted", Fake(agent_drive=ok(b"Users\nWindows\n")), set()),
+    ("agent_wsl_conf_exact", Fake(agent_conf=ok(GOOD_CONF.encode() + b"[boot]\n")), set()),
+    ("agent_default_user", Fake(agent_default=ok(b"0\n")), set()),
+    ("agent_wsl_files_owned", Fake(loose={"/etc/agent-airlock-probe"}), set()),
+    ("agent_no_shared_mounts", Fake(agent_mounts=ok(OBSERVED_MOUNTS.encode())), set()),
     (
         "runner_distribution_exists",
         Fake(rows=[(AGENT_D, "Running", "2")]),
@@ -222,17 +347,29 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
                 b"[boot]\nsystemd=true\n[automount]\nenabled=true\n" + GOOD_CONF_TAIL.encode()
             )
         ),
-        set(),
+        {"runner_wsl_conf_exact"},
     ),
     (
         "runner_interop_off",
         Fake(runner_conf=ok(b"[boot]\nsystemd=true\n[automount]\nenabled=false\n[interop]\n")),
-        set(),
+        {"runner_wsl_conf_exact"},
     ),
-    ("runner_systemd_on", Fake(runner_conf=ok(GOOD_CONF.encode())), set()),
-    ("runner_user_exists", Fake(runner_id=fail(1)), {"runner_user_no_sudo"}),
+    ("runner_systemd_on", Fake(runner_conf=ok(KEY_CONF.encode())), {"runner_wsl_conf_exact"}),
+    (
+        "runner_user_exists",
+        Fake(runner_id=fail(1)),
+        {"runner_user_no_sudo", "runner_default_user"},
+    ),
     ("runner_user_no_sudo", Fake(runner_sudo=ok()), set()),
     ("runner_drives_not_mounted", Fake(runner_mnt=ok(b"c\n"), runner_drive=ok(b"x\n")), set()),
+    ("runner_wsl_conf_exact", Fake(runner_conf=ok(GOOD_CONF.encode())), {"runner_systemd_on"}),
+    ("runner_default_user", Fake(runner_default=ok(b"1000\n")), set()),
+    (
+        "runner_wsl_files_owned",
+        Fake(loose={"/etc/agent-airlock-instance"}),
+        {"agent_wsl_files_owned"},
+    ),
+    ("runner_no_shared_mounts", Fake(runner_mounts=ok(OBSERVED_MOUNTS.encode())), set()),
 ]
 
 
@@ -306,7 +443,9 @@ def test_default_marker_not_part_of_name() -> None:
     ],
 )
 def test_conf_false_lower_case_with_spaces_or_crlf(conf: bytes) -> None:
-    assert all_ok(statuses(Fake(agent_conf=ok(conf))))
+    s = statuses(Fake(agent_conf=ok(conf)))
+    assert s["agent_automount_off"] == s["agent_interop_off"] == "ok"
+    assert s["agent_wsl_conf_exact"] == "wrong"
 
 
 @pytest.mark.parametrize("value", [b"False", b"FALSE", b"fAlse", b"false\x0b", b"\xc2\xa0false"])
@@ -457,7 +596,9 @@ def test_conf_comments_and_other_sections_allowed() -> None:
         b"# a comment\n  # indented comment\n\n   \n[boot]\nsystemd = true\n"
         b"; other\n[automount]\nenabled = false\n" + GOOD_CONF_TAIL.encode()
     )
-    assert all_ok(statuses(Fake(agent_conf=ok(conf))))
+    s = statuses(Fake(agent_conf=ok(conf)))
+    assert s["agent_automount_off"] == s["agent_interop_off"] == "ok"
+    assert s["agent_wsl_conf_exact"] == "wrong"  # the whole file is compared
 
 
 @pytest.mark.parametrize(
@@ -501,11 +642,19 @@ ALLOWED_INSIDE = [
     ["sudo", "-n", "true"],
     ["ls", "-A", "/mnt"],
     ["ls", "-A", "/mnt/c"],
-]
+    ["find", "/etc/wsl.conf", "-maxdepth", "0", "-type", "f", "-user", "root", "-group", "root",
+     "-perm", "0644", "-print"],
+    ["find", "/etc/agent-airlock-instance", "-maxdepth", "0", "-type", "f", "-user", "root",
+     "-group", "root", "-perm", "0644", "-print"],
+    ["find", "/etc/agent-airlock-probe", "-maxdepth", "0", "-type", "f", "-user", "root",
+     "-group", "root", "-perm", "0644", "-print"],
+]  # fmt: skip
 ALLOWED_OUTSIDE = [
     ["wsl.exe", "--version"],
     ["wsl.exe", "--list", "--quiet"],
     ["wsl.exe", "--list", "--verbose"],
+    ["wsl.exe", "-d", AGENT_D, "--exec", "/usr/bin/id", "-u"],
+    ["wsl.exe", "-d", RUNNER_D, "--exec", "/usr/bin/id", "-u"],
 ]
 
 

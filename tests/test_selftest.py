@@ -316,9 +316,12 @@ BINFMT_LIST = b"WSLInterop\nregister\nstatus\n"
 def windows_responder(
     probe: ProbeInstance,
     *,
+    runner_probe: ProbeInstance | None = None,
     interop: CommandResult | None = None,
     listing: CommandResult | None = None,
 ) -> Respond:
+    runner = ProbeInstance(interop_on=False) if runner_probe is None else runner_probe
+
     def respond(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
         if argv == ("wsl.exe", "--version"):
             return ok(u16("2.6.3\r\n"))
@@ -330,8 +333,11 @@ def windows_responder(
             )
         launched = launch_argv(argv)
         if launched is not None:
-            assert launched[:2] == ("lab-agents", "alice")
-            return probe.start(launched[1], launched[2])
+            assert launched[:2] in (("lab-agents", "alice"), ("lab-runner", "bob"))
+            target = probe if launched[0] == "lab-agents" else runner
+            return target.start(launched[1], launched[2])
+        if argv[:2] == ("wsl.exe", "-d") and argv[3:] == ("--exec", "/usr/bin/id", "-u"):
+            return ok(b"1000\n")
         if argv[:2] != ("wsl.exe", "-d"):
             return windows_side(argv, stdin)
         assert argv[5] == "--exec" and argv[6:8] == (
@@ -339,10 +345,9 @@ def windows_responder(
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
         cmd = argv[8:]
-        if argv[2] == "lab-agents":
-            answer = probe.handle(argv[4], cmd, stdin)
-            if answer is not None:
-                return answer
+        answer = (probe if argv[2] == "lab-agents" else runner).handle(argv[4], cmd, stdin)
+        if answer is not None:
+            return answer
         if cmd == ("cat", "/etc/wsl.conf"):
             return ok(CONF)
         if cmd == ("cat", "/proc/mounts"):
@@ -379,13 +384,14 @@ def installed_probe(**options: object) -> ProbeInstance:
 def run_windows(
     *first: Respond,
     probe: ProbeInstance | None = None,
+    runner_probe: ProbeInstance | None = None,
     files: dict[str, bytes] | None = None,
     notes: list[str] | None = None,
     **kwargs: CommandResult,
 ) -> dict[str, str]:
     probe = installed_probe() if probe is None else probe
     host = FakeHost(
-        responders=[*first, windows_responder(probe, **kwargs)],
+        responders=[*first, windows_responder(probe, runner_probe=runner_probe, **kwargs)],
         files={PROBE_SRC: PROBE_DATA} if files is None else files,
     )
     results = ws.agent_selftest(
@@ -406,9 +412,49 @@ def test_windows_selftest_all_ok() -> None:
     assert list(statuses) == list(ws.AGENT_NAMES)
     assert set(statuses.values()) == {"ok"}, statuses
     # The binfmt_misc handler is only information, and here enabled (as observed).
-    assert notes[0] == "drive attempts: exit 0, refused 32"
-    assert "binfmt_misc (information, not a check): a WSLInterop handler is enabled" in notes[1]
-    assert notes[2] == "launch probe: refused_vsock, exit 1 after 0 s"
+    assert notes[0] == "mounts not on the list: none"
+    assert notes[1] == "drive attempt: exit 0, none"
+    assert notes[2] == "write attempt in /mnt/wsl: exit 0, absent"
+    assert "binfmt_misc (information, not a check): a WSLInterop handler is enabled" in notes[3]
+    assert notes[4] == "lab-agents: launch probe: refused_vsock, exit 1 after 10 s"
+    assert notes[5].startswith("lab-agents: launch probe stderr | <3>WSL (137 - ) ERROR")
+    assert notes[6] == "lab-runner: launch probe: refused_vsock, exit 1 after 10 s"
+
+
+def test_the_runner_users_start_of_a_windows_program_is_attempted_too() -> None:
+    runner = ProbeInstance(interop_on=False, launch=STARTED)
+    statuses = run_windows(runner_probe=runner)
+    assert statuses["runner_no_windows_programs"] == "failed"
+    assert runner.log == [("bob", ("launch", PROBE_PATH))]
+    assert statuses["runner_probe_cleanup"] == "ok"
+
+
+def test_a_refusal_sooner_than_inits_wait_is_not_trusted() -> None:
+    from wslprobe import TIME
+
+    class Quick(ProbeInstance):
+        def start(self, user: str, path: str) -> CommandResult:
+            answer = super().start(user, path)
+            TIME[0] -= 9.5  # the same answer, but after half a second
+            return answer
+
+    statuses = run_windows(probe=Quick(interop_on=False, files=dict(installed_probe().files)))
+    assert statuses["agent_no_windows_programs"] == "not_run"
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (ok(b"absent\n"), "ok"),
+        (ok(b"refused\n"), "ok"),
+        (ok(b"wrote\n"), "failed"),  # /mnt/wsl as real WSL mounts it, if the user may write
+        (ok(b""), "not_run"),
+        (NOT_STARTED, "not_run"),
+    ],
+)
+def test_the_agent_users_write_attempt_in_mnt_wsl(answer: CommandResult, status: str) -> None:
+    statuses = run_windows(probe=installed_probe(shared=answer))
+    assert statuses["agent_cannot_write_mnt_wsl"] == status
 
 
 def test_the_binfmt_handler_decides_nothing() -> None:
@@ -489,7 +535,9 @@ def test_the_probe_is_removed_or_the_cleanup_fails() -> None:
         (b"garbage\n", "not_run"),
         (f"counter_test refused_vsock sha256={PROBE_SHA}\n".encode(), "failed"),
         (f"counter_test not_run sha256={PROBE_SHA}\n".encode(), "failed"),
-        (f"counter_test started sha256={'1' * 64}\n".encode(), "not_run"),  # another whoami.exe
+        # Windows updated whoami.exe since install: the earlier start stands (it cannot be
+        # repeated without switching interop on again).
+        (f"counter_test started sha256={'1' * 64}\n".encode(), "ok"),
     ],
 )
 def test_the_counter_test_record(record: bytes | None, status: str) -> None:
@@ -527,13 +575,9 @@ def test_drives_fail_when_doctor_sees_a_drive() -> None:
 @pytest.mark.parametrize(
     ("answer", "status"),
     [
-        (ok(b"refused 32\n"), "ok"),
-        (ok(b"refused 1\n"), "ok"),
+        (ok(b"none\n"), "ok"),
         (ok(b"visible\n"), "failed"),
-        (ok(b"mounted\n"), "failed"),
-        (ok(b"missing mountpoint\n"), "not_run"),
-        (ok(b"no_folder\n"), "not_run"),
-        (ok(b"refused 0\n"), "not_run"),
+        (ok(b"refused 32\n"), "not_run"),  # the old mount attempt's answer: no longer made
         (ok(b""), "not_run"),
         (NOT_STARTED, "not_run"),
     ],

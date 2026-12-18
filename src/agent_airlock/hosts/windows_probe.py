@@ -17,7 +17,10 @@ How a launch ended, as observed on real WSL 2 (WSL 3.0.5, kernel 6.18, GitHub's 
   binfmt handler stays enabled, so `/init` runs as the interpreter and waits for the Windows side,
   which never connects (110: ETIMEDOUT). That is the refusal (REFUSED_VSOCK). The line is a
   log record of WSL's own /init on the Linux side (ASCII, never translated; not wsl.exe's
-  UTF-16 output), read only for its fixed shape and the errno number in it.
+  UTF-16 output), read only for its fixed shape and the errno number in it, and only if the
+  launch took at least MIN_REFUSAL_SECONDS (the wait that ends in that timeout). Exit code 1
+  alone cannot tell it apart: a failing program or exec ends the same way, so the record is the
+  only evidence WSL gives.
 - no binfmt handler at all would end in ENOEXEC, which WSL reports only as prose that the
   language may change: it is not read, and such a launch is NOT_RUN.
 - interop on: whoami.exe prints `<machine>\\<user>` and exits 0 (STARTED); the counter-test at
@@ -33,6 +36,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
+from agent_airlock.hosts import windows
 from agent_airlock.hosts.command import Host
 from agent_airlock.hosts.plan import error_tail
 from agent_airlock.hosts.windows import wsl_exec
@@ -42,7 +46,12 @@ PROBE_NAME = "whoami.exe"
 MAX_PROBE_BYTES = 1024 * 1024
 LAUNCH_TIMEOUT = 120
 # Written by install in the agent instance: the counter-test's result (root's, mode 0644).
-RECORD_PATH = "/etc/agent-airlock-probe"
+RECORD_PATH = windows.RECORD_PATH
+# /init gives up waiting for the Windows side after a fixed time (observed: 10 s). A refusal
+# that comes sooner is not that timeout and is not trusted.
+MIN_REFUSAL_SECONDS = 5.0
+# The clock that times a launch (tests replace it).
+CLOCK: Callable[[], float] = time.monotonic
 
 STARTED = "started"
 REFUSED_VSOCK = "refused_vsock"
@@ -160,7 +169,7 @@ def launch(
     name: str,
     user: str,
     probe: Probe,
-    clock: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] | None = None,
 ) -> tuple[Launch, bool]:
     """Place the probe in instance `name`, start it as `user`, remove it. Returns how the launch
     ended and whether the probe's folder was removed again (True if none was made)."""
@@ -174,7 +183,7 @@ def launch(
         return Launch(NOT_RUN, "no private folder for the probe could be made"), True
     path = f"{folder}/{PROBE_NAME}"
     try:
-        result = _place_and_start(host, name, user, probe, root, path, clock)
+        result = _place_and_start(host, name, user, probe, root, path, clock or CLOCK)
     finally:
         removed = host.run(root("rm", "-rf", "--", folder)).returncode == 0
     return result, removed
@@ -203,6 +212,8 @@ def _place_and_start(
     if done.returncode == 127 and not done.stdout and not done.stderr:
         return Launch(NOT_RUN, "the launch did not end in time or could not start", None, seconds)
     verdict, reason = classify(done.returncode, done.stdout, done.stderr)
+    if verdict == REFUSED_VSOCK and seconds < MIN_REFUSAL_SECONDS:
+        verdict, reason = NOT_RUN, "the refusal came sooner than /init's wait for Windows"
     return Launch(verdict, reason, done.returncode, seconds, tuple(error_tail(done.stderr)))
 
 

@@ -33,6 +33,8 @@ from agent_airlock.hosts.windows import (
     WRONG,
     Check,
     CommandResult,
+    owned_probe,
+    owned_status,
     wsl_exec,
 )
 
@@ -47,7 +49,8 @@ OUTPUT_AREA = "/srv/airlock/out"
 # systemd names a mount unit after its mount point; the path holds no character it escapes.
 OUTPUT_UNIT = "srv-airlock-out.mount"
 OUTPUT_UNIT_PATH = "/etc/systemd/system/" + OUTPUT_UNIT
-DELEGATE_PATH = "/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf"
+DELEGATE_DIR = "/etc/systemd/system/user@.service.d"
+DELEGATE_PATH = DELEGATE_DIR + "/agent-airlock-delegate.conf"
 LEDGER_DIR = "/var/lib/airlock"
 LINGER_DIR = "/var/lib/systemd/linger"
 
@@ -75,6 +78,7 @@ CHECK_NAMES: tuple[str, ...] = (
     "podman_rootless",
     "output_area",
     "kit_installed",
+    "install_files_owned",
 )
 
 _USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}", re.ASCII)
@@ -191,6 +195,25 @@ def find_loose() -> tuple[str, ...]:
     links such as bin/python), so links are checked for their owner only."""
     return ("find", *KIT_PATHS, "(", "!", "-user", "root", "-o", "(", "!", "-type", "l",
             "-perm", "/022", ")", ")", "-print", "-quit")  # fmt: skip
+
+
+def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:
+    """Every file and folder provisioning creates, with its type and exact mode; all root's
+    except the ledger folder (the runner user's). The virtual environment is checked by
+    find_loose: nothing in it may be another user's or writable by group or others."""
+    return (
+        (DELEGATE_DIR, "d", "0755"),
+        (DELEGATE_PATH, "f", "0644"),
+        (OUTPUT_UNIT_PATH, "f", "0644"),
+        (KIT_DIR, "d", "0755"),
+        (WHEEL_DIR, "d", "0755"),
+        (f"{WHEEL_DIR}/{wheel}", "f", "0644"),
+        (CONFIG_DIR, "d", "0755"),
+        (CONFIG_PATH, "f", "0644"),
+        (KIT_PIN_PATH, "f", "0644"),
+        (LAUNCHER, "f", "0755"),
+        (LEDGER_DIR, "d", "0700"),
+    )
 
 
 def kit_pin(wheel: str, sha256: str) -> bytes:
@@ -480,6 +503,19 @@ class _Doctor:
         loose = self._ok(self.t.root(*find_loose()))
         return OK if loose.returncode == 0 and loose.stdout == b"" else WRONG
 
+    def install_files_owned(self) -> str:
+        """Owner and exact mode of every file and folder provisioning creates."""
+        if WHEEL_NAME.fullmatch(self.expected.wheel) is None or not valid_user(self.t.user):
+            return WRONG
+        statuses = []
+        for path, kind, mode in owned_files(self.expected.wheel):
+            owner = self.t.user if path == LEDGER_DIR else "root"
+            done = self._ok(self.t.root(*owned_probe(path, mode, kind, owner)))
+            statuses.append(owned_status(done, path))
+        if all(s == OK for s in statuses):
+            return OK
+        return WRONG if WRONG in statuses else MISSING
+
 
 def doctor(target: Target, run: Runner, expected: Expected) -> tuple[Check, ...]:
     """The checks of a provisioned runner host, in the order of CHECK_NAMES. Only reads."""
@@ -495,6 +531,7 @@ def doctor(target: Target, run: Runner, expected: Expected) -> tuple[Check, ...]
         d.podman_rootless(),
         d.output_area(),
         d.kit_installed(),
+        d.install_files_owned(),
     ]
     return tuple(Check(n, s) for n, s in zip(CHECK_NAMES, statuses, strict=True))
 

@@ -42,6 +42,10 @@ class LinuxWorld:
     mounted: bool = False
     loose_umask: bool = False  # root's umask lets pip make group- or world-writable files
     loose: set[str] = field(default_factory=set)  # paths not root's alone
+    # Owner and mode of what provisioning creates, as the kernel would keep them: dd and
+    # parents made by `install -d` take root's umask (022, or 0 with loose_umask).
+    meta: dict[str, tuple[str, int]] = field(default_factory=dict)
+    packages: bool = False  # every package installed (dpkg-query shows ii)
     log: list[tuple[str, ...]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -74,6 +78,21 @@ class LinuxWorld:
             if data is None or hashlib.sha256(data).hexdigest() != digest:
                 return fail(1)
         return ok()
+
+    def _new(self, path: str, *, folder: bool) -> None:
+        umask = 0 if self.loose_umask else 0o022
+        self.meta[path] = ("root", (0o777 if folder else 0o666) & ~umask)
+
+    def _owned(self, cmd: tuple[str, ...]) -> CommandResult:
+        """`find <path> -maxdepth 0 -type <k> -user <o> -group <o> -perm <mode> -print`."""
+        path, kind, owner, mode = cmd[1], cmd[5], cmd[7], int(cmd[11], 8)
+        exists = path in self.files or path in self.dirs
+        if not exists:
+            return fail(1)
+        is_dir = path in self.dirs
+        found = self.meta.get(path, ("root", 0o755 if is_dir else 0o644))
+        match = (kind == "d") == is_dir and found == (owner, mode)
+        return ok(f"{path}\n".encode() if match else b"")
 
     # --- the commands --------------------------------------------------------------------
 
@@ -120,8 +139,7 @@ class LinuxWorld:
             if path.rsplit("/", 1)[0] not in self.dirs:  # dd makes no folder
                 return fail(1)
             self.files[path] = stdin
-            if self.loose_umask and path.startswith((linux.KIT_DIR, linux.CONFIG_DIR)):
-                self.loose.add(path)
+            self._new(path, folder=False)
             return ok()
         if name == "getent" and cmd[1] == "passwd":
             uid = self.users.get(cmd[2])
@@ -146,7 +164,11 @@ class LinuxWorld:
         if name == "env" and "apt-get" in cmd:
             if "install" in cmd:
                 self.podman = self.podman_after_apt
+                self.packages = True
             return ok()
+        if name == "dpkg-query":
+            assert cmd[1:3] == ("-W", "-f=${db:Status-Abbrev}\\n"), cmd
+            return ok(b"ii \n" * len(cmd[3:])) if self.packages else fail(1)
         if cmd == ("podman", "--version"):
             return ok(self.podman) if self.podman is not None else fail(127)
         if name == "grep":
@@ -171,21 +193,38 @@ class LinuxWorld:
         if cmd[:2] == ("loginctl", "enable-linger"):
             self.files[f"{linux.LINGER_DIR}/{cmd[2]}"] = b""
             return ok()
-        if cmd[:2] == ("install", "-d"):  # makes missing parents too
-            path = cmd[-1]
-            while path:
-                self.dirs.add(path)
-                path = path.rsplit("/", 1)[0]
+        if cmd[:2] == ("install", "-d"):  # makes missing parents too, under the umask
+            assert cmd[2:8] == ("-m", cmd[3], "-o", cmd[5], "-g", cmd[5]), cmd
+            for named in cmd[8:]:
+                path = named.rsplit("/", 1)[0]
+                while path and path not in self.dirs:
+                    self.dirs.add(path)
+                    self._new(path, folder=True)
+                    path = path.rsplit("/", 1)[0]
+                self.dirs.add(named)
+                self.meta[named] = (cmd[5], int(cmd[3], 8))
+            return ok()
+        if name == "chown":
+            owner = cmd[1].split(":")[0]
+            self.meta[cmd[2]] = (owner, self.meta.get(cmd[2], ("root", 0o644))[1])
             return ok()
         if name == "chmod":
             if cmd[1:3] == ("-R", "go-w"):
                 self.loose = {p for p in self.loose if not p.startswith(cmd[3:])}
+                for path, (owner, mode) in list(self.meta.items()):
+                    if path.startswith(cmd[3:]):
+                        self.meta[path] = (owner, mode & ~0o022)
+                return ok()
+            self.meta[cmd[2]] = (self.meta.get(cmd[2], ("root", 0))[0], int(cmd[1], 8))
             return ok()
         if name == "sha256sum":
             source = stdin if cmd[-1] == "-" else self.files.get(cmd[-1])
             return fail(1) if source is None else self._sha_check(source)
         if cmd[:3] == ("python3", "-m", "venv"):
             self.dirs.add(cmd[3])
+            self._new(cmd[3], folder=True)
+            if self.loose_umask:
+                self.loose.add(cmd[3])
             return ok()
         if name == f"{linux.VENV}/bin/python":
             if linux.VENV not in self.dirs or cmd[-1] not in self.files:
@@ -224,8 +263,15 @@ class LinuxWorld:
             return ok(f"{self._unit_options()['uid']} 700\n".encode())
         if name == "find" and cmd[1:4] == linux.KIT_PATHS:
             assert cmd == linux.find_loose()
-            first = sorted(self.loose)[:1]
+            under = [
+                p
+                for p, (o, m) in self.meta.items()
+                if p.startswith(linux.KIT_PATHS) and (o != "root" or m & 0o022)
+            ]
+            first = sorted(self.loose | set(under))[:1]
             return ok("".join(f"{p}\n" for p in first).encode())
+        if name == "find" and cmd[2:5] == ("-maxdepth", "0", "-type") and "-perm" in cmd:
+            return self._owned(cmd)
         if name == "find":
             if not self.mounted:
                 return fail(1)

@@ -430,14 +430,70 @@ def test_install_takes_write_access_from_others_whatever_the_umask() -> None:
     assert statuses(host)["kit_installed"] == "ok"
 
 
-def test_the_write_access_step_comes_after_every_write_of_the_kit() -> None:
+def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
+    """dd creates under root's umask; install never relies on it (review finding)."""
     world = LinuxWorld(loose_umask=True)
     host = make(world)
     assert provision(host, apply=True)[0] == 0
-    changes = host.changing_calls()
-    chmod = [i for i, argv in enumerate(changes) if "go-w" in argv]
-    writes = [i for i, argv in enumerate(changes) if any(a.startswith("of=") for a in argv)]
-    assert chmod and chmod[-1] > max(writes)
+    changes = [tuple(argv[2:]) for argv in host.changing_calls()]  # without sudo -n
+    for i, argv in enumerate(changes):
+        if argv[0] != "dd":
+            continue
+        path = argv[1].removeprefix("of=")
+        later = changes[i + 1 :]
+        assert ("chown", "root:root", path) in later, path
+        assert any(c[0] == "chmod" and c[-1] == path for c in later), path
+    assert statuses(host)["install_files_owned"] == "ok"
+    for path, _kind, mode in linux.owned_files(WHEEL):
+        owner = USER if path == linux.LEDGER_DIR else "root"
+        assert world.meta[path] == (owner, int(mode, 8)), path
+
+
+@pytest.mark.parametrize(
+    ("path", "meta"),
+    [
+        (linux.DELEGATE_PATH, ("root", 0o666)),  # a world-writable systemd drop-in
+        (linux.OUTPUT_UNIT_PATH, ("root", 0o664)),
+        (linux.LAUNCHER, ("root", 0o775)),
+        (linux.LEDGER_DIR, ("root", 0o700)),  # not the runner user's
+        (linux.KIT_DIR, ("root", 0o777)),
+    ],
+)
+def test_doctor_checks_owner_and_mode_of_everything_install_creates(
+    path: str, meta: tuple[str, int]
+) -> None:
+    world, host = provisioned()
+    world.meta[path] = meta
+    assert statuses(host)["install_files_owned"] == "wrong"
+
+
+def test_a_rerun_with_the_packages_installed_runs_no_apt() -> None:
+    _world, host = provisioned()
+    before = len(host.changing_calls())
+    assert provision(host, apply=True)[0] == 0
+    again = host.changing_calls()[before:]
+    assert not any("apt-get" in argv for argv in again), again
+
+
+def test_provision_refuses_before_any_change_when_the_user_does_not_exist_yet() -> None:
+    """A foreign launcher is found in the dry run and before --apply changes anything, even
+    though phase B cannot be planned with the user's uid yet (review finding)."""
+    world = LinuxWorld()
+    world.files[linux.LAUNCHER] = b"#!/bin/sh\necho someone else's\n"
+    host = make(world)
+    code, out, _ = provision(host)
+    assert code == 1 and "exists with other content" in "\n".join(out)
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and host.changing_calls() == []
+
+
+def test_a_unit_without_its_user_is_refused_before_any_change() -> None:
+    world = LinuxWorld()
+    world.files[linux.OUTPUT_UNIT_PATH] = b"[Mount]\n"
+    host = make(world)
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and "although" in "\n".join(out)
+    assert host.changing_calls() == []
 
 
 def test_an_installed_kit_with_a_loose_file_is_refused_not_repaired() -> None:

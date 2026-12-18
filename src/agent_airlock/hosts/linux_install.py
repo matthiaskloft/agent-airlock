@@ -91,14 +91,41 @@ def _read_state(host: Host, target: Target, path: str, content: bytes) -> bool:
     return False
 
 
-def _write(target: Target, title: str, path: str, content: bytes) -> Step:
-    return Step(
-        title,
-        write_new(target.root_prefix, path),
-        instance=target.instance,
-        stdin=content,
-        writes=path,
-    )
+def _write(target: Target, title: str, path: str, content: bytes, mode: str = "0644") -> list[Step]:
+    """Write a new file, then set its owner and mode explicitly: dd creates it under root's
+    umask, which install never relies on."""
+    return [
+        Step(
+            title,
+            write_new(target.root_prefix, path),
+            instance=target.instance,
+            stdin=content,
+            writes=path,
+        ),
+        *_own(target, path, mode),
+    ]
+
+
+def _own(target: Target, path: str, mode: str, owner: str = "root") -> list[Step]:
+    return [
+        Step(
+            f"make {path} {owner}'s",
+            target.root("chown", f"{owner}:{owner}", path),
+            target.instance,
+        ),
+        Step(
+            f"set the mode of {path} to {mode}", target.root("chmod", mode, path), target.instance
+        ),
+    ]
+
+
+def _packages_installed(stdout: bytes) -> bool:
+    """`dpkg-query` shows every package as installed (status ii)."""
+    return stdout == b"ii \n" * len(linux.PACKAGES)
+
+
+def packages_query(target: Target) -> tuple[str, ...]:
+    return target.root("dpkg-query", "-W", "-f=${db:Status-Abbrev}\\n", *linux.PACKAGES)
 
 
 def preflight(target: Target, host: Host) -> list[str]:
@@ -183,18 +210,27 @@ def base_plan(
     else:
         plan.notes.append(f"user {user} exists (uid {uid}); kept")
     apt = ("env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
+    # On a re-run with every package installed, apt is not run at all (the version of podman
+    # is checked right after either way).
+    skip = {
+        "unless": packages_query(target),
+        "unless_output": _packages_installed,
+        "unless_text": "every package installed (ii)",
+    }
     plan.steps += [
         Step(
             "update the package lists",
             root(*apt, "update"),
             instance=where,
             timeout=APT_TIMEOUT,
+            **skip,  # type: ignore[arg-type]
         ),
         Step(
             "install rootless podman and Python's venv",
             root(*apt, "install", "--yes", "--no-install-recommends", *linux.PACKAGES),
             instance=where,
             timeout=APT_TIMEOUT,
+            **skip,  # type: ignore[arg-type]
         ),
         Step(
             "check the podman version",
@@ -206,7 +242,7 @@ def base_plan(
     ]
     plan.steps += _subid_steps(target, host, uid, fresh=fresh)
     if delegate_missing:
-        folder = linux.DELEGATE_PATH.rsplit("/", 1)[0]
+        folder = linux.DELEGATE_DIR
         plan.steps.append(
             Step(
                 "make the folder for drop-ins of each user's systemd manager",
@@ -215,13 +251,11 @@ def base_plan(
                 unless=root("test", "-d", folder),
             )
         )
-        plan.steps.append(
-            _write(
-                target,
-                "delegate cpu, memory and pids to each user's systemd manager",
-                linux.DELEGATE_PATH,
-                linux.delegate_conf(),
-            )
+        plan.steps += _write(
+            target,
+            "delegate cpu, memory and pids to each user's systemd manager",
+            linux.DELEGATE_PATH,
+            linux.delegate_conf(),
         )
         plan.steps.append(Step("reload systemd", root("systemctl", "daemon-reload"), where))
     else:
@@ -314,8 +348,18 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             f"output_size is below one page ({page} bytes); a tmpfs cannot be capped below it"
         )
     unit = linux.output_unit(size, settings.output_entries, uid, gid)
-    if not fresh and isinstance(uid, int):
-        unit_missing = _read_state(host, target, linux.OUTPUT_UNIT_PATH, unit)
+    if not fresh:
+        # Every refusal is decided here, before the first change, even when the user does not
+        # exist yet (provision creates it in phase A): only the unit depends on its uid.
+        if isinstance(uid, int):
+            unit_missing = _read_state(host, target, linux.OUTPUT_UNIT_PATH, unit)
+        else:
+            code = host.run(list(root("test", "-e", linux.OUTPUT_UNIT_PATH))).returncode
+            if code != 1:
+                raise InstallRefusedError(
+                    f"{linux.OUTPUT_UNIT_PATH} exists although {target.user} does not;"
+                    " nothing is overwritten"
+                )
         kit_missing = _read_state(host, target, linux.KIT_PIN_PATH, pin)
         config_missing = _read_state(host, target, linux.CONFIG_PATH, settings.config_text)
         launcher_missing = _read_state(host, target, linux.LAUNCHER, linux.launcher())
@@ -345,7 +389,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             raise InstallRefusedError(f"{wheel_path} exists with other content; not overwritten")
     if unit_missing:
         plan.steps += [
-            _write(
+            *_write(
                 target,
                 f"describe the output area: a tmpfs of {size} bytes and"
                 f" {settings.output_entries} entries",
@@ -369,8 +413,19 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
         plan.steps.append(
             Step(
-                "make the root-owned folder for the kit",
-                root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", linux.WHEEL_DIR),
+                "make the root-owned folders for the kit",
+                root(
+                    "install",
+                    "-d",
+                    "-m",
+                    "0755",
+                    "-o",
+                    "root",
+                    "-g",
+                    "root",
+                    linux.KIT_DIR,
+                    linux.WHEEL_DIR,
+                ),
                 where,
             )
         )
@@ -385,6 +440,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                     shown_stdin=False,
                 )
             )
+            plan.steps += _own(target, wheel_path, "0644")
         plan.steps += [
             Step(
                 "check the copied wheel against the pin",
@@ -421,7 +477,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                 root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", linux.CONFIG_DIR),
                 where,
             ),
-            _write(
+            *_write(
                 target,
                 "install the project's configuration",
                 linux.CONFIG_PATH,
@@ -429,10 +485,9 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             ),
         ]
     if launcher_missing:
-        plan.steps += [
-            _write(target, "install the launcher", linux.LAUNCHER, linux.launcher()),
-            Step("make the launcher runnable", root("chmod", "0755", linux.LAUNCHER), where),
-        ]
+        plan.steps += _write(
+            target, "install the launcher", linux.LAUNCHER, linux.launcher(), "0755"
+        )
     plan.steps.append(
         Step(
             f"make the ledger folder, owned by {target.user}",
@@ -452,18 +507,17 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         )
     )
     if kit_missing:
-        plan.steps.append(_write(target, "record the installed kit", linux.KIT_PIN_PATH, pin))
-    if kit_missing or config_missing or launcher_missing:
-        # After every write, the pin included: venv, pip and dd create files under the umask
-        # of the calling root process (observed on GitHub's Ubuntu machine: the kit's own
-        # script writable by the runner user). The doctor checks the result.
+        # venv and pip create files under the umask of the calling root process (observed on
+        # GitHub's Ubuntu machine: the kit's own script writable by the runner user). The
+        # doctor checks the result (find_loose, install_files_owned).
         plan.steps.append(
             Step(
-                "take write access to the kit's files from everyone but root (last)",
-                root("chmod", "-R", "go-w", linux.KIT_DIR, linux.CONFIG_DIR),
+                "take write access to the virtual environment from everyone but root",
+                root("chmod", "-R", "go-w", linux.VENV),
                 where,
             )
         )
+        plan.steps += _write(target, "record the installed kit", linux.KIT_PIN_PATH, pin)
     return plan
 
 

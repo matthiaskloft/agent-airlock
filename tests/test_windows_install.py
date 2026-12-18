@@ -108,6 +108,19 @@ class World:
             if b"[boot]\nsystemd = true\n" in world.files.get("/etc/wsl.conf", b""):
                 world.dirs.add("/run/systemd/system")
             return ok()
+        if argv[:2] == ("wsl.exe", "-d") and argv[3:] == ("--exec", "/usr/bin/id", "-u"):
+            # A plain session runs as wsl.conf's [user] default, root without one.
+            conf = self.instances[argv[2]].files.get("/etc/wsl.conf", b"")
+            default = next(
+                (
+                    line.removeprefix(b"default = ").decode()
+                    for line in conf.splitlines()
+                    if line.startswith(b"default = ")
+                ),
+                "root",
+            )
+            uid = 0 if default == "root" else self.instances[argv[2]].users.get(default)
+            return fail(1) if uid is None else ok(f"{uid}\n".encode())
         launched = launch_argv(argv)
         if launched is not None and launched[0] in self.probes:
             return self.probes[launched[0]].start(launched[1], launched[2])
@@ -186,13 +199,19 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
         (*inside, "chmod", "0755", FOLDER, PROBE_PATH),
         (*inside, "rm", "-rf", "--", FOLDER),
         (*inside, "dd", f"of={wp.RECORD_PATH}", "conv=excl", "status=none"),
+        (*inside, "chown", "root:root", wp.RECORD_PATH),
+        (*inside, "chmod", "0644", wp.RECORD_PATH),
     ]
     return [
         ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
         (*inside, "useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user),
         *(counter if name == AGENT_D else []),
         (*inside, "tee", "/etc/wsl.conf"),
+        (*inside, "chown", "root:root", "/etc/wsl.conf"),
+        (*inside, "chmod", "0644", "/etc/wsl.conf"),
         (*inside, "tee", wi.MARKER_PATH),
+        (*inside, "chown", "root:root", wi.MARKER_PATH),
+        (*inside, "chmod", "0644", wi.MARKER_PATH),
         ("wsl.exe", "--terminate", name),
     ]
 
@@ -386,7 +405,9 @@ def test_existing_instance_not_made_by_the_kit_is_refused() -> None:
     code, lines, asked = run_install(host, apply=True)
     assert code == 1 and "no marker of this kit" in lines[-1]
     assert asked == [] and host.changing_calls() == []
-    assert f"remove:   wsl.exe --unregister {AGENT_D}" in lines
+    # An instance that existed before may hold anything: no removal command is offered.
+    assert not any("--unregister" in line for line in lines)
+    assert "docs/install-windows.md (removal)" in lines[-1]
 
 
 def test_existing_instance_with_wrong_marker_is_refused() -> None:
@@ -529,7 +550,8 @@ def test_apply_with_one_intact_instance_creates_only_the_other() -> None:
     host = make(world)
     code, lines, _ = run_install(host, apply=True)
     assert code == 0, lines
-    assert host.changing_calls()[:6] == [MAKE_DIR, *_windows_steps(RUNNER_D, RUNNER_U)]
+    steps = [MAKE_DIR, *_windows_steps(RUNNER_D, RUNNER_U)]
+    assert host.changing_calls()[: len(steps)] == steps
 
 
 def test_a_kept_runner_instance_gets_only_the_linux_half() -> None:
@@ -588,6 +610,8 @@ def test_commands_are_lists_and_no_shell_is_used() -> None:
         if launch_argv(argv) is not None:
             assert argv[6] == PROBE_PATH  # the counter-test: the probe itself, no env, no shell
             continue
+        if argv[3:] == ("--exec", "/usr/bin/id", "-u"):
+            continue  # doctor: who a plain session runs as (no -u on purpose)
         if argv[1] == "-d":
             # Inside an instance: always --exec, so no shell of the instance reads the line.
             assert argv[3] == "-u" and argv[5:8] == ("--exec", ENV, FIXED), argv
@@ -618,9 +642,23 @@ def test_failed_step_explains_removal_of_what_was_made() -> None:
     world = World(fail_on="update")
     code, lines, _ = run_install(make(world), apply=True)
     assert code == 2
+    # Both instances were created by this run and hold nothing yet: removal may be offered.
     assert f"remove:   wsl.exe --unregister {AGENT_D}" in lines
     assert f"remove:   wsl.exe --unregister {RUNNER_D}" in lines
-    assert lines[-1].startswith("failed: step 13")
+    assert lines[-1].startswith("failed: step ") and "update the package lists" in lines[-1]
+
+
+def test_a_transient_failure_on_an_intact_pair_never_suggests_removal() -> None:
+    """A re-run whose apt-get fails must not offer to unregister the runner instance, which
+    holds the ledger (review finding: it did)."""
+    world = World()
+    world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
+    world.made_by_kit(RUNNER_D, RUNNER_U, wi.RUNNER)
+    world.fail_on = "update"
+    code, lines, _ = run_install(make(world), apply=True)
+    assert code == 2
+    assert not any("--unregister" in line or line.startswith("remove:") for line in lines)
+    assert any("run install" in line and "again" in line and RUNNER_D in line for line in lines)
 
 
 def test_failed_doctor_explains_removal() -> None:
@@ -644,9 +682,8 @@ def test_not_intact_instance_explains_removal() -> None:
     world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
     world.instances[AGENT_D].files["/etc/wsl.conf"] = b"[automount]\nenabled = true\n"
     code, lines, _ = run_install(make(world))
-    assert code == 1
-    assert f"remove:   wsl.exe --unregister {AGENT_D}" in lines
-    assert not any(RUNNER_D in line for line in lines if line.startswith("remove:"))
+    assert code == 1 and "not intact" in lines[-1] and "airlock doctor" in lines[-1]
+    assert not any(line.startswith("remove:") for line in lines)
 
 
 @pytest.mark.parametrize("probe", [2, 127, 255])

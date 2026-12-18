@@ -24,6 +24,7 @@ CHANGING = frozenset(
         "systemctl",
         "loginctl",
         "chmod",
+        "chown",
         "install",
         "venv",
         "make-folder",

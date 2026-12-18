@@ -28,6 +28,10 @@ VSOCK_ERROR = CommandResult(
 )
 STARTED = ok(b"lab-pc\\alice\r\n")
 SIGNATURE_ARGV = tuple(wp.signature_argv(POWERSHELL, PROBE_SRC))
+# How long a launch takes, as observed: a start 1 s, the refusal 10 s (/init's wait for the
+# Windows side). The kit's clock follows the simulated launches.
+TIME = [0.0]
+wp.CLOCK = lambda: TIME[0]
 
 
 @dataclass
@@ -39,7 +43,10 @@ class ProbeInstance:
     files: dict[str, bytes] = field(default_factory=dict)
     folders: set[str] = field(default_factory=set)
     launch: CommandResult | None = None  # overrides the answer of the launch
-    drives: CommandResult = field(default_factory=lambda: ok(b"refused 32\n"))
+    drives: CommandResult = field(default_factory=lambda: ok(b"none\n"))
+    # The agent user's write attempt in /mnt/wsl. Real WSL mounts it in every instance (a tmpfs,
+    # read-write); whether the agent user may write there is shown by CI. Here: absent.
+    shared: CommandResult = field(default_factory=lambda: ok(b"absent\n"))
     rm_code: int = 0
     other_hash: bool = False  # sha256sum in the instance shows another file
     log: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
@@ -84,15 +91,22 @@ class ProbeInstance:
             return ok(data) if data is not None else CommandResult(1, b"", b"")
         if cmd == ("sh", "-c", ws.DRIVES_SCRIPT):
             return self.drives
+        if cmd == ("sh", "-c", ws.SHARED_SCRIPT):
+            return self.shared
+        if cmd[0] in ("chown", "chmod") and cmd[-1] == wp.RECORD_PATH:
+            return ok() if wp.RECORD_PATH in self.files else CommandResult(1, b"", b"")
         return None
 
     def start(self, user: str, path: str) -> CommandResult:
         self.log.append((user, ("launch", path)))
         if self.launch is not None:
-            return self.launch
-        if self.files.get(path) != PROBE_DATA:
-            return CommandResult(1, b"", b"execvpe failed: No such file or directory\n")
-        return STARTED if self.interop_on else VSOCK_ERROR
+            answer = self.launch
+        elif self.files.get(path) != PROBE_DATA:
+            answer = CommandResult(1, b"", b"execvpe failed: No such file or directory\n")
+        else:
+            answer = STARTED if self.interop_on else VSOCK_ERROR
+        TIME[0] += 10.0 if answer == VSOCK_ERROR else 1.0
+        return answer
 
 
 def windows_side(argv: tuple[str, ...], _stdin: bytes | None) -> CommandResult | None:
