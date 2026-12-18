@@ -15,3 +15,7 @@ entry = ["Rscript", "analysis.R"]
 steps = ["read", "prepare", "analyse", "export"]
 memory = "2g"
 pids = 128
+cpus = "2"
+time_limit = 1800
+output_size = "16m"
+log_size = "1m"

@@ -29,10 +29,16 @@ class ExportRules:
 
 @dataclass(frozen=True)
 class RunSettings:
+    """The limits of a run. No defaults: every limit is the project's decision."""
+
     entry: tuple[str, ...]
     steps: tuple[str, ...]
-    memory: str = "8g"
-    pids: int = 512
+    memory: str
+    pids: int
+    cpus: str
+    time_limit: int
+    output_size: str
+    log_size: str
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,17 @@ _NAME = "[a-z0-9][a-z0-9_-]{0,39}"
 _STEP = "[a-z0-9][a-z0-9_-]{0,39}"
 # Also used by agent_airlock.runner: one pattern in the configuration and in the command.
 MEMORY_PATTERN = "[1-9][0-9]{0,5}[mg]"
+# CPUs as a decimal with at most two places, 0.01 to 999.99; zero is refused separately.
+CPUS_PATTERN = "(?:0|[1-9][0-9]{0,2})(?:\\.[0-9]{1,2})?"
+# A size in KiB, MiB or GiB.
+SIZE_PATTERN = "[1-9][0-9]{0,5}[kmg]"
+# Ranges of the [run] limits. Not policy: they only make sure no limit can be switched off.
+MIN_PIDS = 16
+MAX_PIDS = 65536
+MIN_TIME_LIMIT = 1
+MAX_TIME_LIMIT = 7 * 24 * 3600
+# The kit keeps the run's stdout and stderr in memory, each up to log_size.
+MAX_LOG_BYTES = 64 * 1024 * 1024
 _DIGEST = "sha256:[0-9a-f]{64}"
 _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
@@ -131,6 +148,21 @@ def _str_list(
     return tuple(value)
 
 
+def size_bytes(text: str) -> int:
+    """The number of bytes of a size matching SIZE_PATTERN (k, m, g are powers of 1024)."""
+    if type(text) is not str or re.fullmatch(SIZE_PATTERN, text, re.ASCII) is None:
+        raise ValueError("not a size")
+    unit: int = 1024 ** ("kmg".index(text[-1]) + 1)
+    return int(text[:-1]) * unit
+
+
+def cpus_allowed(text: object) -> bool:
+    """Whether `text` is a CPU count the runner accepts: CPUS_PATTERN and above zero."""
+    if type(text) is not str or re.fullmatch(CPUS_PATTERN, text, re.ASCII) is None:
+        return False
+    return any(ch not in "0." for ch in text)
+
+
 def parse_config(text: str) -> Config:
     """Parse and validate the text of an `airlock.toml`. Raises ConfigError."""
     if type(text) is not str:
@@ -181,13 +213,25 @@ def parse_config(text: str) -> Config:
 
     run = _table(data, "run", required=True)
     assert run is not None
-    _keys(run, "run", {"entry", "steps", "memory", "pids"})
+    _keys(
+        run,
+        "run",
+        {"entry", "steps", "memory", "pids", "cpus", "time_limit", "output_size", "log_size"},
+    )
     settings = RunSettings(
         entry=_str_list(run, "run", "entry", _ENTRY_ARG, non_empty=True, unique=False),
         steps=_str_list(run, "run", "steps", _STEP, non_empty=True, unique=True),
         memory=_str(run, "run", "memory", MEMORY_PATTERN),
-        pids=_int(run, "run", "pids", 16, 65536),
+        pids=_int(run, "run", "pids", MIN_PIDS, MAX_PIDS),
+        cpus=_str(run, "run", "cpus", CPUS_PATTERN),
+        time_limit=_int(run, "run", "time_limit", MIN_TIME_LIMIT, MAX_TIME_LIMIT),
+        output_size=_str(run, "run", "output_size", SIZE_PATTERN),
+        log_size=_str(run, "run", "log_size", SIZE_PATTERN),
     )
+    if not cpus_allowed(settings.cpus):
+        raise ConfigError("run.cpus is out of range")
+    if size_bytes(settings.log_size) > MAX_LOG_BYTES:
+        raise ConfigError("run.log_size is out of range")
 
     digests: tuple[str, ...] = ()
     image = _table(data, "image", required=False)

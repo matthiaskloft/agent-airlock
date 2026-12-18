@@ -27,6 +27,10 @@ entry = ["true"]
 steps = ["read", "export"]
 memory = "1g"
 pids = 64
+cpus = "1"
+time_limit = 600
+output_size = "16m"
+log_size = "256k"
 """
 
 HEADER = "table\trow\tcolumn\tkind\tvalue\n"
