@@ -114,9 +114,11 @@ different hash at the next approval. Treat a changed hash like a changed shape: 
 changed and why before approving anything under it.
 
 Each approval records the settings hash in the ledger. `airlock check` refuses an export whose run
-ran under other settings than the approved ones, and an export checked under other settings than
-the approved ones (`settings_differs`, see `docs/formats.md`, section 9). This holds only if the
-agent zone cannot write the ledger.
+entry records other settings than the approved ones, and an export checked under other settings
+than the approved ones (`settings_differs`, see `docs/formats.md`, section 9). A run entry records
+what the program that wrote it says the run used; there is no `run` command yet. This holds only
+if the ledger path and the configuration path used by `approve` and `check` are fixed outside the
+agent's reach and the agent cannot run `approve`.
 
 ## How much an accepted export can carry
 
@@ -129,16 +131,20 @@ only the review of what each cell means, and how often exports leave, limits tha
 
 ## What is shown and what is enforced
 
-Checked by `airlock check`, provided the agent zone cannot write the ledger: the run entry of
-the export, and the `airlock.toml` in force at the check, must have the settings, the image list
-and the whole `[run]` section (entry command, steps and limits) of the approval the run claims
+Checked by `airlock check`, provided the ledger path and the configuration path it uses are
+fixed outside the agent's reach and the agent cannot run `approve`: the run entry of the export,
+and the `airlock.toml` in force at the check, must have the settings, the image list, the whole
+`[run]` section (entry command, steps and limits) and `[limits]` of the approval the run claims
 (`docs/formats.md`, section 9).
 
 Not checked:
 - That a run happened as its ledger entry says. There is no `run` command yet, so nothing records
   real runs or proves which image, code, data folder or limits were really used.
-- Who wrote the ledger. Its place, who may write it and a stored head are open decisions.
-- `[project]`, `[limits]` and `[hosts]`, which are not part of the approval.
+- Who wrote the ledger. Its fixed place, and that of the configuration, who may write them and
+  a stored head are open decisions.
+- Which code ran. The commit is recorded as typed at `approve` and not verified.
+- `[project]` and `[hosts]`, which are not part of the approval (`docs/formats.md`, section 9,
+  says why).
 - What is inside the images. The image list names images by digest only.
 
 ## What the settings do not cover

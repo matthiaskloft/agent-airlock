@@ -1,7 +1,9 @@
 """The shipped examples, run through the real command line: shape, approve, run, check."""
 
+import io
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -36,11 +38,15 @@ def approve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Path:
     printed = re.search(r"^shape ([0-9a-f]{64})$", out, re.MULTILINE)
     assert printed is not None
     assert printed.group(1) == example_hash()
-    shown = re.search(r"^binding ([0-9a-f]{64})$", out, re.MULTILINE)
+    # The binding hash is the last line, the only one of its form; content lines are indented.
+    shown = re.fullmatch(r"binding ([0-9a-f]{64})", out.splitlines()[-1])
     assert shown is not None
+    assert len(re.findall(r"^binding ", out, re.MULTILINE)) == 1
     approve = ["approve", str(shape_file), "--binding-hash", shown.group(1)]
     approve += ["--commit", COMMIT, "--ledger", str(ledger_file), "--by", "maintainer"]
-    assert run(*approve) == cli.EXIT_OK
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "stdin", io.StringIO("yes\n"))  # the person confirms
+        assert run(*approve) == cli.EXIT_OK
     assert capsys.readouterr().out.endswith("approval 1\n")
     return ledger_file
 

@@ -56,8 +56,8 @@ _FIELDS = frozenset(
         "prev",
     }
 )
-# The four hashes an approval binds and a run records (section 9), each 64 lower-case hex digits.
-BINDING_FIELDS = ("shape", "settings", "images", "run")
+# The five hashes an approval binds and a run records (section 9), each 64 lower-case hex digits.
+BINDING_FIELDS = ("shape", "settings", "images", "run", "limits")
 _EXTRA_FIELDS: dict[str, frozenset[str]] = {
     "approval": frozenset(BINDING_FIELDS),
     "run": frozenset((*BINDING_FIELDS, "approval")),
@@ -69,6 +69,7 @@ BIND_CODES = (
     "settings_differs",
     "images_differs",
     "run_differs",
+    "limits_differs",
     "shape_differs",
     "approval_used",
 )
@@ -97,6 +98,7 @@ class Entry:
     settings: str = ""
     images: str = ""
     run: str = ""  # the hash of the run settings, not a run
+    limits: str = ""
     approval: int = 0  # run only: the seq of the approval the run claims, 0 for none
 
 
@@ -198,7 +200,8 @@ def bind_code(run: Entry, approval: Entry, used: Set[int]) -> str | None:
     """
     if approval.decision != "approved":
         return "approval_refused"
-    for name in ("commit", "settings", "images", "run", "shape"):  # the order of BIND_CODES
+    # The order of BIND_CODES.
+    for name in ("commit", "settings", "images", "run", "limits", "shape"):
         if getattr(run, name) != getattr(approval, name):
             return f"{name}_differs"
     if approval.seq in used:
@@ -206,8 +209,25 @@ def bind_code(run: Entry, approval: Entry, used: Set[int]) -> str | None:
     return None
 
 
+def _same_binding(a: Entry, b: Entry) -> bool:
+    return all(getattr(a, name) == getattr(b, name) for name in ("commit", *BINDING_FIELDS))
+
+
 def _order(entry: Entry, entries: list[Entry] | tuple[Entry, ...], used: Set[int]) -> str | None:
-    """The rules between lines for a run entry: what it claims, and its decision."""
+    """The rules between lines: an approval may not repeat one still unused; a run's claim and
+    its decision."""
+    if entry.purpose == "approval":
+        if entry.decision == "approved" and any(
+            e.purpose == "approval"
+            and e.decision == "approved"
+            and e.seq not in used
+            and _same_binding(e, entry)
+            for e in entries
+        ):
+            # A second approval of the same binding while one is unused: typically a retry after
+            # a write that was reported as failed but had reached the file.
+            return "duplicate_approval"
+        return None
     if entry.purpose != "run":
         return None
     code: str | None = "no_approval"
@@ -257,7 +277,8 @@ def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
         return (), ZERO_HASH
     if not data.endswith(b"\n"):
         last = data.count(b"\n") + 1
-        raise LedgerError(f"line {last}: no_final_newline")
+        # An interrupted write leaves a last line without its line feed.
+        raise LedgerError(f"line {last}: torn_last_line")
     entries: list[Entry] = []
     used: set[int] = set()  # approvals claimed by an approved run so far
     prev = ZERO_HASH
@@ -300,6 +321,11 @@ def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
         entries.append(entry)
         prev = hashlib.sha256(line).hexdigest()
     return tuple(entries), prev
+
+
+def verify_with_head(path: Path) -> tuple[tuple[Entry, ...], str]:
+    """Verify the ledger from one read; return its entries and its head. Raises LedgerError."""
+    return _verify_bytes(_read(path))
 
 
 def verify(path: Path) -> tuple[Entry, ...]:
@@ -346,11 +372,13 @@ def append(
     settings: str | None = None,
     images: str | None = None,
     run: str | None = None,
+    limits: str | None = None,
     approval: int | None = None,
 ) -> Entry:
     """Verify the ledger, validate the fields and append one line.
 
-    The binding fields (`shape`, `settings`, `images`, `run`, and `approval` for a run) are given
+    The binding fields (`shape`, `settings`, `images`, `run`, `limits`, and `approval` for a run)
+    are given
     exactly for the purposes `approval` and `run`, and left out otherwise.
     Raises LedgerError and nothing else, whatever the argument values.
     """
@@ -389,6 +417,7 @@ def append(
         "settings": settings,
         "images": images,
         "run": run,
+        "limits": limits,
         "approval": approval,
     }
     obj.update({key: value for key, value in extra.items() if value is not None})
@@ -404,14 +433,28 @@ def append(
         raise LedgerError(code)
     line = _serialise(obj)
     if len(data) + len(line) > MAX_LEDGER_BYTES:
-        raise LedgerError("too_large")  # the result could no longer be read
+        raise LedgerError("would_exceed_limit")  # the result could no longer be read
     try:
-        with path.open("ab") as handle:
-            handle.write(line)
-            handle.flush()
-            os.fsync(handle.fileno())
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
     except (OSError, ValueError):
         raise LedgerError("unwritable") from None
+    try:
+        try:
+            written = os.write(fd, line)  # the whole line in one call
+        except OSError:
+            raise LedgerError("unwritable") from None
+        if written != len(line):
+            raise LedgerError("torn_write")  # part of the line reached the file
+        try:
+            os.fsync(fd)
+        except OSError:
+            # The line was written; whether it is on disk is not known. Not "unwritable": a retry
+            # would add a second approval (refused as duplicate_approval).
+            raise LedgerError("written_not_synced") from None
+    finally:
+        os.close(fd)
     return Entry(**obj)
 
 
@@ -425,4 +468,5 @@ __all__ = [
     "file_sha256",
     "head",
     "verify",
+    "verify_with_head",
 ]

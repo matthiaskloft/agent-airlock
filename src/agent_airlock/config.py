@@ -253,11 +253,11 @@ def parse_config(text: str) -> Config:
     if rules.count_mask_below % rules.n_base != 0:
         raise ConfigError("export.count_mask_below is not a multiple of export.n_base")
 
-    runs_per_day = 0
-    limits = _table(data, "limits", required=False)
-    if limits is not None:
-        _keys(limits, "limits", {"runs_per_day"})
-        runs_per_day = _int(limits, "limits", "runs_per_day", 0, None)
+    # Required, no default: it is bound by an approval and is the project's decision.
+    limits = _table(data, "limits", required=True)
+    assert limits is not None
+    _keys(limits, "limits", {"runs_per_day"})
+    runs_per_day = _int(limits, "limits", "runs_per_day", 0, None)
 
     run = _table(data, "run", required=True)
     assert run is not None

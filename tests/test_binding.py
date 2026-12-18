@@ -36,6 +36,9 @@ n_base = 10
 count_base = 1
 count_mask_below = 10
 
+[limits]
+runs_per_day = 2
+
 [run]
 entry = ["Rscript", "analysis.R"]
 steps = ["read", "export"]
@@ -333,7 +336,7 @@ def test_ledger_line_of_an_approval_is_canonical(path: Path, clock: Clock) -> No
     obj = json.loads(path.read_bytes())
     assert set(obj) == {
         *("seq", "time", "direction", "purpose", "file", "size", "sha256", "commit", "image"),
-        *("decision", "by", "prev", "shape", "settings", "images", "run"),
+        *("decision", "by", "prev", "shape", "settings", "images", "run", "limits"),
     }
 
 
@@ -391,6 +394,7 @@ def test_approval_refused(path: Path, clock: Clock) -> None:
         settings=bound.settings,
         images=bound.images,
         run=bound.run,
+        limits=bound.limits,
     )
     assert record(path, clock).decision == "refused"
     with pytest.raises(BindingError, match=r"^approval_refused$"):
@@ -410,6 +414,7 @@ def test_commit_differs(path: Path, clock: Clock) -> None:
         ("count_mask_below = 10", "count_mask_below = 20", "settings_differs"),
         ('digests = ["', f'digests = ["{OTHER_IMAGE}", "', "images_differs"),
         ('"analysis.R"', '"other.R"', "run_differs"),
+        ("runs_per_day = 2", "runs_per_day = 3", "limits_differs"),
     ],
 )
 def test_run_under_another_configuration(
@@ -430,6 +435,7 @@ def test_run_under_another_configuration(
         ("count_mask_below = 10", "count_mask_below = 20", "settings_differs"),
         ('digests = ["', f'digests = ["{OTHER_IMAGE}", "', "images_differs"),
         ('"analysis.R"', '"other.R"', "run_differs"),
+        ("runs_per_day = 2", "runs_per_day = 3", "limits_differs"),
     ],
 )
 def test_configuration_changed_after_the_run(
@@ -535,6 +541,7 @@ def _fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         "settings": "22" * 32,
         "images": "33" * 32,
         "run": "44" * 32,
+        "limits": "66" * 32,
     }
     fields.update(changes)
     return {k: v for k, v in fields.items() if v is not ...}
@@ -547,6 +554,7 @@ def _fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         ({"settings": ""}, "bad_binding"),
         ({"images": 5}, "bad_binding"),
         ({"run": "4" * 63}, "bad_binding"),
+        ({"limits": ""}, "bad_binding"),
         ({"direction": "in"}, "bad_direction"),
         ({"commit": ""}, "binding_without_commit"),
         ({"file": "a.tsv", "sha256": "ab" * 32}, "bad_file"),
@@ -591,6 +599,7 @@ def _run_fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         ({"settings": "55" * 32}, "settings_differs"),
         ({"images": "55" * 32}, "images_differs"),
         ({"run": "55" * 32}, "run_differs"),
+        ({"limits": "55" * 32}, "limits_differs"),
         ({"decision": "refused"}, "run_decision"),
     ],
 )
@@ -742,28 +751,53 @@ def test_binding_fields_on_another_purpose_are_refused(path: Path, clock: Clock)
 
 
 def test_bind_codes_come_in_the_documented_order(path: Path, clock: Clock) -> None:
-    """Commit first, then settings, images, run, shape: a run that differs in several says the
-    first."""
+    """Commit first, then settings, images, run, limits, shape: a run that differs in several
+    says the first."""
     ledger.append(path, **_fields(clock))
-    every = {"shape": "55" * 32, "settings": "55" * 32, "images": "55" * 32, "run": "55" * 32}
-    expected = ["commit_differs", "settings_differs", "images_differs", "run_differs"]
+    every = {
+        "shape": "55" * 32,
+        "settings": "55" * 32,
+        "images": "55" * 32,
+        "run": "55" * 32,
+        "limits": "55" * 32,
+    }
+    expected = [
+        "commit_differs",
+        "settings_differs",
+        "images_differs",
+        "run_differs",
+        "limits_differs",
+    ]
     expected += ["shape_differs"]
     changes: dict[str, Any] = {"commit": OTHER_COMMIT, **every}
-    for code, name in zip(expected, ["commit", "settings", "images", "run", "shape"], strict=True):
+    for code, name in zip(
+        expected, ["commit", "settings", "images", "run", "limits", "shape"], strict=True
+    ):
         with pytest.raises(LedgerError, match=rf"^{code}$"):
             ledger.append(path, **_run_fields(clock, **changes))
         del changes[name]
     ledger.append(path, **_run_fields(clock))
-    assert list(ledger.BIND_CODES[1:6]) == expected
+    assert list(ledger.BIND_CODES[1:7]) == expected
 
 
 def test_binding_bytes_is_exact_and_leaves_out_the_commit() -> None:
     bound = binding.Binding(
-        commit=COMMIT, shape="11" * 32, settings="22" * 32, images="33" * 32, run="44" * 32
+        commit=COMMIT,
+        shape="11" * 32,
+        settings="22" * 32,
+        images="33" * 32,
+        run="44" * 32,
+        limits="66" * 32,
     )
     expected = "binding\n" + "".join(
         f"{name} {digit * 32}\n"
-        for name, digit in (("shape", "11"), ("settings", "22"), ("images", "33"), ("run", "44"))
+        for name, digit in (
+            ("shape", "11"),
+            ("settings", "22"),
+            ("images", "33"),
+            ("run", "44"),
+            ("limits", "66"),
+        )
     )
     assert binding.binding_bytes(bound) == expected.encode("ascii")
     assert binding.binding_hash(bound) == hashlib.sha256(expected.encode("ascii")).hexdigest()
@@ -787,3 +821,68 @@ def test_check_refuses_a_run_whose_image_is_not_in_the_list(path: Path, clock: C
     assert ledger.verify(path)[1].image == OTHER_IMAGE
     with pytest.raises(BindingError, match=r"^image_not_approved$"):
         check(path)
+
+
+# Review findings, second round ------------------------------------------------------------------
+
+
+def test_check_compares_the_export_itself_with_the_approval(path: Path, clock: Clock) -> None:
+    """A run entry may claim the approved shape for bytes of another shape (a writer other than
+    record_run): check computes the shape of the export itself, not only the recorded one."""
+    a = approve(path, clock)
+    ledger.append(
+        path,
+        direction="internal",
+        purpose="run",
+        file="export.tsv",
+        size=len(OTHER_SHAPE),
+        sha256=hashlib.sha256(OTHER_SHAPE).hexdigest(),
+        commit=COMMIT,
+        image=IMAGE,
+        decision="approved",
+        by="runner",
+        now=clock(),
+        shape=a.shape,
+        settings=a.settings,
+        images=a.images,
+        run=a.run,
+        limits=a.limits,
+        approval=1,
+    )
+    with pytest.raises(BindingError, match=r"^shape_differs$"):
+        check(path, OTHER_SHAPE)
+
+
+def test_limits_are_bound_and_project_and_hosts_are_not() -> None:
+    """[limits] is inside the binding; [project] and [hosts.windows] are outside it (formats.md
+    section 9 says why)."""
+
+    def digest(cfg: Config) -> str:
+        return binding.binding_hash(binding.binding_of(cfg, "11" * 32, COMMIT))
+
+    base = digest(config())
+    assert digest(config("runs_per_day = 2", "runs_per_day = 3")) != base
+    assert digest(config('name = "example"', 'name = "other"')) == base
+    hosts = (
+        '\n[hosts.windows]\nagent_distribution = "dist-a"\nrunner_distribution = "dist-b"\n'
+        'agent_user = "user_a"\nrunner_user = "user_b"\n'
+    )
+    assert digest(parse_config(CONFIG + hosts)) == base
+
+
+def test_limits_bytes_is_exact() -> None:
+    assert binding.limits_bytes(2) == b"limits\nruns_per_day 2\n"
+    for bad in (-1, True, "2"):
+        with pytest.raises(ValueError):
+            binding.limits_bytes(bad)  # type: ignore[arg-type]
+
+
+def test_a_second_unused_approval_of_the_same_binding_is_refused(path: Path, clock: Clock) -> None:
+    """A retry after a failed write must not leave two unused approvals for one binding."""
+    approve(path, clock)
+    with pytest.raises(LedgerError, match=r"^duplicate_approval$"):
+        approve(path, clock)
+    approve(path, clock, commit=OTHER_COMMIT)  # another binding may be approved
+    record(path, clock)  # once the first is used, the same binding may be approved again
+    approve(path, clock)
+    assert [e.purpose for e in ledger.verify(path)] == ["approval", "approval", "run", "approval"]

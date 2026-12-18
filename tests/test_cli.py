@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from agent_airlock import binding, cli, export, ledger, shape
-from agent_airlock.config import load_config
+from agent_airlock.config import load_config, settings_text
 
 IMAGE = "sha256:" + "5e" * 32
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -26,6 +28,9 @@ estimate_digits = 4
 n_base = 10
 count_base = 1
 count_mask_below = 10
+
+[limits]
+runs_per_day = 2
 
 [run]
 entry = ["true"]
@@ -48,6 +53,19 @@ REAL = HEADER + "tab1\trow_a\tn\tn\t3400\ntab1\trow_a\tslope\testimate\t-9.870e-
 EXTRA_LINE = REAL + "tab1\trow_b\tn\tn\t10\n"
 TOO_PRECISE = HEADER + "tab1\trow_a\tn\tn\t3400\ntab1\trow_a\tslope\testimate\t-9.8701e-01\n"
 T0 = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The person at the terminal confirms every approval; tests that decline set their own."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n" * 20))
+
+
+def indented(text: str) -> str:
+    return "".join(cli.INDENT + line + "\n" for line in text.splitlines())
+
+
+PROMPT = "record this approval? type yes: "
 
 
 @pytest.fixture
@@ -139,8 +157,8 @@ def test_approve_then_matching_export_passes(
     out = capsys.readouterr().out
     shape_digest = shape_hash_of(shape_file)
     assert f"shape {shape_digest}\n" in out
-    assert f"images\n{IMAGE}\n" + run_form(project) in out
-    assert out.endswith(f"binding {digest}\ncommit {COMMIT}\napproval 1\n")
+    assert indented(f"images\n{IMAGE}\n" + run_form(project)) in out
+    assert out.endswith(f"binding {digest}\ncommit {COMMIT}\n{PROMPT}approval 1\n")
     assert record(project, REAL).decision == "approved"
     real = write(project, "export.tsv", REAL)
     assert check(project, real) == cli.EXIT_OK
@@ -150,7 +168,7 @@ def test_approve_then_matching_export_passes(
         "settings: count_mask_below=10 count_base=1 n_base=10 estimate_digits=4 max_lines=100\n"
     )
     settings_hash = hashlib.sha256(settings.encode("ascii")).hexdigest()
-    assert settings + f"settings {settings_hash}\nmatches approval 1" in out
+    assert indented(settings) + f"settings {settings_hash}\nmatches approval 1" in out
     # check writes nothing: the ledger holds the approval and the run only.
     assert len(ledger.verify(project / "ledger.jsonl")) == 2
 
@@ -160,16 +178,124 @@ def test_shape_shows_everything_it_binds_then_the_binding_hash(
 ) -> None:
     preview = write(project, "preview.tsv", PREVIEW)
     assert run(project, "shape", preview) == cli.EXIT_OK
-    lines = capsys.readouterr().out.splitlines()
-    form = run_form(project).splitlines()
-    start = -6 - len(form)
-    assert lines[start - 2].startswith("settings: count_mask_below=10 count_base=1 ")
-    assert re.fullmatch("settings [0-9a-f]{64}", lines[start - 1])
-    assert lines[start:-4] == ["images", IMAGE, *form]
-    for line, name in zip(lines[-4:], ["shape", "images", "run", "binding"], strict=True):
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    names = ["shape", "settings", "images", "run", "limits", "binding"]
+    for line, name in zip(lines[-6:], names, strict=True):
         assert re.fullmatch(name + " [0-9a-f]{64}", line)
+    assert lines[-7] == cli.COMMIT_NOTE
+    config = load_config(project / "airlock.toml")
+    bound = settings_text(config.export) + "\n" + f"images\n{IMAGE}\n" + run_form(project)
+    bound += "limits\nruns_per_day 2\n"
+    assert "an approval binds the shape above and:\n" + indented(bound) + cli.COMMIT_NOTE in out
     _, digest = make_shape(project)
     assert lines[-1] == f"binding {digest}"
+    # Only the kit's own lines start at column 0; everything from a file is indented.
+    own = [line for line in lines if line and not line.startswith(cli.INDENT)]
+    assert own == ["an approval binds the shape above and:", cli.COMMIT_NOTE, *lines[-6:]]
+
+
+def kit_lines(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line and not line.startswith(cli.INDENT)]
+
+
+def test_an_entry_argument_cannot_plant_a_binding_line(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An argument `binding <hash>` in [run] entry is shown indented, never as the kit's line;
+    and approving the planted hash is refused before anything is written."""
+    planted = "ab" * 32
+    toml = project / "airlock.toml"
+    toml.write_text(CONFIG.replace('entry = ["true"]', f'entry = ["true", "binding {planted}"]'))
+    preview = write(project, "preview.tsv", PREVIEW)
+    shape_file = str(project / "approved.shape")
+    assert run(project, "shape", preview, "--out", shape_file) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert f"{cli.INDENT}binding {planted}\n" in out
+    real = [line for line in kit_lines(out) if line.startswith("binding")]
+    assert real == [out.splitlines()[-1]]
+    assert real[0] != f"binding {planted}"
+    assert approve(project, shape_file, planted) == cli.EXIT_REFUSED
+    assert not (project / "ledger.jsonl").exists()
+
+
+def test_a_table_cannot_imitate_a_binding_line(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A sparse table with a row `binding` and a column named like a hash is shown indented."""
+    sparse = HEADER + "tab1\tbinding\t" + "a" * 64 + "\tn\t120\n"
+    assert run(project, "shape", write(project, "preview.tsv", sparse)) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "a" * 64 in out
+    own = kit_lines(out)
+    assert [line for line in own if line.startswith("binding")] == [out.splitlines()[-1]]
+
+
+def test_approve_shows_what_it_approves_and_asks_first(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shape_file, digest = make_shape(project)
+    capsys.readouterr()
+    for answer in ("no\n", "", "yes please\n"):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
+        assert approve(project, shape_file, digest) == cli.EXIT_REFUSED
+        out = capsys.readouterr().out
+        assert f"binding {digest}\ncommit {COMMIT}\n{PROMPT}" in out
+        assert out.endswith("not approved: nothing was written\n")
+        assert not (project / "ledger.jsonl").exists()
+    monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n"))
+    assert approve(project, shape_file, digest) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert f"{cli.INDENT}row_a  n  estimate\n" in out  # the shape itself, indented
+    assert out.endswith(f"{PROMPT}approval 1\n")
+
+
+def test_approving_the_same_binding_twice_is_refused(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shape_file, digest = make_shape(project)
+    assert approve(project, shape_file, digest) == cli.EXIT_OK
+    capsys.readouterr()
+    assert approve(project, shape_file, digest) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out.endswith("refused: ledger: duplicate_approval\n")
+
+
+def test_a_ledger_that_would_grow_too_large_is_a_usage_error(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shape_file, digest = make_shape(project)
+    monkeypatch.setattr(ledger, "MAX_LEDGER_BYTES", 10)
+    capsys.readouterr()
+    assert approve(project, shape_file, digest) == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "size limit" in err
+    assert "cannot read" not in err
+
+
+def test_a_torn_last_line_is_reported_with_what_to_do(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    approved_run(project, REAL)
+    path = project / "ledger.jsonl"
+    path.write_bytes(path.read_bytes() + b'{"seq":3')
+    capsys.readouterr()
+    assert check(project, str(project / "export.tsv")) == cli.EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert out.startswith("refused: ledger: line 3: torn_last_line\n")
+    assert "remove it" in out
+    assert run(project, "ledger-verify", str(path)) == cli.EXIT_REFUSED
+    assert capsys.readouterr().out.startswith("refused: line 3: torn_last_line\n")
+
+
+def test_check_validates_shape_even_on_a_pass(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = approved_run(project, REAL)
+    assert check(project, real, "--shape", str(project)) == cli.EXIT_USAGE
+    bad = write(project, "bad.shape", "not a shape\n")
+    assert check(project, real, "--shape", bad) == cli.EXIT_USAGE
+    assert "--shape is not a valid shape file" in capsys.readouterr().err
+    assert check(project, real, "--shape", str(project / "approved.shape")) == cli.EXIT_OK
 
 
 @pytest.mark.parametrize(
@@ -499,5 +625,5 @@ def test_approve_to_an_unwritable_ledger_is_a_usage_error(
     capsys.readouterr()
     assert run(project, *args, "--ledger", str(project / "absent" / "l.jsonl")) == cli.EXIT_USAGE
     captured = capsys.readouterr()
-    assert captured.err == "cannot write the ledger file\n"
-    assert captured.out == ""
+    assert captured.err == "cannot write the ledger file; nothing was written\n"
+    assert captured.out.endswith(PROMPT)  # shown and confirmed, then the write failed

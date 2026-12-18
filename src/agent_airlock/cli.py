@@ -32,8 +32,21 @@ def _print_findings(findings: Sequence[Finding]) -> None:
         print(f"and {len(findings) - MAX_FINDINGS_SHOWN} more")
 
 
+INDENT = "  "
+
+
+def _show(text: str) -> None:
+    """Print text that comes from files (cells, names, entry arguments, digests) indented.
+
+    Every line the kit prints itself starts at column 0 and no line of content does, so no
+    value in a file can form or imitate one of the kit's lines, such as `binding <hash>`.
+    """
+    for line in text.removesuffix("\n").split("\n"):
+        print(INDENT + line if line else "")
+
+
 def _print_settings(config: Config) -> None:
-    print(settings_text(config.export))
+    _show(settings_text(config.export))
     print(f"settings {settings_hash(config.export)}")
 
 
@@ -80,33 +93,76 @@ def cmd_shape(config: Config, args: argparse.Namespace) -> int:
         except (OSError, ValueError):
             print("cannot write the shape file", file=sys.stderr)
             return EXIT_USAGE
-    print(render.render_text(cells))
+    _show(render.render_text(cells))
     _print_binding(config, shape.shape_hash(cells))
     return EXIT_OK
 
 
+COMMIT_NOTE = (
+    "the commit is recorded as typed at approve (a 40-digit SHA-1 id); "
+    "nothing checks that it exists or that it is the code that ran"
+)
+
+
 def _print_binding(config: Config, shape_hash: str) -> str:
-    """Show everything an approval binds, then the binding hash, which is returned."""
-    _print_settings(config)
-    print(binding.images_bytes(config.image_digests).decode("ascii"), end="")
-    print(binding.run_bytes(config.run).decode("ascii"), end="")
+    """Show everything an approval binds, then the hashes, the binding hash last; return it.
+
+    The content (indented) comes first; the kit's own lines follow as one block at column 0.
+    """
+    print("an approval binds the shape above and:")
+    _show(settings_text(config.export))
+    _show(binding.images_bytes(config.image_digests).decode("ascii"))
+    _show(binding.run_bytes(config.run).decode("ascii"))
+    _show(binding.limits_bytes(config.runs_per_day).decode("ascii"))
+    print(COMMIT_NOTE)
     bound = binding.binding_of(config, shape_hash, "")
-    for name in ("shape", "images", "run"):
+    for name in ("shape", "settings", "images", "run", "limits"):
         print(f"{name} {getattr(bound, name)}")
     digest = binding.binding_hash(bound)
     print(f"binding {digest}")
     return digest
 
 
-def _ledger_refusal(err: ledger.LedgerError) -> int:
-    if str(err) in READ_CODES:  # the file could not be read: nothing was checked
-        print(f"cannot read the ledger file: {err}", file=sys.stderr)
+# Why an entry could not be written. Nothing was refused (exit 2, stderr).
+_WRITE_MESSAGES = {
+    "unwritable": "cannot write the ledger file; nothing was written",
+    "would_exceed_limit": "the ledger file would grow past its size limit; nothing was written",
+    "torn_write": (
+        "only part of the entry reached the ledger file; every later command refuses it until "
+        "a person removes the incomplete last line"
+    ),
+    "written_not_synced": (
+        "the entry was written but not confirmed on disk; run `ledger verify` before retrying: "
+        "if the entry is there, it counts, and a second approval of the same binding is refused"
+    ),
+}
+
+
+def _ledger_refusal(err: ledger.LedgerError, prefix: str = "ledger: ") -> int:
+    code = str(err)
+    if code in READ_CODES:  # the file could not be read: nothing was checked
+        print(f"cannot read the ledger file: {code}", file=sys.stderr)
         return EXIT_USAGE
-    if str(err) == "unwritable":  # nothing was refused; the entry could not be written
-        print("cannot write the ledger file", file=sys.stderr)
+    if code in _WRITE_MESSAGES:
+        print(_WRITE_MESSAGES[code], file=sys.stderr)
         return EXIT_USAGE
-    print(f"refused: ledger: {err}")
+    print(f"refused: {prefix}{code}")
+    if code.endswith(": torn_last_line"):
+        print(
+            "the last line has no line feed, as after an interrupted write; a person must look "
+            "at it and remove it before the ledger can be used again"
+        )
     return EXIT_REFUSED
+
+
+def _confirmed() -> bool:
+    """Ask the person on the terminal; only the answer `yes` counts."""
+    print("record this approval? type yes: ", end="", flush=True)
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, ValueError):
+        return False
+    return answer.strip() == "yes"
 
 
 def cmd_approve(config: Config, args: argparse.Namespace) -> int:
@@ -127,18 +183,25 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     if findings:
         print("refused: the shape file is not valid")
         return EXIT_REFUSED
+    try:
+        ledger.verify(args.ledger)  # a broken ledger is reported before the person is asked
+    except ledger.LedgerError as err:
+        return _ledger_refusal(err)
+    # Show what would be approved, derived from the files as they are now.
+    _show(render.render_text(approved))
+    digest = _print_binding(config, shape.shape_hash(approved))
+    print(f"commit {args.commit}")
     # The shape file and the configuration must be what the person saw: nothing is written else.
-    bound = binding.binding_of(config, shape.shape_hash(approved), args.commit)
-    if binding.binding_hash(bound) != args.binding_hash:
+    if digest != args.binding_hash:
         print("refused: the shape file or the configuration does not have the given binding hash")
+        return EXIT_REFUSED
+    if not _confirmed():
+        print("not approved: nothing was written")
         return EXIT_REFUSED
     try:
         entry = binding.approve(args.ledger, config, approved, commit=args.commit, by=args.by)
     except ledger.LedgerError as err:
         return _ledger_refusal(err)
-    print(render.render_text(approved))
-    _print_binding(config, entry.shape)
-    print(f"commit {entry.commit}")
     print(f"approval {entry.seq}")
     return EXIT_OK
 
@@ -148,6 +211,15 @@ def cmd_check(config: Config, args: argparse.Namespace) -> int:
     data = _read(args.export, export.max_bytes(config.export.max_lines), "export")
     if isinstance(data, int):
         return data
+    approved: Sequence[export.Cell] | None = None
+    if args.shape is not None:
+        shape_data = _read(args.shape, shape.MAX_SHAPE_BYTES, "shape")
+        if isinstance(shape_data, int):
+            return shape_data
+        approved, shape_findings = shape.parse_shape(shape_data)
+        if shape_findings:
+            print("check: --shape is not a valid shape file", file=sys.stderr)
+            return EXIT_USAGE
     cells, findings = export.parse_export(data, config.export)
     if findings:
         _print_findings(findings)
@@ -160,38 +232,21 @@ def cmd_check(config: Config, args: argparse.Namespace) -> int:
         approval = binding.check(entries, config, data, cells)
     except binding.BindingError as err:
         print(f"refused: binding: {err}")
-        if str(err) == "shape_differs" and args.shape is not None:
-            return _show_shape_difference(args.shape, cells)
+        if str(err) == "shape_differs" and approved is not None:
+            _print_findings(shape.compare(cells, approved))
         return EXIT_REFUSED
-    print(render.render_text(cells))
+    _show(render.render_text(cells))
     _print_settings(config)
     print(f"matches approval {approval.seq} (shape {approval.shape}); all rules passed")
     return EXIT_OK
 
 
-def _show_shape_difference(path: Path, cells: Sequence[export.Cell]) -> int:
-    """After a refusal: list where the export differs from a shape file the person names."""
-    approved_data = _read(path, shape.MAX_SHAPE_BYTES, "shape")
-    if isinstance(approved_data, int):
-        return EXIT_REFUSED  # the export is refused whether or not the list can be shown
-    approved, shape_findings = shape.parse_shape(approved_data)
-    if shape_findings:
-        print("refused: the shape file is not valid")
-    else:
-        _print_findings(shape.compare(cells, approved))
-    return EXIT_REFUSED
-
-
 def cmd_ledger_verify(_config: Config, args: argparse.Namespace) -> int:
     try:
-        entries = ledger.verify(args.ledger)
+        entries, head = ledger.verify_with_head(args.ledger)  # one read: both from the same bytes
     except ledger.LedgerError as err:
-        if str(err) in READ_CODES:  # the file could not be read: nothing was checked
-            print(f"cannot read the ledger file: {err}", file=sys.stderr)
-            return EXIT_USAGE
-        print(f"refused: {err}")
-        return EXIT_REFUSED
-    print(f"{len(entries)} entries; head {ledger.head(args.ledger)}")
+        return _ledger_refusal(err, prefix="")
+    print(f"{len(entries)} entries; head {head}")
     return EXIT_OK
 
 
