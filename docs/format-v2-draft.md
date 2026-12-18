@@ -74,14 +74,14 @@ Said plainly, because each is a real loss:
   a summary per column, not the rows. v1 also allowed 100000 lines that nobody reads, but v2 makes
   large exports the normal case.
 - **Much more room per export.** v1 at its maximum held about 270 KB of freely chosen digits; one
-  v2 export of the large example in section 11 holds up to about 1.2 MB, and the hard limits of
+  v2 export of the large example in section 11 holds up to about 1.5 MB, and the hard limits of
   v2 allow about 12 MB (section 12).
 - **Masking can be switched off per column.** v1 refuses any configuration that switches a
   protection off. v2 allows a project to switch masking off for a named column, explicitly and
   visibly (section 5.5). This loosens a rule of the kit.
-- **Significant digits give way to fixed decimal places** (section 3.5). A value like `0.00000123`
-  can no longer be written with four significant digits in a column of decimal places; such
-  quantities are exported on a log scale instead.
+- **Unbounded exponents are gone.** v1 allowed any exponent from -99 to 99 in every estimate.
+  In v2 a `double` is written with fixed decimal places by default; scientific notation, v1's
+  spelling, must be chosen per column and needs a declared exponent range (section 3.5).
 
 ### 1.4 Terms
 
@@ -186,9 +186,14 @@ integer     := { common, type: "integer", min: int53, max: int53,
                  key?: bool, values?: [ int53 ]{1..1000000},        keys only
                  unit?: unitname | "none",                           required unless key
                  mask?: bool, mask_below?: 2..1000000, round_to?: 1..1000000 }
-double      := { common, type: "double", min: number, max: number, digits: 0..10,
-                 special?: [ "Inf" | "-Inf" | "NaN" ]{1..3},
-                 min_units?: { name = 1..999999999 }{1..3} }
+double      := fixed | scientific
+fixed       := { common, type: "double", notation?: "fixed",        default notation
+                 min: number, max: number, digits: 0..10, dcommon }
+scientific  := { common, type: "double", notation: "scientific",
+                 min: number, max: number, digits: 1..8,
+                 min_exponent: -99..15, max_exponent: -99..15, dcommon }
+dcommon     := special?: [ "Inf" | "-Inf" | "NaN" ]{1..3},
+               min_units?: { name = 1..999999999 }{1..3}
 categorical := { common, type: "categorical", levels: [ level ]{1..1000},
                  ordered?: bool, key?: bool,
                  status?: bool, failed?: [ level ]{1..} }           status: see 4.6
@@ -228,7 +233,7 @@ field (section 9) and nothing else.
 
 `na` (all types): whether the spelling `NA` is allowed. Default `true` for non-key columns.
 Not allowed on key columns (keys are never `NA`; giving `na` on a key, even `false`, is
-`key_attribute`). Choosing `true` as the default is open decision 8.
+`key_attribute`). Choosing `true` as the default is open decision 7.
 
 **`logical`** (R logical, Python `bool`). No further attributes. Values `TRUE`, `FALSE`, and `NA`
 if allowed. Cannot be a key.
@@ -255,16 +260,26 @@ large whole numbers as doubles) and Python agree on every value.
 
 | Attribute | Required | Allowed values | Meaning |
 |---|---|---|---|
-| `min`, `max` | yes | TOML integer or float; absolute value at most 10^15; `min < max`; at most `digits` decimal places | Every finite value in the column lies in `[min, max]` |
-| `digits` | yes | 0 to 10 | The number of decimal places every value is written with (section 3.5) |
+| `notation` | no | `fixed` (default) or `scientific` | How values are written (section 3.5); decides what `digits` means |
+| `min`, `max` | yes | TOML integer or float; absolute value at most 10^15; `min < max`; `fixed`: at most `digits` decimal places; `scientific`: zero, or at most `digits` significant digits | Every finite value in the column lies in `[min, max]` |
+| `digits` | yes | `fixed`: 0 to 10; `scientific`: 1 to 8 | `fixed`: the number of decimal places. `scientific`: the number of significant digits |
+| `min_exponent`, `max_exponent` | yes with `scientific`, refused with `fixed` | integers from -99 to 15, `min_exponent <= max_exponent` | Every non-zero value has a (base 10) exponent in this range |
 | `special` | no | a list drawn from `Inf`, `-Inf`, `NaN`, no repeats | Which special values are allowed. Default: none |
 | `min_units` | no | an inline table of 1 to 3 entries: column name to an integer from 1 to 999999999 | A value must be `NA` unless each named unit-count column in the same row meets its minimum (section 5.6) |
 
-Further: `(max - min) * 10^digits <= 2^53 - 1`, so that every allowed value is a whole number of
-steps that a double holds exactly. A TOML float for `min` or `max` is read as the shortest decimal
-that converts back to the same float (Python's `repr`), and that decimal must not have more than
-`digits` decimal places: `min = 0.1` with `digits = 0` is `attribute_range`. A `double` cannot be
-a key.
+Further, for both notations: a TOML float for `min` or `max` is read as the shortest decimal that
+converts back to the same float (Python's `repr`), and the rule on decimal places or significant
+digits applies to that decimal: `min = 0.1` with `fixed` and `digits = 0` is `attribute_range`,
+and so is `max = 0.12345` with `scientific` and `digits = 4`. A `double` cannot be a key.
+
+- `fixed`: `(max - min) * 10^digits <= 2^53 - 1`, so that every allowed value is a whole number of
+  steps that a double holds exactly.
+- `scientific`: at least one non-zero value must be allowed, that is some value of the form
+  `m x 10^e` (section 3.5) with `e` from `min_exponent` to `max_exponent` must lie in
+  `[min, max]`; otherwise `attribute_range`. The exponent bounds -99 and 15 keep every exponent to
+  two digits (section 3.5) and every value within the 10^15 limit of `min` and `max`.
+- `min_exponent` or `max_exponent` on a `fixed` column, or a `digits` outside the range of the
+  notation, is `notation_attribute`.
 
 **`categorical`** (R factor, pandas `Categorical`).
 
@@ -290,6 +305,9 @@ a key.
 | Rows per table (product of key domains, or length of the list) | 1000000 | `too_many_rows` |
 | Cells per export (sum over tables of rows times columns) | 2000000 | `too_many_cells` |
 | Explicit combinations, all tables together | 100000 | `too_many_combinations` |
+| Decimal places of a `fixed` column | 0 to 10 | `notation_attribute` |
+| Significant digits of a `scientific` column | 1 to 8 | `notation_attribute` |
+| Exponents of a `scientific` column | -99 to 15 | `attribute_range` |
 | Widest possible data line (section 3.4) | 16384 bytes | `line_too_wide` |
 | Largest possible export (section 3.4) | 128 MiB | `export_too_large` |
 
@@ -395,8 +413,9 @@ those:
   is read; the command line checks the size with `stat` and never reads a larger file. No schema
   may give `max_bytes` above 128 MiB.
 
-The large example of section 11 has a widest `fits` line of 110 bytes; 50000 rows fit in under
-6 MB.
+The large example of section 11 has a widest `fits` line of 131 bytes; 50000 rows fit in under
+7 MB. A `scientific` column with `digits = d` is at most `d + 6` bytes wide (`-9.999e-08` for
+`d = 4`), or `d + 5` when every allowed value is at least zero.
 
 ### 3.5 Spellings
 
@@ -409,40 +428,110 @@ without a sign.
 | `integer` | `0`; or an optional `-` and `[1-9][0-9]*`, value in `[min, max]`; `NA` if `na`; `masked` in a masked column (section 5) | `0`, `42`, `-7` | `-0`, `+3`, `007`, `3.0`, `1e3` |
 | `double`, `digits = 0` | `0`; or an optional `-` and `[1-9][0-9]*` | `0`, `12`, `-3` | `-0`, `12.`, `1e1` |
 | `double`, `digits = d > 0` | an optional `-`, `0` or `[1-9][0-9]*`, a `.`, exactly `d` digits; value in `[min, max]`; `NA` if `na`; `Inf`, `-Inf`, `NaN` where listed in `special` | `d = 3`: `0.000`, `3.142`, `-0.500`, `1200.000` | `-0.000`, `.500`, `0.5`, `3.1416`, `+1.000`, `1.2e3`, `inf` |
+| `double`, `scientific`, `digits = d` | non-zero: an optional `-`, one digit `1` to `9`, then (if `d > 1`) a `.` and exactly `d - 1` digits, then `e`, a sign `+` or `-`, exactly two exponent digits; exponent from `min_exponent` to `max_exponent`; value in `[min, max]`. Zero: `0`, then (if `d > 1`) a `.` and `d - 1` zeros, then `e+00`. `NA`, `Inf`, `-Inf`, `NaN` as for `fixed` | `d = 4`: `1.234e-02`, `-9.870e+01`, `0.000e+00`, `2.500e-07`; `d = 1`: `3e-05`, `0e+00` | `1.234E-02`, `12.34e-03`, `1.23e-02`, `1.234e-2`, `1.234e-002`, `1.234e+-2`, `0.000e-00`, `-0.000e+00`, `0.000e+05`, `1.000e-00`, `0.01234` |
 | `categorical` | one of `levels`, byte for byte; `NA` if `na` | `ok`, `Group A` | `OK` for `ok`, `"ok"` |
 | `text` | section 6 | | |
 
 Two rules apply to every type:
 
-- **No negative zero.** A value whose digits are all zero has no minus sign: `0`, `0.000`. A
-  writer that rounds `-0.0004` to three places gets `-0.000` from `sprintf` and must write
-  `0.000`.
+- **No negative zero.** A value whose digits are all zero has no minus sign: `0`, `0.000`,
+  `0.000e+00`. A writer that rounds `-0.0004` to three places gets `-0.000` from `sprintf` and
+  must write `0.000`.
 - **`NA` is the only missing value.** It is not a level, not a text, and not a number.
 
-**How `double` is written, and why fixed decimal places.** v1 wrote estimates in scientific
-notation with a fixed number of significant digits (`1.234e-02`). v2 writes a fixed number of
-decimal places (`0.012`), with `digits` meaning what it means in R's `round(x, digits)`. Reasons:
+**Two notations for `double`.** A `double` column is written in one of two notations, chosen per
+column by `notation`:
+
+- **`fixed`** (the default): a fixed number of decimal places (`0.012`), with `digits` meaning
+  what it means in R's `round(x, digits)`.
+- **`scientific`**: a fixed number of significant digits and a two-digit exponent
+  (`1.200e-02`), with `digits` meaning what it means in R's `signif(x, digits)`. This is v1's
+  `estimate` spelling, with the exponent range now declared per column.
+
+**Why `fixed` is the default.**
 
 1. **One spelling, simply.** A fixed number of decimals has one spelling per value with two
-   rules (no negative zero, no leading zeros). Scientific notation needs rules for the exponent's
-   width, its sign, `e+00` against `e-00`, and the mantissa.
-2. **The range bounds the room.** With decimals, a column with `min`, `max` and `digits` has
-   exactly `(max - min) * 10^digits + 1` allowed values, and the gate can print that number
-   (section 8). With significant digits, a range of `[-1, 1]` still allows about 3.6 million
-   values per cell, because every power of ten down to `1e-99` has its own 18000 mantissas; the
-   range limits almost nothing.
-3. **R and Python produce it exactly.** R: `sprintf("%.*f", d, x)` or
-   `formatC(x, format = "f", digits = d)`; Python: `format(x, f".{d}f")`. Both round the binary
-   value of `x` correctly to `d` decimals and never switch to an exponent, however large `x` is
-   (within 10^15). The writers add only the negative-zero rule and the range check after
-   rounding. Whether the R build on every platform rounds exact ties the same way as Python is
-   to be confirmed by the writers' product checks; a difference could change a last digit
-   between platforms, never the validity of a file.
-4. **People read decimals.** The person at the approval reads `0.012`, not `1.200e-02`.
+   rules (no negative zero, no leading zeros).
+2. **The range bounds the room directly.** A `fixed` column with `min`, `max` and `digits` has
+   exactly `(max - min) * 10^digits + 1` allowed values. In `scientific`, the range of the value
+   limits little on its own; the exponent range does the work (below).
+3. **People read decimals.** The person at the approval reads `0.012`, not `1.200e-02`.
 
-The cost is quantities that span many orders of magnitude (p-values, likelihoods, tiny
-variances). They are exported on a log scale: a column `log10_p` with `min = -300`, `max = 0`,
-`digits = 2`. Adding a second notation later is open decision 7.
+**When to use which.**
+
+- **`fixed`** for bounded quantities on a known scale: shares, proportions, correlations,
+  coefficients and standard errors on a known scale, scores, run times.
+- **`scientific`** for quantities that span orders of magnitude **and can be zero or negative**:
+  variance components (which can be estimated as zero), covariances, small effects, gradients. A
+  log scale does not work for them (no logarithm of zero or of a negative number), and `fixed`
+  would need so many decimals to keep the small values that it opens much more room (section
+  12.1).
+- **A log scale in `fixed`** remains an alternative for strictly positive quantities such as
+  p-values or likelihood ratios: a column `log10_p` with `min = -300`, `max = 0`, `digits = 2`.
+  It is easier to read than `1.000e-300` and its room is just as plain; it is a choice, not the
+  only route.
+
+**Exactly one spelling in `scientific`.** A non-zero value is `m x 10^e`, where the mantissa `m`
+has exactly `digits` significant digits, `1 <= |m| < 10`, and the exponent `e` is an integer. It
+is written as an optional `-`, the first digit of `m` (`1` to `9`), then a `.` and the other
+`digits - 1` digits (the `.` is left out when `digits` is 1), then `e`, a sign and `|e|` with
+exactly two digits. Rules that make the spelling unique:
+
+- The first digit is never `0` (so `12.34e-03` and `0.123e-01` are refused); the mantissa always
+  has exactly `digits` digits, trailing zeros included (`1.200e-02`, never `1.2e-02`).
+- **Exponent width: exactly two digits**, as in v1. The declared exponents lie from -99 to 15,
+  so two digits always suffice, and `1.234e-2` and `1.234e-002` are refused.
+- The exponent `0` is `e+00`; `e-00` is refused. A positive exponent has `+`.
+- **Zero** has one spelling: `0`, a `.` and `digits - 1` zeros, `e+00` (`0.000e+00` for four
+  digits, `0e+00` for one). No minus sign, no other exponent. Zero needs no exponent in
+  `[min_exponent, max_exponent]`; it must lie in `[min, max]` like any other value.
+
+**Exponent outside the declared range.**
+
+- A non-zero value whose exponent is **below `min_exponent`** is refused by the gate
+  (`exponent_out_of_range`). A writer stops with an error by default. Only when called with
+  `underflow = "zero"` does it write such a value as zero, and then it counts how many values it
+  changed and returns that count, so nothing changes silently. The reason for the default: a zero
+  that stands for `3e-12` is a different result, and only the author can decide that it is
+  acceptable. Zero must then lie in `[min, max]`, or the writer stops.
+- A value whose exponent is **above `max_exponent`** is refused by the gate
+  (`exponent_out_of_range`) and is always an error in the writer; there is no option to clamp it.
+
+**Rounding first, then every check.** The writer rounds to `digits` significant digits first and
+then takes the exponent from the rounded result. Rounding can carry into the next exponent:
+`9.9996` at four digits becomes `1.000e+01`, not `9.9996e+00`, and `9.9996e-07` becomes
+`1.000e-06`. Every check applies to the rounded value: the exponent range (`9.9996e+15` with
+`max_exponent = 15` rounds to `1.000e+16` and is refused; `9.9996e-07` with `min_exponent = -6`
+rounds to `1.000e-06` and is allowed), and `[min, max]` (`0.99996` with `max = 1` rounds to
+`1.000e+00` and is allowed; with `max = 0.9999` it is refused). The writer never moves a value
+back into range; it stops. The gate checks only the written value, as for `fixed`.
+
+**Unchanged in `scientific`.** `NA`, the special values `Inf`, `-Inf`, `NaN`, and `min_units`
+(section 5.6) behave exactly as in `fixed`: `NA` where `na` allows it, special values only where
+listed, and a `min_units` column must be `NA` unless its companion counts meet their minimums.
+
+**How R and Python produce the spellings exactly.**
+
+- `fixed`. R: `sprintf("%.*f", d, x)` or `formatC(x, format = "f", digits = d)`; Python:
+  `format(x, f".{d}f")`. Both round the binary value of `x` to `d` decimals and never switch to
+  an exponent within 10^15. The writers add the negative-zero rule and the range check after
+  rounding.
+- `scientific`. R: `sprintf("%.*e", d - 1, x)`; Python: `format(x, f".{d - 1}e")`. Neither is
+  enough alone, as v1's R writer already notes for `formatC`: they write `-0.000e+00` for a
+  negative zero, and some C libraries (older Windows builds of R among them) write three exponent
+  digits (`1.000e-005`), while Python writes three digits for exponents of 100 and above. The
+  writers therefore: write zero (including negative zero) as the fixed zero spelling; otherwise
+  format, split at `e`, read the exponent back as an integer, check it against the declared
+  range, and write it again with a sign and exactly two digits (v1's `airlock_estimate` does this
+  today); then check `[min, max]` on the rounded value. A non-zero value never rounds to a
+  negative zero in this notation, because the mantissa is normalised.
+- **Product checks across platforms.** R and Python, on every platform the kit supports (Linux in
+  CI; Windows run by the maintainer), must write the same bytes for a fixed list of values:
+  exact binary ties (`0.125` at two significant digits; `2.5` at one), carries into the next
+  exponent (`9.9996`, `9.9996e-07`), values at both exponent bounds and one step outside, negative
+  zero, subnormal numbers, and values whose C formatting has a three-digit exponent. A difference
+  in a tie would change a last digit between platforms, never the validity of a file; the checks
+  exist to find it.
 
 **Mask word**: `masked`, as in v1 (open decision 1).
 
@@ -780,8 +869,9 @@ Cells:
 | Code | Meaning |
 |---|---|
 | `empty_field` | an empty field |
-| `bad_spelling` | not a spelling of the column's type at all (`1.5` in an integer column, `0.5` where three decimals are required, `-0.000`, `true`) |
+| `bad_spelling` | not a spelling of the column's type and notation at all (`1.5` in an integer column, `0.5` where three decimals are required, `-0.000`, `1.23e-02` where four significant digits are required, `1.234e-2`, `0.000e+05`, `true`) |
 | `out_of_range` | a correctly spelled number outside `[min, max]` |
+| `exponent_out_of_range` | a correctly spelled non-zero value in a `scientific` column whose exponent is below `min_exponent` or above `max_exponent` |
 | `na_not_allowed` | `NA` in a column with `na = false`, or in a key |
 | `special_not_allowed` | `Inf`, `-Inf` or `NaN` not listed in the column's `special` |
 | `not_a_level` | a value that is not one of the column's levels |
@@ -798,7 +888,7 @@ Rows:
 
 Schema codes are listed in sections 2 and 5 (`not_toml`, `bad_byte`, `unknown_key`,
 `missing_key`, `wrong_type`, `bad_format_version`, `bad_name`, `reserved_name`, `duplicate_name`,
-`bad_type`, `attribute_range`, `bad_level`, `duplicate_level`, `too_many_tables`,
+`bad_type`, `attribute_range`, `notation_attribute`, `bad_level`, `duplicate_level`, `too_many_tables`,
 `too_many_columns`, `too_many_keys`, `too_many_levels`, `too_many_rows`, `too_many_cells`,
 `too_many_combinations`, `line_too_wide`, `export_too_large`, `key_not_first`, `key_type`,
 `key_attribute`, `no_value_column`, `bad_rows`, `bad_combination`, `combination_order`,
@@ -871,11 +961,23 @@ How it stays readable for a table of a million rows:
   five and the count (all with `--full`).
 - **Flags** in capitals at the end of the line: `MASKED <10 ROUND 5 (project)`,
   `MASKED <10 (kit default)`, `MASKING OFF: <reason>`, `NOT MASKED (unit none)`,
-  `TEXT - CONTENT UNCHECKED`, `STATUS failed => rest NA`, `NEEDS n_pupils >= 20`,
+  `TEXT - CONTENT UNCHECKED`, `STATUS failed => rest NA`, `NEEDS n_pupils >= 20`, `SCIENTIFIC`,
   `units behind this value: not checked`.
 - **Capacity.** Each column shows its capacity in bits per cell; each table its bits per row and in
   all; the export its total, as an upper bound on what code could carry if it chose every cell
-  freely. Key columns carry 0 bits.
+  freely. Key columns carry 0 bits. The capacity of a column is log2 of its number of allowed
+  spellings, counted exactly from the resolved schema:
+  - `logical`: 2; `categorical`: the number of levels; `integer`: `max - min + 1`, or for a
+    masked column the zero, the mask word and the multiples of `round_to` from `mask_below` to
+    `max`; `text`: the number of allowed strings up to `max_length`;
+  - `double`, `fixed`: `(max - min) * 10^digits + 1`;
+  - `double`, `scientific`: the number of values `m x 10^e` in `[min, max]`, over every exponent
+    `e` from `min_exponent` to `max_exponent` and every mantissa of `digits` significant digits
+    (9 x 10^(digits - 1) per sign and exponent), plus one for zero if zero lies in `[min, max]`.
+    When `[min, max]` contains every such value, of both signs, this is
+    `18 x 10^(digits - 1) x (max_exponent - min_exponent + 1) + 1`; otherwise the gate counts per
+    exponent and sign with whole-number arithmetic (no floats);
+  - in every type, plus one for `NA` where allowed and one per listed special value.
 - **Hashes** at the end, as today: `schema`, `settings`, `images`, `run`, and `binding`.
 
 A mock-up (the large example of section 11(b), shortened where marked):
@@ -893,20 +995,24 @@ TABLE fits   50,000 rows = file (250) x condition (200), every combination
     b1 .. b3      (same as b0)                                  yes   19.93 each
     se_b0         double       0.0000 .. 50.0000                yes   18.93
     se_b1 .. se_b3 (same as se_b0)                              yes   18.93 each
+    var_u0        double sci   4 significant, exponent -8 .. +1,
+                               0.000e+00 .. 1.000e+02           yes   16.46   SCIENTIFIC
+    cov_u01       double sci   4 significant, exponent -8 .. +1,
+                               -1.000e+02 .. 1.000e+02          yes   17.46   SCIENTIFIC
     iterations    integer      0 .. 10000, unit none            yes   13.29   NOT MASKED (unit none)
     converged     logical                                       yes    1.58
     max_rhat      double       0.900 .. 5.000                   yes   12.00
     seconds       double       0.0 .. 3600.0                    yes   15.14
   units behind these values: not checked (no unit-count column in this table)
-  room: 199.0 bits per row, 9.95 Mbit (1.24 MB) in all
+  room: 233.0 bits per row, 11.65 Mbit (1.46 MB) in all
 
 TABLE per_condition   200 rows = condition (200)
   ...
   room: 72.7 bits per row, 14.5 kbit (1.8 KB) in all
 
 EXPORT
-  2 tables, 50,200 rows, 751,400 cells; largest possible file 5.6 MB
-  room if every cell were chosen freely: 9.97 Mbit (1.25 MB)
+  2 tables, 50,200 rows, 851,400 cells; largest possible file 6.6 MB
+  room if every cell were chosen freely: 11.66 Mbit (1.46 MB)
   text columns: none     masking off: none     release: manual
 
 STAND-IN RUN (preview of commit 3f2a9c1, stand-in data)
@@ -945,7 +1051,7 @@ approval it follows from.
 Mock-up (large example):
 
 ```text
-EXPORT export.tsv   sha256 0b7d...   4,112,866 bytes
+EXPORT export.tsv   sha256 0b7d...   5,094,310 bytes
 follows run 18, approval 17, schema 9c4e...      validation: passed
 COMPUTED FROM REAL DATA. Do not copy any part of this screen to the agent zone.
 
@@ -954,6 +1060,8 @@ TABLE fits   50,000 rows   failed rows 238 (all non-key cells NA: checked)
   b0           min -3.2117   max 4.0021   NA 238      distinct 41,377
   b1           min -1.9950   max 2.8810   NA 3,188    distinct 39,004
   ...
+  var_u0       min 0.000e+00   max 8.412e-01    NA 238    distinct 44,910
+  cov_u01      min -2.207e-01  max 1.935e-01    NA 2,117  distinct 46,388
   iterations   min 4         max 10000    NA 238      distinct 611
   converged    TRUE 48,630   FALSE 1,132  NA 238
   max_rhat     min 0.998     max 4.212    NA 238      distinct 1,204
@@ -985,7 +1093,9 @@ Rules for the resolved form:
   `name=value`, in a fixed order per type, defaults included: for example
   `column  n_pupils  integer  key=false  na=false  min=0  max=5000  unit=persons  mask=on
   mask_below=10  round_to=5  source=project`. Numbers in their export spelling (`min=-50.0000`
-  for `digits = 4`); lists of levels as one `level` line each after the column line.
+  for `fixed` with `digits = 4`, `max=1.000e+02` for `scientific` with `digits = 4`); a `double`
+  line always carries `notation=`, and a `scientific` one also `min_exponent=` and
+  `max_exponent=`; lists of levels as one `level` line each after the column line.
 - `source=` records where the masking came from (`kit`, `project`, `unit`, `column`), so a change
   of kit default changes the hash.
 
@@ -1087,8 +1197,9 @@ canonical order, one record:
   the key columns and without `present`;
 - `NA` becomes `null`; `masked` becomes the string `"masked"` (a consumer that expects a number
   sees a type error rather than a wrong number);
-- `double` values are written as JSON numbers with their decimals; `Inf`, `-Inf`, `NaN` (not valid
-  JSON) become the strings `"Inf"`, `"-Inf"`, `"NaN"`.
+- `double` values are written as JSON numbers with the digits of their export spelling: `fixed`
+  as decimals (`0.91`), `scientific` in JSON's exponent form (`2.315e-02`, which JSON allows);
+  `Inf`, `-Inf`, `NaN` (not valid JSON) become the strings `"Inf"`, `"-Inf"`, `"NaN"`.
 
 ### 9.3 What JSON cannot express here
 
@@ -1176,17 +1287,22 @@ airlock_schema_draft(tables, keys = list(), units = list())
 #   cover every value the real data can produce. Date, POSIXct, complex, list -> an error.
 #   Ranges, digits and missing units are written as the string "TODO", which the gate refuses
 #   (wrong_type), so a draft never passes unedited. Key domains are taken from the stand-in
-#   values, with a comment to check them.
+#   values, with a comment to check them. A numeric column is drafted as `fixed`; if its
+#   non-zero stand-in values span more than three powers of ten, the draft adds a comment
+#   suggesting `notation = "scientific"` with `min_exponent` and `max_exponent` as "TODO".
 
 # Read the resolved schema written by `airlock schema --out`.
 airlock_schema_read(path)                    # -> an object of class "airlock_schema"
 
 # Validate and write all tables to one export file.
-airlock_export_write(tables, schema, path)
+airlock_export_write(tables, schema, path, underflow = "error")
 #   tables: named list of data frames, one per schema table, columns by name (extra columns are
 #   an error, missing ones too). Rows are sorted into canonical order; a missing combination or
 #   a duplicate is an error. Each value is spelled by its column's rules: doubles rounded to
-#   `digits`, negative zero removed, range checked after rounding; unit counts masked and
+#   `digits` decimal places (fixed) or significant digits (scientific), negative zero removed,
+#   exponent and range checked after rounding (section 3.5); a scientific value below
+#   `min_exponent` is an error unless underflow = "zero", which writes it as zero and returns
+#   (invisibly) the number of values so changed, per column; unit counts masked and
 #   rounded from the unrounded value; `min_units` checked against the unrounded counts; status
 #   rows checked. Writes to a temporary name and renames, so a failed write leaves no file.
 
@@ -1194,7 +1310,9 @@ airlock_export_write(tables, schema, path)
 airlock_fill_failed(df, schema, table, level = "failed")
 
 # Single values, vectorised, for use inside an analysis.
-airlock_double(x, digits)                    # character spellings
+airlock_double(x, digits)                    # fixed: character spellings
+airlock_scientific(x, digits, min_exponent, max_exponent, underflow = "error")
+                                             # scientific: character spellings
 airlock_count(x, mask_below, round_to)       # "masked", "0", or the rounded count
 
 # Agent zone, after release: read the export back.
@@ -1221,9 +1339,13 @@ def draft_schema(tables: Mapping[str, "DataFrame | Mapping[str, Sequence]"], *,
 
 def read_schema(path: str | os.PathLike[str]) -> Schema: ...
 def write_export(tables: Mapping[str, "DataFrame | Mapping[str, Sequence]"],
-                 schema: Schema, path: str | os.PathLike[str]) -> None: ...
+                 schema: Schema, path: str | os.PathLike[str], *,
+                 underflow: Literal["error", "zero"] = "error") -> dict[str, int]: ...
+#   returns, per "table.column", how many scientific values underflow = "zero" wrote as zero
 def fill_failed(table: "DataFrame", schema: Schema, name: str, level: str = "failed") -> "DataFrame": ...
-def format_double(x: float, digits: int) -> str: ...
+def format_double(x: float, digits: int) -> str: ...                  # fixed
+def format_scientific(x: float, digits: int, min_exponent: int, max_exponent: int, *,
+                      underflow: Literal["error", "zero"] = "error") -> str: ...
 def format_count(x: int, mask_below: int, round_to: int) -> str: ...
 def read_export(path: str | os.PathLike[str], schema: Schema) -> dict[str, "DataFrame"]: ...
 def flatten_json(records: Sequence[Mapping[str, Any]], schema: Schema, root: str) -> dict[str, list[dict[str, Any]]]: ...
@@ -1242,8 +1364,8 @@ Behaviour as in R. Two Python points:
 
 `templates/export-v2/` (planned) holds:
 
-- `schema.toml`: one table with two keys, a status column, a unit-count column, a `double` with
-  `min_units`, a unit-less integer, every attribute commented with its meaning and range;
+- `schema.toml`: one table with two keys, a status column, a unit-count column, a `fixed`
+  `double` with `min_units`, a `scientific` `double` with its exponent range, a unit-less integer, every attribute commented with its meaning and range;
 - `analysis.R` and `analysis.py`: a few lines each that build the result data frames, fill failed
   units, and call the writer; no statistics;
 - the `[export]` block of `airlock.toml` with every key commented, the kit defaults shown, and an
@@ -1367,8 +1489,13 @@ Release this export to the agent zone? Type the export's sha256 to release.
 ### 11(b) A large design grid: a simulation
 
 250 files generated from the confidential data (for example resamples), each analysed under 200
-conditions: 50000 fits, each with a status, four coefficients, their standard errors and four
-diagnostics. A second table summarises each condition.
+conditions: 50000 fits of a mixed model, each with a status, four coefficients, their standard
+errors, two variance parameters (the variance of the random intercept and its covariance with the
+random slope) and four diagnostics. A second table summarises each condition.
+
+The variance parameters span many orders of magnitude, a variance can be estimated as exactly
+zero, and a covariance can be negative: neither fits a log scale, and `fixed` would need about ten
+decimals to keep four significant digits at `1e-07`. They are `scientific`.
 
 Schema:
 
@@ -1392,6 +1519,10 @@ columns = [
   { name = "se_b1", type = "double", min = 0, max = 50, digits = 4 },
   { name = "se_b2", type = "double", min = 0, max = 50, digits = 4 },
   { name = "se_b3", type = "double", min = 0, max = 50, digits = 4 },
+  { name = "var_u0", type = "double", notation = "scientific", digits = 4,
+    min = 0, max = 100, min_exponent = -8, max_exponent = 1 },
+  { name = "cov_u01", type = "double", notation = "scientific", digits = 4,
+    min = -100, max = 100, min_exponent = -8, max_exponent = 1 },
   { name = "iterations", type = "integer", min = 0, max = 10000, unit = "none" },
   { name = "converged", type = "logical" },
   { name = "max_rhat", type = "double", min = 0.9, max = 5, digits = 3 },
@@ -1415,17 +1546,22 @@ columns = [
 `n_failed` counts fits, not people: `unit = "none"`, never masked. In v1 it would have been a
 `count`, masked when 1 to 9.
 
+The singular fit in row `1 2` has a variance estimated as exactly zero, written `0.000e+00`. A
+variance of `4e-10` (exponent -10, below `min_exponent = -8`) would be refused by the gate; the
+writer stops on it unless the author passes `underflow = "zero"`, which writes `0.000e+00` and
+reports the count of changed values.
+
 Export (first lines; `b2`, `b3`, `se_b2`, `se_b3` left out here for width):
 
 ```text
 airlock-export  2  9c4e...
 @table  fits
-file  condition  status    b0      b1       ...  se_b0   se_b1   ...  iterations  converged  max_rhat  seconds
-1     1          ok        0.4987  -1.2031  ...  0.0311  0.0420  ...  23          TRUE       1.004     12.4
-1     2          singular  0.5120  NA       ...  0.0298  NA      ...  41          FALSE      1.390     18.0
-1     3          failed    NA      NA       ...  NA      NA      ...  NA          NA         NA        NA
+file  condition  status    b0      b1       ...  se_b0   se_b1   ...  var_u0     cov_u01     iterations  converged  max_rhat  seconds
+1     1          ok        0.4987  -1.2031  ...  0.0311  0.0420  ...  2.315e-02  -4.107e-03  23          TRUE       1.004     12.4
+1     2          singular  0.5120  NA       ...  0.0298  NA      ...  0.000e+00  NA          41          FALSE      1.390     18.0
+1     3          failed    NA      NA       ...  NA      NA      ...  NA         NA          NA          NA         NA        NA
 ...
-250   200        ok        0.5011  -1.1987  ...  0.0305  0.0417  ...  19          TRUE       1.002     11.9
+250   200        ok        0.5011  -1.1987  ...  0.0305  0.0417  ...  8.660e-07  1.290e-05   19          TRUE       1.002     11.9
 @table  per_condition
 condition  n_ok  n_singular  n_failed  mean_b1  sd_b1   coverage_b1
 1          246   3           1         -1.2003  0.0418  0.948
@@ -1581,21 +1717,44 @@ The capacity of a cell is log2 of the number of spellings the column allows:
 | masked unit count 0 to 5000, below 10, round to 5, no `NA` | 1001 | 9.97 |
 | `double` -50 to 50, 4 decimals, with `NA` | 1000002 | 19.9 |
 | `double` -10^15 to 10^15, 0 decimals | about 2 x 10^15 | 51 |
+| `double`, `scientific`, 4 significant digits, exponents -8 to 1, 0 to 100, with `NA` | 90002 | 16.5 |
+| `double`, `scientific`, 4 significant digits, exponents -6 to 2, -1000 to 1000, with `NA` | 162002 | 17.3 |
+| `double`, `fixed`, 9 decimals, -1000 to 1000, with `NA` | 2000000000002 | 40.9 |
+| `double`, `scientific`, 8 significant digits, exponents -99 to 15 (the widest a schema may declare) | about 2.1 x 10^10 | 34.3 |
 | `text`, 500 characters | about 95^500 | about 3300 |
 
 Key cells carry nothing: they are fixed.
 
+**A fair comparison of the two notations.** Take a small quantity that can be zero or negative,
+such as a covariance, wanted with four significant digits from `1e-06` up to `999.9`: nine
+exponents (-6 to 2), both signs.
+
+- `scientific`, `digits = 4`, `min_exponent = -6`, `max_exponent = 2`, `min = -1000`,
+  `max = 1000`: `18 x 10^3 x 9 + 1` = 162001 values plus `NA`, **17.3 bits per cell**.
+- `fixed` with the same precision at the small end needs 9 decimals (`0.000001234`), and then
+  allows every step of `1e-09` from -1000 to 1000: about 2 x 10^12 values, **40.9 bits per
+  cell**. Most of that room is precision nobody asked for (`999.912345678`), and it is room a
+  script can use.
+
+So for quantities spanning orders of magnitude, `scientific` is the narrower channel, by about
+23.5 bits per cell here. Two cautions: (1) the comparison holds only with a tight exponent range;
+v1's unbounded exponents (-99 to 99) gave 21.8 bits at four digits, and the widest `scientific`
+column a schema may declare gives 34.3; (2) within a `scientific` value, the last significant
+digit is as free as the last decimal of a `fixed` value: about 3.3 bits that no summary shows.
+
 ### 12.2 Capacity of the large example
 
-Example 11(b): about 199 bits per row of `fits`, 50000 rows: **about 9.95 million bits, or 1.24
-MB per export**, if the code chose every cell freely. With `per_condition`, 1.25 MB.
+Example 11(b): about 233 bits per row of `fits`, 50000 rows: **about 11.65 million bits, or 1.46
+MB per export**, if the code chose every cell freely. With `per_condition`, also 1.46 MB (11.66
+million bits).
 
 That upper bound needs values that would look odd in the summary. What a careful script can
 carry without the summary looking odd:
 
 - **The last digits.** The fourth decimal of a coefficient whose standard error is 0.03 is noise
-  to every reader. Replacing it in the eight coefficient and standard-error cells of each row
-  carries log2(10) = 3.3 bits per cell: **about 166 KB per export**, with no visible change in any
+  to every reader, and so is the fourth significant digit of a variance component. Replacing it in
+  the eight coefficient and standard-error cells and the two variance cells of each row carries
+  log2(10) = 3.3 bits per cell: **about 208 KB per export**, with no visible change in any
   minimum, maximum or count of distinct values.
 - **Status and `NA` patterns.** Choosing which fits "fail" (and so which rows are `NA`) carries up
   to log2(3) = 1.58 bits per row through the status: **about 10 KB per export**, more if the
@@ -1603,9 +1762,10 @@ carry without the summary looking odd:
 - **Categorical choices** carry log2(levels) bits per cell wherever the choice is not forced by
   the data.
 
-166 KB is enough for an identifier and a few attributes for each of about 10000 persons. v1 at
-its limit (100000 four-digit estimates) held about 270 KB if chosen freely; the v2 limits (2000000
-cells of up to 51 bits) allow about 12.7 MB.
+208 KB is enough for an identifier and a few attributes for each of more than 10000 persons. v1
+at its limit (100000 four-digit estimates) held about 270 KB if chosen freely; the v2 limits
+(2000000 cells of up to 51 bits, the widest `fixed` column; a `scientific` column holds at most
+34.3) allow about 12.7 MB.
 
 ### 12.3 What ranges and digits catch
 
@@ -1613,7 +1773,7 @@ Ranges and digits catch **mistakes** (an identifier written into a coefficient c
 where a standard deviation belongs, a value with too many decimals) and **crude attempts** (raw
 values dumped into a column whose range they exceed). They do not stop a **determined** script,
 which encodes inside the range, in plausible digits, and keeps the summary looking normal.
-Tighter ranges and fewer digits shrink the room; the capacity numbers in the schema view show by
+Tighter ranges, fewer digits and, for `scientific` columns, fewer exponents shrink the room; the capacity numbers in the schema view show by
 how much. Nothing makes it zero.
 
 ### 12.4 Repeated questions (oracle)
@@ -1640,8 +1800,8 @@ exports.
 - **Reading the script** before the request approval: every value written must be explainable by
   the analysis, and nothing in the code may depend on the real data in a way the analysis does
   not need. This is the main protection, and it needs a reviewer who can read the code.
-- **Reading the schema**: ranges as tight as the analysis allows, few decimals, few levels, no
-  `NOT MASKED` column that counts people, no column without a clear meaning. The capacity numbers
+- **Reading the schema**: ranges as tight as the analysis allows, few decimals or significant
+  digits, narrow exponent ranges, few levels, no `NOT MASKED` column that counts people, no column without a clear meaning. The capacity numbers
   are there to make this concrete.
 - **Reading the summary** at export: does each column look like what its name says? This catches
   mistakes and crude leaks; it cannot catch hidden digits.
@@ -1659,11 +1819,11 @@ With `release = "automatic"`, the last two are not done by anyone.
 |---|---|
 | kind `count` | `integer` with a `unit`, masked by the resolved policy |
 | kind `n` | `integer` with a `unit`; `n_base` becomes a per-unit `round_to`, or a column's `round_to` |
-| kind `estimate` | `double` with `min`, `max`, `digits` (decimal places, not significant digits). Run times are `double`. Whole-number estimates that count non-units become `integer` with `unit = "none"` |
+| kind `estimate` | `double`, `notation = "scientific"`, `digits` = v1's `estimate_digits`: the spelling is v1's, byte for byte, so a v1 estimate that lies within the declared range is already a valid v2 value. The column must add `min`, `max`, `min_exponent` and `max_exponent` (v1 allowed every exponent from -99 to 99; v2 at most -99 to 15, and as narrow as the analysis allows). Columns on a known scale are better moved to `fixed`. Run times are `double`. Whole-number estimates that count non-units become `integer` with `unit = "none"` |
 | kind `label` | a `categorical` column (a single-level column for a constant), or the table's `description` when it is only a caption |
 | `count_mask_below`, `count_base` | `[export.mask] below`, `round_to` (with kit defaults) |
 | `n_base` | per-unit policy `[export.mask.unit.<unit>] round_to` |
-| `estimate_digits` | removed; `digits` per `double` column |
+| `estimate_digits` | removed; `digits` per `double` column (significant digits in `scientific`, decimal places in `fixed`) |
 | `max_lines` | removed; limits per schema (section 3.4) and the kit limits of 2.6 |
 | shape file, `shape_bytes`, `shape_hash`, `compare` | schema file, `schema_bytes`, `schema_hash`; `compare` disappears (validation replaces it) |
 | `render_text` | the schema view and the export summary view (section 8) |
@@ -1677,7 +1837,7 @@ With `release = "automatic"`, the last two are not done by anyone.
 
 Recommendation: replace v1 outright, without a period where both are read. Nothing real depends on
 v1 yet (the README says so), and two formats in one gate double what must be reviewed
-(open decision 16).
+(open decision 15).
 
 ### 13.2 Modules
 
@@ -1700,7 +1860,7 @@ v1 yet (the README says so), and two formats in one gate double what must be rev
 
 Each step comes with its tests. "Property test" means a test over many generated inputs. The
 repository has no property-testing library; adding `hypothesis` as a development dependency is
-open decision 15 (the alternative is seeded generators written with the standard library).
+open decision 14 (the alternative is seeded generators written with the standard library).
 
 1. **Specification.** Move the decided parts of this draft into `docs/formats.md` and
    `docs/disclosure-settings.md`, after the owner's decisions. No code.
@@ -1715,9 +1875,14 @@ open decision 15 (the alternative is seeded generators written with the standard
    when filled with their widest values.
 4. **Spellings.** Per-type rules. Unit tests: every row of the table in 3.5, both columns.
    Property tests: for every allowed value, formatting its parsed value gives back the same bytes
-   (one spelling); for random floats, Python's `format(x, ".{d}f")` with the negative-zero rule
-   is accepted exactly when the rounded value is in range; no string is accepted by two types'
-   parsers as different values.
+   (one spelling), in both notations; for random floats, Python's `format(x, ".{d}f")` with the
+   negative-zero rule is accepted exactly when the rounded value is in range; for random floats,
+   including subnormals and values next to powers of ten, the `scientific` formatting of 3.5 is
+   accepted exactly when the rounded value's exponent and value are in range, and its exponent
+   always has two digits; every v1 estimate accepted by v1's `estimate_allowed` with an exponent
+   from -99 to 15 is accepted by a `scientific` column with the same digits and a covering range;
+   the exact capacity count for random `scientific` columns equals a brute-force count for small
+   digits and exponent ranges; no string is accepted by two types' parsers as different values.
 5. **Streaming validation and summary.** Unit tests: every export code with a minimal file;
    findings never contain file bytes (a test fills cells with a marker string and checks no
    output contains it); a 1000000-row generated file validates with peak memory under a fixed
@@ -1731,12 +1896,15 @@ open decision 15 (the alternative is seeded generators written with the standard
    shipped examples, through real files: `schema`, `approve`, `check`, `release`.
 8. **R writer.** Product check `needs_r`: R writes the three examples through the writer, the
    gate's parser accepts them; values at range edges, negative zero, ties in rounding, masking
-   edges, failed rows, `min_units`; `airlock_schema_draft` output is refused until the `TODO`s
+   edges, failed rows, `min_units`; for `scientific`: carries into the next exponent, both
+   exponent bounds and one step outside, underflow with and without `underflow = "zero"`, and
+   values for which the platform's C library writes three exponent digits; `airlock_schema_draft` output is refused until the `TODO`s
    are replaced, then accepted.
 9. **Python writer and JSON shims.** Product check (Python is always present): Python writes the
    three examples, the gate accepts them; JSON round trip of example 11(c) gives back the
-   records; R and Python write the same bytes for the same data frames (a cross-writer check,
-   which is also where platform rounding differences would show).
+   records; R and Python write the same bytes for the same data frames, in both notations, for
+   the fixed value list of section 3.5 (a cross-writer check, which is also where platform
+   rounding differences would show; run on Linux in CI and on Windows by the maintainer).
 10. **Removal of v1**, examples, templates, README and AGENTS status lines.
 
 Steps 8 and 9 can run in parallel after 4; everything else is in order.
@@ -1758,8 +1926,8 @@ Each with the options, a recommendation and the reason in one sentence.
    under a project cap on capacity / allowed for any schema without text.
    Recommendation: build manual release only in the first version; add the restricted automatic
    release later if a project needs it.
-   Reason: with a million cells and 166 KB of invisible room per export, the summary view is the
-   last protection, and automatic release removes it.
+   Reason: with a million cells and about 200 KB of invisible room per export, the summary view
+   is the last protection, and automatic release removes it.
 3. **Maximum table size.**
    Options: 100000 rows / 1000000 rows and 2000000 cells / 10000000 rows.
    Recommendation: 1000000 rows per table, 2000000 cells per export, 128 MiB per file.
@@ -1781,60 +1949,61 @@ Each with the options, a recommendation and the reason in one sentence.
    Recommendation: one file.
    Reason: one hash, one ledger line and no folder handling at the gate outweigh the reader
    convenience, which the reader function restores.
-7. **Notation of `double`.**
-   Options: fixed decimal places only / also significant digits per column
-   (`notation = "significant"`).
-   Recommendation: decimal places only; add significant digits later only for a stated need.
-   Reason: with decimals the range bounds the room exactly; log scales cover wide ranges.
-8. **Default of `na`.**
+7. **Default of `na`.**
    Options: `true` for non-key columns / `false` / required on every column.
    Recommendation: `true`.
    Reason: failed units need `NA` in every non-key column, and the view shows `NA` per column.
-9. **`unit` required on every non-key integer column** (with `none` explicit).
+8. **`unit` required on every non-key integer column** (with `none` explicit).
    Options: required / optional with `none` as default.
    Recommendation: required.
    Reason: a forgotten unit would silently switch masking off for a count of persons.
-10. **Where masking is switched off.**
-    Options: schema and `airlock.toml` both / `airlock.toml` only / schema only.
-    Recommendation: both.
-    Reason: the schema is written by the agent and must not switch a protection off alone.
-11. **Kit masking defaults.**
+9. **Where masking is switched off.**
+   Options: schema and `airlock.toml` both / `airlock.toml` only / schema only.
+   Recommendation: both.
+   Reason: the schema is written by the agent and must not switch a protection off alone.
+10. **Kit masking defaults.**
     Options: defaults in the kit (as the request decides) / `[export.mask]` required in every
     project.
     Recommendation: defaults, shown as "kit default" in both views.
     Reason: the request asks that masking works out of the box; showing the source keeps the
     data owner's decision visible (section 15.2).
-12. **Text limits.**
+11. **Text limits.**
     Options: as in section 6 (500 characters, 1000 rows at most, defaults 200 and 100) / tighter.
     Recommendation: as in section 6.
     Reason: enough for short codes and identifiers of design items; prose should not cross anyway.
-13. **Extra statistics in the export summary** (masked and zero counts, failed rows).
+12. **Extra statistics in the export summary** (masked and zero counts, failed rows).
     Options: as in section 8.2 / only the four statistics of the request.
     Recommendation: as in section 8.2.
     Reason: without them the person cannot see that masking took place.
-14. **Cap on distinct-value counting.**
+13. **Cap on distinct-value counting.**
     Options: exact always / exact up to 100000.
     Recommendation: up to 100000.
     Reason: keeps memory bounded while a million rows stream through.
-15. **Property tests.**
+14. **Property tests.**
     Options: add `hypothesis` as a development dependency / seeded generators in the standard
     library.
     Recommendation: `hypothesis`, development only.
     Reason: it shrinks failing cases to small examples, which matters for a parser of bytes.
-16. **Transition.**
+15. **Transition.**
     Options: replace v1 outright / read both for a while.
     Recommendation: replace.
     Reason: nothing real depends on v1, and two formats double the review.
-17. **`min_units` where a table has unit-count columns.**
+16. **`min_units` where a table has unit-count columns.**
     Options: optional / required on every `double` in such a table.
     Recommendation: optional, with the view's "not checked" flag.
     Reason: many doubles in such tables (shares of a fixed design) do not describe units, and a
     required attribute would be filled in mechanically.
-18. **Automatic release with `MASKING OFF` columns** (only if decision 2 allows automatic
+17. **Automatic release with `MASKING OFF` columns** (only if decision 2 allows automatic
     release).
     Options: wait for a person / release.
     Recommendation: wait for a person.
     Reason: a switched-off protection should be looked at every time it is used.
+
+Decided by the owner since the first version of this draft, and therefore removed from the list:
+the notation of `double`. Scientific notation is a per-column option (`notation = "scientific"`),
+fixed decimal places stay the default (section 3.5). The choices this draft made in filling it in
+(exponents from -99 to 15 at most, two exponent digits, at most 8 significant digits, underflow an
+error unless the author asks for zero) are stated in sections 2.5 and 3.5.
 
 Still open from the approval binding and unchanged by v2: whether an approval may be reused for
 several runs, and where the ledger lives and who may write it.
@@ -1864,8 +2033,8 @@ thing as a decision.
 
 Decision 6 makes release mode a project setting. With exports of up to a million values, the
 export summary is the only place where a person sees anything of the real result, and the
-format's own estimate (section 12.2) is that 166 KB can hide in plausible digits of one export.
-Automatic release removes that look. The draft keeps text and `MASKING OFF` columns manual and
+format's own estimate (section 12.2) is that about 208 KB can hide in plausible digits of one
+export. Automatic release removes that look. The draft keeps text and `MASKING OFF` columns manual and
 recommends building manual release only (open decision 2).
 
 ### 15.4 Large exports weaken "a person approves what leaves"
