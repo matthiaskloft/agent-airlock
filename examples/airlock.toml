@@ -1,0 +1,17 @@
+# An invented example configuration; every value is made up.
+
+[project]
+name = "example"
+
+[export]
+max_lines = 100
+estimate_digits = 4
+n_base = 10
+count_base = 1
+count_mask_below = 10
+
+[run]
+entry = ["Rscript", "analysis.R"]
+steps = ["read", "prepare", "analyse", "export"]
+memory = "2g"
+pids = 128

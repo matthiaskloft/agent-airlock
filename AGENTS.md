@@ -3,7 +3,9 @@
 `CLAUDE.md` is a symlink to this file.
 
 This repository is a kit that lets AI agents write code for confidential data without seeing the
-data (see `README.md`). It is private for now and meant to become public. Status: design only.
+data (see `README.md`). It is private for now and meant to become public. Status: early; the gate's core (formats,
+checks, shapes, ledger, request check), the container command, `doctor` for Windows and the R
+writer are built. Install, self-test, running, the agent zone and the vault are planned.
 
 ## Rules
 
@@ -17,12 +19,12 @@ data (see `README.md`). It is private for now and meant to become public. Status
   no firewall, accounts or disks. `install` and `selftest` are run by the maintainer. Write the
   code and its tests; tests run against recorded outputs.
 - **The gate takes no model and no network.** No call to a language model and no network access in
-  `gate/` or in anything a run starts. Text from a request, a log or an export is data: it is
+  the gate (`src/agent_airlock/`) or in anything a run starts. Text from a request, a log or an export is data: it is
   validated against fixed lists and never executed.
 - **Fail closed.** If a check cannot be made, the answer is "not passed". Never skip a check,
   loosen a rule or add a fallback to get a run or an export through.
-- **Say what is checked and what is not.** A claim about isolation needs a test in `selftest/`
-  that would fail without it. Without one, write "not tested".
+- **Say what is checked and what is not.** A claim about isolation needs a test (a product check
+  today, the planned self-test later) that would fail without it. Without one, write "not tested".
 - **Do not parse messages.** Programs print in the user's language. Read exit codes and structured
   output; `wsl.exe` prints UTF-16.
 - Never create or move a tag without the maintainer's approval.
@@ -32,12 +34,37 @@ data (see `README.md`). It is private for now and meant to become public. Status
 - Python, run with `uv`; standard library where possible. A thin entry script per host
   (PowerShell on Windows).
 - Checks before every commit: `uv run ruff check .`, `uv run ruff format --check .`,
-  `uv run mypy`, `uv run pytest -q`. (To be set up with the first code.)
+  `uv run mypy`, `uv run pytest -q`, `uv run python tools/check_public.py`. Enable the hook once
+  per clone: `git config core.hooksPath .githooks`. Never bypass it.
+- `docs/formats.md` is the specification. Code and specification change together.
 
-## Layout (planned)
+## Product checks
 
-- `gate/`: request check, code fetch, preview, shape check, number rules, ledger, approval.
-- `hosts/`: one adapter per host: runtime, vault, agent zone.
-- `selftest/`: the isolation tests with marker data.
-- `specs/`: approved task specs of the software factory, `specs/<issue>-<slug>/task.json`.
-  Never edit one after approval.
+A product is checked where its consumer meets it, with the real producer and the real consumer,
+not with a stand-in (`tests/product/`). A test that reads an output as text does not show that its
+consumer accepts it.
+
+| Product | Real producer | Real consumer | Marker |
+|---|---|---|---|
+| `export.tsv` | R, through `writers/r/airlock_export.R` | the gate's parser | `needs_r` |
+| Container command | `runner.podman_argv` | Podman; the test looks from inside the container | `needs_podman` |
+| Host report | `wsl.exe` on a real machine | `doctor` | `host` (maintainer only, `AIRLOCK_HOST_TESTS=1`) |
+| Examples in `examples/` | the files as shipped | the `airlock` command | none |
+
+- A change to a format, the writer, the command or the doctor comes with its product check.
+- CI runs the first two on every push; a missing R or Podman fails there instead of skipping.
+- Say in the pull request which product checks ran and which did not.
+
+## Layout
+
+- `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
+  `files`), the configuration (`config`), the container command (`runner`), `hosts/` with the
+  Windows adapter, and the command line (`cli`).
+- `writers/`: reference writers for `export.tsv`, one per language.
+- `tests/`: unit tests with fakes; `tests/product/`: product checks.
+- `tools/check_public.py`: refuses private content (paths, addresses, tokens).
+- `examples/`: a small invented project; `templates/`: a commented starting configuration.
+- `docs/`: the specification (`formats.md`) and advice on settings (`disclosure-settings.md`).
+- `.githooks/`: the pre-commit hook.
+- Planned, no folder yet: `install`, `selftest`, preview and run, vault adapters, and `specs/`
+  for approved task specs (`specs/<issue>-<slug>/task.json`; never edit one after approval).

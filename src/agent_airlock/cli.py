@@ -1,0 +1,168 @@
+"""The `airlock` command. No subcommand releases anything; only `shape --out` writes a file."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from agent_airlock import export, ledger, render, shape
+from agent_airlock.config import Config, ConfigError, load_config, settings_hash, settings_text
+from agent_airlock.export import Finding
+from agent_airlock.files import READ_CODES, ReadError, read_limited
+from agent_airlock.hosts import windows
+
+EXIT_OK = 0
+EXIT_REFUSED = 1  # the input was read and refused
+EXIT_USAGE = 2  # the command could not run: bad arguments, configuration or an unreadable file
+
+# At most this many findings are printed; the rest are counted.
+MAX_FINDINGS_SHOWN = 20
+
+
+def _print_findings(findings: Sequence[Finding]) -> None:
+    for f in findings[:MAX_FINDINGS_SHOWN]:
+        where = "file" if f.line == 0 else f"line {f.line}"
+        field = f" ({f.field})" if f.field else ""
+        print(f"refused: {where}: {f.code}{field}")
+    if len(findings) > MAX_FINDINGS_SHOWN:
+        print(f"and {len(findings) - MAX_FINDINGS_SHOWN} more")
+
+
+def _print_settings(config: Config) -> None:
+    print(settings_text(config.export))
+    print(f"settings {settings_hash(config.export)}")
+
+
+_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def _read(path: Path, limit: int, what: str) -> bytes | int:
+    """The bytes of a regular file, or the exit code. More than `limit` bytes are never loaded."""
+    try:
+        return read_limited(path, limit)
+    except ReadError as err:
+        if str(err) == "too_large":
+            print("refused: file: too_large")
+            return EXIT_REFUSED
+        # The path is not printed: it is the caller's text and may not be printable.
+        print(f"cannot read the {what} file: {err}", file=sys.stderr)
+        return EXIT_USAGE
+
+
+def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
+    if sys.platform != "win32":
+        print("doctor: only the Windows host is implemented", file=sys.stderr)
+        return EXIT_USAGE
+    checks = windows.doctor(config.windows, windows.real_runner)
+    for check in checks:
+        print(f"{check.status:<8}{check.name}")
+    return EXIT_OK if all(c.status == "ok" for c in checks) else EXIT_REFUSED
+
+
+def cmd_shape(config: Config, args: argparse.Namespace) -> int:
+    """Print the shape of an export made on stand-in data, for approval."""
+    data = _read(args.export, export.max_bytes(config.export.max_lines), "export")
+    if isinstance(data, int):
+        return data
+    cells, findings = export.parse_export(data, config.export)
+    if findings:
+        _print_findings(findings)
+        return EXIT_REFUSED
+    if args.out is not None:
+        try:
+            args.out.write_bytes(shape.shape_bytes(cells))
+        except (OSError, ValueError):
+            print("cannot write the shape file", file=sys.stderr)
+            return EXIT_USAGE
+    print(render.render_text(cells))
+    _print_settings(config)
+    print(f"shape {shape.shape_hash(cells)}")
+    return EXIT_OK
+
+
+def cmd_check(config: Config, args: argparse.Namespace) -> int:
+    """Check an export against the rules and an approved shape. Releases nothing."""
+    if type(args.shape_hash) is not str or _HASH.fullmatch(args.shape_hash) is None:
+        print("refused: --shape-hash is not 64 lower-case hex digits")
+        return EXIT_USAGE
+    approved_data = _read(args.shape, shape.MAX_SHAPE_BYTES, "shape")
+    if isinstance(approved_data, int):
+        return approved_data
+    approved, shape_findings = shape.parse_shape(approved_data)
+    if shape_findings:
+        print("refused: the approved shape file is not valid")
+        return EXIT_REFUSED
+    if shape.shape_hash(approved) != args.shape_hash:
+        print("refused: the shape file does not have the approved hash")
+        return EXIT_REFUSED
+    data = _read(args.export, export.max_bytes(config.export.max_lines), "export")
+    if isinstance(data, int):
+        return data
+    cells, findings = export.parse_export(data, config.export)
+    if not findings:
+        findings = shape.compare(cells, approved)
+    if findings:
+        _print_findings(findings)
+        return EXIT_REFUSED
+    print(render.render_text(cells))
+    _print_settings(config)
+    print(f"matches shape {shape.shape_hash(approved)}; all rules passed")
+    return EXIT_OK
+
+
+def cmd_ledger_verify(_config: Config, args: argparse.Namespace) -> int:
+    try:
+        entries = ledger.verify(args.ledger)
+    except ledger.LedgerError as err:
+        if str(err) in READ_CODES:  # the file could not be read: nothing was checked
+            print(f"cannot read the ledger file: {err}", file=sys.stderr)
+            return EXIT_USAGE
+        print(f"refused: {err}")
+        return EXIT_REFUSED
+    print(f"{len(entries)} entries; head {ledger.head(args.ledger)}")
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="airlock")
+    parser.add_argument("--config", type=Path, default=Path("airlock.toml"))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser(
+        "doctor", help="report what the host has and lacks; issues only read commands"
+    )
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("shape", help="show the shape of an export made on stand-in data")
+    p.add_argument("export", type=Path)
+    p.add_argument("--out", type=Path, help="write the shape file here")
+    p.set_defaults(func=cmd_shape)
+
+    p = sub.add_parser("check", help="check an export against the rules and an approved shape")
+    p.add_argument("export", type=Path)
+    p.add_argument("--shape", type=Path, required=True)
+    p.add_argument("--shape-hash", required=True, help="approved shape hash, 64 hex digits")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("ledger-verify", help="verify the chain of a ledger")
+    p.add_argument("ledger", type=Path)
+    p.set_defaults(func=cmd_ledger_verify)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except ConfigError as err:
+        print(f"configuration: {err}", file=sys.stderr)
+        return EXIT_USAGE
+    result: int = args.func(config, args)
+    return result
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

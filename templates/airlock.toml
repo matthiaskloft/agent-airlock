@@ -1,0 +1,28 @@
+# Guidance on choosing these values: docs/disclosure-settings.md
+#
+# A complete configuration to copy and adapt. Every value in [export] is the data owner's
+# decision; the values below are suggestions, not defaults. The kit refuses values that would
+# switch a protection off, and nothing else.
+
+[project]
+name = "example"
+
+[export]
+# Counts from 1 to this minus 1 are written as the word masked. Data owner's decision.
+count_mask_below = 10
+# Exact counts are rounded to a multiple of this; 1 means exact counts. count_mask_below must be
+# a multiple of it. Data owner's decision.
+count_base = 1
+# Sample sizes (kind n) below count_mask_below are masked like counts; the others are rounded
+# to a multiple of this. count_mask_below must be a multiple of it. Data owner's decision.
+n_base = 10
+# Significant digits of every estimate. Data owner's decision.
+estimate_digits = 4
+# Most data lines one export may have. Data owner's decision.
+max_lines = 2000
+
+[run]
+entry = ["Rscript", "analysis.R"]
+steps = ["read", "prepare", "analyse", "export"]
+memory = "2g"
+pids = 128

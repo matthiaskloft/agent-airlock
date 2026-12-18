@@ -1,0 +1,579 @@
+"""Doctor for a Windows host, run against a fake runner with hand-made outputs."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+
+import pytest
+
+from agent_airlock.config import WindowsHost
+from agent_airlock.hosts.windows import CHECK_NAMES, CommandResult, doctor, real_runner
+
+AGENT_D = "lab-agents"
+RUNNER_D = "lab-runner"
+AGENT_U = "alice"
+RUNNER_U = "bob"
+HOST = WindowsHost(AGENT_D, RUNNER_D, AGENT_U, RUNNER_U)
+
+GOOD_CONF = (
+    "[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n"
+)
+GOOD_CONF_TAIL = "[interop]\nenabled=false\nappendWindowsPath=false\n"
+# Invented, in the form WSL documents: its own 9p mounts with other anames are not drives.
+MOUNTS = (
+    "none / ext4 rw,relatime 0 0\n"
+    "proc /proc proc rw,nosuid,nodev,noexec 0 0\n"
+    "drivers /usr/lib/wsl/drivers 9p ro,relatime,aname=drivers;fmask=222,trans=fd 0 0\n"
+    "none /mnt/wslg tmpfs rw,relatime 0 0\n"
+)
+PODMAN_OK = json.dumps({"host": {"security": {"rootless": True}}}).encode()
+
+
+def u16(text: str, bom: bool = True) -> bytes:
+    return (b"\xff\xfe" if bom else b"") + text.encode("utf-16-le")
+
+
+def listing(rows: list[tuple[str, str, str]], header: str) -> str:
+    lines = [f"  {header}"]
+    lines += [f"{'*' if i == 0 else ' '} {n}   {s}   {v}" for i, (n, s, v) in enumerate(rows)]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def ok(out: bytes = b"") -> CommandResult:
+    return CommandResult(0, out, b"")
+
+
+def fail(code: int = 1, out: bytes = b"") -> CommandResult:
+    return CommandResult(code, out, b"")
+
+
+@dataclass
+class Fake:
+    """A fake host; every field can be turned into a fault."""
+
+    version: CommandResult = field(default_factory=ok)
+    quiet: CommandResult | None = None
+    verbose: CommandResult | None = None
+    agent_conf: CommandResult = field(default_factory=lambda: ok(GOOD_CONF.encode()))
+    agent_id: CommandResult = field(default_factory=lambda: ok(b"1000\n"))
+    agent_groups: CommandResult = field(default_factory=lambda: ok(b"alice users\n"))
+    agent_gids: CommandResult = field(default_factory=lambda: ok(b"1000 100\n"))
+    agent_gid: CommandResult = field(default_factory=lambda: ok(b"1000\n"))
+    agent_sudo: CommandResult = field(default_factory=fail)
+    agent_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
+    agent_mnt: CommandResult = field(default_factory=lambda: ok(b"c\nwsl\nwslg\n"))
+    agent_drive: CommandResult = field(default_factory=ok)
+    runner_id: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
+    runner_groups: CommandResult = field(default_factory=lambda: ok(b"bob\n"))
+    runner_gids: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
+    runner_gid: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
+    runner_sudo: CommandResult = field(default_factory=fail)
+    runner_podman: CommandResult = field(default_factory=lambda: ok(PODMAN_OK))
+    bom: bool = True
+    rows: list[tuple[str, str, str]] = field(
+        default_factory=lambda: [(AGENT_D, "Running", "2"), (RUNNER_D, "Stopped", "2")]
+    )
+    header: str = "NAME STATE VERSION"
+    calls: list[list[str]] = field(default_factory=list)
+
+    def __call__(self, argv: Sequence[str]) -> CommandResult:
+        a = list(argv)
+        self.calls.append(a)
+        if a == ["wsl.exe", "--version"]:
+            return self.version
+        if a == ["wsl.exe", "--list", "--quiet"]:
+            if self.quiet is not None:
+                return self.quiet
+            return ok(u16("\r\n".join(r[0] for r in self.rows) + "\r\n", self.bom))
+        if a == ["wsl.exe", "--list", "--verbose"]:
+            if self.verbose is not None:
+                return self.verbose
+            return ok(u16(listing(self.rows, self.header), self.bom))
+        if a[:2] == ["wsl.exe", "-d"] and a[3] == "-u" and a[5] == "--":
+            return self._inside(a[2], a[6:])
+        return fail(99)
+
+    def _inside(self, dist: str, cmd: list[str]) -> CommandResult:
+        agent = dist == AGENT_D
+        if cmd == ["cat", "/etc/wsl.conf"]:
+            return self.agent_conf
+        if cmd[:2] == ["id", "-u"]:
+            return self.agent_id if agent else self.runner_id
+        if cmd[:2] == ["id", "-nG"]:
+            return self.agent_groups if agent else self.runner_groups
+        if cmd[:2] == ["id", "-G"]:
+            return self.agent_gids if agent else self.runner_gids
+        if cmd[:2] == ["id", "-g"]:
+            return self.agent_gid if agent else self.runner_gid
+        if cmd == ["cat", "/proc/mounts"] and agent:
+            return self.agent_mounts
+        if cmd == ["sudo", "-n", "true"]:
+            return self.agent_sudo if agent else self.runner_sudo
+        if cmd == ["ls", "-A", "/mnt"]:
+            return self.agent_mnt
+        if cmd[:2] == ["ls", "-A"] and len(cmd) == 3 and cmd[2].startswith("/mnt/"):
+            return self.agent_drive
+        if cmd == ["podman", "info", "--format", "json"]:
+            return self.runner_podman
+        return fail(98)
+
+
+def statuses(fake: Fake, host: WindowsHost = HOST) -> dict[str, str]:
+    result = doctor(host, fake)
+    assert tuple(c.name for c in result) == CHECK_NAMES
+    return {c.name: c.status for c in result}
+
+
+def all_ok(s: dict[str, str]) -> bool:
+    return all(v == "ok" for v in s.values())
+
+
+def test_all_ok() -> None:
+    assert all_ok(statuses(Fake()))
+
+
+def test_check_names_fixed() -> None:
+    assert len(CHECK_NAMES) == 13
+    assert CHECK_NAMES[0] == "wsl_installed"
+    assert CHECK_NAMES[-1] == "runner_podman_rootless"
+
+
+def test_wsl_absent_runs_nothing_else() -> None:
+    fake = Fake(version=fail(127))
+    assert set(statuses(fake).values()) == {"missing"}
+    assert fake.calls == [["wsl.exe", "--version"]]
+
+
+def test_no_distributions_german_message() -> None:
+    msg = u16("Das Windows-Subsystem für Linux hat keine installierten Distributionen.\r\n")
+    fake = Fake(quiet=fail(1, msg), verbose=fail(1, msg))
+    s = statuses(fake)
+    assert s["wsl_installed"] == "ok"
+    assert all(v == "missing" for k, v in s.items() if k != "wsl_installed")
+    assert not any("-d" in c for c in fake.calls)
+
+
+def test_message_text_not_taken_for_names() -> None:
+    msg = u16(f"{AGENT_D}\r\n{RUNNER_D}\r\n")
+    s = statuses(Fake(quiet=fail(1, msg), verbose=fail(1, msg)))
+    assert s["agent_distribution_exists"] == "missing"
+    assert s["runner_distribution_exists"] == "missing"
+
+
+AGENT_SIDE = {n for n in CHECK_NAMES if n.startswith("agent_")}
+RUNNER_SIDE = {n for n in CHECK_NAMES if n.startswith("runner_")}
+
+SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
+    ("wsl_installed", Fake(version=fail(1)), set(CHECK_NAMES)),
+    (
+        "agent_distribution_exists",
+        Fake(rows=[(RUNNER_D, "Running", "2")]),
+        AGENT_SIDE,
+    ),
+    (
+        "agent_distribution_wsl2",
+        Fake(rows=[(AGENT_D, "Running", "1"), (RUNNER_D, "Running", "2")]),
+        set(),
+    ),
+    (
+        "agent_automount_off",
+        Fake(agent_conf=ok(b"[automount]\nenabled = true\n" + GOOD_CONF_TAIL.encode())),
+        set(),
+    ),
+    (
+        "agent_interop_off",
+        Fake(agent_conf=ok(b"[automount]\nenabled=false\n[interop]\nenabled=false\n")),
+        set(),
+    ),
+    ("agent_user_exists", Fake(agent_id=fail(1)), {"agent_user_no_sudo"}),
+    ("agent_user_no_sudo", Fake(agent_sudo=ok()), set()),
+    ("agent_drives_not_mounted", Fake(agent_drive=ok(b"Users\nWindows\n")), set()),
+    (
+        "runner_distribution_exists",
+        Fake(rows=[(AGENT_D, "Running", "2")]),
+        RUNNER_SIDE,
+    ),
+    (
+        "runner_distribution_wsl2",
+        Fake(rows=[(AGENT_D, "Running", "2"), (RUNNER_D, "Running", "1")]),
+        set(),
+    ),
+    (
+        "runner_user_exists",
+        Fake(runner_id=fail(1)),
+        {"runner_user_no_sudo", "runner_podman_rootless"},
+    ),
+    ("runner_user_no_sudo", Fake(runner_sudo=ok()), set()),
+    (
+        "runner_podman_rootless",
+        Fake(runner_podman=ok(b'{"host":{"security":{"rootless":false}}}')),
+        set(),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "fake", "dependent"), SINGLE_FAULTS, ids=[f[0] for f in SINGLE_FAULTS]
+)
+def test_single_fault(name: str, fake: Fake, dependent: set[str]) -> None:
+    s = statuses(fake)
+    assert s[name] != "ok"
+    for other, status in s.items():
+        if other != name and other not in dependent:
+            assert status == "ok", other
+    for dep in dependent:
+        assert s[dep] != "ok", dep
+
+
+def test_dependent_checks_missing_without_distribution() -> None:
+    fake = Fake(rows=[(RUNNER_D, "Running", "2")])
+    s = statuses(fake)
+    assert all(s[n] == "missing" for n in AGENT_SIDE)
+    assert not any(c[:3] == ["wsl.exe", "-d", AGENT_D] for c in fake.calls)
+
+
+def test_prefix_name_is_not_a_match() -> None:
+    rows = [(AGENT_D + "-old", "Running", "2"), (RUNNER_D, "Running", "2")]
+    s = statuses(Fake(rows=rows))
+    assert s["agent_distribution_exists"] == "missing"
+    assert s["agent_distribution_wsl2"] == "missing"
+
+
+def test_prefix_name_version_not_borrowed() -> None:
+    rows = [(AGENT_D, "Running", "1"), (AGENT_D + "-2", "Running", "2"), (RUNNER_D, "Running", "2")]
+    assert statuses(Fake(rows=rows))["agent_distribution_wsl2"] == "wrong"
+
+
+def test_localized_header_and_states() -> None:
+    fake = Fake(
+        header="NOM ZUSTAND VERSION",
+        rows=[(AGENT_D, "Wird ausgeführt", "2"), (RUNNER_D, "Beendet", "2")],
+    )
+    assert all_ok(statuses(fake))
+
+
+@pytest.mark.parametrize("bom", [True, False])
+def test_bom(bom: bool) -> None:
+    assert all_ok(statuses(Fake(bom=bom)))
+
+
+def test_odd_length_utf16_is_not_ok() -> None:
+    bad = ok(u16(listing([(AGENT_D, "Running", "2")], "NAME STATE VERSION")) + b"\x00")
+    s = statuses(Fake(quiet=bad, verbose=bad))
+    assert s["agent_distribution_exists"] != "ok"
+    assert s["agent_distribution_wsl2"] != "ok"
+
+
+def test_invalid_utf16_is_not_ok() -> None:
+    bad = ok(b"\xff\xfe\x00\xd8A\x00")  # lone high surrogate
+    assert statuses(Fake(quiet=bad, verbose=bad))["agent_distribution_exists"] != "ok"
+
+
+def test_default_marker_not_part_of_name() -> None:
+    fake = Fake(rows=[(RUNNER_D, "Running", "2"), (AGENT_D, "Stopped", "2")])
+    assert all_ok(statuses(fake))
+
+
+@pytest.mark.parametrize(
+    "conf",
+    [
+        b"[automount]\nenabled = false\n[interop]\nenabled=false\t\nappendWindowsPath=false\n",
+        b"[automount]\r\nenabled=false\r\n[interop]\r\nenabled=false\r\nappendWindowsPath=false\r\n",
+    ],
+)
+def test_conf_false_lower_case_with_spaces_or_crlf(conf: bytes) -> None:
+    assert all_ok(statuses(Fake(agent_conf=ok(conf))))
+
+
+@pytest.mark.parametrize("value", [b"False", b"FALSE", b"fAlse", b"false\x0b", b"\xc2\xa0false"])
+def test_conf_false_other_spelling_is_wrong(value: bytes) -> None:
+    conf = b"[automount]\nenabled = " + value + b"\n" + GOOD_CONF_TAIL.encode()
+    assert statuses(Fake(agent_conf=ok(conf)))["agent_automount_off"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "conf",
+    [
+        GOOD_CONF.encode() + b"# caf\xc3\xa9\n",  # non-ASCII in a comment
+        GOOD_CONF.encode() + b"# a\x0cb\n",  # form feed
+        GOOD_CONF.encode().replace(b"\n", b"\r", 1),  # a CR without LF
+        GOOD_CONF.encode() + b"\x00",
+    ],
+)
+def test_conf_bytes_outside_the_allowed_set_are_wrong(conf: bytes) -> None:
+    s = statuses(Fake(agent_conf=ok(conf)))
+    assert s["agent_automount_off"] == "wrong"
+    assert s["agent_interop_off"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "conf",
+    [
+        b"[automount]\nenabled = true\n" + GOOD_CONF_TAIL.encode(),
+        GOOD_CONF_TAIL.encode(),
+        b"[automount]\n" + GOOD_CONF_TAIL.encode(),
+        b"[automount]\nenabled = no\n" + GOOD_CONF_TAIL.encode(),
+        b"this is not a config file\n\x00\xff garbage",
+        b"[automount\nenabled=false\n",
+        b"[automount]\nenabled=false\nenabled=true\n" + GOOD_CONF_TAIL.encode(),
+    ],
+)
+def test_conf_automount_not_off(conf: bytes) -> None:
+    assert statuses(Fake(agent_conf=ok(conf)))["agent_automount_off"] != "ok"
+
+
+def test_conf_file_missing() -> None:
+    s = statuses(Fake(agent_conf=fail(1)))
+    assert s["agent_automount_off"] == "missing"
+    assert s["agent_interop_off"] == "missing"
+
+
+def test_interop_needs_both_keys() -> None:
+    conf = b"[automount]\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=true\n"
+    assert statuses(Fake(agent_conf=ok(conf)))["agent_interop_off"] == "wrong"
+
+
+def test_sudo_failure_code_of_wsl_itself_is_not_ok() -> None:
+    assert statuses(Fake(agent_sudo=fail(0xFFFFFFFF)))["agent_user_no_sudo"] != "ok"
+    assert statuses(Fake(runner_sudo=fail(127)))["runner_user_no_sudo"] != "ok"
+
+
+def drives(fake: Fake) -> str:
+    return statuses(fake)["agent_drives_not_mounted"]
+
+
+def test_mnt_drive_populated_and_unclear() -> None:
+    assert drives(Fake(agent_drive=ok(b"Users\n"))) == "wrong"
+    assert drives(Fake(agent_drive=fail(2))) == "wrong"
+    assert drives(Fake(agent_mnt=ok(b""))) == "ok"
+    assert drives(Fake(agent_mnt=fail(0xFFFFFFFF))) == "wrong"
+
+
+def test_mnt_absent_is_wrong() -> None:
+    assert drives(Fake(agent_mnt=fail(2))) == "wrong"
+
+
+def test_every_drive_letter_is_listed() -> None:
+    fake = Fake(agent_mnt=ok(b"c\nD\nwsl\nzz\n../x\n"))
+    assert drives(fake) == "ok"
+    inner = [c[6:] for c in fake.calls if c[6:8] == ["ls", "-A"]]
+    assert inner == [["ls", "-A", "/mnt"], ["ls", "-A", "/mnt/c"], ["ls", "-A", "/mnt/D"]]
+
+
+def test_second_drive_populated() -> None:
+    results = {"/mnt/c": ok(), "/mnt/d": ok(b"data\n")}
+
+    class TwoDrives(Fake):
+        def _inside(self, dist: str, cmd: list[str]) -> CommandResult:
+            if len(cmd) == 3 and cmd[2] in results:
+                return results[cmd[2]]
+            return super()._inside(dist, cmd)
+
+    assert drives(TwoDrives(agent_mnt=ok(b"c\nd\n"))) == "wrong"
+
+
+@pytest.mark.parametrize("out", [b"0\n", b"", b"abc\n", b"-1\n", b"01000\n", b"1000 \n"])
+def test_uid_not_a_positive_number(out: bytes) -> None:
+    s = statuses(Fake(agent_id=ok(out)))
+    assert s["agent_user_exists"] == "wrong"
+    assert s["agent_user_no_sudo"] == "wrong"
+
+
+def test_runner_uid_zero() -> None:
+    s = statuses(Fake(runner_id=ok(b"0\n")))
+    assert s["runner_user_exists"] == "wrong"
+    assert s["runner_user_no_sudo"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "group", ["root", "sudo", "admin", "wheel", "adm", "docker", "podman", "lxd", "incus"]
+)
+def test_privileged_group_is_wrong(group: str) -> None:
+    s = statuses(Fake(agent_groups=ok(f"alice users {group}\n".encode())))
+    assert s["agent_user_no_sudo"] == "wrong"
+    s = statuses(Fake(runner_groups=ok(f"{group} bob\n".encode())))
+    assert s["runner_user_no_sudo"] == "wrong"
+
+
+@pytest.mark.parametrize("groups", [fail(1), ok(b""), ok(b"\xff\n"), ok(b"alice $(x)\n")])
+def test_groups_unclear_is_wrong(groups: CommandResult) -> None:
+    assert statuses(Fake(agent_groups=groups))["agent_user_no_sudo"] == "wrong"
+
+
+def test_unprivileged_groups_still_need_sudo_refused() -> None:
+    assert statuses(Fake(agent_sudo=ok()))["agent_user_no_sudo"] == "wrong"
+    assert statuses(Fake(agent_groups=ok(b"alice video audio\n")))["agent_user_no_sudo"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "conf",
+    [
+        b"[automount]\n  enabled = false\n" + GOOD_CONF_TAIL.encode(),
+        b"[automount]\nenabled = false\n  more\n" + GOOD_CONF_TAIL.encode(),
+        b"[automount]\nenabled : false\n" + GOOD_CONF_TAIL.encode(),
+        b"[AutoMount]\nenabled = false\n" + GOOD_CONF_TAIL.encode(),
+        b"[automount]\nEnabled = false\n" + GOOD_CONF_TAIL.encode(),
+        b"[automount]\nenabled = false\n[automount]\nmountFsTab = false\n"
+        + GOOD_CONF_TAIL.encode(),
+        b"[automount]\nenabled = false\n[Automount]\nenabled = true\n" + GOOD_CONF_TAIL.encode(),
+        b"[automount] x]\nenabled = false\n" + GOOD_CONF_TAIL.encode(),
+    ],
+)
+def test_conf_ambiguous_text_is_wrong(conf: bytes) -> None:
+    assert statuses(Fake(agent_conf=ok(conf)))["agent_automount_off"] == "wrong"
+
+
+def test_conf_interop_case_variant_is_wrong() -> None:
+    conf = b"[automount]\nenabled=false\n[interop]\nenabled=false\nappendwindowspath=false\n"
+    assert statuses(Fake(agent_conf=ok(conf)))["agent_interop_off"] == "wrong"
+
+
+def test_conf_comments_and_other_sections_allowed() -> None:
+    conf = (
+        b"# a comment\n  # indented comment\n\n   \n[boot]\nsystemd = true\n"
+        b"; other\n[automount]\nenabled = false\n" + GOOD_CONF_TAIL.encode()
+    )
+    assert all_ok(statuses(Fake(agent_conf=ok(conf))))
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        b'{"host":{"security":{"rootless":false}}}',
+        b'{"host":{"security":{"rootless":"true"}}}',
+        b'{"host":{"security":{"rootless":1}}}',
+        b'{"host":{"security":{}}}',
+        b'{"host":{}}',
+        b"[]",
+        b"not json",
+        b"",
+        b"\xff\xfe",
+    ],
+)
+def test_podman_not_rootless(out: bytes) -> None:
+    assert statuses(Fake(runner_podman=ok(out)))["runner_podman_rootless"] != "ok"
+
+
+def test_podman_nonzero_exit() -> None:
+    assert statuses(Fake(runner_podman=fail(1, PODMAN_OK)))["runner_podman_rootless"] != "ok"
+
+
+@pytest.mark.parametrize(
+    "field_name", ["agent_distribution", "runner_distribution", "agent_user", "runner_user"]
+)
+@pytest.mark.parametrize("bad", ["bad name", "-dx", "a;b", "", "x" * 70, "näme", "ok\n", "$(x)"])
+def test_invalid_names_run_no_command(field_name: str, bad: str) -> None:
+    host = replace(HOST, **{field_name: bad})
+    fake = Fake()
+    s = statuses(fake, host)
+    assert not all_ok(s)
+    assert any(v == "wrong" for v in s.values())
+    for call in fake.calls:
+        assert bad not in call
+
+
+def test_user_pattern_differs_from_distribution_pattern() -> None:
+    assert statuses(Fake(), replace(HOST, agent_user="Alice"))["agent_user_exists"] == "wrong"
+    assert statuses(Fake(), replace(HOST, agent_user="1abc"))["agent_user_exists"] == "wrong"
+
+
+def test_same_distribution_for_both_is_not_ok() -> None:
+    s = statuses(Fake(), replace(HOST, runner_distribution=AGENT_D.upper()))
+    assert s["runner_distribution_exists"] == "wrong"
+    assert s["runner_podman_rootless"] != "ok"
+
+
+def test_agent_user_root_is_not_ok() -> None:
+    fake = Fake(agent_sudo=ok())
+    assert statuses(fake, replace(HOST, agent_user="root"))["agent_user_no_sudo"] == "wrong"
+
+
+ALLOWED_INSIDE = [
+    ["cat", "/etc/wsl.conf"],
+    ["id", "-u", "{user}"],
+    ["id", "-nG", "{user}"],
+    ["id", "-G", "{user}"],
+    ["id", "-g", "{user}"],
+    ["cat", "/proc/mounts"],
+    ["sudo", "-n", "true"],
+    ["ls", "-A", "/mnt"],
+    ["ls", "-A", "/mnt/c"],
+    ["podman", "info", "--format", "json"],
+]
+ALLOWED_OUTSIDE = [
+    ["wsl.exe", "--version"],
+    ["wsl.exe", "--list", "--quiet"],
+    ["wsl.exe", "--list", "--verbose"],
+]
+
+
+def test_only_read_only_commands_are_issued() -> None:
+    fakes = [f for _, f, _ in SINGLE_FAULTS] + [Fake()]
+    for fake in fakes:
+        statuses(fake)
+        for call in fake.calls:
+            if call in ALLOWED_OUTSIDE:
+                continue
+            assert call[:2] == ["wsl.exe", "-d"], call
+            assert call[2] in {AGENT_D, RUNNER_D}
+            assert call[3] == "-u"
+            assert call[5] == "--"
+            cmd = call[6:]
+            assert any(
+                cmd == [p.format(user=u) for p in allowed]
+                for allowed in ALLOWED_INSIDE
+                for u in (AGENT_U, RUNNER_U)
+            ), call
+            if cmd[0] in {"sudo", "podman"}:
+                assert call[4] in {AGENT_U, RUNNER_U}
+            else:
+                assert call[4] == "root"
+
+
+def test_real_runner_exists() -> None:
+    assert callable(real_runner)
+
+
+def test_conf_default_section_is_not_ok() -> None:
+    # configparser hands the keys of [DEFAULT] to every section; WSL does not.
+    from agent_airlock.hosts import windows as w
+
+    for name in ("DEFAULT", "default", "Default"):
+        text = f"[{name}]\nenabled=false\nappendWindowsPath=false\n[automount]\n[interop]\n"
+        assert w._conf_text_strict(text) is False
+    assert w._conf_text_strict("[automount]\nenabled=false\n") is True
+
+
+@pytest.mark.parametrize(
+    "result",
+    [ok(b"1000 0\n"), ok(b"0\n"), ok(b"x\n"), ok(b""), ok(b"01\n"), fail(1)],
+)
+def test_numeric_group_ids(result: CommandResult) -> None:
+    assert statuses(Fake(agent_gids=result))["agent_user_no_sudo"] == "wrong"
+    assert statuses(Fake(agent_gid=result))["agent_user_no_sudo"] == "wrong"
+    assert statuses(Fake(runner_gids=result))["runner_user_no_sudo"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "C: /mnt/c drvfs rw,noatime 0 0",
+        "C: /srv/hidden drvfs rw 0 0",
+        "C:\\ /data 9p rw,dirsync,aname=drvfs;path=C:\\;uid=1000,mmap 0 0",
+        "drvfs /x 9p rw,aname=drvfs,trans=fd 0 0",
+    ],
+)
+def test_drive_mount_anywhere_is_wrong(line: str) -> None:
+    assert drives(Fake(agent_mounts=ok((MOUNTS + line + "\n").encode()))) == "wrong"
+
+
+@pytest.mark.parametrize("result", [fail(1), ok(b""), ok(b"short line\n"), ok(b"\xff\n")])
+def test_mounts_unclear_is_wrong(result: CommandResult) -> None:
+    assert drives(Fake(agent_mounts=result)) == "wrong"
+
+
+def test_other_9p_mounts_are_not_drives() -> None:
+    line = "x /y 9p rw,aname=drvfsx;path=x 0 0\n"
+    assert drives(Fake(agent_mounts=ok((MOUNTS + line).encode()))) == "ok"
