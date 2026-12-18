@@ -103,7 +103,7 @@ def main() -> int:
     # The decisive question: with interop off in wsl.conf, can a Windows program still start?
     # Copy whoami.exe in through stdin (no drive is mounted), make it executable and run it.
     exe = Path(r"C:\Windows\System32\whoami.exe").read_bytes()
-    show("copy whoami.exe in", inside("root", "/usr/bin/tee", "/tmp/w.exe"), stdin=exe)
+    show("copy whoami.exe in", inside("root", "/bin/dd", "of=/tmp/w.exe", "status=none"), stdin=exe)
     show("chmod whoami.exe", inside("root", "/bin/chmod", "0755", "/tmp/w.exe"))
     done = HOST.run(inside("root", "/tmp/w.exe"))
     print(f"== run whoami.exe, interop off: exit {done.returncode}")

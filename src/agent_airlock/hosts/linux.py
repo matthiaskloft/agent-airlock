@@ -95,10 +95,13 @@ class Target:
 
 
 def local_target(user: str, *, is_root: bool) -> Target:
-    """This machine. As root commands run directly; otherwise through `sudo -n` (no prompt)."""
+    """This machine. As root commands run directly; otherwise through `sudo -n` (no prompt).
+
+    As the user: `runuser` sets HOME from the password file; `sudo` needs -H for that (Ubuntu's
+    sudo keeps the caller's HOME, and podman then fails reading the caller's ~/.config)."""
     if is_root:
         return Target(user, (), ("runuser", "-u", user, "--"))
-    return Target(user, ("sudo", "-n"), ("sudo", "-n", "-u", user, "--"))
+    return Target(user, ("sudo", "-n"), ("sudo", "-n", "-H", "-u", user, "--"))
 
 
 def wsl_target(instance: str, user: str) -> Target:
@@ -413,4 +416,4 @@ def caller_target(user: str, caller: str, *, is_root: bool) -> Target:
         return Target(user, (), ())
     if is_root:
         return Target(user, (), ("runuser", "-u", user, "--"))
-    return Target(user, (), ("sudo", "-n", "-u", user, "--"))
+    return Target(user, (), ("sudo", "-n", "-H", "-u", user, "--"))

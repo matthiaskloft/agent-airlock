@@ -100,16 +100,16 @@ jobs:
         continue-on-error: true
         run: |
           uid=$(id -u "$RUNNER_USER")
-          sudo -n -u "$RUNNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" podman info \
+          sudo -n -H -u "$RUNNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" podman info \
             --format 'rootless={{.Host.Security.Rootless}} cgroup={{.Host.CgroupsVersion}} manager={{.Host.CgroupManager}} controllers={{.Host.CgroupControllers}}'
-          sudo -n -u "$RUNNER_USER" -- cat /proc/self/cgroup
+          sudo -n -H -u "$RUNNER_USER" -- cat /proc/self/cgroup
           cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
       - name: Doctor
         run: uv run python .github/runner_ci.py doctor "$RUNNER_TEMP/airlock.toml"
       - name: Boundaries of the runner user
         run: |
           set -u
-          as_runner() { sudo -n -u "$RUNNER_USER" -- "$@"; }
+          as_runner() { sudo -n -H -u "$RUNNER_USER" -- "$@"; }
           for path in /opt/airlock/venv/bin/airlock /opt/airlock/wheels /etc/airlock/airlock.toml \
                       /etc/airlock/kit.sha256 /usr/local/bin/airlock; do
             if as_runner test -w "$path"; then echo "runner can write $path"; exit 1; fi
@@ -128,7 +128,7 @@ jobs:
         run: |
           set -u
           uid=$(id -u "$RUNNER_USER")
-          as_runner() { sudo -n -u "$RUNNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }
+          as_runner() { sudo -n -H -u "$RUNNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }
           as_runner podman pull "$AIRLOCK_TEST_IMAGE"
           digest="sha256:$(as_runner podman image inspect --format '{{.Id}}' "$AIRLOCK_TEST_IMAGE")"
           install -m 0644 .github/runner_ci.py /tmp/runner_ci.py

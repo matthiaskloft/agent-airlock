@@ -222,8 +222,9 @@ class LocalLinux:
     world: LinuxWorld
 
     def responder(self, argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
-        if len(argv) > 5 and argv[:3] == ("sudo", "-n", "-u") and argv[4] == "--":
-            return self.world.handle(argv[3], argv[5:], stdin)
+        if len(argv) > 6 and argv[:4] == ("sudo", "-n", "-H", "-u") and argv[5] == "--":
+            return self.world.handle(argv[4], argv[6:], stdin)
+        assert argv[:3] != ("sudo", "-n", "-u"), "as the user, sudo must set HOME (-H)"
         if argv[:2] == ("sudo", "-n"):
             return self.world.handle("root", argv[2:], stdin)
         return None

@@ -19,6 +19,7 @@ Usage:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import sys
@@ -129,7 +130,7 @@ def interop_probe(config: Config, host: RealHost) -> int:
     show(host.run([*agent, "cat", "/proc/sys/fs/binfmt_misc/status"]))
     show(host.run([*agent, "cat", "/proc/sys/fs/binfmt_misc/WSLInterop"]))
     exe = Path(r"C:\Windows\System32\whoami.exe").read_bytes()
-    show(host.run([*root, "tee", "/tmp/w.exe"], stdin=exe))
+    show(host.run([*root, "dd", "of=/tmp/w.exe", "status=none"], stdin=exe))
     show(host.run([*root, "chmod", "0755", "/tmp/w.exe"]))
     print("== run whoami.exe as the agent user")
     done = host.run([*agent, "/tmp/w.exe"])
@@ -168,6 +169,8 @@ def main(argv: list[str]) -> int:
         assert config.kit is not None
         user = pwd.getpwuid(os.geteuid()).pw_name
         expected = linux.Expected(LIMITS[0], LIMITS[1], config.kit.wheel, config.kit.sha256)
+        # CI only: the image is pulled fresh, so its digest cannot be in the fixed config.
+        config = dataclasses.replace(config, image_digests=(args[0],))
         results = selftest.runner_selftest(
             config,
             host,
