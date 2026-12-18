@@ -47,6 +47,22 @@ CASES: dict[str, tuple[str, str]] = {
         "/" + USERS + "/jsmith/project",
         "/" + USERS + "/<name>/project",
     ),
+    "mac_user_path/no_slash": (
+        "see /" + USERS + "/jsmith",
+        "see /" + USERS + "/<name>",
+    ),
+    "home_path/no_slash": (
+        "cd /ho" + "me/jsmith",
+        "cd /ho" + "me/<name>",
+    ),
+    "gitbash_user_path": (
+        "/c/" + USERS + "/jsmith",
+        "/c/" + USERS + "/<name>/x",
+    ),
+    "gitbash_user_path/upper": (
+        "cd /D/" + USERS + "/jsmith/data",
+        "/mnt/c/" + USERS + "/example/data",
+    ),
     "email": (
         "contact: j.smith" + AT + "company.test",
         "Co-Authored-By: Claude <noreply" + AT + "anthropic.com>",
@@ -131,3 +147,25 @@ def test_output_never_shows_the_matched_text(tmp_path: Path) -> None:
         assert result.returncode == 1
         assert "notes.txt:2: email" in out
         assert secret not in out and "company" not in out
+
+
+def test_file_names_are_scanned_and_not_shown(tmp_path: Path) -> None:
+    def run(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, check=True)
+
+    run("init", "-q")
+    secret = "jsmith" + AT + "company.test"
+    (tmp_path / (secret + ".txt")).write_text("fine\n", encoding="utf-8")
+    (tmp_path / "plain.txt").write_text("fine\n", encoding="utf-8")
+    run("add", ".")
+    copy = tmp_path / "tools" / "check_public.py"
+    copy.parent.mkdir()
+    copy.write_bytes((ROOT / "tools" / "check_public.py").read_bytes())
+    for extra in ([], ["--staged"]):
+        result = subprocess.run(
+            [sys.executable, str(copy), *extra], capture_output=True, check=False
+        )
+        out = (result.stdout + result.stderr).decode()
+        assert result.returncode == 1, out
+        assert ":0: email" in out
+        assert "company" not in out and "jsmith" not in out

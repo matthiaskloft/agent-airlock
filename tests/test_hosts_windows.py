@@ -21,6 +21,13 @@ GOOD_CONF = (
     "[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n"
 )
 GOOD_CONF_TAIL = "[interop]\nenabled=false\nappendWindowsPath=false\n"
+# Invented, in the form WSL documents: its own 9p mounts with other anames are not drives.
+MOUNTS = (
+    "none / ext4 rw,relatime 0 0\n"
+    "proc /proc proc rw,nosuid,nodev,noexec 0 0\n"
+    "drivers /usr/lib/wsl/drivers 9p ro,relatime,aname=drivers;fmask=222,trans=fd 0 0\n"
+    "none /mnt/wslg tmpfs rw,relatime 0 0\n"
+)
 PODMAN_OK = json.dumps({"host": {"security": {"rootless": True}}}).encode()
 
 
@@ -52,11 +59,16 @@ class Fake:
     agent_conf: CommandResult = field(default_factory=lambda: ok(GOOD_CONF.encode()))
     agent_id: CommandResult = field(default_factory=lambda: ok(b"1000\n"))
     agent_groups: CommandResult = field(default_factory=lambda: ok(b"alice users\n"))
+    agent_gids: CommandResult = field(default_factory=lambda: ok(b"1000 100\n"))
+    agent_gid: CommandResult = field(default_factory=lambda: ok(b"1000\n"))
     agent_sudo: CommandResult = field(default_factory=fail)
+    agent_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
     agent_mnt: CommandResult = field(default_factory=lambda: ok(b"c\nwsl\nwslg\n"))
     agent_drive: CommandResult = field(default_factory=ok)
     runner_id: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     runner_groups: CommandResult = field(default_factory=lambda: ok(b"bob\n"))
+    runner_gids: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
+    runner_gid: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     runner_sudo: CommandResult = field(default_factory=fail)
     runner_podman: CommandResult = field(default_factory=lambda: ok(PODMAN_OK))
     bom: bool = True
@@ -91,6 +103,12 @@ class Fake:
             return self.agent_id if agent else self.runner_id
         if cmd[:2] == ["id", "-nG"]:
             return self.agent_groups if agent else self.runner_groups
+        if cmd[:2] == ["id", "-G"]:
+            return self.agent_gids if agent else self.runner_gids
+        if cmd[:2] == ["id", "-g"]:
+            return self.agent_gid if agent else self.runner_gid
+        if cmd == ["cat", "/proc/mounts"] and agent:
+            return self.agent_mounts
         if cmd == ["sudo", "-n", "true"]:
             return self.agent_sudo if agent else self.runner_sudo
         if cmd == ["ls", "-A", "/mnt"]:
@@ -261,12 +279,33 @@ def test_default_marker_not_part_of_name() -> None:
 @pytest.mark.parametrize(
     "conf",
     [
-        b"[automount]\nenabled = False\n[interop]\nenabled=FALSE\nappendWindowsPath=False\n",
+        b"[automount]\nenabled = false\n[interop]\nenabled=false\t\nappendWindowsPath=false\n",
         b"[automount]\r\nenabled=false\r\n[interop]\r\nenabled=false\r\nappendWindowsPath=false\r\n",
     ],
 )
-def test_conf_false_any_case(conf: bytes) -> None:
+def test_conf_false_lower_case_with_spaces_or_crlf(conf: bytes) -> None:
     assert all_ok(statuses(Fake(agent_conf=ok(conf))))
+
+
+@pytest.mark.parametrize("value", [b"False", b"FALSE", b"fAlse", b"false\x0b", b"\xc2\xa0false"])
+def test_conf_false_other_spelling_is_wrong(value: bytes) -> None:
+    conf = b"[automount]\nenabled = " + value + b"\n" + GOOD_CONF_TAIL.encode()
+    assert statuses(Fake(agent_conf=ok(conf)))["agent_automount_off"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "conf",
+    [
+        GOOD_CONF.encode() + b"# caf\xc3\xa9\n",  # non-ASCII in a comment
+        GOOD_CONF.encode() + b"# a\x0cb\n",  # form feed
+        GOOD_CONF.encode().replace(b"\n", b"\r", 1),  # a CR without LF
+        GOOD_CONF.encode() + b"\x00",
+    ],
+)
+def test_conf_bytes_outside_the_allowed_set_are_wrong(conf: bytes) -> None:
+    s = statuses(Fake(agent_conf=ok(conf)))
+    assert s["agent_automount_off"] == "wrong"
+    assert s["agent_interop_off"] == "wrong"
 
 
 @pytest.mark.parametrize(
@@ -455,6 +494,9 @@ ALLOWED_INSIDE = [
     ["cat", "/etc/wsl.conf"],
     ["id", "-u", "{user}"],
     ["id", "-nG", "{user}"],
+    ["id", "-G", "{user}"],
+    ["id", "-g", "{user}"],
+    ["cat", "/proc/mounts"],
     ["sudo", "-n", "true"],
     ["ls", "-A", "/mnt"],
     ["ls", "-A", "/mnt/c"],
@@ -502,3 +544,36 @@ def test_conf_default_section_is_not_ok() -> None:
         text = f"[{name}]\nenabled=false\nappendWindowsPath=false\n[automount]\n[interop]\n"
         assert w._conf_text_strict(text) is False
     assert w._conf_text_strict("[automount]\nenabled=false\n") is True
+
+
+@pytest.mark.parametrize(
+    "result",
+    [ok(b"1000 0\n"), ok(b"0\n"), ok(b"x\n"), ok(b""), ok(b"01\n"), fail(1)],
+)
+def test_numeric_group_ids(result: CommandResult) -> None:
+    assert statuses(Fake(agent_gids=result))["agent_user_no_sudo"] == "wrong"
+    assert statuses(Fake(agent_gid=result))["agent_user_no_sudo"] == "wrong"
+    assert statuses(Fake(runner_gids=result))["runner_user_no_sudo"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "C: /mnt/c drvfs rw,noatime 0 0",
+        "C: /srv/hidden drvfs rw 0 0",
+        "C:\\ /data 9p rw,dirsync,aname=drvfs;path=C:\\;uid=1000,mmap 0 0",
+        "drvfs /x 9p rw,aname=drvfs,trans=fd 0 0",
+    ],
+)
+def test_drive_mount_anywhere_is_wrong(line: str) -> None:
+    assert drives(Fake(agent_mounts=ok((MOUNTS + line + "\n").encode()))) == "wrong"
+
+
+@pytest.mark.parametrize("result", [fail(1), ok(b""), ok(b"short line\n"), ok(b"\xff\n")])
+def test_mounts_unclear_is_wrong(result: CommandResult) -> None:
+    assert drives(Fake(agent_mounts=result)) == "wrong"
+
+
+def test_other_9p_mounts_are_not_drives() -> None:
+    line = "x /y 9p rw,aname=drvfsx;path=x 0 0\n"
+    assert drives(Fake(agent_mounts=ok((MOUNTS + line).encode()))) == "ok"

@@ -2,7 +2,8 @@
 # Checks before every commit. Enable once per clone with:
 #   git config core.hooksPath .githooks
 # Refuses a commit whose author or committer address is not a GitHub no-reply address or the
-# Claude no-reply address, then runs the public-content check and the lint and type checks.
+# Claude no-reply address, then runs the public-content check, the lint and type checks and the
+# unit tests (not the product checks in tests/product, which need R, podman or a host).
 # (An address given with `git commit --author` is not known yet when this hook runs; the
 # configured identity is what is checked here.)
 
@@ -54,3 +55,4 @@ run_uv run python tools/check_public.py --staged
 run_uv run ruff check .
 run_uv run ruff format --check .
 run_uv run mypy
+run_uv run pytest -q --ignore=tests/product

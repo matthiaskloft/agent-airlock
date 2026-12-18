@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_airlock.files import ReadError, read_limited
+
 
 class ConfigError(Exception):
     """The configuration file is missing, malformed or holds a value that is not allowed."""
@@ -62,10 +64,13 @@ MAX_ESTIMATE_DIGITS = 8
 MIN_LINES = 1
 MAX_LINES = 100000
 MAX_BASE = 1000000
+# The configuration file is refused above this size, before it is parsed.
+MAX_CONFIG_BYTES = 64 * 1024
 
 _NAME = "[a-z0-9][a-z0-9_-]{0,39}"
 _STEP = "[a-z0-9][a-z0-9_-]{0,39}"
-_MEMORY = "[1-9][0-9]{0,5}[mg]"
+# Also used by agent_airlock.runner: one pattern in the configuration and in the command.
+MEMORY_PATTERN = "[1-9][0-9]{0,5}[mg]"
 _DIGEST = "sha256:[0-9a-f]{64}"
 _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
@@ -130,9 +135,13 @@ def parse_config(text: str) -> Config:
     """Parse and validate the text of an `airlock.toml`. Raises ConfigError."""
     if type(text) is not str:
         raise ConfigError("configuration is not text")
+    if len(text) > MAX_CONFIG_BYTES:
+        raise ConfigError("configuration file is too large")
     try:
         data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
+    except (ValueError, RecursionError):
+        # TOMLDecodeError is a ValueError; a huge integer literal raises ValueError and deep
+        # nesting RecursionError. Each is a malformed file, never a crash.
         raise ConfigError("configuration is not valid TOML") from None
     if set(data) - {"project", "export", "limits", "run", "image", "hosts"}:
         raise ConfigError("unknown table")
@@ -174,7 +183,7 @@ def parse_config(text: str) -> Config:
     settings = RunSettings(
         entry=_str_list(run, "run", "entry", _ENTRY_ARG, non_empty=True, unique=False),
         steps=_str_list(run, "run", "steps", _STEP, non_empty=True, unique=True),
-        memory=_str(run, "run", "memory", _MEMORY),
+        memory=_str(run, "run", "memory", MEMORY_PATTERN),
         pids=_int(run, "run", "pids", 16, 65536),
     )
 
@@ -236,8 +245,12 @@ def settings_hash(rules: ExportRules) -> str:
 def load_config(path: Path) -> Config:
     """Read and validate an `airlock.toml`. Raises ConfigError."""
     try:
-        raw = path.read_bytes()
-    except OSError:
+        raw = read_limited(path, MAX_CONFIG_BYTES)
+    except ReadError as err:
+        if str(err) == "too_large":
+            raise ConfigError("configuration file is too large") from None
+        if str(err) == "not_regular":
+            raise ConfigError("configuration file is not a regular file") from None
         raise ConfigError("configuration file cannot be read") from None
     try:
         text = raw.decode("utf-8", errors="strict")

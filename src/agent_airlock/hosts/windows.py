@@ -1,4 +1,4 @@
-"""Doctor for a Windows host (docs/formats.md, section 8). Reads the state, changes nothing."""
+"""Doctor for a Windows host (docs/formats.md, section 8). Issues only read commands."""
 
 from __future__ import annotations
 
@@ -46,6 +46,13 @@ _CONF_NAMES = ("automount", "interop", "enabled", "appendWindowsPath")
 _CONF_SECTIONS = ("automount", "interop")
 _CONF_KEY_LINE = re.compile(r"([^=:]*)([=:]).*")
 _CONF_SECTION_LINE = re.compile(r"\[([^\]]*)\]")
+# Bytes allowed in /etc/wsl.conf: printable ASCII, tab and line feed; a carriage return only
+# right before a line feed (a file written on Windows).
+_CONF_BYTES = re.compile(rb"(?:[\x20-\x7e\t\n]|\r\n)*")
+_IDS_RE = re.compile(r"(0|[1-9][0-9]{0,9})( (0|[1-9][0-9]{0,9}))*\n?", re.ASCII)
+# A Windows drive mount in /proc/mounts: type drvfs, or 9p served as drvfs (WSL's documented
+# form; not yet checked against a real instance). Other 9p mounts of WSL are not drives.
+_DRVFS_OPTION = re.compile(r"(?:^|[,;])aname=drvfs(?:[,;]|$)")
 
 
 @dataclass(frozen=True)
@@ -164,6 +171,8 @@ def _read_conf(run: Runner, dist: str) -> configparser.ConfigParser | str:
     result = run(_inside(dist, "root", ["cat", "/etc/wsl.conf"]))
     if result.returncode != 0:
         return MISSING
+    if _CONF_BYTES.fullmatch(result.stdout) is None:
+        return WRONG
     text = _decode_utf8(result.stdout)
     if text is None or not _conf_text_strict(text):
         return WRONG
@@ -180,7 +189,8 @@ def _conf_false(conf: configparser.ConfigParser, section: str, key: str) -> str:
     if not conf.has_section(section) or not conf.has_option(section, key):
         return MISSING
     value = conf.get(section, key)
-    return OK if value.strip().lower() == "false" else WRONG
+    # Exactly lower-case false: WSL's own reading of other spellings is not established.
+    return OK if value.strip(" \t") == "false" else WRONG
 
 
 def _combine(*statuses: str) -> str:
@@ -270,7 +280,19 @@ class _Host:
         groups = text.split()
         if not groups or any(_GROUP_RE.fullmatch(g) is None for g in groups):
             return False
-        return not any(g in PRIVILEGED_GROUPS for g in groups)
+        if any(g in PRIVILEGED_GROUPS for g in groups):
+            return False
+        # By number as well: gid 0 is root's group under any name.
+        for option in ("-G", "-g"):
+            result = self.run(_inside(self.dist, "root", ["id", option, self.user]))
+            if result.returncode != 0:
+                return False
+            text = _decode_utf8(result.stdout)
+            if text is None or _IDS_RE.fullmatch(text) is None:
+                return False
+            if any(int(gid) == 0 for gid in text.split()):
+                return False
+        return True
 
     def no_sudo(self) -> str:
         if self.user_exists() != OK:
@@ -299,6 +321,20 @@ class _Host:
             inner = self.run(_inside(self.dist, "root", ["ls", "-A", "/mnt/" + entry]))
             if inner.returncode != 0 or inner.stdout != b"":
                 return WRONG
+        # A drive can be mounted anywhere, not only under /mnt.
+        mounts = self.run(_inside(self.dist, "root", ["cat", "/proc/mounts"]))
+        if mounts.returncode != 0:
+            return WRONG
+        text = _decode_utf8(mounts.stdout)
+        if text is None or text == "":
+            return WRONG
+        for line in text.splitlines():
+            fields = line.split(" ")
+            if len(fields) < 4:
+                return WRONG
+            kind, options = fields[2], fields[3]
+            if kind == "drvfs" or (kind == "9p" and _DRVFS_OPTION.search(options)):
+                return WRONG
         return OK
 
     def podman_rootless(self) -> str:
@@ -312,7 +348,7 @@ class _Host:
             return WRONG
         try:
             data = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             return WRONG
         try:
             rootless = data["host"]["security"]["rootless"]

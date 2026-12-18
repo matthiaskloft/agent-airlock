@@ -37,6 +37,15 @@ Use `count` for anything that counts units of the data, also when it feels like 
 number of institutions in a category is a `count`. A number that does not count units of the data,
 such as how many of twenty repetitions failed, is an `estimate`.
 
+**The kind decides the protection.** Masking applies to kind `count` only. An `n` is rounded to a
+multiple of `n_base` but never masked, and an `estimate` is neither masked nor rounded to a base.
+The gate cannot tell which kind a number should have: a small group count written as an `n` or an
+`estimate` passes. The commands that show an export print the kind of every cell
+(`count:masked`, `n:20`, `estimate:20000`); whoever approves a shape must read the kinds, not
+only the values. A project should set `n_base` no smaller than `count_mask_below`, so that an
+`n` cannot show a group smaller than a count could; the kit does not enforce this yet (a pending
+decision).
+
 ## The settings
 
 ### `count_mask_below`
@@ -105,6 +114,23 @@ before approving anything under it.
 
 Binding each approval to the settings hash, so that the gate refuses an export checked under
 other settings than the approved ones, is planned with the approval commands and not built yet.
+
+## How much an accepted export can carry
+
+The format bounds how much information an export can hold; it does not stop code that wants to
+use that room. A four-digit estimate can take about 9000 mantissas, two signs and 199 exponents:
+about 3.6 million values, roughly 21 bits per cell. With `max_lines = 2000` that is about 42000
+bits, roughly 5 kilobytes per export, if every cell is an estimate chosen freely. Fewer digits and
+fewer lines shrink this; nothing makes it zero. A determined author of the code can use it, and
+only the review of what each cell means, and how often exports leave, limits that.
+
+## What is shown and what is enforced
+
+The settings hash is shown, not yet enforced. The gate checks an export under whatever
+`airlock.toml` it is given: a changed file passes unless the person compares the settings line and
+hash with the approved ones. The same file holds the list of approved images, the entry command
+and the resource limits of a run, so a change there is equally unchecked until approvals are
+bound to it.
 
 ## What the settings do not cover
 

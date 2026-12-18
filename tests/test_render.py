@@ -12,12 +12,12 @@ def test_render() -> None:
     assert render_text(cells) == (
         "tab1\n"
         "       col_x  col_y\n"
-        "row_a  120    0.01234\n"
-        "row_b         NA\n"
+        "row_a  n:120  estimate:0.01234\n"
+        "row_b         estimate:NA\n"
         "\n"
         "tab2\n"
         "       col_x\n"
-        'row_a  "Group A"\n'
+        'row_a  label:"Group A"\n'
     )
 
 
@@ -36,7 +36,9 @@ def test_label_quoted_cannot_pass_for_number_or_cells() -> None:
         Cell(3, "t", "r", "b", "label", "1.000"),
         Cell(4, "t", "r", "c", "estimate", "NA"),
     ]
-    assert render_text(cells) == 't\n   a     b        c\nr  "NA"  "1.000"  NA\n'
+    assert render_text(cells) == (
+        't\n   a           b              c\nr  label:"NA"  label:"1.000"  estimate:NA\n'
+    )
 
 
 def test_sparse_table_is_a_list_and_stays_small() -> None:
@@ -46,7 +48,7 @@ def test_sparse_table_is_a_list_and_stays_small() -> None:
     text = render_text(cells)
     lines = text.splitlines()
     assert len(lines) == n + 2  # table name, empty header line, one line per cell
-    assert lines[2].split() == ["r0", "c0", "10"]
+    assert lines[2].split() == ["r0", "c0", "n:10"]
     assert len(text) < 40 * n
 
 
@@ -58,4 +60,41 @@ def test_table_with_a_few_gaps_stays_a_grid() -> None:
     ]
     lines = render_text(cells).splitlines()
     assert lines[1].split() == ["col_x", "col_y"]
-    assert lines[2].split() == ["row_a", "10"]
+    assert lines[2].split() == ["row_a", "n:10"]
+
+
+def test_every_kind_is_shown_with_its_value() -> None:
+    cells = [
+        Cell(2, "t", "r", "a", "count", "20"),
+        Cell(3, "t", "r", "b", "count", "masked"),
+        Cell(4, "t", "r", "c", "n", "20"),
+        Cell(5, "t", "r", "d", "estimate", "2.000e+04"),
+    ]
+    assert render_text(cells).splitlines()[2].split() == [
+        "r",
+        "count:20",
+        "count:masked",
+        "n:20",
+        "estimate:20000",
+    ]
+
+
+def test_shape_cells_show_the_kind_alone() -> None:
+    cells = [
+        Cell(2, "t", "r", "a", "count", ""),
+        Cell(3, "t", "r", "b", "n", ""),
+        Cell(4, "t", "r", "c", "estimate", ""),
+        Cell(5, "t", "r", "d", "label", "x"),
+    ]
+    assert render_text(cells).splitlines()[2].split() == [
+        "r",
+        "count",
+        "n",
+        "estimate",
+        'label:"x"',
+    ]
+
+
+def test_list_form_shows_the_kind() -> None:
+    cells = [Cell(i + 2, "t", f"r{i}", f"c{i}", "count", "masked") for i in range(5)]
+    assert render_text(cells).splitlines()[2].split() == ["r0", "c0", "count:masked"]

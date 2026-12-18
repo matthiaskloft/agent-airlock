@@ -45,6 +45,7 @@ def test_exact_argv() -> None:
         "--user=65534:65534",
         "--tmpfs=/tmp:rw,noexec,nosuid,size=1g",
         "--memory=8g",
+        "--memory-swap=8g",
         "--pids-limit=512",
         "--env=HOME=/tmp",
         "--workdir=/code",
@@ -52,6 +53,7 @@ def test_exact_argv() -> None:
         "--volume=/srv/x/data:/data:ro",
         "--volume=/srv/x/out:/out:rw",
         "--pull=never",
+        "--http-proxy=false",
         DIGEST,
         "tool",
         "render",
@@ -68,6 +70,7 @@ def test_exact_argv() -> None:
         "--security-opt=no-new-privileges",
         "--rm",
         "--pull=never",
+        "--http-proxy=false",
         "--volume=/srv/x/data:/data:ro",
         "--volume=/srv/x/code:/code:ro",
     ],
@@ -174,7 +177,7 @@ def test_nul_in_entry() -> None:
         argv(config=config)
 
 
-@pytest.mark.parametrize("memory", ["", "8", "8G", "0g", "8g\n", "-1g", "8 g"])
+@pytest.mark.parametrize("memory", ["", "8", "8G", "0g", "8g\n", "-1g", "8 g", "1234567m"])
 def test_bad_memory(memory: str) -> None:
     config = make_config(run=RunSettings(entry=("t",), steps=("a",), memory=memory))
     with pytest.raises(RunnerError):
@@ -209,3 +212,17 @@ def test_paths_overlap_ignoring_case(paths: RunPaths) -> None:
 
 def test_paths_differing_beyond_case_allowed() -> None:
     assert argv(RunPaths(code="/srv/x/Code", data="/srv/x/datA", out="/srv/x/OUT"))
+
+
+@pytest.mark.parametrize("memory", ["256m", "999999g"])
+def test_swap_equals_memory(memory: str) -> None:
+    config = make_config(run=RunSettings(entry=("t",), steps=("a",), memory=memory))
+    result = argv(config=config)
+    assert f"--memory={memory}" in result
+    assert f"--memory-swap={memory}" in result
+
+
+def test_memory_pattern_is_the_configuration_pattern() -> None:
+    from agent_airlock import config, runner
+
+    assert runner._MEMORY.pattern == config.MEMORY_PATTERN

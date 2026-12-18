@@ -187,3 +187,14 @@ def test_data_and_code_are_readable(image_digest: str, folders: Folders) -> None
     done = run_in_container(image_digest, folders, "cat /data/sample.txt /code/main.txt; pwd")
     assert done.returncode == 0, explain(done)
     assert text(done).splitlines() == [DATA_TEXT, CODE_TEXT, "/code"]
+
+
+def test_no_capabilities_and_no_new_privileges(image_digest: str, folders: Folders) -> None:
+    done = run_in_container(
+        image_digest, folders, "grep -E '^(CapEff|NoNewPrivs):' /proc/self/status"
+    )
+    assert done.returncode == 0, explain(done)
+    fields = dict(line.split(":", 1) for line in text(done).splitlines())
+    assert set(fields) == {"CapEff", "NoNewPrivs"}, text(done)
+    assert set(fields["CapEff"].strip()) == {"0"}, "the process has effective capabilities"
+    assert fields["NoNewPrivs"].strip() == "1", "no_new_privs is not set"

@@ -1,9 +1,13 @@
 # Reference writer for the export file (docs/formats.md, section 2). Base R only.
 #
-# A project sources this file and writes its results through these functions. They make the one
-# allowed spelling of each value and stop with an error for anything the gate would refuse, so
-# a mistake shows up where the file is written. The gate checks the file again; this is not a
-# substitute for it.
+# A project sources this file and writes its results through these functions. The value
+# functions (airlock_estimate, airlock_n, airlock_count, airlock_label) make only the one allowed
+# spelling of each value and stop with an error for input they cannot spell, so such a mistake
+# shows up where the file is written. airlock_cell and airlock_write check names, kinds,
+# printable ASCII and duplicates, and require counts to come from airlock_count; they do not
+# check any other value against its kind: a cell built by hand (say kind "n" with value "7") is
+# written as given, and the gate refuses the file. The gate always checks the file again; this
+# writer is not a substitute for it.
 #
 #   source("airlock_export.R")
 #   cells <- list(
@@ -14,6 +18,8 @@
 #   airlock_write(cells, "export.tsv")
 #
 # The digits and bases passed here must be the values of the project's configuration file.
+# n: airlock_n(x, base) gives the nearest multiple of base, halves rounded up, and stops on a
+# number that is not whole.
 # Counts: airlock_count(x, mask_below, base) gives the word masked for 1 to mask_below - 1,
 # 0 for 0, and for mask_below and above the nearest multiple of base (half up); base 1 gives the
 # exact count. mask_below must be a multiple of base. Run times are reported as estimates.
@@ -101,7 +107,11 @@ airlock_estimate <- function(x, digits) {
   if (x < 0) {
     .airlock_stop(what, " must not be negative")
   }
-  rounded <- round(as.numeric(x) / base) * base
+  if (x != floor(x)) {
+    .airlock_stop(what, " must be a whole number")
+  }
+  # Half up, as in airlock_count (round() in R rounds halves to even).
+  rounded <- floor(as.numeric(x) / base + 0.5) * base
   if (rounded > 999999999) {
     .airlock_stop(what, " has more than nine digits")
   }
@@ -194,19 +204,21 @@ airlock_write <- function(cells, path) {
   if (!is.list(cells) || length(cells) < 1L) {
     .airlock_stop("no cells")
   }
-  lines <- "table\trow\tcolumn\tkind\tvalue"
-  seen <- character(0)
-  for (cell in cells) {
+  # Vectors of known length and one hashed duplicate check: linear in the number of cells.
+  keys <- character(length(cells))
+  lines <- character(length(cells) + 1L)
+  lines[1L] <- "table\trow\tcolumn\tkind\tvalue"
+  for (i in seq_along(cells)) {
+    cell <- cells[[i]]
     if (!inherits(cell, "airlock_cell")) {
       .airlock_stop("a cell must be made with airlock_cell")
     }
     cell <- .airlock_cell(cell$table, cell$row, cell$column, cell$kind, cell$value, TRUE)
-    key <- paste(cell$table, cell$row, cell$column, sep = "\t")
-    if (key %in% seen) {
-      .airlock_stop("two cells have the same table, row and column")
-    }
-    seen <- c(seen, key)
-    lines <- c(lines, paste(key, cell$kind, cell$value, sep = "\t"))
+    keys[i] <- paste(cell$table, cell$row, cell$column, sep = "\t")
+    lines[i + 1L] <- paste(keys[i], cell$kind, cell$value, sep = "\t")
+  }
+  if (anyDuplicated(keys) > 0L) {
+    .airlock_stop("two cells have the same table, row and column")
   }
   bytes <- charToRaw(paste0(paste(lines, collapse = "\n"), "\n"))
   codes <- as.integer(bytes)

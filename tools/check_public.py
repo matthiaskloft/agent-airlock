@@ -1,8 +1,9 @@
 """Fail on content that must not be committed to a repository that is meant to become public.
 
-Scans the files git tracks (or, with `--staged`, the content staged for the next commit) for
-personal paths, e-mail addresses and secret tokens. It prints the file, the line number and the
-name of the rule. It never prints the text that matched.
+Scans the files git tracks (or, with `--staged`, the content staged for the next commit), their
+names as well as their content, for personal paths, e-mail addresses and secret tokens. It prints
+the file, the line number and the name of the rule; a finding in a file name is shown as
+`<file name N>:0`. It never prints the text that matched.
 
 Standard library only. Exit status: 0 clean, 1 findings, 2 the scan itself could not be made.
 """
@@ -30,8 +31,12 @@ _NOT_PART_OF_WORD = r"(?<![A-Za-z0-9_.~-])"
 _PATH_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("windows_user_path", re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+" + _PATH_NAME, re.IGNORECASE)),
     ("wsl_user_path", re.compile(r"/mnt/[A-Za-z]/Users/" + _PATH_NAME, re.IGNORECASE)),
-    ("home_path", re.compile(_NOT_PART_OF_WORD + r"/home/" + _PATH_NAME + "/")),
-    ("mac_user_path", re.compile(_NOT_PART_OF_WORD + r"/Users/" + _PATH_NAME + "/")),
+    (
+        "gitbash_user_path",
+        re.compile(_NOT_PART_OF_WORD + r"/[A-Za-z]/Users/" + _PATH_NAME, re.IGNORECASE),
+    ),
+    ("home_path", re.compile(_NOT_PART_OF_WORD + r"/home/" + _PATH_NAME)),
+    ("mac_user_path", re.compile(_NOT_PART_OF_WORD + r"/Users/" + _PATH_NAME)),
 )
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
@@ -132,7 +137,13 @@ def scan_repository(root: Path, *, staged: bool) -> list[Finding]:
         names = _names(_git(root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"))
     else:
         names = _names(_git(root, "ls-files", "-z"))
-    for name in names:
+    for index, name in enumerate(names, start=1):
+        # The name itself is scanned too. It is reported by its position in the list of files
+        # (git ls-files order, or the staged list), so that the matched text is not printed.
+        if scan_text(name):
+            findings.extend(
+                Finding(f"<file name {index}>", 0, rule) for _line, rule in scan_text(name)
+            )
         data = _git(root, "show", f":{name}") if staged else _read_working_file(root, name)
         if data is None:
             continue

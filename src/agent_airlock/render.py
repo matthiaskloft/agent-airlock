@@ -16,12 +16,15 @@ def _printable(text: str) -> str:
 
 
 def _shown(cell: Cell) -> str:
-    if cell.kind == "estimate":
-        return rules.estimate_to_plain(cell.value)
+    """The kind, a colon and the value, so that the kind is visible where a person approves."""
     if cell.kind == "label":
         # Quoted, so that a label cannot pass for a number, for NA or for two cells.
-        return '"' + cell.value + '"'
-    return cell.value
+        return 'label:"' + cell.value + '"'
+    if cell.value == "":
+        return cell.kind  # a shape: the cell has a kind but no value yet
+    if cell.kind == "estimate":
+        return "estimate:" + rules.estimate_to_plain(cell.value)
+    return cell.kind + ":" + cell.value
 
 
 def render_text(cells: Sequence[Cell]) -> str:

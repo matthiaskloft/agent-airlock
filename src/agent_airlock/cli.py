@@ -1,4 +1,4 @@
-"""The `airlock` command. Each subcommand reads; none changes the host or releases anything."""
+"""The `airlock` command. No subcommand releases anything; only `shape --out` writes a file."""
 
 from __future__ import annotations
 
@@ -11,18 +11,24 @@ from pathlib import Path
 from agent_airlock import export, ledger, render, shape
 from agent_airlock.config import Config, ConfigError, load_config, settings_hash, settings_text
 from agent_airlock.export import Finding
+from agent_airlock.files import READ_CODES, ReadError, read_limited
 from agent_airlock.hosts import windows
 
 EXIT_OK = 0
-EXIT_REFUSED = 1
-EXIT_USAGE = 2
+EXIT_REFUSED = 1  # the input was read and refused
+EXIT_USAGE = 2  # the command could not run: bad arguments, configuration or an unreadable file
+
+# At most this many findings are printed; the rest are counted.
+MAX_FINDINGS_SHOWN = 20
 
 
 def _print_findings(findings: Sequence[Finding]) -> None:
-    for f in findings:
+    for f in findings[:MAX_FINDINGS_SHOWN]:
         where = "file" if f.line == 0 else f"line {f.line}"
         field = f" ({f.field})" if f.field else ""
         print(f"refused: {where}: {f.code}{field}")
+    if len(findings) > MAX_FINDINGS_SHOWN:
+        print(f"and {len(findings) - MAX_FINDINGS_SHOWN} more")
 
 
 def _print_settings(config: Config) -> None:
@@ -33,22 +39,17 @@ def _print_settings(config: Config) -> None:
 _HASH = re.compile(r"[0-9a-f]{64}")
 
 
-def _read(path: Path, limit: int) -> bytes | int:
-    """The bytes of a file, or the exit code. A file above `limit` bytes is never loaded."""
+def _read(path: Path, limit: int, what: str) -> bytes | int:
+    """The bytes of a regular file, or the exit code. More than `limit` bytes are never loaded."""
     try:
-        size = path.stat().st_size
-        if size > limit:
+        return read_limited(path, limit)
+    except ReadError as err:
+        if str(err) == "too_large":
             print("refused: file: too_large")
             return EXIT_REFUSED
-        with path.open("rb") as handle:
-            data = handle.read(limit + 1)
-    except OSError:
-        print(f"cannot read {path.name}", file=sys.stderr)
+        # The path is not printed: it is the caller's text and may not be printable.
+        print(f"cannot read the {what} file: {err}", file=sys.stderr)
         return EXIT_USAGE
-    if len(data) > limit:  # the file grew after stat
-        print("refused: file: too_large")
-        return EXIT_REFUSED
-    return data
 
 
 def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
@@ -63,7 +64,7 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
 
 def cmd_shape(config: Config, args: argparse.Namespace) -> int:
     """Print the shape of an export made on stand-in data, for approval."""
-    data = _read(args.export, export.max_bytes(config.export.max_lines))
+    data = _read(args.export, export.max_bytes(config.export.max_lines), "export")
     if isinstance(data, int):
         return data
     cells, findings = export.parse_export(data, config.export)
@@ -71,7 +72,11 @@ def cmd_shape(config: Config, args: argparse.Namespace) -> int:
         _print_findings(findings)
         return EXIT_REFUSED
     if args.out is not None:
-        args.out.write_bytes(shape.shape_bytes(cells))
+        try:
+            args.out.write_bytes(shape.shape_bytes(cells))
+        except (OSError, ValueError):
+            print("cannot write the shape file", file=sys.stderr)
+            return EXIT_USAGE
     print(render.render_text(cells))
     _print_settings(config)
     print(f"shape {shape.shape_hash(cells)}")
@@ -83,7 +88,7 @@ def cmd_check(config: Config, args: argparse.Namespace) -> int:
     if type(args.shape_hash) is not str or _HASH.fullmatch(args.shape_hash) is None:
         print("refused: --shape-hash is not 64 lower-case hex digits")
         return EXIT_USAGE
-    approved_data = _read(args.shape, shape.MAX_SHAPE_BYTES)
+    approved_data = _read(args.shape, shape.MAX_SHAPE_BYTES, "shape")
     if isinstance(approved_data, int):
         return approved_data
     approved, shape_findings = shape.parse_shape(approved_data)
@@ -93,7 +98,7 @@ def cmd_check(config: Config, args: argparse.Namespace) -> int:
     if shape.shape_hash(approved) != args.shape_hash:
         print("refused: the shape file does not have the approved hash")
         return EXIT_REFUSED
-    data = _read(args.export, export.max_bytes(config.export.max_lines))
+    data = _read(args.export, export.max_bytes(config.export.max_lines), "export")
     if isinstance(data, int):
         return data
     cells, findings = export.parse_export(data, config.export)
@@ -112,6 +117,9 @@ def cmd_ledger_verify(_config: Config, args: argparse.Namespace) -> int:
     try:
         entries = ledger.verify(args.ledger)
     except ledger.LedgerError as err:
+        if str(err) in READ_CODES:  # the file could not be read: nothing was checked
+            print(f"cannot read the ledger file: {err}", file=sys.stderr)
+            return EXIT_USAGE
         print(f"refused: {err}")
         return EXIT_REFUSED
     print(f"{len(entries)} entries; head {ledger.head(args.ledger)}")
@@ -123,7 +131,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", type=Path, default=Path("airlock.toml"))
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("doctor", help="report what the host has and lacks; changes nothing")
+    p = sub.add_parser(
+        "doctor", help="report what the host has and lacks; issues only read commands"
+    )
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("shape", help="show the shape of an export made on stand-in data")

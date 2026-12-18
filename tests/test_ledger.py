@@ -383,3 +383,60 @@ def test_append_bad_path_type(path: Any) -> None:
 def test_append_path_with_null_byte(tmp_path: Path) -> None:
     with pytest.raises(LedgerError):
         append(tmp_path / "a\x00b", now=T0, **GOOD)
+
+
+def test_approved_export_without_hash_refused(tmp_path: Path) -> None:
+    p = tmp_path / "l.jsonl"
+    with pytest.raises(LedgerError, match="export_without_hash"):
+        add(p, purpose="export", file="", sha256="", size=0)
+    # A refused export may have no file; an approved one with a hash passes.
+    add(p, 0, purpose="export", decision="refused", file="", sha256="", size=0)
+    add(p, 1, purpose="export", file="export.tsv")
+    assert len(verify(p)) == 2
+
+
+def test_verify_refuses_approved_export_without_hash(tmp_path: Path) -> None:
+    p = tmp_path / "l.jsonl"
+    add(p, purpose="export", decision="refused", file="", sha256="", size=0)
+    data = p.read_bytes().replace(b'"decision":"refused"', b'"decision":"approved"')
+    p.write_bytes(data)
+    with pytest.raises(LedgerError, match="line 1: export_without_hash"):
+        verify(p)
+
+
+def test_append_refuses_time_before_last_line(tmp_path: Path) -> None:
+    p = tmp_path / "l.jsonl"
+    add(p, 10)
+    add(p, 10)  # the same second is allowed
+    with pytest.raises(LedgerError, match="time_order"):
+        add(p, 9)
+    assert len(verify(p)) == 2
+
+
+def test_verify_refuses_time_before_previous_line(tmp_path: Path) -> None:
+    p = tmp_path / "l.jsonl"
+    add(p, 0)
+    first = p.read_bytes()
+    add(p, 0)
+    second = p.read_bytes()[len(first) :]
+    later = first.replace(b"03:04:05Z", b"03:04:06Z")
+    # Rebuild a chain whose second line is earlier than the first, with valid hashes.
+    earlier = second.replace(
+        hashlib.sha256(first).hexdigest().encode(), hashlib.sha256(later).hexdigest().encode()
+    )
+    p.write_bytes(later + earlier)
+    with pytest.raises(LedgerError, match="line 2: time_order"):
+        verify(p)
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "symlink"), reason="no symlinks")
+def test_symlinked_ledger_is_not_read(tmp_path: Path) -> None:
+    target = tmp_path / "real.jsonl"
+    add(target)
+    link = tmp_path / "l.jsonl"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("this platform cannot create a symlink here")
+    with pytest.raises(LedgerError, match="not_regular"):
+        verify(link)

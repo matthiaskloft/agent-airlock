@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from pathlib import Path
 
@@ -163,3 +164,92 @@ def test_missing_export_is_a_usage_error(project: Path) -> None:
 
 def test_ledger_verify_of_an_absent_ledger(project: Path) -> None:
     assert run(project, "ledger-verify", str(project / "ledger.jsonl")) == cli.EXIT_OK
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x = " + "[" * 100000,  # RecursionError inside tomllib
+        "x = " + "1" * 5000,  # ValueError: integer string too long
+        "\n" * (64 * 1024 + 1),  # above the size limit
+        "\xff",  # the byte 0xff: not UTF-8
+    ],
+)
+def test_hostile_config_is_a_usage_error(
+    tmp_path: Path, text: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "airlock.toml"
+    config.write_bytes(text.encode("latin-1"))
+    assert cli.main(["--config", str(config), "ledger-verify", str(tmp_path / "l")]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("configuration: ") and err.count("\n") == 1
+
+
+def test_unwritable_out_is_a_usage_error(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    preview = write(project, "preview.tsv", PREVIEW)
+    target = project / "absent" / "folder" / "approved.shape"
+    capsys.readouterr()
+    assert run(project, "shape", preview, "--out", str(target)) == cli.EXIT_USAGE
+    assert capsys.readouterr().err == "cannot write the shape file\n"
+
+
+def test_at_most_twenty_findings_are_printed(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lines = "".join(f"tab1\trow{i}\tn\tn\t7\n" for i in range(50))
+    bad = write(project, "export.tsv", HEADER + lines)
+    capsys.readouterr()
+    assert run(project, "shape", bad) == cli.EXIT_REFUSED
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 21
+    assert all(line.startswith("refused: line ") for line in out[:20])
+    assert out[20] == "and 30 more"
+
+
+def test_twenty_findings_have_no_more_line(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lines = "".join(f"tab1\trow{i}\tn\tn\t7\n" for i in range(20))
+    bad = write(project, "export.tsv", HEADER + lines)
+    capsys.readouterr()
+    assert run(project, "shape", bad) == cli.EXIT_REFUSED
+    assert len(capsys.readouterr().out.splitlines()) == 20
+
+
+def symlink_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform cannot create a symlink here")
+
+
+def test_symlinked_export_is_not_read(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    target = Path(write(project, "preview.tsv", PREVIEW))
+    link = project / "link.tsv"
+    symlink_or_skip(link, target)
+    capsys.readouterr()
+    assert run(project, "shape", str(link)) == cli.EXIT_USAGE
+    assert "not_regular" in capsys.readouterr().err
+
+
+def test_symlinked_shape_and_config_are_not_read(project: Path) -> None:
+    shape_file, digest = make_shape(project)
+    real = write(project, "export.tsv", REAL)
+    link = project / "link.shape"
+    symlink_or_skip(link, Path(shape_file))
+    assert check(project, real, str(link), digest) == cli.EXIT_USAGE
+    config_link = project / "link.toml"
+    config_link.symlink_to(project / "airlock.toml")
+    assert cli.main(["--config", str(config_link), "shape", real]) == cli.EXIT_USAGE
+
+
+def test_folder_as_export_is_not_read(project: Path) -> None:
+    assert run(project, "shape", str(project)) == cli.EXIT_USAGE
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+def test_fifo_export_does_not_hang(project: Path) -> None:
+    fifo = project / "pipe.tsv"
+    os.mkfifo(fifo)
+    assert run(project, "shape", str(fifo)) == cli.EXIT_USAGE
+    assert run(project, "ledger-verify", str(fifo)) == cli.EXIT_USAGE

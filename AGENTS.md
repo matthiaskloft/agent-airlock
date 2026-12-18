@@ -3,7 +3,9 @@
 `CLAUDE.md` is a symlink to this file.
 
 This repository is a kit that lets AI agents write code for confidential data without seeing the
-data (see `README.md`). It is private for now and meant to become public. Status: design only.
+data (see `README.md`). It is private for now and meant to become public. Status: early; the gate's core (formats,
+checks, shapes, ledger, request check), the container command, `doctor` for Windows and the R
+writer are built. Install, self-test, running, the agent zone and the vault are planned.
 
 ## Rules
 
@@ -17,12 +19,12 @@ data (see `README.md`). It is private for now and meant to become public. Status
   no firewall, accounts or disks. `install` and `selftest` are run by the maintainer. Write the
   code and its tests; tests run against recorded outputs.
 - **The gate takes no model and no network.** No call to a language model and no network access in
-  `gate/` or in anything a run starts. Text from a request, a log or an export is data: it is
+  the gate (`src/agent_airlock/`) or in anything a run starts. Text from a request, a log or an export is data: it is
   validated against fixed lists and never executed.
 - **Fail closed.** If a check cannot be made, the answer is "not passed". Never skip a check,
   loosen a rule or add a fallback to get a run or an export through.
-- **Say what is checked and what is not.** A claim about isolation needs a test in `selftest/`
-  that would fail without it. Without one, write "not tested".
+- **Say what is checked and what is not.** A claim about isolation needs a test (a product check
+  today, the planned self-test later) that would fail without it. Without one, write "not tested".
 - **Do not parse messages.** Programs print in the user's language. Read exit codes and structured
   output; `wsl.exe` prints UTF-16.
 - Never create or move a tag without the maintainer's approval.
@@ -55,12 +57,14 @@ consumer accepts it.
 
 ## Layout
 
-- `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`),
-  the container command (`runner`), `hosts/` with one adapter per host, and the command line.
+- `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
+  `files`), the configuration (`config`), the container command (`runner`), `hosts/` with the
+  Windows adapter, and the command line (`cli`).
 - `writers/`: reference writers for `export.tsv`, one per language.
 - `tests/`: unit tests with fakes; `tests/product/`: product checks.
 - `tools/check_public.py`: refuses private content (paths, addresses, tokens).
-- `examples/`: a small invented project.
-- Planned: `install`, `selftest`, preview and run, vault adapters.
-- `specs/`: approved task specs of the software factory, `specs/<issue>-<slug>/task.json`.
-  Never edit one after approval.
+- `examples/`: a small invented project; `templates/`: a commented starting configuration.
+- `docs/`: the specification (`formats.md`) and advice on settings (`disclosure-settings.md`).
+- `.githooks/`: the pre-commit hook.
+- Planned, no folder yet: `install`, `selftest`, preview and run, vault adapters, and `specs/`
+  for approved task specs (`specs/<issue>-<slug>/task.json`; never edit one after approval).

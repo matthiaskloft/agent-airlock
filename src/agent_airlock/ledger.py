@@ -11,8 +11,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agent_airlock.files import ReadError, read_limited
+
 ZERO_HASH = "0" * 64
 MAX_SIZE = 2**53
+# A ledger above this size is not read.
+MAX_LEDGER_BYTES = 64 * 1024 * 1024
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -106,6 +110,8 @@ def _validate(obj: dict[str, Any]) -> str | None:
         return "bad_sha256"
     if (file == "") != (digest == ""):
         return "file_hash_mismatch"
+    if obj["purpose"] == "export" and obj["decision"] == "approved" and digest == "":
+        return "export_without_hash"  # an approved export must name the bytes approved
     commit = obj["commit"]
     if not _is_str(commit) or (commit != "" and _COMMIT.fullmatch(commit) is None):
         return "bad_commit"
@@ -139,11 +145,11 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _read(path: Path) -> bytes:
     try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return b""
-    except (OSError, ValueError):  # ValueError: a path with a null byte
-        raise LedgerError("unreadable") from None
+        return read_limited(path, MAX_LEDGER_BYTES)
+    except ReadError as err:
+        if str(err) == "absent":
+            return b""
+        raise LedgerError(str(err)) from None
 
 
 def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
@@ -156,6 +162,7 @@ def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
     lines = data.split(b"\n")[:-1]
     entries: list[Entry] = []
     prev = ZERO_HASH
+    last_time = ""
     for number, raw in enumerate(lines, start=1):
         line = raw + b"\n"
         if not line.isascii():
@@ -175,6 +182,10 @@ def _verify_bytes(data: bytes) -> tuple[tuple[Entry, ...], str]:
             raise LedgerError(f"line {number}: bad_seq")
         if obj["prev"] != prev:
             raise LedgerError(f"line {number}: bad_prev")
+        # The format makes text order time order.
+        if obj["time"] < last_time:
+            raise LedgerError(f"line {number}: time_order")
+        last_time = obj["time"]
         entries.append(Entry(**obj))
         prev = hashlib.sha256(line).hexdigest()
     return tuple(entries), prev
@@ -257,6 +268,8 @@ def append(
     code = _validate(obj)
     if code is not None:
         raise LedgerError(code)
+    if entries and stamp < entries[-1].time:
+        raise LedgerError("time_order")
     line = _serialise(obj)
     try:
         with path.open("ab") as handle:

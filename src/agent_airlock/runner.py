@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from agent_airlock.config import Config
+from agent_airlock.config import MEMORY_PATTERN, Config
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-_MEMORY = re.compile(r"[1-9][0-9]{0,8}[mg]")
+_MEMORY = re.compile(MEMORY_PATTERN)
 _PIDS_MIN = 16
 _PIDS_MAX = 65536
 
@@ -88,6 +88,8 @@ def podman_argv(config: Config, paths: RunPaths, image_digest: str) -> list[str]
         "--user=65534:65534",
         "--tmpfs=/tmp:rw,noexec,nosuid,size=1g",
         f"--memory={run.memory}",
+        # Equal to --memory: no swap on top of the memory limit.
+        f"--memory-swap={run.memory}",
         f"--pids-limit={run.pids}",
         "--env=HOME=/tmp",
         "--workdir=/code",
@@ -95,6 +97,8 @@ def podman_argv(config: Config, paths: RunPaths, image_digest: str) -> list[str]
         f"--volume={paths.data}:/data:ro",
         f"--volume={paths.out}:/out:rw",
         "--pull=never",
+        # Podman otherwise copies the host's proxy variables into the container.
+        "--http-proxy=false",
         image_digest,
         *entry,
     ]

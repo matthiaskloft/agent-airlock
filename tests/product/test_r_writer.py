@@ -47,6 +47,9 @@ WHOLE: tuple[tuple[str, str, str], ...] = (
     ("n_rounded", "airlock_n(1234567, N_BASE)", "1234570"),
     ("n_int", "airlock_n(250L, N_BASE)", "250"),
     ("n_max", "airlock_n(999999990, N_BASE)", "999999990"),
+    ("n_half_up", "airlock_n(25, N_BASE)", "30"),
+    ("n_half_up_odd", "airlock_n(15, N_BASE)", "20"),
+    ("n_below_half", "airlock_n(24, N_BASE)", "20"),
 )
 # name, R expression, expected text (mask_below 10, base 1: exact counts)
 COUNTS: tuple[tuple[str, str, str], ...] = (
@@ -185,7 +188,7 @@ def test_rounded_counts_pass_the_gate_with_count_base(rscript: str, tmp_path: Pa
     assert refused
 
 
-@pytest.mark.parametrize("digits", range(1, 7))
+@pytest.mark.parametrize("digits", range(1, 9))
 def test_gate_accepts_ordinary_and_hostile_numbers(
     export_for: Callable[[int], tuple[bytes, tuple[Cell, ...]]], digits: int
 ) -> None:
@@ -193,7 +196,7 @@ def test_gate_accepts_ordinary_and_hostile_numbers(
     assert len(cells) == len(ESTIMATES) + len(WHOLE) + len(COUNTS) + len(LABELS)
 
 
-@pytest.mark.parametrize("digits", range(1, 7))
+@pytest.mark.parametrize("digits", range(1, 9))
 def test_estimates_read_back_to_the_stated_digits(
     export_for: Callable[[int], tuple[bytes, tuple[Cell, ...]]], digits: int
 ) -> None:
@@ -293,6 +296,8 @@ ERRORS: tuple[tuple[str, str], ...] = (
     ("n_nan", "airlock_n(NaN, 10)"),
     ("n_na", "airlock_n(NA, 10)"),
     ("n_ten_digits", "airlock_n(1e10, 10)"),
+    ("n_fraction", "airlock_n(2.5, 10)"),
+    ("n_half_fraction", "airlock_n(24.9, 10)"),
     ("count_na", "airlock_count(NA, 10, 1)"),
     ("count_nan", "airlock_count(NaN, 10, 1)"),
     ("count_inf", "airlock_count(Inf, 10, 1)"),
@@ -350,3 +355,22 @@ def test_write_refuses_duplicate_cells_and_no_cells(rscript: str, tmp_path: Path
         done = run_r(rscript, script, out, 4)
         assert done.returncode != 0
         assert not out.exists()
+
+
+def test_write_takes_linear_time_for_many_cells(rscript: str, tmp_path: Path) -> None:
+    """100000 cells: the earlier quadratic writer took about two minutes, a linear one seconds."""
+    body = (
+        "cells <- lapply(seq_len(100000), function(i) "
+        'airlock_cell("t", paste0("r", i), "c", "n", airlock_n(i, N_BASE)))\n'
+        "airlock_write(cells, out)\n"
+    )
+    script, out = tmp_path / "driver.R", tmp_path / "export.tsv"
+    script.write_text(driver(body), encoding="ascii", newline="\n")
+    done = subprocess.run(
+        [rscript, "--vanilla", str(script), str(WRITER), str(out), "4"],
+        capture_output=True,
+        check=False,
+        timeout=45,
+    )
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    assert out.read_bytes().count(b"\n") == 100001
