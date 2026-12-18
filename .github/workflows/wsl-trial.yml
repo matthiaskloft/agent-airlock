@@ -54,3 +54,62 @@ jobs:
         if: steps.image.outcome == 'success'
         shell: pwsh
         run: uv run python .github/wsl_trial.py "$env:RUNNER_TEMP\image.tar.gz" "$env:RUNNER_TEMP\wsl\airlock-trial"
+
+  windows-install:
+    # The Windows half of install for real (apply mode, on a disposable machine), which calls
+    # the Linux half inside the runner instance; then doctor, the agent part of the self-test,
+    # the runner part inside the runner instance, and whether the agent can start a Windows
+    # program with interop off. It can never block a pull request: the job continues on error,
+    # and so does every check, so that one run shows all of them.
+    name: Windows half for real (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      # Pinned: Ubuntu 24.04 WSL root file system of 2024-04-23; hash from Canonical's SHA256SUMS
+      # in the same folder. Podman comes from the Ubuntu archive during install (4.9).
+      IMAGE_URL: https://cloud-images.ubuntu.com/wsl/releases/noble/20240423/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz
+      IMAGE_SHA256: 8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: Download and verify the pinned image
+        shell: pwsh
+        run: |
+          curl.exe --fail --location --output "$env:RUNNER_TEMP\ubuntu.tar.gz" $env:IMAGE_URL
+          $got = (Get-FileHash "$env:RUNNER_TEMP\ubuntu.tar.gz" -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:IMAGE_SHA256) { "hash mismatch: $got"; exit 1 }
+          "hash ok"
+      - name: Build the kit's wheel and pin it, with the image, in a configuration
+        shell: pwsh
+        run: |
+          uv build --wheel --out-dir "$env:RUNNER_TEMP\dist"
+          $wheel = (Get-ChildItem "$env:RUNNER_TEMP\dist\*.whl").FullName
+          "WHEEL=$wheel" >> $env:GITHUB_ENV
+          uv run python .github/runner_ci.py write-config $wheel "$env:RUNNER_TEMP\airlock.toml" $env:IMAGE_URL $env:IMAGE_SHA256
+      - name: Install (both halves, apply), into a folder whose parent does not exist yet
+        shell: pwsh
+        run: uv run python .github/runner_ci.py windows-install "$env:RUNNER_TEMP\airlock.toml" $env:WHEEL "$env:RUNNER_TEMP\ubuntu.tar.gz" "$env:RUNNER_TEMP\airlock\wsl"
+      - name: Doctor
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: uv run python .github/runner_ci.py windows-doctor "$env:RUNNER_TEMP\airlock.toml"
+      - name: Self-test, agent part (from Windows)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: uv run python .github/runner_ci.py windows-agent-selftest "$env:RUNNER_TEMP\airlock.toml"
+      - name: Self-test, runner part (inside the runner instance)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: uv run python .github/runner_ci.py windows-runner-selftest "$env:RUNNER_TEMP\airlock.toml"
+      - name: Can the agent start a Windows program with interop off?
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: uv run python .github/runner_ci.py windows-interop-probe "$env:RUNNER_TEMP\airlock.toml"

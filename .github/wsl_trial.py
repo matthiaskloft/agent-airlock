@@ -100,6 +100,17 @@ def main() -> int:
     show("binfmt status", inside("root", "/bin/cat", "/proc/sys/fs/binfmt_misc/status"))
     show("binfmt WSLInterop", inside("root", "/bin/cat", "/proc/sys/fs/binfmt_misc/WSLInterop"))
     show("cmd.exe by name, interop off", inside("root", "cmd.exe", "/c", "exit", "0"))
+    # The decisive question: with interop off in wsl.conf, can a Windows program still start?
+    # Copy whoami.exe in through stdin (no drive is mounted), make it executable and run it.
+    exe = Path(r"C:\Windows\System32\whoami.exe").read_bytes()
+    show("copy whoami.exe in", inside("root", "/usr/bin/tee", "/tmp/w.exe"), stdin=exe)
+    show("chmod whoami.exe", inside("root", "/bin/chmod", "0755", "/tmp/w.exe"))
+    done = HOST.run(inside("root", "/tmp/w.exe"))
+    print(f"== run whoami.exe, interop off: exit {done.returncode}")
+    print(f"   out | {done.stdout[:200]!r}")
+    print(f"   err | {done.stderr[:300]!r}")
+    started = done.returncode == 0 and b"\\" in done.stdout
+    print(f"RESULT: a Windows program starts with interop off: {started}")
     show("missing command as non-root (no such user)", inside("nobody", "/no/such/program"))
     return 0
 

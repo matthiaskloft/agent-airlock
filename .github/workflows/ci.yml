@@ -68,3 +68,59 @@ jobs:
       - run: uv run pytest -q -m needs_podman
         env:
           AIRLOCK_REQUIRE: "1"
+
+  runner-host-linux:
+    # The Linux half of install for real, on GitHub's disposable Ubuntu machine (apply mode is
+    # allowed here only), then doctor, the boundaries of the runner user, and the self-test as
+    # the runner user. Ubuntu 24.04 runs systemd with cgroup v2, as the runner host needs.
+    name: runner host, Linux half for real (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AIRLOCK_TEST_IMAGE: docker.io/library/busybox:stable
+      RUNNER_USER: airlock
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: Build the kit's wheel and pin it in a configuration
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+          wheel=$(ls "$RUNNER_TEMP"/dist/*.whl)
+          echo "WHEEL=$wheel" >> "$GITHUB_ENV"
+          uv run python .github/runner_ci.py write-config "$wheel" "$RUNNER_TEMP/airlock.toml"
+      - name: Provision (the Linux half, apply)
+        run: uv run python .github/runner_ci.py provision "$RUNNER_TEMP/airlock.toml" "$WHEEL"
+      - name: Provision again changes nothing that exists
+        run: uv run python .github/runner_ci.py provision "$RUNNER_TEMP/airlock.toml" "$WHEEL"
+      - name: Doctor
+        run: uv run python .github/runner_ci.py doctor "$RUNNER_TEMP/airlock.toml"
+      - name: Boundaries of the runner user
+        run: |
+          set -u
+          as_runner() { sudo -n -u "$RUNNER_USER" -- "$@"; }
+          for path in /opt/airlock/venv/bin/airlock /opt/airlock/wheels /etc/airlock/airlock.toml \
+                      /etc/airlock/kit.sha256 /usr/local/bin/airlock; do
+            if as_runner test -w "$path"; then echo "runner can write $path"; exit 1; fi
+          done
+          as_runner test -w /srv/airlock/out || { echo "output area not writable"; exit 1; }
+          as_runner test -w /var/lib/airlock || { echo "ledger folder not writable"; exit 1; }
+          stat --file-system --format='%T %b %S %c' /srv/airlock/out
+          findmnt /srv/airlock/out
+          # The launcher keeps its configuration: no option may come before the subcommand.
+          code=0; as_runner /usr/local/bin/airlock --config /tmp/x.toml doctor || code=$?
+          test "$code" = 2 || { echo "launcher took a --config: exit $code"; exit 1; }
+          # It runs the installed kit with the fixed configuration (an unreadable ledger: 2).
+          code=0; as_runner /usr/local/bin/airlock ledger-verify /nonexistent || code=$?
+          test "$code" = 2 || { echo "launcher did not run the kit: exit $code"; exit 1; }
+      - name: Self-test as the runner user
+        run: |
+          set -u
+          uid=$(id -u "$RUNNER_USER")
+          as_runner() { sudo -n -u "$RUNNER_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }
+          as_runner podman pull "$AIRLOCK_TEST_IMAGE"
+          digest="sha256:$(as_runner podman image inspect --format '{{.Id}}' "$AIRLOCK_TEST_IMAGE")"
+          install -m 0644 .github/runner_ci.py /tmp/runner_ci.py
+          cd /tmp && as_runner /opt/airlock/venv/bin/python -I /tmp/runner_ci.py selftest "$digest"
