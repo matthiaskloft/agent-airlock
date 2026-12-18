@@ -63,6 +63,14 @@ def _drain(
         size += len(chunk)
 
 
+def _feed(stream: IO[bytes], data: bytes) -> None:
+    try:
+        stream.write(data)
+        stream.close()
+    except (OSError, ValueError):
+        pass  # the process ended or was killed; its return code tells
+
+
 class RealHost:
     """The real host: subprocess without a shell, and the local file system."""
 
@@ -86,15 +94,13 @@ class RealHost:
             threading.Thread(target=_drain, args=(proc.stdout, out, over, proc), daemon=True),
             threading.Thread(target=_drain, args=(proc.stderr, err, over, proc), daemon=True),
         ]
+        if stdin is not None and proc.stdin is not None:
+            # Written by a thread, so that the timeout covers the transfer too: a process that
+            # stops reading would otherwise block this write for ever.
+            readers.append(threading.Thread(target=_feed, args=(proc.stdin, stdin), daemon=True))
         for reader in readers:
             reader.start()
         try:
-            if stdin is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(stdin)
-                    proc.stdin.close()
-                except OSError:
-                    pass  # the process ended early; its return code tells
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()

@@ -232,8 +232,11 @@ How a launch is judged, from what real WSL 2 showed (WSL 3.0.5, kernel 6.18):
   `WSLInterop` handler is still enabled, so WSL's `/init` runs as the interpreter and waits
   for the Windows side, which never connects (110 is ETIMEDOUT); it took 10 s. Only this exact
   form counts.
-- **refused, no handler** (not observed on any host yet): `Exec format error` and nothing on
-  standard output: the kernel has no handler for Windows programs at all.
+- The whole standard error must be that one record. It is a log record of WSL's own `/init`
+  (ASCII, never translated, not `wsl.exe`'s UTF-16 output), read only for its fixed shape and
+  the errno 110 in it. A kernel with no handler at all would fail with ENOEXEC, which WSL
+  reports only as prose (`Exec format error`) that depends on the language: it is not read,
+  and such a launch is `not_run`.
 - **started**: exit 0; `whoami.exe` prints `<machine>\<user>` (observed in the counter-test:
   1 s).
 - anything else, a timeout included: `not_run`.

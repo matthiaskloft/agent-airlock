@@ -15,9 +15,11 @@ How a launch ended, as observed on real WSL 2 (WSL 3.0.5, kernel 6.18, GitHub's 
 - interop off (wsl.conf `[interop] enabled = false`): exit 1, nothing on stdout, and on stderr
   `<3>WSL (<pid> - ) ERROR: UtilAcceptVsock:<line>: accept4 failed 110`. The kernel's WSLInterop
   binfmt handler stays enabled, so `/init` runs as the interpreter and waits for the Windows side,
-  which never connects (110: ETIMEDOUT). That is the refusal (REFUSED_VSOCK).
-- no binfmt handler at all: execve fails with "Exec format error" (not observed on any host yet;
-  equally a refusal, REFUSED_NO_HANDLER).
+  which never connects (110: ETIMEDOUT). That is the refusal (REFUSED_VSOCK). The line is a
+  log record of WSL's own /init on the Linux side (ASCII, never translated; not wsl.exe's
+  UTF-16 output), read only for its fixed shape and the errno number in it.
+- no binfmt handler at all would end in ENOEXEC, which WSL reports only as prose that the
+  language may change: it is not read, and such a launch is NOT_RUN.
 - interop on: whoami.exe prints `<machine>\\<user>` and exits 0 (STARTED); the counter-test at
   install observes this in the new agent instance before its wsl.conf is written.
 Anything else (a timeout, a missing or changed file, another error) is NOT_RUN: never a refusal.
@@ -44,21 +46,22 @@ RECORD_PATH = "/etc/agent-airlock-probe"
 
 STARTED = "started"
 REFUSED_VSOCK = "refused_vsock"
-REFUSED_NO_HANDLER = "refused_no_handler"
 NOT_RUN = "not_run"
-REFUSED = (REFUSED_VSOCK, REFUSED_NO_HANDLER)
+REFUSED = (REFUSED_VSOCK,)
 
 _SYSTEM_ROOT = re.compile(r"[A-Za-z]:\\[A-Za-z0-9_.-]{1,64}", re.ASCII)
 _TEMP_DIR = re.compile(r"/tmp/airlock-probe\.[A-Za-z0-9]{10}", re.ASCII)
-_VSOCK = re.compile(rb"ERROR: UtilAcceptVsock:[0-9]{1,6}: accept4 failed 110")
-_NO_HANDLER = re.compile(rb"Exec format error")
+# The whole stderr: one WSL log record, level 3, from /init, with errno 110.
+_VSOCK = re.compile(
+    rb"<3>WSL \([0-9]{1,10} - [^)\r\n]{0,64}\) "
+    rb"ERROR: UtilAcceptVsock:[0-9]{1,6}: accept4 failed 110\r?\n?"
+)
 _SIGNER = ", O=Microsoft Corporation,"
 
 REASONS = {
     STARTED: "the Windows program started",
     REFUSED_VSOCK: "WSL's interop interpreter ran but the Windows side never answered"
     " (UtilAcceptVsock: accept4 failed 110)",
-    REFUSED_NO_HANDLER: "the kernel has no handler for Windows programs (Exec format error)",
 }
 
 
@@ -71,7 +74,7 @@ class Probe:
 
 @dataclass(frozen=True)
 class Launch:
-    verdict: str  # STARTED, REFUSED_VSOCK, REFUSED_NO_HANDLER or NOT_RUN
+    verdict: str  # STARTED, REFUSED_VSOCK or NOT_RUN
     reason: str  # a fixed text of the kit
     returncode: int | None = None
     seconds: float = 0.0
@@ -147,10 +150,8 @@ def classify(returncode: int, stdout: bytes, stderr: bytes) -> tuple[str, str]:
         return STARTED, REASONS[STARTED]
     if returncode == 0:
         return STARTED, "the Windows program ran (exit 0) but printed no user name"
-    if returncode == 1 and stdout == b"" and _VSOCK.search(stderr):
+    if returncode == 1 and stdout == b"" and _VSOCK.fullmatch(stderr):
         return REFUSED_VSOCK, REASONS[REFUSED_VSOCK]
-    if stdout == b"" and _NO_HANDLER.search(stderr):
-        return REFUSED_NO_HANDLER, REASONS[REFUSED_NO_HANDLER]
     return NOT_RUN, f"the launch ended in a way the kit does not know (exit {returncode})"
 
 

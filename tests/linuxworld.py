@@ -200,13 +200,24 @@ class LinuxWorld:
             opts = self._unit_options()
             size, entries = int(opts["size"]), int(opts["nr_inodes"])
             return ok(f"{-(-size // self.page)} {self.page} {entries}\n".encode())
-        if cmd[:2] == ("stat", "--format=%u %a %F") and cmd[2].startswith("/run/user/"):
+        if name == "find" and cmd[1].startswith("/run/user/"):
+            assert cmd[2:] == (
+                "-maxdepth",
+                "0",
+                "-type",
+                "d",
+                "-uid",
+                cmd[1][10:],
+                "-perm",
+                "700",
+                "-print",
+            )
             # The user's runtime folder exists while its systemd manager runs (lingering).
-            uid = int(cmd[2].removeprefix("/run/user/"))
+            uid = int(cmd[1].removeprefix("/run/user/"))
             user = next((u for u, i in self.users.items() if i == uid), None)
             if user is None or f"{linux.LINGER_DIR}/{user}" not in self.files:
                 return fail(1)
-            return ok(f"{uid} 700 directory\n".encode())
+            return ok(f"{cmd[1]}\n".encode())
         if cmd[:2] == ("stat", "--format=%u %a"):
             if not self.mounted:
                 return fail(1)

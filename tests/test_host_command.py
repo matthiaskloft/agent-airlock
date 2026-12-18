@@ -176,3 +176,30 @@ def test_every_argv_survives_windows_quoting() -> None:
         finally:
             free(result)
         assert back == argv
+
+
+def test_the_timeout_covers_writing_standard_input() -> None:
+    """A process that never reads its input must not hold install past the timeout (found by
+    review: the write used to block before the timed wait began)."""
+    import time
+
+    from agent_airlock.hosts.command import NOT_STARTED, RealHost
+
+    child = [sys.executable, "-c", "import time; time.sleep(30)"]
+    start = time.monotonic()
+    done = RealHost().run(child, stdin=b"x" * (4 * 1024 * 1024), timeout=1)
+    assert done.returncode == NOT_STARTED
+    assert time.monotonic() - start < 15
+
+
+def test_standard_input_still_arrives_whole() -> None:
+    from agent_airlock.hosts.command import RealHost
+
+    data = bytes(range(256)) * 4096  # 1 MiB
+    child = [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdout.write(str(len(sys.stdin.buffer.read())))",
+    ]
+    done = RealHost().run(child, stdin=data, timeout=60)
+    assert (done.returncode, done.stdout) == (0, str(len(data)).encode())

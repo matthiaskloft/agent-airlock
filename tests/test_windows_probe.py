@@ -34,7 +34,9 @@ from agent_airlock.hosts import windows_probe as wp
         (1, b"", b"ERROR: UtilAcceptVsock:281: accept4 failed 111\n", wp.NOT_RUN),
         (1, b"x", VSOCK_ERROR.stderr, wp.NOT_RUN),
         (2, b"", VSOCK_ERROR.stderr, wp.NOT_RUN),
-        (1, b"", b"execvpe(/tmp/a) failed: Exec format error\n", wp.REFUSED_NO_HANDLER),
+        (1, b"", b"execvpe(/tmp/a) failed: Exec format error\n", wp.NOT_RUN),  # prose
+        (1, b"", b"x\n" + VSOCK_ERROR.stderr, wp.NOT_RUN),  # only the record, nothing else
+        (1, b"", VSOCK_ERROR.stderr.decode().encode("utf-16-le"), wp.NOT_RUN),
         (1, b"", b"execvpe(/tmp/a) failed: Permission denied\n", wp.NOT_RUN),
         (1, b"", b"", wp.NOT_RUN),
     ],

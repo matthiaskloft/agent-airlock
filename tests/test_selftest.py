@@ -424,10 +424,10 @@ def test_a_started_windows_program_fails() -> None:
     assert statuses["agent_no_windows_programs"] == "failed"
 
 
-def test_a_missing_handler_is_a_refusal() -> None:
+def test_a_missing_handler_reported_in_prose_is_not_run() -> None:
     no_handler = CommandResult(1, b"", b"execvpe(/tmp/x) failed: Exec format error\n")
     statuses = run_windows(probe=installed_probe(launch=no_handler))
-    assert statuses["agent_no_windows_programs"] == "ok"
+    assert statuses["agent_no_windows_programs"] == "not_run"
 
 
 @pytest.mark.parametrize(

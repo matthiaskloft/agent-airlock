@@ -346,10 +346,27 @@ class _Doctor:
         uid = self.uid()
         if uid is None:
             return MISSING
-        done = self._ok(self.t.root("stat", "--format=%u %a %F", f"/run/user/{uid}"))
+        # find prints the path only if it is a folder (not a link: find does not follow it),
+        # of the user, with mode exactly 700; nothing in it depends on the language.
+        path = f"/run/user/{uid}"
+        done = self._ok(
+            self.t.root(
+                "find",
+                path,
+                "-maxdepth",
+                "0",
+                "-type",
+                "d",
+                "-uid",
+                str(uid),
+                "-perm",
+                "700",
+                "-print",
+            )
+        )
         if done.returncode != 0:
             return MISSING
-        return OK if done.stdout == f"{uid} 700 directory\n".encode() else WRONG
+        return OK if done.stdout == f"{path}\n".encode() else WRONG
 
     def cgroup_delegated(self) -> str:
         uid = self.uid()
