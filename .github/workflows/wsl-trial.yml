@@ -91,6 +91,10 @@ jobs:
           $wheel = (Get-ChildItem "$env:RUNNER_TEMP\dist\*.whl").FullName
           "WHEEL=$wheel" >> $env:GITHUB_ENV
           uv run python .github/runner_ci.py write-config $wheel "$env:RUNNER_TEMP\airlock.toml" $env:IMAGE_URL $env:IMAGE_SHA256
+      - name: The launch probe's signature as the kit's check sees it (information only)
+        shell: pwsh
+        continue-on-error: true
+        run: uv run python .github/runner_ci.py probe-signature
       - name: Install (both halves, apply), into a folder whose parent does not exist yet
         shell: pwsh
         # The owner's command; the typed confirmation is both instance names.

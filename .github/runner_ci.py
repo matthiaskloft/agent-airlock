@@ -9,6 +9,7 @@ Usage:
   runner_ci.py write-config <wheel> <out.toml> [<image url> <image sha256>]
   runner_ci.py selftest <image digest>                  (Linux, as the runner user, inside)
   runner_ci.py windows-agent-selftest <config.toml>
+  runner_ci.py probe-signature                         (what the probe's check sees)
   runner_ci.py windows-runner-selftest <config.toml>    (selftest inside the runner instance)
 """
 
@@ -22,7 +23,13 @@ from pathlib import Path
 
 from agent_airlock import selftest
 from agent_airlock.config import Config, load_config
-from agent_airlock.hosts import linux, linux_install, windows, windows_selftest
+from agent_airlock.hosts import (
+    linux,
+    linux_install,
+    windows,
+    windows_probe,
+    windows_selftest,
+)
 from agent_airlock.hosts.command import RealHost
 
 CONFIG = """\
@@ -106,6 +113,32 @@ def windows_runner_selftest(config: Config, host: RealHost) -> int:
     return inner.returncode
 
 
+def probe_signature(host: RealHost) -> int:
+    """The kit's own signature command for the launch probe, and its raw answer; then more
+    fields of the same signature, for the record. Information only."""
+    source = windows_probe.probe_source(os.environ)
+    shell = windows_probe._powershell(os.environ)
+    print(f"probe {source}; powershell {shell}")
+    if source is None or shell is None:
+        return 1
+    data = host.read_bytes(source, windows_probe.MAX_PROBE_BYTES)
+    size = None if data is None else len(data)
+    print(f"read {size} bytes; PE {data is not None and windows_probe.is_pe(data)}")
+    done = host.run(windows_probe.signature_argv(shell, source))
+    print(f"exit {done.returncode}; stdout {done.stdout!r}; stderr {done.stderr[-400:]!r}")
+    more = (
+        f"$s = Get-AuthenticodeSignature -LiteralPath '{source}'; "
+        "'Status=' + $s.Status; 'StatusMessage=' + $s.StatusMessage; "
+        "'SignatureType=' + $s.SignatureType; 'IsOSBinary=' + $s.IsOSBinary; "
+        "'Subject=' + $s.SignerCertificate.Subject"
+    )
+    extra = host.run([shell, "-NoProfile", "-NonInteractive", "-Command", more])
+    print(f"exit {extra.returncode}")
+    print(extra.stdout.decode("ascii", "backslashreplace"))
+    print(extra.stderr.decode("ascii", "backslashreplace")[-400:])
+    return 0
+
+
 def main(argv: list[str]) -> int:
     command, args = argv[0], argv[1:]
     host = RealHost()
@@ -138,6 +171,8 @@ def main(argv: list[str]) -> int:
         for result in results:
             print(f"{result.status:<8}{result.name}: {result.reason}")
         return selftest.exit_code(results)
+    if command == "probe-signature":
+        return probe_signature(host)
     if command == "windows-agent-selftest":
         results = windows_selftest.agent_selftest(
             load_config(Path(args[0])), host, note=lambda line: print(f"info    {line}")
