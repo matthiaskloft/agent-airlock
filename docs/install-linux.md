@@ -31,7 +31,10 @@ not find `/usr/sbin` programs such as `useradd` otherwise; observed on WSL 3.0.5
 What this means for the zones:
 
 - The runner user can run the kit but cannot change it, its configuration or the launcher.
-  It can write only the output area and the ledger folder.
+  It can write only the output area and the ledger folder. `venv`, `pip` and `dd` create
+  files under the umask of the calling root process, so provisioning takes write access from
+  group and others explicitly (step 12 of phase B), and `doctor` checks it (on GitHub's Ubuntu
+  machine the kit's own script was writable by the runner user before this step existed).
 - The output area is capped by the kernel: its size is the project's `output_size` rounded down
   to whole pages (a tmpfs rounds up), and its inode count is `output_entries`. A tmpfs reports
   both exactly, as the runner's `check_output_area` reads them with `statvfs`. It is emptied
@@ -118,7 +121,8 @@ shared range would let another user's containers and the runner's share ids.
 | 9 | `<root> install -d -m 0755 -o root -g root /etc/airlock`, then `dd of=/etc/airlock/airlock.toml conv=excl` | the config is absent |
 | 10 | `<root> dd of=/usr/local/bin/airlock conv=excl`, then `<root> chmod 0755 /usr/local/bin/airlock` | the launcher is absent |
 | 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1 | |
-| 12 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
+| 12 | `<root> chmod -R go-w /opt/airlock /etc/airlock` | the kit, config or launcher was just written |
+| 13 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
 
 ### Never overwritten
 
@@ -202,9 +206,9 @@ issues only read commands.
 | `subids` | the user has one range of at least 65536 in each of `/etc/subuid` and `/etc/subgid`, overlapping no other entry |
 | `linger` | `/var/lib/systemd/linger/<user>` exists |
 | `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
-| `podman_rootless` | `podman info` as the user, in a clean environment started in `/` (`env -i -C /` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`; Podman changes into the current folder, which the user may not enter), shows rootless, cgroup v2 and the cgroup manager `systemd` (so each container's scope is made under the user's systemd manager, whose delegated controllers `cgroup_delegated` checks). Its `cgroupControllers` are not used: Podman reads them from the cgroup of the process that asks, which under `sudo` or `wsl.exe --exec` is the caller's |
+| `podman_rootless` | `podman info` as the user, in a clean environment started in `/` (`env -i -C /` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`; Podman changes into the current folder, which the user may not enter), shows rootless, cgroup v2, the cgroup manager `systemd` (each container's scope is made under the user's systemd manager) and the controllers `cpu`, `memory`, `pids` |
 | `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
-| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, and the wheel still has the pinned hash |
+| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o -perm /022 ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone) |
 
 ## 6 Self-test of the runner host
 

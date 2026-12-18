@@ -180,6 +180,15 @@ def launcher() -> bytes:
     ).encode("ascii")
 
 
+KIT_PATHS = (KIT_DIR, CONFIG_DIR, LAUNCHER)  # root's alone: the runner user writes none
+
+
+def find_loose() -> tuple[str, ...]:
+    """Prints the first path of the kit not owned by root or writable by group or others."""
+    return ("find", *KIT_PATHS, "(", "!", "-user", "root", "-o", "-perm", "/022", ")", "-print",
+            "-quit")  # fmt: skip
+
+
 def kit_pin(wheel: str, sha256: str) -> bytes:
     """The record of the installed kit, in the form `sha256sum --check` reads."""
     return f"{sha256}  {WHEEL_DIR}/{wheel}\n".encode("ascii")
@@ -374,13 +383,17 @@ class _Doctor:
             rootless = host["security"]["rootless"]
             version = host["cgroupVersion"]
             manager = host["cgroupManager"]
+            controllers = host["cgroupControllers"]
         except (ValueError, KeyError, TypeError, IndexError, RecursionError):
             return WRONG
-        # Not host.cgroupControllers: podman reads those from the cgroup of the process that
-        # asks (/proc/self/cgroup), which under sudo or wsl.exe --exec is the caller's, not
-        # where containers go. With the systemd manager a container's scope is made under
-        # user@<uid>.service, whose controllers cgroup_delegated checks.
-        return OK if rootless is True and version == "v2" and manager == "systemd" else WRONG
+        # The systemd manager makes each container's scope under user@<uid>.service; the
+        # controllers are those podman finds delegated to the user (observed on GitHub's Ubuntu
+        # machine: reported as cpu memory pids while podman itself ran in a system service).
+        if rootless is not True or version != "v2" or manager != "systemd":
+            return WRONG
+        if type(controllers) is not list:
+            return WRONG
+        return OK if set(CONTROLLERS) <= set(map(str, controllers)) else WRONG
 
     def output_area(self) -> str:
         uid = self.uid()
@@ -425,7 +438,11 @@ class _Doctor:
             return WRONG
         # The wheel on disk still has the pinned hash.
         check = self._ok(self.t.root("sha256sum", "--check", "--strict", "--quiet", KIT_PIN_PATH))
-        return OK if check.returncode == 0 else WRONG
+        if check.returncode != 0:
+            return WRONG
+        # Nothing of the kit belongs to another user or can be written by group or others.
+        loose = self._ok(self.t.root(*find_loose()))
+        return OK if loose.returncode == 0 and loose.stdout == b"" else WRONG
 
 
 def doctor(target: Target, run: Runner, expected: Expected) -> tuple[Check, ...]:

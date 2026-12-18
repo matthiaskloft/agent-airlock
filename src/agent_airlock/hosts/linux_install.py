@@ -436,6 +436,16 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             unless=root("test", "-d", linux.LEDGER_DIR),
         )
     )
+    if kit_missing or config_missing or launcher_missing:
+        # venv, pip and dd create files under the umask of the calling root process (observed
+        # on GitHub's Ubuntu machine: the kit's own script writable by the runner user).
+        plan.steps.append(
+            Step(
+                "take write access to the kit's files from everyone but root",
+                root("chmod", "-R", "go-w", linux.KIT_DIR, linux.CONFIG_DIR),
+                where,
+            )
+        )
     if kit_missing:
         plan.steps.append(
             _write(target, "record the installed kit (last)", linux.KIT_PIN_PATH, pin)

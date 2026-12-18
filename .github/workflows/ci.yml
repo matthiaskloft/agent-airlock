@@ -114,7 +114,7 @@ jobs:
           cd /  # the checkout is not readable by the runner user
           for path in /opt/airlock/venv/bin/airlock /opt/airlock/wheels /etc/airlock/airlock.toml \
                       /etc/airlock/kit.sha256 /usr/local/bin/airlock; do
-            if as_runner test -w "$path"; then echo "runner can write $path"; exit 1; fi
+            if as_runner test -w "$path"; then echo "runner can write $path"; ls -ld "$path"; exit 1; fi
           done
           as_runner test -w /srv/airlock/out || { echo "output area not writable"; exit 1; }
           as_runner test -w /var/lib/airlock || { echo "ledger folder not writable"; exit 1; }

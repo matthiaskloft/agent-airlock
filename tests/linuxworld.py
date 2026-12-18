@@ -40,6 +40,8 @@ class LinuxWorld:
     subgid: dict[str, tuple[int, int]] = field(default_factory=dict)
     podman: bytes | None = None  # `podman --version` output once installed
     mounted: bool = False
+    loose_umask: bool = False  # root's umask lets pip make group- or world-writable files
+    loose: set[str] = field(default_factory=set)  # paths not root's alone
     log: list[tuple[str, ...]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -174,6 +176,8 @@ class LinuxWorld:
                 path = path.rsplit("/", 1)[0]
             return ok()
         if name == "chmod":
+            if cmd[1:3] == ("-R", "go-w"):
+                self.loose = {p for p in self.loose if not p.startswith(cmd[3:])}
             return ok()
         if name == "sha256sum":
             source = stdin if cmd[-1] == "-" else self.files.get(cmd[-1])
@@ -185,6 +189,8 @@ class LinuxWorld:
             if linux.VENV not in self.dirs or cmd[-1] not in self.files:
                 return fail(1)
             self.files[f"{linux.VENV}/bin/airlock"] = b""
+            if self.loose_umask:
+                self.loose.add(f"{linux.VENV}/bin/airlock")
             return ok()
         if cmd[:2] == ("stat", "--file-system"):
             if not self.mounted:
@@ -196,20 +202,24 @@ class LinuxWorld:
             if not self.mounted:
                 return fail(1)
             return ok(f"{self._unit_options()['uid']} 700\n".encode())
+        if name == "find" and cmd[1:4] == linux.KIT_PATHS:
+            assert cmd == linux.find_loose()
+            first = sorted(self.loose)[:1]
+            return ok("".join(f"{p}\n" for p in first).encode())
         if name == "find":
             return ok() if self.mounted else fail(1)
         if name == "env" and "podman" in cmd:
             if self.podman is None:
                 return fail(127)
-            # As real podman: the controllers are those of the asking process's own cgroup (the
-            # caller's, never the user manager's), and the systemd manager is used only while
-            # the user's systemd runs (lingering).
+            # As real podman: the controllers delegated to the user, and the systemd manager
+            # only while the user's systemd runs (lingering).
             user_manager = any(p.startswith(f"{linux.LINGER_DIR}/") for p in self.files)
+            controllers = ["cpu", "memory", "pids"] if self._delegated() else ["memory", "pids"]
             info = {
                 "host": {
                     "security": {"rootless": True},
                     "cgroupVersion": "v2",
-                    "cgroupControllers": ["memory", "pids"],
+                    "cgroupControllers": controllers,
                     "cgroupManager": "systemd" if user_manager else "cgroupfs",
                 }
             }

@@ -360,8 +360,8 @@ def test_no_shell_is_used() -> None:
 EXPECTED = SETTINGS.expected()
 
 
-def provisioned() -> tuple[LinuxWorld, FakeHost]:
-    world = LinuxWorld()
+def provisioned(**world_options: bool) -> tuple[LinuxWorld, FakeHost]:
+    world = LinuxWorld(**world_options)
     host = make(world)
     assert provision(host, apply=True)[0] == 0
     return world, host
@@ -406,14 +406,25 @@ def test_doctor_finds_missing_delegation() -> None:
     world, host = provisioned()
     del world.files[linux.DELEGATE_PATH]
     found = statuses(host)
-    assert found["cgroup_delegated"] == "wrong" and found["podman_rootless"] == "ok"
+    assert found["cgroup_delegated"] == "wrong" and found["podman_rootless"] == "wrong"
 
 
-def test_doctor_needs_the_systemd_cgroup_manager_not_the_callers_controllers() -> None:
+def test_doctor_needs_the_systemd_cgroup_manager() -> None:
     world, host = provisioned()
-    assert statuses(host)["podman_rootless"] == "ok"  # the caller's cgroup lacks cpu: no matter
     del world.files[f"{linux.LINGER_DIR}/{USER}"]  # no user manager: podman uses cgroupfs
     assert statuses(host)["podman_rootless"] == "wrong"
+
+
+def test_doctor_finds_a_kit_file_others_can_write_wrong() -> None:
+    world, host = provisioned()
+    world.loose.add(f"{linux.VENV}/bin/airlock")
+    assert statuses(host)["kit_installed"] == "wrong"
+
+
+def test_install_takes_write_access_from_others_whatever_the_umask() -> None:
+    world, host = provisioned(loose_umask=True)
+    assert world.loose == set()
+    assert statuses(host)["kit_installed"] == "ok"
 
 
 def test_doctor_finds_an_unmounted_output_area_missing() -> None:
