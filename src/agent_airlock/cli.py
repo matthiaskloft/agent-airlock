@@ -156,13 +156,13 @@ def cmd_install(config: Config, args: argparse.Namespace) -> int:
     if sys.platform != "win32":
         print("install: the Windows half; on Linux use `airlock provision`", file=sys.stderr)
         return EXIT_USAGE
+    settings = _linux_settings(config, args)  # the configuration first: refusals do not
+    if isinstance(settings, int):  # depend on the environment
+        return settings
     instances_dir = args.instances_dir or default_instances_dir()
     if instances_dir is None:
         print("install: LOCALAPPDATA is not set; pass --instances-dir", file=sys.stderr)
         return EXIT_USAGE
-    settings = _linux_settings(config, args)
-    if isinstance(settings, int):
-        return settings
     return windows_install.install(
         config.windows,
         RealHost(),

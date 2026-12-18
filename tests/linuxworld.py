@@ -43,6 +43,9 @@ class LinuxWorld:
     log: list[tuple[str, ...]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        # Folders of a stock Debian-family system; nothing of the kit's own.
+        self.dirs |= {"/etc", "/etc/systemd/system", "/usr/local/bin", "/var/lib", "/opt", "/srv"}
+        self.dirs.add(linux.LINGER_DIR)
         if self.systemd:
             self.dirs.add("/run/systemd/system")
         if self.cgroup2:
@@ -112,6 +115,8 @@ class LinuxWorld:
             assert cmd[2:] == ("conv=excl", "status=none") and stdin is not None
             if path in self.files or path in self.dirs:
                 return fail(1)
+            if path.rsplit("/", 1)[0] not in self.dirs:  # dd makes no folder
+                return fail(1)
             self.files[path] = stdin
             return ok()
         if name == "id":
@@ -154,8 +159,11 @@ class LinuxWorld:
         if cmd[:2] == ("loginctl", "enable-linger"):
             self.files[f"{linux.LINGER_DIR}/{cmd[2]}"] = b""
             return ok()
-        if cmd[:2] == ("install", "-d"):
-            self.dirs.add(cmd[-1])
+        if cmd[:2] == ("install", "-d"):  # makes missing parents too
+            path = cmd[-1]
+            while path:
+                self.dirs.add(path)
+                path = path.rsplit("/", 1)[0]
             return ok()
         if name == "chmod":
             return ok()

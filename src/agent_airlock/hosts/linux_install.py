@@ -203,6 +203,15 @@ def base_plan(
     ]
     plan.steps += _subid_steps(target, host, uid, fresh=fresh)
     if delegate_missing:
+        folder = linux.DELEGATE_PATH.rsplit("/", 1)[0]
+        plan.steps.append(
+            Step(
+                "make the folder for drop-ins of each user's systemd manager",
+                root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", folder),
+                where,
+                unless=root("test", "-d", folder),
+            )
+        )
         plan.steps.append(
             _write(
                 target,

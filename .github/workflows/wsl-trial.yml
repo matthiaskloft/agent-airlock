@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 20
     continue-on-error: true
     env:
+      PYTHONUTF8: "1"  # the console's code page cannot print every character of the output
       # Pinned: Alpine minirootfs 3.20.10, hash from the release's own .sha256 file.
       IMAGE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.10-x86_64.tar.gz
       IMAGE_SHA256: 0d44a414245f043ae56872a23762e6c9bee585da2cbe4aa81cbd0331eaf53223
@@ -66,6 +67,7 @@ jobs:
     timeout-minutes: 60
     continue-on-error: true
     env:
+      PYTHONUTF8: "1"
       # Pinned: Ubuntu 24.04 WSL root file system of 2024-04-23; hash from Canonical's SHA256SUMS
       # in the same folder. Podman comes from the Ubuntu archive during install (4.9).
       IMAGE_URL: https://cloud-images.ubuntu.com/wsl/releases/noble/20240423/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz

@@ -101,6 +101,22 @@ class Outcome:
     message: str = ""  # the last line to print when code is not 0
 
 
+ERROR_LINES = 10
+ERROR_WIDTH = 200
+
+
+def error_tail(stderr: bytes) -> list[str]:
+    """The last lines of a failed command's error output, for the owner to read. Printable
+    ASCII only (anything else becomes ?), each line cut to ERROR_WIDTH."""
+    text = stderr.replace(b"\x00", b"").decode("ascii", "replace")
+    lines = [
+        "".join(c if " " <= c <= "~" else "?" for c in line)[:ERROR_WIDTH]
+        for line in text.splitlines()
+        if line.strip()
+    ]
+    return lines[-ERROR_LINES:]
+
+
 def run_steps(
     steps: Sequence[Step], host: Host, out: Callable[[str], None], first: int = 1
 ) -> Outcome:
@@ -136,6 +152,8 @@ def run_steps(
             touched.append(step.instance)
         done = host.run(list(step.argv), stdin=step.stdin, timeout=step.timeout)
         if done.returncode != 0:
+            for line in error_tail(done.stderr):
+                out(f"  stderr | {line}")
             return Outcome(
                 EXIT_USAGE,
                 touched,

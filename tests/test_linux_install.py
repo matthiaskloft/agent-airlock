@@ -422,3 +422,14 @@ def test_check_settings_accepts_a_dry_run_without_data() -> None:
     li.check_settings(replace(SETTINGS, wheel_data=None))
     with pytest.raises(InstallRefusedError):
         li.check_settings(replace(SETTINGS, wheel="agent_airlock.whl"))
+
+
+def test_a_failed_step_shows_the_end_of_its_error_output_as_plain_text() -> None:
+    from agent_airlock.hosts.plan import ERROR_LINES, ERROR_WIDTH, error_tail
+
+    lines = [f"line {n}".encode() for n in range(30)]
+    tail = error_tail(b"\n".join([*lines, b"", b"useradd: cannot lock /etc/passwd\xff\x1b[0m"]))
+    assert len(tail) == ERROR_LINES
+    assert tail[-1] == "useradd: cannot lock /etc/passwd??[0m"
+    assert error_tail(b"x" * 1000) == ["x" * ERROR_WIDTH]
+    assert error_tail(b"") == []

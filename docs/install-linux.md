@@ -1,0 +1,228 @@
+# The runner host: the Linux half of install
+
+For the owner of the machine. **An agent never runs `provision`, `install` or `selftest`.**
+
+The kit, the ledger and the output area live on the runner host. On a Windows host that is the
+runner instance `airlock-runner-offline`, and the Windows half of `install` runs this Linux half
+inside it ([install-windows.md](install-windows.md)). On a plain Linux machine the owner runs it
+directly with `airlock provision`. The code is the same (`hosts/linux_install.py`): only the way a
+command reaches the host differs. Locally a command runs as root through `sudo -n` (or directly
+when run as root). In a WSL instance it runs through `wsl.exe -d <instance> -u root --exec`,
+which starts it without the instance's shell.
+
+## 1 What it sets up
+
+| What | Where | Owner, mode |
+|---|---|---|
+| the runner user | `[hosts.linux] user` (default `runner`; on Windows `[hosts.windows] runner_user`) | uid above 0, own group |
+| sub-ids for rootless Podman | `/etc/subuid`, `/etc/subgid` | a range of 65536 that is the user's own |
+| Podman 4.3 or newer, `uidmap`, `dbus-user-session`, `python3-venv` | Debian packages | root |
+| cgroup v2 controllers `cpu memory pids` delegated to every user's systemd manager | `/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf` | root, 0644 |
+| the user's systemd manager runs without a login | `/var/lib/systemd/linger/<user>` | root |
+| the output area: a tmpfs with `size=` and `nr_inodes=` | mount unit `/etc/systemd/system/srv-airlock-out.mount`, mounted at `/srv/airlock/out` | the user, 0700 |
+| the kit, installed from the pinned wheel only | `/opt/airlock/wheels/<wheel>`, virtual environment `/opt/airlock/venv` | root, not writable by the user |
+| the project's configuration, fixed | `/etc/airlock/airlock.toml` | root, 0644 |
+| the launcher | `/usr/local/bin/airlock` | root, 0755 |
+| the ledger folder | `/var/lib/airlock` | the user, 0700 |
+| the record of the installed kit, written last | `/etc/airlock/kit.sha256` | root, 0644 |
+
+What this means for the zones:
+
+- The runner user can run the kit but cannot change it, its configuration or the launcher.
+  It can write only the output area and the ledger folder.
+- The output area is capped by the kernel: its size is the project's `output_size` rounded down
+  to whole pages (a tmpfs rounds up), and its inode count is `output_entries`. A tmpfs reports
+  both exactly, as the runner's `check_output_area` reads them with `statvfs`. It is emptied
+  when the host stops, so an unexported run is lost rather than kept.
+- On a Windows host, the agent instance gets none of this. It cannot reach the runner
+  instance's files: they are separate instances, with no drives mounted and interop off.
+  **Caveat:** all WSL 2 instances share one virtual machine and kernel. Their disks appear as
+  block devices to root in any instance. The separation therefore holds only while the agent
+  user has no way to root, which is what `doctor`'s `agent_user_no_sudo` checks.
+
+## 2 Prerequisites
+
+- A Debian-family distribution started by systemd, with cgroup v2 mounted at `/sys/fs/cgroup`.
+  Ubuntu 24.04 qualifies: its Podman is 4.9. Ubuntu 22.04 does not, because its Podman is 3.4.
+  On WSL, the Windows half writes `[boot] systemd=true`.
+- The kit's wheel, pinned in the project's `airlock.toml`. Build it with `uv build --wheel`,
+  then record its file name and SHA-256:
+
+```toml
+[hosts.kit]
+wheel = "agent_airlock-0.1.0-py3-none-any.whl"    # agent_airlock-<version>-py3-none-any.whl
+sha256 = "<64 lower-case hex digits>"
+```
+
+- `[run] output_size` and `output_entries` (the runner limits). Provisioning refuses without
+  them.
+
+Provisioning makes no network access of its own. `apt-get` does: the package lists and
+packages come from the distribution's archive, and their versions are not pinned. The kit comes
+only from the pinned wheel (`pip install --no-index --no-deps`), checked with `sha256sum` after
+it is copied in.
+
+## 3 Dry run and apply
+
+```sh
+airlock provision --wheel ./agent_airlock-0.1.0-py3-none-any.whl
+airlock provision --apply --wheel ./agent_airlock-0.1.0-py3-none-any.whl
+```
+
+The dry run reads the host and prints every command and every file in order, changing
+nothing. `--apply` prints phase A and asks you to type the runner user's name; anything else
+stops it before the first change. After phase A it reads the host again, prints phase B with
+the user's real uid and runs it. Then it runs the doctor of section 5; it succeeds only if
+every check is `ok`. Exit codes: 0 done, 1 refused, 2 a step could not run.
+
+Read-only checks before anything is planned, each refusing on failure:
+`test -d /run/systemd/system` (systemd is the init system),
+`test -f /sys/fs/cgroup/cgroup.controllers` (cgroup v2), `test -x /usr/bin/apt-get`.
+
+### Phase A
+
+`<root>` is `sudo -n` locally, or `wsl.exe -d <instance> -u root --exec`.
+
+| # | Command | When |
+|---|---|---|
+| 1 | `<root> useradd --create-home --user-group --shell /bin/sh <user>` | the user does not exist (on Windows the Windows half made it) |
+| 2 | `<root> env DEBIAN_FRONTEND=noninteractive apt-get update` | always |
+| 3 | `<root> env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends podman uidmap dbus-user-session python3-venv` | always |
+| 4 | `<root> podman --version`, which must show 4.3 or newer | always |
+| 5 | `<root> usermod --add-subuids <first>-<last> <user>`, only if `grep -q -e ^<user>: /etc/subuid` exits 1 | the user has no sub-uids |
+| 6 | the same with `--add-subgids` and `/etc/subgid` | the user has no sub-gids |
+| 7 | `<root> dd of=/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf conv=excl status=none` (file on standard input) | the file is absent |
+| 8 | `<root> systemctl daemon-reload` | after 7 |
+| 9 | `<root> loginctl enable-linger <user>`, only if `test -f /var/lib/systemd/linger/<user>` exits 1 | not lingering yet |
+
+Sub-ids: `<first>` is the first multiple of 65536 after every range in both files (at least
+100000). An existing range of the user is kept only if it is the user's only one, holds at least
+65536 ids and overlaps no other user's; otherwise provisioning refuses and changes nothing. A
+shared range would let another user's containers and the runner's share ids.
+
+### Phase B
+
+| # | Command | When |
+|---|---|---|
+| 1 | `<root> dd of=/etc/systemd/system/srv-airlock-out.mount conv=excl status=none` | the unit is absent |
+| 2 | `<root> systemctl daemon-reload` | after 1 |
+| 3 | `<root> systemctl enable --now srv-airlock-out.mount` | always |
+| 4 | `<root> install -d -m 0755 -o root -g root /opt/airlock/wheels` | the kit is not installed |
+| 5 | `<root> dd of=/opt/airlock/wheels/<wheel> conv=excl status=none` (the wheel) | the wheel is absent |
+| 6 | `<root> sha256sum --check --strict --quiet -` (the pin line on standard input) | the kit is not installed |
+| 7 | `<root> python3 -m venv /opt/airlock/venv`, only if `test -e /opt/airlock/venv` exits 1 | |
+| 8 | `<root> /opt/airlock/venv/bin/python -m pip install --no-index --no-deps --no-cache-dir /opt/airlock/wheels/<wheel>` | the kit is not installed |
+| 9 | `<root> install -d -m 0755 -o root -g root /etc/airlock`, then `dd of=/etc/airlock/airlock.toml conv=excl` | the config is absent |
+| 10 | `<root> dd of=/usr/local/bin/airlock conv=excl`, then `<root> chmod 0755 /usr/local/bin/airlock` | the launcher is absent |
+| 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1 | |
+| 12 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
+
+### Never overwritten
+
+Every file is first checked at plan time. If it is absent it is written. If it holds exactly
+the bytes provisioning would write it is kept. Anything else (other content, unreadable)
+refuses the whole provisioning before the first change. `dd conv=excl` opens with `O_EXCL`,
+so a file that appeared after the plan makes its step fail (exit 2) and stay untouched. An
+installed kit with a different pin is refused; upgrading the kit is not supported yet.
+
+Running provisioning again is safe: it writes nothing that exists. It does run `apt-get`
+again, which may upgrade packages.
+
+### Files it writes
+
+```ini
+# /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf
+[Service]
+Delegate=cpu memory pids
+```
+
+```ini
+# /etc/systemd/system/srv-airlock-out.mount
+[Unit]
+Description=agent-airlock output area
+
+[Mount]
+What=tmpfs
+Where=/srv/airlock/out
+Type=tmpfs
+Options=size=<bytes>,nr_inodes=<entries>,mode=0700,uid=<uid>,gid=<gid>,nosuid,nodev,noexec
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+#!/bin/sh
+# /usr/local/bin/airlock
+case "${1-}" in
+  ""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;
+esac
+XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export XDG_RUNTIME_DIR
+exec /opt/airlock/venv/bin/airlock --config /etc/airlock/airlock.toml "$@"
+```
+
+The launcher refuses an option before the subcommand, so no second `--config` can replace the
+fixed one. `XDG_RUNTIME_DIR` is set because a command started by `wsl.exe --exec` has no login
+session, and rootless Podman needs the runtime folder that lingering keeps.
+
+## 4 The launcher on Windows
+
+On Windows `airlock` is the launcher. It runs `install`, `doctor` and `selftest` there. It
+forwards `shape`, `check` and `ledger-verify` into the runner instance, as the runner user:
+
+```text
+wsl.exe -d <runner instance> -u <runner user> --exec /usr/local/bin/airlock <subcommand> <args>
+```
+
+The arguments are passed as a list and never through a shell. An argument with any character
+other than letters, digits and `. _ / : = + -` is refused. Paths are paths inside the runner
+instance. Exit codes 0, 1 and 2 are passed on; anything else (wsl.exe's own failures, such as
+4294967295) becomes 2. A broker that lets the agent request runs is a later piece. It will call
+the same launcher; the agent instance itself can write none of the kit, the ledger or the
+output area.
+
+## 5 Doctor of the runner host
+
+`airlock doctor` on Linux, and on Windows as the `runner_` checks of the Windows doctor. It
+issues only read commands.
+
+| Check | `ok` when |
+|---|---|
+| `systemd_running` | `/run/systemd/system` exists |
+| `user_exists` | `id -u <user>` is a number above 0 |
+| `podman_version` | `podman --version` shows 4.3 or newer |
+| `subids` | the user has one range of at least 65536 in each of `/etc/subuid` and `/etc/subgid`, overlapping no other entry |
+| `linger` | `/var/lib/systemd/linger/<user>` exists |
+| `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
+| `podman_rootless` | `podman info` as the user shows rootless, cgroup v2 and the three controllers |
+| `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
+| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, and the wheel still has the pinned hash |
+
+## 6 Self-test of the runner host
+
+`airlock selftest --image sha256:<64 hex>` runs on the runner host as the runner user. On
+Windows the launcher forwards it, after the agent instance's checks. The Linux product checks
+run the same code (`selftest.runner_selftest`).
+
+| Check | `ok` when |
+|---|---|
+| `runner_host` | every doctor check of section 5 is `ok`; a `wrong` one is `failed`, a `missing` one `not_run` |
+| `runner_limits_enforced`, `runner_output_area_capped`, `runner_run_container` | the runner's own host checks pass (`check_podman`, `check_output_area`) and `run_container` runs a container with invented data. **Until the runner limits (PR #2) are on main these are `not_run`, so no host can pass the self-test.** |
+| `container_*`, `selftest_cleanup`, `gate_*`, `secret_not_in_refusal_or_ledger`, `ledger_verifies` | as in [install-windows.md](install-windows.md#5-self-test), with the container started on this host |
+
+## 7 Removal (by hand; there is no command)
+
+On a Windows host remove the runner instance ([install-windows.md](install-windows.md)). On a
+plain Linux machine, as root, in this order:
+
+```sh
+systemctl disable --now srv-airlock-out.mount
+rm /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf
+systemctl daemon-reload
+loginctl disable-linger <user>
+rm -r /opt/airlock /etc/airlock /usr/local/bin/airlock
+```
+
+`/var/lib/airlock` holds the ledger: keep it, or remove it once nothing in it is needed. Remove
+the user (`userdel -r <user>`) only if it was made for this.
