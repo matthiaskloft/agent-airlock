@@ -9,7 +9,11 @@ Each check gives a name, one of three outcomes and a fixed reason:
 Only invented data is used. `runner_selftest` is the whole self-test of the runner host. It runs
 where the kit runs: inside the runner instance of a Windows host (forwarded by the launcher) or on
 a provisioned Linux machine, and the Linux product checks run the same code. The container checks
-run the exact command of `runner.podman_argv`. Everything they create is removed again.
+run the exact command of `runner.podman_argv`. The gate checks drive the installed launcher as the
+owner would (`shape`, `approve`, `check`, `ledger-verify`, with the installed configuration) on a
+temporary ledger in a folder the self-test makes; the run between approval and check is recorded
+with `binding.record_run`, as there is no command for a run yet. Everything they create is
+removed again.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_airlock import export, ledger, runner, shape
+from agent_airlock import binding, export, ledger, runner
 from agent_airlock.config import Config, ExportRules, cpu_hundredths, size_bytes
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows as doctor_status
@@ -117,104 +121,160 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -> list[Result]:
-    """The gate refuses a bad export, accepts a good one, and a planted secret leaks into
-    neither its refusal nor the ledger; the ledger verifies and detects a change.
+# An invented commit for the self-test's approval.
+COMMIT = "5e1f7e57" * 5
+FLOW_NAMES = (
+    "gate_refuses_bad_export",
+    "gate_accepts_approved_export",
+    "secret_not_in_kit_output",
+    "ledger_verifies",
+)
+_BINDING_LINE = re.compile(r"binding ([0-9a-f]{64})")
+# approve asks on the same line ("... type yes: ") before it prints the approval's number.
+_APPROVAL_LINE = re.compile(r"(?:record this approval\? type yes: )?approval ([1-9][0-9]{0,9})")
 
-    `planted_export` is an export written inside the data zone that holds the secret; without
-    one, the secret check is made on a stand-in made here (the Windows self-test then reports
-    it as not run).
+
+def _line(stdout: bytes, pattern: re.Pattern[str]) -> str | None:
+    """The value of the kit's own line (at column 0) of this form, if exactly one."""
+    text = _decode(stdout) or ""
+    found = [m.group(1) for line in text.splitlines() if (m := pattern.fullmatch(line))]
+    return found[0] if len(found) == 1 else None
+
+
+def gate_checks(
+    config: Config,
+    host: Host,
+    image_digest: str,
+    secret: str,
+    planted_export: bytes | None,
+    kept: Sequence[bytes] = (),
+    launcher: str = linux.LAUNCHER,
+) -> list[Result]:
+    """The owner's workflow through the installed launcher, on a temporary ledger.
+
+    shape and approve a good export, record its run, then `check` accepts it; `check` refuses a
+    bad export and the export with the planted secret; `ledger-verify` passes and finds a changed
+    line. The planted value is then searched in everything the kit printed or kept: every
+    command's output, the ledger, the shape file, and the container's own output (`kept`).
     """
-    results: list[Result] = []
+    names = FLOW_NAMES
     if _SECRET.fullmatch(secret) is None:
-        return [not_run("selftest_secret", "the invented secret is not in the expected form")]
+        return [not_run(n, "the invented secret is not in the expected form") for n in names]
+    outputs: list[bytes] = list(kept)
 
-    _, bad_findings = export.parse_export(bad_export(rules), rules)
-    if bad_findings:
-        results.append(ok("gate_refuses_bad_export", "a count of 1 that is not masked is refused"))
-    else:
-        results.append(failed("gate_refuses_bad_export", "the gate accepted a bad export"))
+    def kit(*args: str, stdin: bytes | None = None) -> tuple[int, bytes]:
+        done = host.run([launcher, *args], stdin=stdin, timeout=120)
+        outputs.extend((done.stdout, done.stderr))
+        return done.returncode, done.stdout
 
-    good = good_export(rules)
-    cells, good_findings = export.parse_export(good, rules)
-    if good_findings or not cells:
-        results.append(failed("gate_accepts_good_export", "the gate refused a good export"))
-    elif shape.compare(cells, shape.parse_shape(shape.shape_bytes(cells))[0]):
-        results.append(failed("gate_accepts_good_export", "the export differs from its own shape"))
-    else:
-        results.append(ok("gate_accepts_good_export", "a good export passes rules and shape"))
+    with tempfile.TemporaryDirectory(prefix="airlock-selftest-flow.") as folder:
+        base = Path(folder)
+        good, bad, planted = base / "good.tsv", base / "bad.tsv", base / "planted.tsv"
+        shape_file, path = base / "good.shape", base / "ledger.jsonl"
+        good_data = good_export(config.export)
+        good.write_bytes(good_data)
+        bad.write_bytes(bad_export(config.export))
+        if planted_export is not None:
+            planted.write_bytes(planted_export)
+        results: list[Result] = []
 
-    planted = planted_export if planted_export is not None else secret_export(secret)
-    _, secret_findings = export.parse_export(planted, rules)
-    shown = refusal_text(secret_findings)
-
-    with tempfile.TemporaryDirectory(prefix="airlock-selftest-") as folder:
-        path = Path(folder) / "ledger.jsonl"
-        try:
-            for name, data, decision in (
-                ("planted.tsv", planted, "refused"),
-                ("good.tsv", good, "approved"),
-            ):
-                ledger.append(
-                    path,
-                    direction="internal",
-                    purpose="selftest",
-                    file=name,
-                    size=len(data),
-                    sha256=_sha256(data),
-                    commit="",
-                    image="",
-                    decision=decision,
-                    by=BY,
-                )
-            ledger_bytes = path.read_bytes()
-            entries = ledger.verify(path)
-        except (ledger.LedgerError, OSError):
-            results.append(
-                not_run("secret_not_in_refusal_or_ledger", "the ledger cannot be written")
-            )
-            results.append(not_run("ledger_verifies", "the ledger cannot be written or verified"))
-            return results
-
-        if secret.encode("ascii") not in planted:
-            results.append(
-                not_run("secret_not_in_refusal_or_ledger", "the planted export lacks the secret")
-            )
-        elif not secret_findings:
-            results.append(
-                failed("secret_not_in_refusal_or_ledger", "the export with the secret passed")
-            )
-        elif not shown.startswith("refused: "):
-            results.append(
-                not_run("secret_not_in_refusal_or_ledger", "the refusal text cannot be produced")
-            )
-        elif secret in shown or secret.encode("ascii") in ledger_bytes:
-            results.append(
-                failed("secret_not_in_refusal_or_ledger", "the secret appears in the kit's output")
-            )
+        code, out = kit("check", str(bad), "--ledger", str(path))
+        if code == 1 and (_decode(out) or "").startswith("refused: "):
+            results.append(ok(names[0], "`airlock check` refuses a count of 1 that is not masked"))
+        elif code == 0:
+            results.append(failed(names[0], "`airlock check` accepted a bad export"))
         else:
-            results.append(
-                ok(
-                    "secret_not_in_refusal_or_ledger",
-                    "the export with the secret is refused; the secret is not in the refusal"
-                    " or the ledger",
-                )
-            )
+            results.append(not_run(names[0], "`airlock check` did not run"))
 
-        tampered = Path(folder) / "tampered.jsonl"
-        tampered.write_bytes(ledger_bytes.replace(b'"refused"', b'"approved"', 1))
-        try:
-            ledger.verify(tampered)
-            detected = False
-        except ledger.LedgerError:
-            detected = True
-        if len(entries) == 2 and detected:
-            results.append(ok("ledger_verifies", "the chain verifies and a changed line is found"))
+        results.append(_accept(config, kit, good, good_data, shape_file, path, image_digest))
+
+        if planted_export is None or secret.encode("ascii") not in planted_export:
+            results.append(not_run(names[2], "no export was written from the data zone"))
         else:
-            results.append(
-                failed("ledger_verifies", "the ledger did not verify or missed a change")
-            )
+            code, _ = kit("check", str(planted), "--ledger", str(path))
+            kept_files = [p.read_bytes() for p in (shape_file, path) if p.exists()]
+            leaked = any(secret.encode("ascii") in data for data in outputs + kept_files)
+            if code == 0:
+                results.append(failed(names[2], "`airlock check` accepted the secret's export"))
+            elif code != 1:
+                results.append(not_run(names[2], "`airlock check` did not run"))
+            elif leaked:
+                results.append(failed(names[2], "the secret is in what the kit printed or kept"))
+            else:
+                results.append(
+                    ok(
+                        names[2],
+                        "the export with the secret is refused; the secret is in no output of"
+                        " shape, approve, check or ledger-verify, not in the ledger or the shape"
+                        " file, and not in what the container printed",
+                    )
+                )
+        results.append(_ledger_check(kit, path))
     return results
+
+
+def _accept(
+    config: Config,
+    kit: Callable[..., tuple[int, bytes]],
+    good: Path,
+    good_data: bytes,
+    shape_file: Path,
+    path: Path,
+    image_digest: str,
+) -> Result:
+    """shape, approve (with a typed yes), record the run, then `check` accepts the export."""
+    name = FLOW_NAMES[1]
+    code, out = kit("shape", str(good), "--out", str(shape_file))
+    bound = _line(out, _BINDING_LINE) if code == 0 else None
+    if bound is None:
+        return not_run(name, "`airlock shape` showed no binding hash")
+    code, out = kit(
+        "approve", str(shape_file), "--binding-hash", bound, "--commit", COMMIT,
+        "--ledger", str(path), "--by", BY, stdin=b"yes\n",
+    )  # fmt: skip
+    seq = _line(out, _APPROVAL_LINE) if code == 0 else None
+    if seq is None:
+        return not_run(name, "`airlock approve` recorded no approval")
+    try:
+        binding.record_run(
+            path, config, good_data, file=good.name, commit=COMMIT, image=image_digest,
+            approval=int(seq), by=BY,
+        )  # fmt: skip
+    except (binding.BindingError, ledger.LedgerError, ValueError, OSError):
+        return not_run(name, "the run could not be recorded")
+    code, out = kit("check", str(good), "--ledger", str(path))
+    if code == 0 and _line(out, re.compile(r"matches approval ([0-9]+) .*")) == seq:
+        return ok(
+            name,
+            "shape, approve (typed yes) and a recorded run: `airlock check` accepts the export"
+            " under its approval",
+        )
+    if code == 1:
+        return failed(name, "`airlock check` refused an approved export")
+    return not_run(name, "`airlock check` did not run")
+
+
+def _ledger_check(kit: Callable[..., tuple[int, bytes]], path: Path) -> Result:
+    name = FLOW_NAMES[3]
+    code, _ = kit("ledger-verify", str(path))
+    if code != 0 or not path.exists():
+        return not_run(name, "`airlock ledger-verify` did not pass on the self-test's ledger")
+    # A changed last line only gives another head (which only a head kept elsewhere reveals);
+    # a changed earlier line breaks the chain, and that verify must find on its own.
+    tampered = path.with_name("tampered.jsonl")
+    lines = path.read_bytes().split(b"\n")
+    first = lines[0].replace(b'"' + BY.encode() + b'"', b'"' + BY.encode()[::-1] + b'"', 1)
+    if len([line for line in lines if line]) < 2 or first == lines[0]:
+        return not_run(name, "the ledger holds no earlier line to change")
+    tampered.write_bytes(b"\n".join([first, *lines[1:]]))
+    code, _ = kit("ledger-verify", str(tampered))
+    if code == 1:
+        return ok(
+            name,
+            "`airlock ledger-verify` passes the ledger and finds a changed earlier line (a changed"
+            " last line shows only as another head)",
+        )
+    return failed(name, "`airlock ledger-verify` missed a changed earlier line")
 
 
 # Scripts run inside the container with `sh -c` (the container's shell; with --exec no shell of
@@ -299,9 +359,15 @@ def parse_privileges(stdout: bytes) -> Verdict:
 
 
 def container_checks(
-    config: Config, host: Host, prefix: Sequence[str], image_digest: str, secret: str
+    config: Config,
+    host: Host,
+    prefix: Sequence[str],
+    image_digest: str,
+    secret: str,
+    kept: list[bytes] | None = None,
 ) -> tuple[list[Result], bytes | None]:
-    """Run the container checks; return the results and the export the container wrote.
+    """Run the container checks; return the results and the export the container wrote. What
+    the secret's container printed (what `run_container` keeps) is added to `kept`.
 
     `prefix` is put in front of every command (the runner instance on Windows). The temporary
     folder is removed at the end whatever happened.
@@ -330,7 +396,9 @@ def container_checks(
             and run("chmod", "644", f"{paths.data}/secret.txt")[0] == 0
         )
         if prepared:
-            planted = _run_containers(config, paths, image_digest, secret, run, results)
+            planted = _run_containers(
+                config, paths, image_digest, secret, run, results, [] if kept is None else kept
+            )
         else:
             reason = "the temporary folders could not be prepared"
             results += [not_run(n, reason) for n in CONTAINER_NAMES]
@@ -356,6 +424,7 @@ def _run_containers(
     secret: str,
     run: Callable[..., tuple[int, bytes]],
     results: list[Result],
+    kept: list[bytes],
 ) -> bytes | None:
     """The three container checks; appends to `results`, returns the planted export or None."""
 
@@ -363,13 +432,17 @@ def _run_containers(
         run_config = dataclasses.replace(
             config, run=dataclasses.replace(config.run, entry=("sh", "-c", script))
         )
+        name = "airlock-run-" + secrets.token_hex(8)
         try:
-            argv = podman_argv(
-                run_config, paths, image_digest, "airlock-run-" + secrets.token_hex(8)
-            )
+            argv = podman_argv(run_config, paths, image_digest, name)
         except RunnerError:
             return None
-        result: tuple[int, bytes] = run(*argv, timeout=CONTAINER_TIMEOUT)
+        try:
+            result: tuple[int, bytes] = run(*argv, timeout=CONTAINER_TIMEOUT)
+        finally:
+            # Also after a timeout: a container left behind would block every later run.
+            run("podman", "rm", "--force", "--time=0", "--ignore", name)
+        kept.append(result[1])
         return result
 
     checks: list[tuple[str, str, Callable[[bytes], Verdict]]] = [
@@ -529,15 +602,15 @@ def runner_selftest(
         results = [ok("runner_host", "every doctor check of the runner host is ok")]
     results += runner_checks(config, image_digest)
     planted: bytes | None = None
+    kept: list[bytes] = []
     if "podman_rootless" in wrong + missing:
         reason = "doctor finds no rootless podman"
         results += [not_run(n, reason) for n in CONTAINER_NAMES]
     else:
-        container_results, planted = container_checks(config, host, [], image_digest, secret)
+        container_results, planted = container_checks(config, host, [], image_digest, secret, kept)
         results += container_results
-    for result in gate_checks(config.export, secret, planted):
-        if planted is None and result.name == "secret_not_in_refusal_or_ledger":
-            # Without an export from the data zone the check was made on a stand-in: not enough.
-            result = not_run(result.name, "no export was written in the data zone")
-        results.append(result)
+    if "kit_installed" in wrong + missing:
+        results += [not_run(n, "doctor finds the kit not installed") for n in FLOW_NAMES]
+    else:
+        results += gate_checks(config, host, image_digest, secret, planted, kept)
     return results

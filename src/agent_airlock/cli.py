@@ -11,7 +11,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from agent_airlock import binding, export, ledger, render, shape
+from agent_airlock import binding, export, ledger, render, runner, shape
 from agent_airlock import selftest as selftest_checks
 from agent_airlock.config import (
     MAX_CONFIG_BYTES,
@@ -82,7 +82,7 @@ def _read(path: Path, limit: int, what: str) -> bytes | int:
 # The kit's wheel is refused above this size, before it is read.
 MAX_WHEEL_BYTES = 16 * 1024 * 1024
 # Subcommands the launcher on Windows runs inside the runner instance, where the kit lives.
-FORWARDED = frozenset({"shape", "check", "ledger-verify"})
+FORWARDED = frozenset({"shape", "check", "ledger-verify", "clear"})
 # Arguments the launcher passes on: no space, no quote, nothing a shell would read (none does:
 # they go through `wsl.exe --exec` as an argument list).
 _FORWARD_ARG = re.compile(r"[A-Za-z0-9._/:=+-]{1,4096}", re.ASCII)
@@ -215,6 +215,27 @@ def _forward(config: Config, command: Sequence[str]) -> int:
     return code if code in (EXIT_OK, EXIT_REFUSED, EXIT_USAGE) else EXIT_USAGE
 
 
+def cmd_clear(config: Config, _args: argparse.Namespace) -> int:
+    """Clear a stuck run: remove the containers of runs and empty the output area. Runs on the
+    runner host (forwarded there on Windows); never while a run is going (the run lock)."""
+    try:
+        removed = runner.clear_stuck(Path(linux.OUTPUT_AREA), config.run.output_entries)
+    except runner.RunnerError as err:
+        print(f"refused: {err}")
+        return EXIT_REFUSED
+    print(f"cleared: {removed} container(s) of runs removed; the output area is empty")
+    return EXIT_OK
+
+
+def runner_user(config: Config, caller: str) -> str:
+    """The runner user whose host the self-test checks: [hosts.linux] user, or inside the
+    runner instance of a Windows host (where the launcher runs as [hosts.windows] runner_user)
+    that user."""
+    if caller == config.windows.runner_user and caller != config.linux.user:
+        return config.windows.runner_user
+    return config.linux.user
+
+
 def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
     if type(args.image) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", args.image) is None:
         print("refused: --image is not sha256:<64 lower-case hex digits>")
@@ -240,7 +261,7 @@ def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
         RealHost(),
         args.image,
         selftest_checks.invented_secret(),
-        linux.caller_target(caller, caller, is_root=_is_root()),
+        linux.caller_target(runner_user(config, caller), caller, is_root=_is_root()),
         _expected(config),
     )
     for result in results:
@@ -482,14 +503,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--image", required=True, help="approved image digest, sha256:<64 hex>")
     p.set_defaults(func=cmd_selftest)
+
+    p = sub.add_parser(
+        "clear",
+        help="after an interrupted run: remove its containers and empty the output area",
+    )
+    p.set_defaults(func=cmd_clear)
     return parser
+
+
+INTERRUPTED = (
+    "interrupted: stopped by Ctrl-C; nothing more is changed, and what ran stays as it is."
+    " Run `airlock doctor` to see the state. install and provision may simply be run again"
+    " (they change only what is missing); after an interrupted run or self-test, `airlock clear`"
+    " removes its containers and empties the output area."
+)
 
 
 def entry() -> int:
     """The `airlock` command. On Windows it is the launcher: FORWARDED subcommands run inside
     the runner instance, where the kit, the ledger and the output area are; `install`, `doctor`
     and `selftest` run here (selftest forwards its runner part itself)."""
-    argv = sys.argv[1:]
+    try:
+        return _entry(sys.argv[1:])
+    except KeyboardInterrupt:
+        print(INTERRUPTED, file=sys.stderr)
+        return EXIT_USAGE
+
+
+def _entry(argv: list[str]) -> int:
     if sys.platform == "win32":
         args = build_parser().parse_args(argv)  # bad arguments end here, with exit code 2
         if args.command in FORWARDED:
@@ -515,7 +557,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as err:
         print(f"configuration: {err}", file=sys.stderr)
         return EXIT_USAGE
-    result: int = args.func(config, args)
+    try:
+        result: int = args.func(config, args)
+    except KeyboardInterrupt:
+        print(INTERRUPTED, file=sys.stderr)
+        return EXIT_USAGE
     return result
 
 

@@ -203,3 +203,43 @@ def test_standard_input_still_arrives_whole() -> None:
     ]
     done = RealHost().run(child, stdin=data, timeout=60)
     assert (done.returncode, done.stdout) == (0, str(len(data)).encode())
+
+
+# --- the time limit where the command runs --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (
+            ["wsl.exe", "-d", "lab", "-u", "bob", "--exec", "/usr/bin/env", "PATH=/usr/bin", "id"],
+            [
+                "wsl.exe", "-d", "lab", "-u", "bob", "--exec", "/usr/bin/env", "PATH=/usr/bin",
+                "timeout", "--kill-after=10", "30", "id",
+            ],
+        ),
+        (
+            ["sudo", "-n", "-H", "-u", "bob", "--", "podman", "ps"],
+            ["sudo", "-n", "-H", "-u", "bob", "--",
+             "timeout", "--kill-after=10", "30", "podman", "ps"],
+        ),
+        (
+            ["sudo", "-n", "apt-get", "update"],
+            ["sudo", "-n", "timeout", "--kill-after=10", "30", "apt-get", "update"],
+        ),
+        (["wsl.exe", "--list", "--verbose"], ["wsl.exe", "--list", "--verbose"]),
+        (["podman", "ps"], ["podman", "ps"]),
+    ],
+)  # fmt: skip
+def test_commands_in_an_instance_or_as_root_carry_their_own_time_limit(
+    argv: list[str], expected: list[str]
+) -> None:
+    assert command.bounded(argv, 30) == expected
+
+
+def test_timeout_exit_of_the_inner_limit_is_not_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`timeout` answers 124 when it ended the command: that is not the command's own answer."""
+    monkeypatch.setattr(command, "bounded", lambda argv, _t: [*argv, "extra"])
+    script = "import sys; sys.exit(124)"
+    done = RealHost().run([sys.executable, "-c", script], timeout=30)
+    assert done.returncode == NOT_STARTED

@@ -8,6 +8,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 from conftest import missing
@@ -69,7 +72,15 @@ def test_selftest_container_and_gate_checks_pass(image_digest: str) -> None:
     failures = [r for r in results if r.status != selftest.OK]
     assert failures == [], failures
     assert planted is not None and secret.encode("ascii") in planted
-    gate = selftest.gate_checks(config(image_digest).export, secret, planted)
+    # The gate through the real command line (the installed launcher, simulated in process).
+    sys.path.insert(0, str(Path(__file__).parents[1]))
+    from fakehost import FakeHost
+    from kitlauncher import CONFIG_TEXT, DIGEST, Launcher, write_config
+
+    with tempfile.TemporaryDirectory() as folder:
+        path, cfg = write_config(Path(folder), CONFIG_TEXT.replace(DIGEST, image_digest))
+        host = FakeHost(responders=[Launcher(path).responder])
+        gate = selftest.gate_checks(cfg, host, image_digest, secret, planted)
     assert [r for r in gate if r.status != selftest.OK] == []
 
 

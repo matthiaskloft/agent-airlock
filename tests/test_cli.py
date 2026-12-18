@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import os
@@ -627,3 +628,62 @@ def test_approve_to_an_unwritable_ledger_is_a_usage_error(
     captured = capsys.readouterr()
     assert captured.err == "cannot write the ledger file; nothing was written\n"
     assert captured.out.endswith(PROMPT)  # shown and confirmed, then the write failed
+
+
+def test_ctrl_c_is_a_message_not_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kitlauncher import write_config
+
+    path, _ = write_config(tmp_path)
+
+    def interrupted(*_a: object) -> int:
+        raise KeyboardInterrupt
+
+    parser = cli.build_parser
+    monkeypatch.setattr(
+        cli,
+        "build_parser",
+        lambda: _with_func(parser(), "ledger-verify", interrupted),
+    )
+    code = cli.main(["--config", str(path), "ledger-verify", str(tmp_path / "l.jsonl")])
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_USAGE
+    assert err.startswith("interrupted: ") and "airlock clear" in err and "Traceback" not in err
+
+
+def _with_func(parser: argparse.ArgumentParser, name: str, func: object) -> argparse.ArgumentParser:
+    for action in parser._subparsers._group_actions:  # type: ignore[union-attr]
+        action.choices[name].set_defaults(func=func)  # type: ignore[index]
+    return parser
+
+
+def test_clear_removes_run_containers_then_empties_the_area(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from agent_airlock import runner
+
+    order: list[str] = []
+    monkeypatch.setattr(runner, "run_lock", contextlib.nullcontext)
+    monkeypatch.setattr(runner, "_call", lambda argv, _l: (0, b"airlock-run-0123456789abcdef\n"))
+    monkeypatch.setattr(runner, "remove_container", lambda _p, n: order.append("rm " + n))
+    monkeypatch.setattr(runner, "restore_output_root", lambda _o, m: order.append(f"mode {m:o}"))
+    monkeypatch.setattr(runner, "clear_output", lambda _o, _e: order.append("clear"))
+    assert runner.clear_stuck(tmp_path, 10) == 1
+    assert order == ["rm airlock-run-0123456789abcdef", "mode 700", "clear"]
+
+
+def test_clear_touches_nothing_named_otherwise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from agent_airlock import runner
+
+    monkeypatch.setattr(runner, "run_lock", contextlib.nullcontext)
+    monkeypatch.setattr(runner, "_call", lambda argv, _l: (0, b"airlock-run-evil; rm -rf /\n"))
+    monkeypatch.setattr(runner, "clear_output", lambda *_a: pytest.fail("must not clear"))
+    with pytest.raises(runner.RunnerError, match="cleanup_failed"):
+        runner.clear_stuck(tmp_path, 10)

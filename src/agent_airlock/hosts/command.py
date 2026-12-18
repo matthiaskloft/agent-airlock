@@ -8,8 +8,12 @@ substitute a fake that records the calls and returns recorded outputs.
 
 from __future__ import annotations
 
+import contextlib
+import os
+import signal
 import subprocess
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import IO, Protocol
 
@@ -63,6 +67,16 @@ def _drain(
         size += len(chunk)
 
 
+def _kill(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the process and, on POSIX, its whole process group."""
+    if os.name == "posix":
+        killpg = getattr(os, "killpg", None)
+        if killpg is not None:
+            with contextlib.suppress(OSError):
+                killpg(proc.pid, getattr(signal, "SIGKILL", 9))
+    proc.kill()
+
+
 def _feed(stream: IO[bytes], data: bytes) -> None:
     try:
         stream.write(data)
@@ -71,18 +85,51 @@ def _feed(stream: IO[bytes], data: bytes) -> None:
         pass  # the process ended or was killed; its return code tells
 
 
+# coreutils' timeout ends a command at its time limit (and kills it 10 s later if it ignores
+# the signal); it exits 124 or 137 then.
+KILL_AFTER = 10
+TIMED_OUT = (124, 137)
+
+
+def bounded(argv: Sequence[str], timeout: int) -> list[str]:
+    """`argv` with the time limit enforced where the command itself runs.
+
+    Killing `wsl.exe` on Windows (or `sudo`, which cannot pass SIGKILL on) leaves the command
+    running inside the instance or as root. So a command inside an instance (after the fixed
+    `env PATH=...` of windows.wsl_exec) or behind `sudo -n` is started through `timeout`."""
+    argv = list(argv)
+    limit = ["timeout", f"--kill-after={KILL_AFTER}", str(timeout)]
+    if (
+        len(argv) > 8
+        and argv[:2] == ["wsl.exe", "-d"]
+        and argv[3] == "-u"
+        and argv[5:7] == ["--exec", "/usr/bin/env"]
+        and argv[7].startswith("PATH=")
+    ):
+        return [*argv[:8], *limit, *argv[8:]]
+    if len(argv) > 6 and argv[:4] == ["sudo", "-n", "-H", "-u"] and argv[5] == "--":
+        return [*argv[:6], *limit, *argv[6:]]
+    if len(argv) > 2 and argv[:2] == ["sudo", "-n"] and argv[2] != "-H":
+        return [*argv[:2], *limit, *argv[2:]]
+    return argv
+
+
 class RealHost:
     """The real host: subprocess without a shell, and the local file system."""
 
     def run(
         self, argv: list[str], *, stdin: bytes | None = None, timeout: int = 60
     ) -> CommandResult:
+        command = bounded(argv, timeout)
+        inner = command != list(argv)
         try:
             proc = subprocess.Popen(
-                list(argv),
+                command,
                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                # Its own process group on POSIX, so that a timeout ends its children too.
+                start_new_session=os.name == "posix",
             )
         except (OSError, ValueError):
             return CommandResult(NOT_STARTED, b"", b"")
@@ -101,9 +148,10 @@ class RealHost:
         for reader in readers:
             reader.start()
         try:
-            code = proc.wait(timeout=timeout)
+            # With an inner limit, the command's own timeout ends it first.
+            code = proc.wait(timeout=timeout + (KILL_AFTER + 5 if inner else 0))
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill(proc)
             proc.wait()
             for reader in readers:
                 reader.join(timeout=5)
@@ -111,6 +159,8 @@ class RealHost:
         for reader in readers:
             reader.join(timeout=5)
         if over.is_set() or any(reader.is_alive() for reader in readers):
+            return CommandResult(NOT_STARTED, b"", b"")
+        if inner and code in TIMED_OUT:
             return CommandResult(NOT_STARTED, b"", b"")
         return CommandResult(code, b"".join(out), b"".join(err))
 

@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from fakehost import FakeHost, fail, ok, u16
+from kitlauncher import Launcher, write_config
 from linuxworld import LinuxWorld, LocalLinux
 from test_linux_install import EXPECTED, provisioned
 from test_linux_install import TARGET as PROVISIONED_TARGET
@@ -31,7 +33,6 @@ from wslprobe import (
     windows_side,
 )
 
-from agent_airlock import export
 from agent_airlock import selftest as st
 from agent_airlock.config import Config, ExportRules, RunSettings, WindowsHost
 from agent_airlock.hosts import linux
@@ -83,58 +84,67 @@ def test_exit_code() -> None:
 # --- gate and ledger, for real ---------------------------------------------------------------
 
 
-def test_gate_checks_pass_with_the_rules_of_a_project() -> None:
-    results = st.gate_checks(RULES, SECRET, st.secret_export(SECRET))
-    assert [(r.name, r.status) for r in results] == [
-        ("gate_refuses_bad_export", "ok"),
-        ("gate_accepts_good_export", "ok"),
-        ("secret_not_in_refusal_or_ledger", "ok"),
-        ("ledger_verifies", "ok"),
-    ]
+def flow(
+    tmp_path: Path,
+    planted: bytes | None = None,
+    kept: tuple[bytes, ...] = (),
+    *first: Respond,
+) -> tuple[dict[str, str], Launcher]:
+    """gate_checks through the simulated installed launcher (the real command line)."""
+    path, config = write_config(tmp_path)
+    launcher = Launcher(path)
+    host = FakeHost(responders=[*first, launcher.responder])
+    planted = st.secret_export(SECRET) if planted is None else planted
+    results = st.gate_checks(config, host, config.image_digests[0], SECRET, planted, kept)
+    return {r.name: r.status for r in results}, launcher
 
 
-@pytest.mark.parametrize(
-    "rules",
-    [
-        ExportRules(max_lines=1, estimate_digits=1, n_base=1, count_base=1, count_mask_below=2),
-        ExportRules(
-            max_lines=100000, estimate_digits=8, n_base=1000, count_base=1000, count_mask_below=1000
-        ),
-    ],
-)
-def test_gate_checks_fit_any_allowed_rules(rules: ExportRules) -> None:
-    assert all(r.status == "ok" for r in st.gate_checks(rules, SECRET, None))
+def test_gate_checks_drive_the_owners_commands(tmp_path: Path) -> None:
+    statuses, launcher = flow(tmp_path)
+    assert statuses == {name: "ok" for name in st.FLOW_NAMES}
+    # check (bad), shape, approve, check (good), check (planted), ledger-verify twice
+    assert launcher.calls == 7
 
 
-def test_planted_export_without_the_secret_is_not_run() -> None:
-    results = {r.name: r for r in st.gate_checks(RULES, SECRET, st.good_export(RULES))}
-    assert results["secret_not_in_refusal_or_ledger"].status == "not_run"
+def test_the_secret_in_what_the_container_printed_fails(tmp_path: Path) -> None:
+    statuses, _ = flow(tmp_path, None, (b"debug: " + SECRET.encode() + b"\n",))
+    assert statuses["secret_not_in_kit_output"] == "failed"
 
 
-def test_planted_export_that_passes_the_gate_fails() -> None:
-    passing = st.good_export(RULES).replace(b"selftest\tall", b"selftest\t" + SECRET.encode())
-    results = {r.name: r for r in st.gate_checks(RULES, SECRET, passing)}
-    assert results["secret_not_in_refusal_or_ledger"].status == "failed"
+def test_planted_export_without_the_secret_is_not_run(tmp_path: Path) -> None:
+    statuses, _ = flow(tmp_path, st.good_export(RULES))
+    assert statuses["secret_not_in_kit_output"] == "not_run"
 
 
-def test_bad_secret_form_is_not_run() -> None:
-    assert [r.status for r in st.gate_checks(RULES, "Not Allowed!", None)] == ["not_run"]
+def test_a_check_that_accepts_everything_fails(tmp_path: Path) -> None:
+    def lenient(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if argv[:2] == (linux.LAUNCHER, "check"):
+            return ok(b"matches approval 1 (shape x); all rules passed\n")
+        return None
+
+    statuses, _ = flow(tmp_path, None, (), lenient)
+    assert statuses["gate_refuses_bad_export"] == "failed"
+    assert statuses["secret_not_in_kit_output"] == "failed"
+
+
+def test_a_missing_launcher_is_not_run(tmp_path: Path) -> None:
+    def gone(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return NOT_STARTED if argv[0] == linux.LAUNCHER else None
+
+    statuses, _ = flow(tmp_path, None, (), gone)
+    assert set(statuses.values()) == {"not_run"}
+
+
+def test_bad_secret_form_is_not_run(tmp_path: Path) -> None:
+    _path, config = write_config(tmp_path)
+    results = st.gate_checks(config, FakeHost(), DIGEST, "Not Allowed!", None)
+    assert {r.status for r in results} == {"not_run"}
 
 
 def test_invented_secret_has_the_expected_form() -> None:
     first, second = st.invented_secret(), st.invented_secret()
     assert first != second
     assert st._SECRET.fullmatch(first)
-
-
-def test_refusal_text_is_the_command_lines_own_output(capsys: pytest.CaptureFixture[str]) -> None:
-    from agent_airlock import cli
-
-    _, findings = export.parse_export(st.secret_export(SECRET), RULES)
-    text = st.refusal_text(findings)
-    cli._print_findings(findings)
-    assert text == capsys.readouterr().out
-    assert "bad_value" in text and SECRET not in text
 
 
 # --- parsing container output ----------------------------------------------------------------
@@ -608,13 +618,18 @@ def run_runner(
 ) -> list[st.Result]:
     """runner_selftest on the simulated host; runner_checks (which call the runner's own
     functions on this machine) are replaced by `runner_results`, all ok by default."""
-    host = FakeHost(responders=[*first, LocalLinux(world).responder, Runner(prefix=())])
-    real = st.runner_checks
-    st.runner_checks = lambda *_a, **_k: list(runner_results or RUNNER_OK)  # type: ignore[assignment]
-    try:
-        return st.runner_selftest(CONFIG, host, DIGEST, SECRET, PROVISIONED_TARGET, EXPECTED)
-    finally:
-        st.runner_checks = real
+    with tempfile.TemporaryDirectory() as folder:
+        path, config = write_config(Path(folder))
+        launcher = Launcher(path).responder
+        host = FakeHost(
+            responders=[*first, LocalLinux(world).responder, Runner(prefix=()), launcher]
+        )
+        real = st.runner_checks
+        st.runner_checks = lambda *_a, **_k: list(runner_results or RUNNER_OK)  # type: ignore[assignment]
+        try:
+            return st.runner_selftest(config, host, DIGEST, SECRET, PROVISIONED_TARGET, EXPECTED)
+        finally:
+            st.runner_checks = real
 
 
 def test_runner_selftest_on_a_provisioned_host() -> None:
@@ -628,10 +643,7 @@ def test_runner_selftest_on_a_provisioned_host() -> None:
         "container_unprivileged",
         "container_secret_export",
         "selftest_cleanup",
-        "gate_refuses_bad_export",
-        "gate_accepts_good_export",
-        "secret_not_in_refusal_or_ledger",
-        "ledger_verifies",
+        *st.FLOW_NAMES,
     ]
     assert all(v == "ok" for v in statuses.values()), statuses
     assert st.exit_code(results) == 0
@@ -658,8 +670,7 @@ def test_runner_selftest_on_an_empty_host_runs_no_container() -> None:
     statuses = {r.name: r.status for r in run_runner(world)}
     assert statuses["runner_host"] == "not_run"
     assert statuses["container_no_network"] == "not_run"
-    assert statuses["secret_not_in_refusal_or_ledger"] == "not_run"
-    assert statuses["gate_accepts_good_export"] == "ok"
+    assert {statuses[n] for n in st.FLOW_NAMES} == {"not_run"}  # no kit: nothing to drive
 
 
 # --- runner_checks: the runner's own functions, replaced here (their own tests are PR #2's) ---
