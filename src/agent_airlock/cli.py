@@ -89,9 +89,9 @@ def _print_binding(config: Config, shape_hash: str) -> str:
     """Show everything an approval binds, then the binding hash, which is returned."""
     _print_settings(config)
     print(binding.images_bytes(config.image_digests).decode("ascii"), end="")
-    print(binding.entry_bytes(config.run.entry).decode("ascii"), end="")
+    print(binding.run_bytes(config.run).decode("ascii"), end="")
     bound = binding.binding_of(config, shape_hash, "")
-    for name in ("shape", "images", "entry"):
+    for name in ("shape", "images", "run"):
         print(f"{name} {getattr(bound, name)}")
     digest = binding.binding_hash(bound)
     print(f"binding {digest}")
@@ -117,7 +117,8 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
         (args.by, _BY, "--by is not a name of the form [a-z0-9][a-z0-9_-]{0,39}"),
     ):
         if type(value) is not str or pattern.fullmatch(value) is None:
-            print(f"refused: {text}")
+            # Bad arguments: the command could not run, nothing was refused (exit 2, stderr).
+            print(f"approve: {text}", file=sys.stderr)
             return EXIT_USAGE
     data = _read(args.shape, shape.MAX_SHAPE_BYTES, "shape")
     if isinstance(data, int):

@@ -57,7 +57,7 @@ _FIELDS = frozenset(
     }
 )
 # The four hashes an approval binds and a run records (section 9), each 64 lower-case hex digits.
-BINDING_FIELDS = ("shape", "settings", "images", "entry")
+BINDING_FIELDS = ("shape", "settings", "images", "run")
 _EXTRA_FIELDS: dict[str, frozenset[str]] = {
     "approval": frozenset(BINDING_FIELDS),
     "run": frozenset((*BINDING_FIELDS, "approval")),
@@ -68,7 +68,7 @@ BIND_CODES = (
     "commit_differs",
     "settings_differs",
     "images_differs",
-    "entry_differs",
+    "run_differs",
     "shape_differs",
     "approval_used",
 )
@@ -96,7 +96,7 @@ class Entry:
     shape: str = ""
     settings: str = ""
     images: str = ""
-    entry: str = ""
+    run: str = ""  # the hash of the run settings, not a run
     approval: int = 0  # run only: the seq of the approval the run claims, 0 for none
 
 
@@ -198,7 +198,7 @@ def bind_code(run: Entry, approval: Entry, used: Set[int]) -> str | None:
     """
     if approval.decision != "approved":
         return "approval_refused"
-    for name in ("commit", "settings", "images", "entry", "shape"):  # the order of BIND_CODES
+    for name in ("commit", "settings", "images", "run", "shape"):  # the order of BIND_CODES
         if getattr(run, name) != getattr(approval, name):
             return f"{name}_differs"
     if approval.seq in used:
@@ -345,12 +345,12 @@ def append(
     shape: str | None = None,
     settings: str | None = None,
     images: str | None = None,
-    entry: str | None = None,
+    run: str | None = None,
     approval: int | None = None,
 ) -> Entry:
     """Verify the ledger, validate the fields and append one line.
 
-    The binding fields (`shape`, `settings`, `images`, `entry`, and `approval` for a run) are given
+    The binding fields (`shape`, `settings`, `images`, `run`, and `approval` for a run) are given
     exactly for the purposes `approval` and `run`, and left out otherwise.
     Raises LedgerError and nothing else, whatever the argument values.
     """
@@ -388,7 +388,7 @@ def append(
         "shape": shape,
         "settings": settings,
         "images": images,
-        "entry": entry,
+        "run": run,
         "approval": approval,
     }
     obj.update({key: value for key, value in extra.items() if value is not None})

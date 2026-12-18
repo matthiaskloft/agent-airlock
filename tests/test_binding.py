@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import random
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,7 @@ import pytest
 
 from agent_airlock import binding, ledger, shape
 from agent_airlock.binding import BindingError
-from agent_airlock.config import Config, parse_config, settings_hash
+from agent_airlock.config import Config, RunSettings, parse_config, settings_hash, settings_text
 from agent_airlock.export import Cell, parse_export
 from agent_airlock.ledger import LedgerError
 
@@ -115,9 +117,13 @@ def test_images_bytes_is_exact() -> None:
     assert binding.images_bytes([]) == b"images\n"
 
 
-def test_entry_bytes_is_exact() -> None:
-    assert binding.entry_bytes(["Rscript", "analysis.R"]) == b"entry\nRscript\nanalysis.R\n"
-    assert binding.entry_bytes(["a b", "--x=1"]) == b"entry\na b\n--x=1\n"
+RUN = RunSettings(entry=("Rscript", "analysis.R"), steps=("read", "export"), memory="1g", pids=64)
+RUN_BYTES = b"run\nentry 2\nRscript\nanalysis.R\nmemory 1g\npids 64\nsteps 2\nread\nexport\n"
+RUN_HASH = "1c3ae6f6bfc6696c99677d97af97a01bc83d7f3c30cb417a1e753e7cd0a3152d"
+
+
+def test_run_bytes_is_exact() -> None:
+    assert binding.run_bytes(RUN) == RUN_BYTES
 
 
 def test_known_answers() -> None:
@@ -132,9 +138,7 @@ def test_known_answers() -> None:
     assert sha(binding.images_bytes([])) == (
         "4d896c5fe3ccf5510c18a53ae23da967722c66d0a843d0359a7e3ee440952bc6"
     )
-    assert sha(binding.entry_bytes(["Rscript", "analysis.R"])) == (
-        "85744a5095cba28d2f713043f870813a505aa5533e4fd25855992f004f601498"
-    )
+    assert sha(RUN_BYTES) == RUN_HASH
 
 
 def test_images_order_does_not_matter_property() -> None:
@@ -146,19 +150,92 @@ def test_images_order_does_not_matter_property() -> None:
         assert binding.images_bytes(shuffled) == binding.images_bytes(digests)
 
 
-def test_entry_form_is_injective_property() -> None:
-    """Different commands never give the same bytes: the form can be read back exactly."""
+def _read_run(data: bytes) -> dict[str, object]:
+    """Read the run form back, knowing only which fields are lists: it is unambiguous."""
+    lines = data.decode("ascii").split("\n")
+    assert lines[0] == "run" and lines[-1] == ""
+    lines = lines[1:-1]
+    out: dict[str, object] = {}
+    while lines:
+        name, _, value = lines.pop(0).partition(" ")
+        if name in ("entry", "steps"):
+            out[name] = tuple(lines.pop(0) for _ in range(int(value)))
+        else:
+            out[name] = int(value) if name == "pids" else value
+    return out
+
+
+def test_run_form_is_injective_property() -> None:
+    """Different run settings never give the same bytes: the form reads back exactly."""
     rng = random.Random(20302)
     alphabet = [chr(c) for c in range(0x20, 0x7F)]
-    seen: dict[bytes, tuple[str, ...]] = {}
+
+    def text() -> str:
+        return "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 4)))
+
+    seen: dict[bytes, RunSettings] = {}
     for _ in range(2000):
-        entry = tuple(
-            "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 4)))
-            for _ in range(rng.randint(1, 3))
+        run = RunSettings(
+            entry=tuple(text() for _ in range(rng.randint(1, 3))),
+            steps=tuple(text() for _ in range(rng.randint(0, 3))),
+            memory=text(),
+            pids=rng.randint(0, 10**6),
         )
-        data = binding.entry_bytes(entry)
-        assert tuple(data.decode("ascii").split("\n")[1:-1]) == entry
-        assert seen.setdefault(data, entry) == entry
+        data = binding.run_bytes(run)
+        assert _read_run(data) == dataclasses.asdict(run)
+        assert seen.setdefault(data, run) == run
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"entry": ("a\nb",)},
+        {"entry": ("",)},
+        {"entry": ("\u00e4",)},
+        {"entry": ("x" * 4097,)},
+        {"entry": (None,)},
+        {"entry": ["list", "not", "tuple"]},
+        {"steps": ("a\tb",)},
+        {"memory": ""},
+        {"memory": 1.5},
+        {"pids": True},
+        {"pids": None},
+    ],
+)
+def test_run_bytes_refuses(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        binding.run_bytes(dataclasses.replace(RUN, **changes))
+
+
+def _changed(value: Any) -> Any:
+    """Another valid value of the same type."""
+    if type(value) is int:
+        return value + 1
+    if type(value) is str:
+        return value + "x"
+    if type(value) is tuple:
+        return (*value, "x")
+    raise AssertionError("a field type the coverage test does not know: extend it")
+
+
+def test_every_export_rule_is_bound() -> None:
+    """settings_text lists its fields by hand: a field added to ExportRules must be added there."""
+    rules = config().export
+    text = settings_text(rules)
+    for field in dataclasses.fields(rules):
+        assert f" {field.name}=" in text or text.startswith(f"settings: {field.name}=")
+        other = dataclasses.replace(rules, **{field.name: _changed(getattr(rules, field.name))})
+        assert settings_hash(other) != settings_hash(rules), field.name
+
+
+def test_every_run_setting_is_bound() -> None:
+    """run_bytes takes its fields from the dataclass: each one is in the form and in the hash."""
+    run = config().run
+    data = binding.run_bytes(run)
+    for field in dataclasses.fields(run):
+        assert re.search(rb"^" + field.name.encode() + rb" ", data, re.MULTILINE), field.name
+        other = dataclasses.replace(run, **{field.name: _changed(getattr(run, field.name))})
+        assert binding.run_bytes(other) != data, field.name
 
 
 @pytest.mark.parametrize(
@@ -170,18 +247,12 @@ def test_images_bytes_refuses(digests: list[Any]) -> None:
         binding.images_bytes(digests)
 
 
-@pytest.mark.parametrize("entry", [[], [""], ["a\nb"], ["a\tb"], ["\u00e4"], [None], ["x" * 4097]])
-def test_entry_bytes_refuses(entry: list[Any]) -> None:
-    with pytest.raises(ValueError):
-        binding.entry_bytes(entry)
-
-
 def test_the_four_forms_cannot_be_taken_for_each_other() -> None:
     starts = {
         shape.shape_bytes(cells(PREVIEW))[:6],
         b"settin",  # settings_text starts with "settings: "
         binding.images_bytes([])[:6],
-        binding.entry_bytes(["x"])[:6],
+        binding.run_bytes(RUN)[:6],
     }
     assert len(starts) == 4
 
@@ -190,7 +261,7 @@ def test_binding_of_uses_the_configuration() -> None:
     cfg = config()
     bound = binding.binding_of(cfg, "ab" * 32, COMMIT)
     assert bound.images == hashlib.sha256(binding.images_bytes(cfg.image_digests)).hexdigest()
-    assert bound.entry == hashlib.sha256(b"entry\nRscript\nanalysis.R\n").hexdigest()
+    assert bound.run == hashlib.sha256(binding.run_bytes(cfg.run)).hexdigest()
     other = config("estimate_digits = 4", "estimate_digits = 5")
     assert binding.binding_of(other, "ab" * 32, COMMIT).settings != bound.settings
 
@@ -216,7 +287,7 @@ def test_ledger_line_of_an_approval_is_canonical(path: Path, clock: Clock) -> No
     obj = json.loads(path.read_bytes())
     assert set(obj) == {
         *("seq", "time", "direction", "purpose", "file", "size", "sha256", "commit", "image"),
-        *("decision", "by", "prev", "shape", "settings", "images", "entry"),
+        *("decision", "by", "prev", "shape", "settings", "images", "run"),
     }
 
 
@@ -273,7 +344,7 @@ def test_approval_refused(path: Path, clock: Clock) -> None:
         shape=bound.shape,
         settings=bound.settings,
         images=bound.images,
-        entry=bound.entry,
+        run=bound.run,
     )
     assert record(path, clock).decision == "refused"
     with pytest.raises(BindingError, match=r"^approval_refused$"):
@@ -292,7 +363,7 @@ def test_commit_differs(path: Path, clock: Clock) -> None:
     [
         ("count_mask_below = 10", "count_mask_below = 20", "settings_differs"),
         ('digests = ["', f'digests = ["{OTHER_IMAGE}", "', "images_differs"),
-        ('"analysis.R"', '"other.R"', "entry_differs"),
+        ('"analysis.R"', '"other.R"', "run_differs"),
     ],
 )
 def test_run_under_another_configuration(
@@ -312,7 +383,7 @@ def test_run_under_another_configuration(
     [
         ("count_mask_below = 10", "count_mask_below = 20", "settings_differs"),
         ('digests = ["', f'digests = ["{OTHER_IMAGE}", "', "images_differs"),
-        ('"analysis.R"', '"other.R"', "entry_differs"),
+        ('"analysis.R"', '"other.R"', "run_differs"),
     ],
 )
 def test_configuration_changed_after_the_run(
@@ -417,7 +488,7 @@ def _fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         "shape": "11" * 32,
         "settings": "22" * 32,
         "images": "33" * 32,
-        "entry": "44" * 32,
+        "run": "44" * 32,
     }
     fields.update(changes)
     return {k: v for k, v in fields.items() if v is not ...}
@@ -429,7 +500,7 @@ def _fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         ({"shape": "AB" * 32}, "bad_binding"),
         ({"settings": ""}, "bad_binding"),
         ({"images": 5}, "bad_binding"),
-        ({"entry": "4" * 63}, "bad_binding"),
+        ({"run": "4" * 63}, "bad_binding"),
         ({"direction": "in"}, "bad_direction"),
         ({"commit": ""}, "binding_without_commit"),
         ({"file": "a.tsv", "sha256": "ab" * 32}, "bad_file"),
@@ -473,7 +544,7 @@ def _run_fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         ({"shape": "55" * 32}, "shape_differs"),
         ({"settings": "55" * 32}, "settings_differs"),
         ({"images": "55" * 32}, "images_differs"),
-        ({"entry": "55" * 32}, "entry_differs"),
+        ({"run": "55" * 32}, "run_differs"),
         ({"decision": "refused"}, "run_decision"),
     ],
 )
@@ -625,16 +696,14 @@ def test_binding_fields_on_another_purpose_are_refused(path: Path, clock: Clock)
 
 
 def test_bind_codes_come_in_the_documented_order(path: Path, clock: Clock) -> None:
-    """Commit first, then settings, images, entry, shape: a run that differs in several says the
+    """Commit first, then settings, images, run, shape: a run that differs in several says the
     first."""
     ledger.append(path, **_fields(clock))
-    every = {"shape": "55" * 32, "settings": "55" * 32, "images": "55" * 32, "entry": "55" * 32}
-    expected = ["commit_differs", "settings_differs", "images_differs", "entry_differs"]
+    every = {"shape": "55" * 32, "settings": "55" * 32, "images": "55" * 32, "run": "55" * 32}
+    expected = ["commit_differs", "settings_differs", "images_differs", "run_differs"]
     expected += ["shape_differs"]
     changes: dict[str, Any] = {"commit": OTHER_COMMIT, **every}
-    for code, name in zip(
-        expected, ["commit", "settings", "images", "entry", "shape"], strict=True
-    ):
+    for code, name in zip(expected, ["commit", "settings", "images", "run", "shape"], strict=True):
         with pytest.raises(LedgerError, match=rf"^{code}$"):
             ledger.append(path, **_run_fields(clock, **changes))
         del changes[name]
@@ -644,11 +713,11 @@ def test_bind_codes_come_in_the_documented_order(path: Path, clock: Clock) -> No
 
 def test_binding_bytes_is_exact_and_leaves_out_the_commit() -> None:
     bound = binding.Binding(
-        commit=COMMIT, shape="11" * 32, settings="22" * 32, images="33" * 32, entry="44" * 32
+        commit=COMMIT, shape="11" * 32, settings="22" * 32, images="33" * 32, run="44" * 32
     )
     expected = "binding\n" + "".join(
         f"{name} {digit * 32}\n"
-        for name, digit in (("shape", "11"), ("settings", "22"), ("images", "33"), ("entry", "44"))
+        for name, digit in (("shape", "11"), ("settings", "22"), ("images", "33"), ("run", "44"))
     )
     assert binding.binding_bytes(bound) == expected.encode("ascii")
     assert binding.binding_hash(bound) == hashlib.sha256(expected.encode("ascii")).hexdigest()
@@ -657,3 +726,18 @@ def test_binding_bytes_is_exact_and_leaves_out_the_commit() -> None:
     for name in binding._CONFIRMED:
         changed = binding.Binding(**{**bound.__dict__, name: "55" * 32})
         assert binding.binding_hash(changed) != binding.binding_hash(bound)
+
+
+def test_check_refuses_a_run_whose_image_is_not_in_the_list(path: Path, clock: Clock) -> None:
+    """The ledger keeps only the hash of the image list, so a rewritten run entry can name an
+    image outside the list and still verify; check tests membership itself."""
+    approve(path, clock)
+    record(path, clock)
+    lines = lines_of(path)
+    obj = json.loads(lines[1])
+    obj["image"] = OTHER_IMAGE
+    lines[1] = json.dumps(obj).encode()
+    rechain(path, lines)
+    assert ledger.verify(path)[1].image == OTHER_IMAGE
+    with pytest.raises(BindingError, match=r"^image_not_approved$"):
+        check(path)

@@ -1,7 +1,8 @@
 """The approval binding (docs/formats.md, section 9).
 
 An approval is a ledger entry that binds a person's "yes" to five things: the commit, the shape
-of the export, the disclosure settings, the list of approved images and the entry command. A run
+of the export, the disclosure settings, the list of approved images and the run settings (the
+whole `[run]` section: entry command, steps and limits). A run
 is a ledger entry that records the same five things as they were when it ran, and claims one
 approval. An export passes `check` only if it is the export of a recorded run that follows from
 an approval which no earlier run used, and the configuration is still the approved one.
@@ -9,6 +10,7 @@ an approval which no earlier run used, and the configuration is still the approv
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import re
 from collections.abc import Sequence
@@ -17,20 +19,20 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_airlock import export, ledger, shape
-from agent_airlock.config import Config, settings_hash
+from agent_airlock.config import Config, RunSettings, settings_hash
 from agent_airlock.export import Cell
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-# An argument of the entry command: printable ASCII, so that a line feed can end it.
-_ARG = re.compile(r"[\x20-\x7e]{1,4096}")
+# A text value of the run settings: printable ASCII, so that a line feed can end it.
+_TEXT = re.compile(r"[\x20-\x7e]{1,4096}")
 # The hashes a person confirms with the binding hash, in this order.
-_CONFIRMED = ("shape", "settings", "images", "entry")
+_CONFIRMED = ("shape", "settings", "images", "run")
 
 # Refusals of `check`, in the order they are tested. Ledger refusals come first, with their own
 # codes (section 6).
 CODES = (
     "export_refused",  # record_run only: the export does not pass the rules
-    "image_not_approved",  # record_run only: the image is not in the configuration
+    "image_not_approved",  # the run's image is not in the configuration (record_run, check)
     "not_recorded",
     "no_approval",
     *ledger.BIND_CODES,
@@ -52,15 +54,35 @@ def images_bytes(digests: Sequence[str]) -> bytes:
     return b"".join(line.encode("ascii") + b"\n" for line in ("images", *sorted(digests)))
 
 
-def entry_bytes(entry: Sequence[str]) -> bytes:
-    """Canonical form of the entry command: `entry`, then each argument in order on its own line,
-    each line ending in a line feed. Raises ValueError for an argument that is not allowed."""
-    if len(entry) == 0:
-        raise ValueError("empty entry")
-    for arg in entry:
-        if type(arg) is not str or _ARG.fullmatch(arg) is None:
-            raise ValueError("entry argument is not allowed")
-    return b"".join(line.encode("ascii") + b"\n" for line in ("entry", *entry))
+def _text(value: object) -> str:
+    if type(value) is not str or _TEXT.fullmatch(value) is None:
+        raise ValueError("run setting is not allowed text")
+    return value
+
+
+def run_bytes(run: RunSettings) -> bytes:
+    """Canonical form of the run settings: every field of `RunSettings`, taken from the dataclass
+    itself so that a field added later is bound without a change here.
+
+    The line `run`, then one block per field in order of the field names: for a text value
+    `<name> <text>`; for an integer `<name> <decimal>`; for a list of texts `<name> <count>` and
+    then each text on its own line. Every line ends in a line feed. Texts are 1 to 4096 characters
+    of printable ASCII. Any other value, or a field of another type, raises ValueError: a setting
+    that cannot be bound is refused, never left out.
+    """
+    lines = ["run"]
+    for field in sorted(dataclasses.fields(run), key=lambda f: f.name):
+        value = getattr(run, field.name)
+        if type(value) is int:
+            lines.append(f"{field.name} {value}")
+        elif type(value) is str:
+            lines.append(f"{field.name} {_text(value)}")
+        elif type(value) is tuple:
+            lines.append(f"{field.name} {len(value)}")
+            lines.extend(_text(item) for item in value)
+        else:
+            raise ValueError("run setting has a type that cannot be bound")
+    return b"".join(line.encode("ascii") + b"\n" for line in lines)
 
 
 def _sha256(data: bytes) -> str:
@@ -75,12 +97,12 @@ class Binding:
     shape: str
     settings: str
     images: str
-    entry: str
+    run: str
 
 
 def binding_bytes(bound: Binding) -> bytes:
     """Canonical form of what a person confirms: the line `binding`, then `shape <hash>`,
-    `settings <hash>`, `images <hash>`, `entry <hash>`, each line ending in a line feed. The commit
+    `settings <hash>`, `images <hash>`, `run <hash>`, each line ending in a line feed. The commit
     is not part of it: the person types it."""
     lines = ("binding", *(f"{name} {getattr(bound, name)}" for name in _CONFIRMED))
     return b"".join(line.encode("ascii") + b"\n" for line in lines)
@@ -98,7 +120,7 @@ def binding_of(config: Config, shape_hash: str, commit: str) -> Binding:
         shape=shape_hash,
         settings=settings_hash(config.export),
         images=_sha256(images_bytes(config.image_digests)),
-        entry=_sha256(entry_bytes(config.run.entry)),
+        run=_sha256(run_bytes(config.run)),
     )
 
 
@@ -114,7 +136,7 @@ def approve(
     """Append an approval of the shape `approved` under `config` for `commit`.
 
     Raises LedgerError (the ledger refuses or cannot be read or written) or ValueError (a cell, the
-    images or the entry cannot be put in canonical form).
+    images or the run settings cannot be put in canonical form).
     """
     bound = binding_of(config, shape.shape_hash(approved), commit)
     return ledger.append(
@@ -132,7 +154,7 @@ def approve(
         shape=bound.shape,
         settings=bound.settings,
         images=bound.images,
-        entry=bound.entry,
+        run=bound.run,
     )
 
 
@@ -187,7 +209,7 @@ def record_run(
         shape=ran.shape,
         settings=ran.settings,
         images=ran.images,
-        entry=ran.entry,
+        run=ran.run,
         approval=approval,
     )
 
@@ -210,7 +232,7 @@ def _as_run(bound: Binding, approval: int) -> ledger.Entry:
         shape=bound.shape,
         settings=bound.settings,
         images=bound.images,
-        entry=bound.entry,
+        run=bound.run,
         approval=approval,
     )
 
@@ -242,9 +264,13 @@ def check(
         raise BindingError(code)
     # The configuration now must still be the approved one: the rules just applied come from it.
     now = binding_of(config, shape.shape_hash(cells), run.commit)
-    for name in ("settings", "images", "entry", "shape"):
+    for name in ("settings", "images", "run", "shape"):
         if getattr(now, name) != getattr(approval, name):
             raise BindingError(f"{name}_differs")
+    # The list hash can match while the run names another image: the ledger holds only the hash
+    # of the list, so membership is checked here again, against the list in force now.
+    if run.image not in config.image_digests:
+        raise BindingError("image_not_approved")
     return approval
 
 
@@ -257,7 +283,7 @@ __all__ = [
     "binding_hash",
     "binding_of",
     "check",
-    "entry_bytes",
     "images_bytes",
     "record_run",
+    "run_bytes",
 ]

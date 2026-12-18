@@ -129,7 +129,9 @@ def test_approve_then_matching_export_passes(
     out = capsys.readouterr().out
     shape_digest = shape_hash_of(shape_file)
     assert f"shape {shape_digest}\n" in out
-    assert f"images\n{IMAGE}\nentry\ntrue\n" in out
+    assert (
+        f"images\n{IMAGE}\nrun\nentry 1\ntrue\nmemory 1g\npids 64\nsteps 2\nread\nexport\n" in out
+    )
     assert out.endswith(f"binding {digest}\ncommit {COMMIT}\napproval 1\n")
     assert record(project, REAL).decision == "approved"
     real = write(project, "export.tsv", REAL)
@@ -151,10 +153,11 @@ def test_shape_shows_everything_it_binds_then_the_binding_hash(
     preview = write(project, "preview.tsv", PREVIEW)
     assert run(project, "shape", preview) == cli.EXIT_OK
     lines = capsys.readouterr().out.splitlines()
-    assert lines[-10].startswith("settings: count_mask_below=10 count_base=1 ")
-    assert re.fullmatch("settings [0-9a-f]{64}", lines[-9])
-    assert lines[-8:-4] == ["images", IMAGE, "entry", "true"]
-    for line, name in zip(lines[-4:], ["shape", "images", "entry", "binding"], strict=True):
+    run_form = ["run", "entry 1", "true", "memory 1g", "pids 64", "steps 2", "read", "export"]
+    assert lines[-16].startswith("settings: count_mask_below=10 count_base=1 ")
+    assert re.fullmatch("settings [0-9a-f]{64}", lines[-15])
+    assert lines[-14:-4] == ["images", IMAGE, *run_form]
+    for line, name in zip(lines[-4:], ["shape", "images", "run", "binding"], strict=True):
         assert re.fullmatch(name + " [0-9a-f]{64}", line)
     _, digest = make_shape(project)
     assert lines[-1] == f"binding {digest}"
@@ -165,6 +168,7 @@ def test_shape_shows_everything_it_binds_then_the_binding_hash(
     [
         ("count_mask_below = 10", "count_mask_below = 20"),
         ('entry = ["true"]', 'entry = ["false"]'),
+        ('memory = "1g"', 'memory = "2g"'),
         (f'digests = ["{IMAGE}"]', f'digests = ["{IMAGE}", "sha256:{"7a" * 32}"]'),
     ],
 )
@@ -199,6 +203,17 @@ def test_approve_refuses_a_swapped_shape_file(project: Path) -> None:
 def test_approve_refuses_a_malformed_binding_hash(project: Path, bad: str) -> None:
     shape_file, _ = make_shape(project)
     assert approve(project, shape_file, bad) == cli.EXIT_USAGE
+
+
+def test_approve_usage_errors_are_not_refusals(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shape_file, _ = make_shape(project)
+    capsys.readouterr()
+    assert approve(project, shape_file, "A" * 64) == cli.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "approve: --binding-hash is not 64 lower-case hex digits\n"
 
 
 @pytest.mark.parametrize("bad", ["", COMMIT.upper(), COMMIT[:39], COMMIT + "0"])
@@ -280,15 +295,16 @@ def test_check_refuses_after_the_settings_changed(
     assert capsys.readouterr().out == "refused: binding: settings_differs\n"
 
 
-def test_check_refuses_after_the_entry_changed(
+def test_check_refuses_after_the_run_settings_changed(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     real = approved_run(project, REAL)
     config = project / "airlock.toml"
-    config.write_bytes(CONFIG.replace('entry = ["true"]', 'entry = ["false"]').encode())
-    capsys.readouterr()
-    assert check(project, real) == cli.EXIT_REFUSED
-    assert capsys.readouterr().out == "refused: binding: entry_differs\n"
+    for old, new in (('entry = ["true"]', 'entry = ["false"]'), ("pids = 64", "pids = 65")):
+        config.write_bytes(CONFIG.replace(old, new).encode())
+        capsys.readouterr()
+        assert check(project, real) == cli.EXIT_REFUSED
+        assert capsys.readouterr().out == "refused: binding: run_differs\n"
 
 
 def test_check_refuses_after_the_images_changed(
