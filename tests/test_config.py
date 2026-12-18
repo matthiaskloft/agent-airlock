@@ -28,6 +28,11 @@ entry = ["tool", "render", "main.qmd"]
 steps = ["read", "prepare", "export"]
 memory = "8g"
 pids = 512
+cpus = "2"
+time_limit = 3600
+output_size = "64m"
+output_entries = 10000
+log_size = "1m"
 """
 
 FULL = (
@@ -122,7 +127,44 @@ def test_load(tmp_path: Path) -> None:
         ('memory = "8g"', 'memory = "08g"'),
         ('memory = "8g"', 'memory = "8g "'),
         ("pids = 512", "pids = 15"),
-        ("pids = 512", "pids = 65537"),
+        ("pids = 512", "pids = 4097"),
+        ('memory = "8g"', 'memory = "15m"'),
+        ('memory = "8g"', 'memory = "257g"'),
+        ('cpus = "2"', 'cpus = "64.01"'),
+        ('output_size = "64m"', 'output_size = "2g"'),
+        ("pids = 512", 'pids = "512"'),
+        ('cpus = "2"', "cpus = 2"),
+        ('cpus = "2"', "cpus = 2.0"),
+        ('cpus = "2"', 'cpus = "0"'),
+        ('cpus = "2"', 'cpus = "0.00"'),
+        ('cpus = "2"', 'cpus = "-1"'),
+        ('cpus = "2"', 'cpus = "1.234"'),
+        ('cpus = "2"', 'cpus = "1000"'),
+        ('cpus = "2"', 'cpus = ".5"'),
+        ('cpus = "2"', 'cpus = "2 "'),
+        ('cpus = "2"\n', ""),
+        ("time_limit = 3600", "time_limit = 0"),
+        ("time_limit = 3600", "time_limit = 9"),
+        ("output_entries = 10000", "output_entries = 15"),
+        ("output_entries = 10000", "output_entries = 100001"),
+        ("output_entries = 10000", 'output_entries = "10000"'),
+        ("output_entries = 10000\n", ""),
+        ("time_limit = 3600", "time_limit = 86401"),
+        ("time_limit = 3600", "time_limit = true"),
+        ("time_limit = 3600", "time_limit = 60.0"),
+        ("time_limit = 3600", 'time_limit = "3600"'),
+        ("time_limit = 3600\n", ""),
+        ('output_size = "64m"', 'output_size = "64"'),
+        ('output_size = "64m"', 'output_size = "64M"'),
+        ('output_size = "64m"', 'output_size = "0m"'),
+        ('output_size = "64m"', 'output_size = "1t"'),
+        ('output_size = "64m"', "output_size = 64"),
+        ('output_size = "64m"\n', ""),
+        ('log_size = "1m"', 'log_size = "2m"'),
+        ('log_size = "1m"', 'log_size = "1g"'),
+        ('log_size = "1m"', 'log_size = "0k"'),
+        ('log_size = "1m"', 'log_size = "1"'),
+        ('log_size = "1m"\n', ""),
         ("[run]", "[run]\nnetwork = true"),
         ("[run]", "[other]\nx = 1\n[run]"),
     ],
@@ -276,3 +318,19 @@ def test_template_parses_with_the_suggested_values() -> None:
     first = TEMPLATE.read_text(encoding="ascii").splitlines()[0]
     assert first.startswith("#")
     assert "docs/disclosure-settings.md" in first
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("1k", 1024), ("64m", 64 << 20), ("2g", 2 << 30), ("999999g", 999999 << 30)],
+)
+def test_size_bytes(text: str, expected: int) -> None:
+    from agent_airlock.config import size_bytes
+
+    assert size_bytes(text) == expected
+
+
+def test_run_limits_parsed() -> None:
+    run = parse_config(BASE).run
+    assert (run.cpus, run.time_limit, run.output_size, run.log_size) == ("2", 3600, "64m", "1m")
+    assert run.output_entries == 10000

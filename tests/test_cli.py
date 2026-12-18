@@ -32,6 +32,11 @@ entry = ["true"]
 steps = ["read", "export"]
 memory = "1g"
 pids = 64
+cpus = "1"
+time_limit = 600
+output_size = "16m"
+output_entries = 1000
+log_size = "256k"
 
 [image]
 digests = ["{IMAGE}"]
@@ -65,6 +70,11 @@ def shape_hash_of(shape_file: str) -> str:
     cells, findings = shape.parse_shape(Path(shape_file).read_bytes())
     assert not findings
     return shape.shape_hash(cells)
+
+
+def run_form(project: Path) -> str:
+    """The run settings in their byte form (pinned exactly in test_binding.py)."""
+    return binding.run_bytes(load_config(project / "airlock.toml").run).decode("ascii")
 
 
 def make_shape(project: Path) -> tuple[str, str]:
@@ -129,9 +139,7 @@ def test_approve_then_matching_export_passes(
     out = capsys.readouterr().out
     shape_digest = shape_hash_of(shape_file)
     assert f"shape {shape_digest}\n" in out
-    assert (
-        f"images\n{IMAGE}\nrun\nentry 1\ntrue\nmemory 1g\npids 64\nsteps 2\nread\nexport\n" in out
-    )
+    assert f"images\n{IMAGE}\n" + run_form(project) in out
     assert out.endswith(f"binding {digest}\ncommit {COMMIT}\napproval 1\n")
     assert record(project, REAL).decision == "approved"
     real = write(project, "export.tsv", REAL)
@@ -153,10 +161,11 @@ def test_shape_shows_everything_it_binds_then_the_binding_hash(
     preview = write(project, "preview.tsv", PREVIEW)
     assert run(project, "shape", preview) == cli.EXIT_OK
     lines = capsys.readouterr().out.splitlines()
-    run_form = ["run", "entry 1", "true", "memory 1g", "pids 64", "steps 2", "read", "export"]
-    assert lines[-16].startswith("settings: count_mask_below=10 count_base=1 ")
-    assert re.fullmatch("settings [0-9a-f]{64}", lines[-15])
-    assert lines[-14:-4] == ["images", IMAGE, *run_form]
+    form = run_form(project).splitlines()
+    start = -6 - len(form)
+    assert lines[start - 2].startswith("settings: count_mask_below=10 count_base=1 ")
+    assert re.fullmatch("settings [0-9a-f]{64}", lines[start - 1])
+    assert lines[start:-4] == ["images", IMAGE, *form]
     for line, name in zip(lines[-4:], ["shape", "images", "run", "binding"], strict=True):
         assert re.fullmatch(name + " [0-9a-f]{64}", line)
     _, digest = make_shape(project)

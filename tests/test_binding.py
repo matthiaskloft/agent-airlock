@@ -41,6 +41,11 @@ entry = ["Rscript", "analysis.R"]
 steps = ["read", "export"]
 memory = "1g"
 pids = 64
+cpus = "1"
+time_limit = 600
+output_size = "16m"
+output_entries = 1000
+log_size = "256k"
 
 [image]
 digests = ["sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"]
@@ -117,9 +122,34 @@ def test_images_bytes_is_exact() -> None:
     assert binding.images_bytes([]) == b"images\n"
 
 
-RUN = RunSettings(entry=("Rscript", "analysis.R"), steps=("read", "export"), memory="1g", pids=64)
-RUN_BYTES = b"run\nentry 2\nRscript\nanalysis.R\nmemory 1g\npids 64\nsteps 2\nread\nexport\n"
-RUN_HASH = "1c3ae6f6bfc6696c99677d97af97a01bc83d7f3c30cb417a1e753e7cd0a3152d"
+RUN = RunSettings(
+    entry=("Rscript", "analysis.R"),
+    steps=("read", "export"),
+    memory="1g",
+    pids=64,
+    cpus="1",
+    time_limit=600,
+    output_size="16m",
+    output_entries=1000,
+    log_size="256k",
+)
+RUN_BYTES = (
+    b"run\ncpus 1\nentry 2\nRscript\nanalysis.R\nlog_size 256k\nmemory 1g\n"
+    b"output_entries 1000\noutput_size 16m\npids 64\nsteps 2\nread\nexport\ntime_limit 600\n"
+)
+# Every field of the run settings as they are now; a new one must be added here on purpose.
+RUN_FIELDS = (
+    "cpus",
+    "entry",
+    "log_size",
+    "memory",
+    "output_entries",
+    "output_size",
+    "pids",
+    "steps",
+    "time_limit",
+)
+RUN_HASH = "f3a7cb2db0c5275494b76f76c2d8a2a499f8360d19775e7bc58be18d46055580"
 
 
 def test_run_bytes_is_exact() -> None:
@@ -150,6 +180,9 @@ def test_images_order_does_not_matter_property() -> None:
         assert binding.images_bytes(shuffled) == binding.images_bytes(digests)
 
 
+_INT_FIELDS = ("pids", "time_limit", "output_entries")
+
+
 def _read_run(data: bytes) -> dict[str, object]:
     """Read the run form back, knowing only which fields are lists: it is unambiguous."""
     lines = data.decode("ascii").split("\n")
@@ -161,7 +194,7 @@ def _read_run(data: bytes) -> dict[str, object]:
         if name in ("entry", "steps"):
             out[name] = tuple(lines.pop(0) for _ in range(int(value)))
         else:
-            out[name] = int(value) if name == "pids" else value
+            out[name] = int(value) if name in _INT_FIELDS else value
     return out
 
 
@@ -180,6 +213,11 @@ def test_run_form_is_injective_property() -> None:
             steps=tuple(text() for _ in range(rng.randint(0, 3))),
             memory=text(),
             pids=rng.randint(0, 10**6),
+            cpus=text(),
+            time_limit=rng.randint(0, 10**6),
+            output_size=text(),
+            output_entries=rng.randint(0, 10**6),
+            log_size=text(),
         )
         data = binding.run_bytes(run)
         assert _read_run(data) == dataclasses.asdict(run)
@@ -226,6 +264,14 @@ def test_every_export_rule_is_bound() -> None:
         assert f" {field.name}=" in text or text.startswith(f"settings: {field.name}=")
         other = dataclasses.replace(rules, **{field.name: _changed(getattr(rules, field.name))})
         assert settings_hash(other) != settings_hash(rules), field.name
+
+
+def test_the_run_settings_are_the_known_ones() -> None:
+    """The binding is generic over RunSettings; this pins the fields it covers today."""
+    assert tuple(sorted(f.name for f in dataclasses.fields(RunSettings))) == RUN_FIELDS
+    data = binding.run_bytes(config().run)
+    names = [line.split(" ")[0] for line in data.decode("ascii").split("\n") if " " in line]
+    assert tuple(names) == RUN_FIELDS
 
 
 def test_every_run_setting_is_bound() -> None:
