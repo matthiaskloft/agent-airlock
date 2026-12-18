@@ -21,6 +21,12 @@ estimate_digits = 4
 # Most data lines one export may have. Data owner's decision.
 max_lines = 2000
 
+[limits]
+# Most runs on the real data per day; 0 means no limit. Each run and each export adds
+# information, and the differences between exports carry information that no single export
+# does. Bound by every approval. Data owner's decision.
+runs_per_day = 2
+
 [run]
 entry = ["Rscript", "analysis.R"]
 steps = ["read", "prepare", "analyse", "export"]
@@ -49,3 +55,10 @@ output_entries = 4096
 # are raw output of the run and never reach the agent; nor do the run's exit code and outcome,
 # which the code in the container can choose.
 log_size = "1m"
+
+[image]
+# Approved container images, by digest (podman image ID): sha256: and 64 lower-case hex digits.
+# The value below is an invented placeholder; it names no image. Replace it with the digest of
+# the image the project built. A run with an image that is not listed is refused, and every
+# approval binds this list.
+digests = ["sha256:0000000000000000000000000000000000000000000000000000000000000000"]

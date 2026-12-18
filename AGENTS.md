@@ -4,7 +4,7 @@
 
 This repository is a kit that lets AI agents write code for confidential data without seeing the
 data (see `README.md`). It is private for now and meant to become public. Status: early; the gate's core (formats,
-checks, shapes, ledger, request check), the container command, `doctor` for Windows and the R
+checks, shapes, ledger, request check, approval binding), the container command, `doctor` for Windows and the R
 writer are built. Install, self-test, running, the agent zone and the vault are planned.
 
 ## Rules
@@ -58,7 +58,7 @@ consumer accepts it.
 ## Layout
 
 - `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
-  `files`), the configuration (`config`), the container command (`runner`), `hosts/` with the
+  `binding`, `files`), the configuration (`config`), the container command (`runner`), `hosts/` with the
   Windows adapter, and the command line (`cli`).
 - `writers/`: reference writers for `export.tsv`, one per language.
 - `tests/`: unit tests with fakes; `tests/product/`: product checks.

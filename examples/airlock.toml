@@ -10,6 +10,9 @@ n_base = 10
 count_base = 1
 count_mask_below = 10
 
+[limits]
+runs_per_day = 2
+
 [run]
 entry = ["Rscript", "analysis.R"]
 steps = ["read", "prepare", "analyse", "export"]
@@ -20,3 +23,6 @@ time_limit = 1800
 output_size = "16m"
 output_entries = 4096
 log_size = "1m"
+
+[image]
+digests = ["sha256:e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"]

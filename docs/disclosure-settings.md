@@ -108,13 +108,17 @@ The largest number of values in one export.
 
 ## Changing a setting
 
-A setting is part of what a person approves. The commands that show a shape or check an export
-print the settings and a hash of them. A change to `airlock.toml` therefore shows as a different
-hash at the next approval. Treat a changed hash like a changed shape: look at what changed and why
-before approving anything under it.
+A setting is part of what a person approves. The commands that show a shape, approve it or check
+an export print the settings and a hash of them. A change to `airlock.toml` therefore shows as a
+different hash at the next approval. Treat a changed hash like a changed shape: look at what
+changed and why before approving anything under it.
 
-Binding each approval to the settings hash, so that the gate refuses an export checked under
-other settings than the approved ones, is planned with the approval commands and not built yet.
+Each approval records the settings hash in the ledger. `airlock check` refuses an export whose run
+entry records other settings than the approved ones, and an export checked under other settings
+than the approved ones (`settings_differs`, see `docs/formats.md`, section 9). A run entry records
+what the program that wrote it says the run used; there is no `run` command yet. This holds only
+if the ledger path and the configuration path used by `approve` and `check` are fixed outside the
+agent's reach and the agent cannot run `approve`.
 
 ## How much an accepted export can carry
 
@@ -127,11 +131,21 @@ only the review of what each cell means, and how often exports leave, limits tha
 
 ## What is shown and what is enforced
 
-The settings hash is shown, not yet enforced. The gate checks an export under whatever
-`airlock.toml` it is given: a changed file passes unless the person compares the settings line and
-hash with the approved ones. The same file holds the list of approved images, the entry command
-and the resource limits of a run, so a change there is equally unchecked until approvals are
-bound to it.
+Checked by `airlock check`, provided the ledger path and the configuration path it uses are
+fixed outside the agent's reach and the agent cannot run `approve`: the run entry of the export,
+and the `airlock.toml` in force at the check, must have the settings, the image list, the whole
+`[run]` section (entry command, steps and limits) and `[limits]` of the approval the run claims
+(`docs/formats.md`, section 9).
+
+Not checked:
+- That a run happened as its ledger entry says. There is no `run` command yet, so nothing records
+  real runs or proves which image, code, data folder or limits were really used.
+- Who wrote the ledger. Its fixed place, and that of the configuration, who may write them and
+  a stored head are open decisions.
+- Which code ran. The commit is recorded as typed at `approve` and not verified.
+- `[project]` and `[hosts]`, which are not part of the approval (`docs/formats.md`, section 9,
+  says why).
+- What is inside the images. The image list names images by digest only.
 
 ## What the settings do not cover
 

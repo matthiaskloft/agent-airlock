@@ -1,10 +1,12 @@
 import hashlib
+import os
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from agent_airlock import ledger
 from agent_airlock.ledger import LedgerError, append, file_sha256, head, verify
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -178,7 +180,7 @@ def test_blank_line_and_no_final_newline(tmp_path: Path) -> None:
     with pytest.raises(LedgerError, match="line 2"):
         verify(p)
     p.write_bytes(good[:-1])
-    with pytest.raises(LedgerError, match="no_final_newline"):
+    with pytest.raises(LedgerError, match="torn_last_line"):
         verify(p)
 
 
@@ -451,7 +453,7 @@ def test_append_refuses_to_grow_past_the_read_limit(
     add(p)
     size = len(p.read_bytes())
     monkeypatch.setattr(ledger, "MAX_LEDGER_BYTES", 2 * size - 1)
-    with pytest.raises(LedgerError, match="too_large"):
+    with pytest.raises(LedgerError, match="would_exceed_limit"):
         add(p, 1)
     assert len(p.read_bytes()) == size
     assert len(verify(p)) == 1
@@ -467,3 +469,40 @@ def test_a_flood_of_line_feeds_is_refused_at_the_first_line(tmp_path: Path) -> N
         verify(p)
     with pytest.raises(LedgerError, match=r"^line 1: bad_json$"):
         head(p)
+
+
+def test_a_line_only_partly_written_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = tmp_path / "l.jsonl"
+    add(p, 0)
+    real_write = os.write
+    monkeypatch.setattr(ledger.os, "write", lambda fd, data: real_write(fd, data[:10]))
+    with pytest.raises(LedgerError, match=r"^torn_write$"):
+        add(p, 1)
+    monkeypatch.undo()
+    with pytest.raises(LedgerError, match=r"^line 2: torn_last_line$"):
+        verify(p)
+
+
+def test_a_line_written_but_not_synced_is_reported_and_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = tmp_path / "l.jsonl"
+
+    def fail(_fd: int) -> None:
+        raise OSError("no sync")
+
+    monkeypatch.setattr(ledger.os, "fsync", fail)
+    with pytest.raises(LedgerError, match=r"^written_not_synced$"):
+        add(p, 0)
+    monkeypatch.undo()
+    assert len(verify(p)) == 1
+
+
+def test_verify_with_head_reads_once(tmp_path: Path) -> None:
+    p = tmp_path / "l.jsonl"
+    three(p)
+    entries, last = ledger.verify_with_head(p)
+    assert entries == verify(p)
+    assert last == head(p)
