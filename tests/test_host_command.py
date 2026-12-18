@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_windows_install import HOST, IMAGE_FILE, SHA, World, make
+from test_windows_install import HOST, IMAGE_FILE, SETTINGS, SHA, World, make
 
 from agent_airlock import selftest
 from agent_airlock.config import Config, ExportRules, RunSettings
@@ -96,8 +96,10 @@ def _all_argv() -> list[list[str]]:
     """Every argv install and selftest pass to the host, with values from the tests."""
     host = make(World())
     plan = wi.make_plan(HOST, host, image_file=IMAGE_FILE, instances_dir="C:\\Air lock\\inst")
-    commands = [list(step.argv) for step in plan.steps]
-    commands += [list(step.unless) for step in plan.steps if step.unless]
+    base, rest = wi.linux_plans(HOST, host, plan, SETTINGS)
+    steps = [s for s in plan.steps + base.steps + rest.steps if s.make_folder is None]
+    commands = [list(step.argv) for step in steps]
+    commands += [list(step.unless) for step in steps if step.unless]
     config = Config(
         name="example",
         export=ExportRules(

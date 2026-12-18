@@ -157,8 +157,10 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
     ]
 
 
-# The Windows half: five steps for each instance. The Linux half follows, all in the runner.
-WINDOWS_STEPS = _windows_steps(AGENT_D, AGENT_U) + _windows_steps(RUNNER_D, RUNNER_U)
+# The Windows half: the instances folder, then five steps for each instance. The Linux half
+# follows, all in the runner.
+MAKE_DIR = ("make-folder", DIR)
+WINDOWS_STEPS = [MAKE_DIR, *_windows_steps(AGENT_D, AGENT_U), *_windows_steps(RUNNER_D, RUNNER_U)]
 RUNNER_ROOT = ("wsl.exe", "-d", RUNNER_D, "-u", "root", "--exec")
 
 
@@ -226,16 +228,18 @@ def test_dry_run_prints_every_step_in_order_and_changes_nothing() -> None:
     assert asked == []
     assert host.changing_calls() == []
     runs = [line.removeprefix("  run: ") for line in lines if line.startswith("  run: ")]
-    assert runs[: len(WINDOWS_STEPS)] == [wi.display(list(step)) for step in WINDOWS_STEPS]
+    commands = WINDOWS_STEPS[1:]
+    assert f"  makes the folder {DIR} (and any missing parent)" in lines
+    assert runs[: len(commands)] == [wi.display(list(step)) for step in commands]
     prefix = wi.display(list(RUNNER_ROOT))
-    assert all(r.startswith(prefix) for r in runs[len(WINDOWS_STEPS) :])
-    assert len(runs) > len(WINDOWS_STEPS) + 10  # the Linux half follows
+    assert all(r.startswith(prefix) for r in runs[len(commands) :])
+    assert len(runs) > len(commands) + 10  # the Linux half follows
     assert "  writes /etc/wsl.conf in lab-agents:" in lines
     assert "    | default = alice" in lines
     assert "    | role=runner" in lines
     assert "    | systemd = true" in lines
     assert f"checked: user {RUNNER_U} is made by the Windows half" in lines
-    assert not any("useradd" in r for r in runs[len(WINDOWS_STEPS) :])
+    assert not any("useradd" in r for r in runs[len(commands) :])
     assert lines[-1].startswith("last: doctor")
     assert any("only if this exits with 1" in x and "/etc/subuid" in x for x in lines)
 
@@ -475,7 +479,7 @@ def test_apply_with_one_intact_instance_creates_only_the_other() -> None:
     host = make(world)
     code, lines, _ = run_install(host, apply=True)
     assert code == 0, lines
-    assert host.changing_calls()[:5] == _windows_steps(RUNNER_D, RUNNER_U)
+    assert host.changing_calls()[:6] == [MAKE_DIR, *_windows_steps(RUNNER_D, RUNNER_U)]
 
 
 def test_a_kept_runner_instance_gets_only_the_linux_half() -> None:
@@ -497,6 +501,15 @@ def test_the_agent_instance_gets_nothing_of_the_linux_half() -> None:
     assert agent_changes == _windows_steps(AGENT_D, AGENT_U)
 
 
+def test_an_existing_instances_folder_is_not_made_again() -> None:
+    world = World()
+    host = make(world)
+    host.paths.add(DIR)
+    code, lines, _ = run_install(host, apply=True)
+    assert code == 0, lines
+    assert MAKE_DIR not in host.changing_calls()
+
+
 def test_apply_reports_a_failing_doctor() -> None:
     world = World()
 
@@ -513,6 +526,8 @@ def test_commands_are_lists_and_no_shell_is_used() -> None:
     host = make(World())
     run_install(host, apply=True)
     for argv, _ in host.calls:
+        if argv == MAKE_DIR:
+            continue  # made by install itself, no command
         assert argv[0] == "wsl.exe"
         if argv[1] == "-d":
             # Inside an instance: always --exec, so no shell of the instance reads the line.
@@ -546,7 +561,7 @@ def test_failed_step_explains_removal_of_what_was_made() -> None:
     assert code == 2
     assert f"remove:   wsl.exe --unregister {AGENT_D}" in lines
     assert f"remove:   wsl.exe --unregister {RUNNER_D}" in lines
-    assert lines[-1].startswith("failed: step 11")
+    assert lines[-1].startswith("failed: step 12")
 
 
 def test_failed_doctor_explains_removal() -> None:

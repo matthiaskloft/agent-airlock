@@ -46,6 +46,8 @@ class Step:
     require: Callable[[bytes], bool] | None = None
     require_text: str = ""  # what `require` demands, for the person reading the plan
     shown_stdin: bool = True  # False for binary input (a wheel): only its size is printed
+    # A folder of the machine running install to create instead of a command (argv is empty).
+    make_folder: str | None = None
 
 
 @dataclass
@@ -67,6 +69,9 @@ def write_new(prefix: Sequence[str], path: str) -> tuple[str, ...]:
 def print_steps(steps: Sequence[Step], out: Callable[[str], None], first: int = 1) -> None:
     for number, step in enumerate(steps, start=first):
         out(f"step {number}: {step.title}")
+        if step.make_folder is not None:
+            out(f"  makes the folder {step.make_folder} (and any missing parent)")
+            continue
         if step.unless is not None:
             out(f"  only if this exits with 1: {display(list(step.unless))}")
         out(f"  run: {display(list(step.argv))}")
@@ -120,6 +125,13 @@ def run_steps(
                     f"failed: step {number}: its condition could not be checked"
                     f" (exit code {probe})",
                 )
+        if step.make_folder is not None:
+            if not host.make_folder(step.make_folder):
+                return Outcome(
+                    EXIT_USAGE, touched, f"failed: step {number}: {step.title}: not made"
+                )
+            out(f"done: step {number}: {step.title}")
+            continue
         if step.instance and step.instance not in touched:
             touched.append(step.instance)
         done = host.run(list(step.argv), stdin=step.stdin, timeout=step.timeout)

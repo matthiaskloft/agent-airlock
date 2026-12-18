@@ -39,6 +39,11 @@ class Host(Protocol):
         """SHA-256 in lower-case hex of a regular file; None if it is not one or unreadable."""
         ...
 
+    def make_folder(self, path: str) -> bool:
+        """Create a folder that does not exist yet, with any missing parents. False if anything
+        is at the path already or it cannot be made: nothing existing is touched."""
+        ...
+
 
 def _drain(
     stream: IO[bytes], keep: list[bytes], over: threading.Event, proc: subprocess.Popen[bytes]
@@ -108,6 +113,15 @@ class RealHost:
             return sha256_limited(Path(path), MAX_IMAGE_BYTES)
         except ReadError:
             return None
+
+    def make_folder(self, path: str) -> bool:
+        if self.exists(path):
+            return False
+        try:
+            Path(path).mkdir(parents=True, exist_ok=False)
+        except OSError:
+            return False
+        return True
 
 
 def display(argv: list[str]) -> str:

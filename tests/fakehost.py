@@ -26,6 +26,7 @@ CHANGING = frozenset(
         "chmod",
         "install",
         "venv",
+        "make-folder",
     }
 )
 
@@ -66,6 +67,13 @@ class FakeHost:
 
     def sha256(self, path: str) -> str | None:
         return self.hashes.get(path)
+
+    def make_folder(self, path: str) -> bool:
+        self.calls.append((("make-folder", path), None))
+        if path in self.paths:
+            return False
+        self.paths.add(path)
+        return True
 
     def changing_calls(self) -> list[tuple[str, ...]]:
         return [argv for argv, _ in self.calls if CHANGING & set(argv)]

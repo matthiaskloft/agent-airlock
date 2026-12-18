@@ -35,8 +35,9 @@ class LinuxWorld:
     files: dict[str, bytes] = field(default_factory=dict)
     dirs: set[str] = field(default_factory=set)
     users: dict[str, int] = field(default_factory=dict)
-    subuid: set[str] = field(default_factory=set)
-    subgid: set[str] = field(default_factory=set)
+    # /etc/subuid and /etc/subgid: owner -> (first id, count)
+    subuid: dict[str, tuple[int, int]] = field(default_factory=dict)
+    subgid: dict[str, tuple[int, int]] = field(default_factory=dict)
     podman: bytes | None = None  # `podman --version` output once installed
     mounted: bool = False
     log: list[tuple[str, ...]] = field(default_factory=list)
@@ -80,13 +81,18 @@ class LinuxWorld:
             flag, path = cmd[1], cmd[2]
             found = {
                 "-d": path in self.dirs,
-                "-e": path in self.dirs or path in self.files,
+                "-e": path in self.dirs
+                or path in self.files
+                or path in ("/etc/subuid", "/etc/subgid"),
                 "-f": path in self.files,
                 "-x": path in self.files,
             }[flag]
             return ok() if found else fail(1)
         if cmd == ("cat", "/proc/mounts"):
             return ok(MOUNTS)
+        if cmd in (("cat", "/etc/subuid"), ("cat", "/etc/subgid")):
+            table = self.subuid if cmd[1] == "/etc/subuid" else self.subgid
+            return ok("".join(f"{o}:{s}:{c}\n" for o, (s, c) in table.items()).encode())
         if name == "cat":
             path = cmd[1]
             if path.endswith("/cgroup.controllers") and path != CGROUP_ROOT:
@@ -119,7 +125,7 @@ class LinuxWorld:
             return ok(f"{self.page}\n".encode())
         if name == "useradd":
             self.users[cmd[-1]] = 1000 + len(self.users)
-            return ok()
+            return ok()  # like useradd without SUB_UID_* in login.defs: no sub-ids
         if name == "env" and "apt-get" in cmd:
             if "install" in cmd:
                 self.podman = self.podman_after_apt
@@ -133,7 +139,9 @@ class LinuxWorld:
             have = self.subuid if cmd[4] == "/etc/subuid" else self.subgid
             return ok() if who in have else fail(1)
         if name == "usermod":
-            (self.subuid if cmd[1] == "--add-subuids" else self.subgid).add(cmd[3])
+            first, last = (int(x) for x in cmd[2].split("-"))
+            table = self.subuid if cmd[1] == "--add-subuids" else self.subgid
+            table[cmd[3]] = (first, last - first + 1)
             return ok()
         if cmd == ("systemctl", "daemon-reload"):
             return ok()

@@ -218,7 +218,7 @@ def test_apply_provisions_and_doctor_finds_everything_ok() -> None:
     assert world.files[linux.OUTPUT_UNIT_PATH] == linux.output_unit(SIZE, ENTRIES, uid, uid)
     assert world.files[f"{linux.WHEEL_DIR}/{WHEEL}"] == WHEEL_DATA
     assert world.files[linux.CONFIG_PATH] == CONFIG
-    assert world.subuid == {USER} and world.subgid == {USER}
+    assert world.subuid == {USER: (131072, 65536)} == world.subgid  # after the floor, aligned
     assert written(host)[-1] == linux.KIT_PIN_PATH  # the pin is written last
     for name in linux.CHECK_NAMES:
         assert f"ok      {name}" in lines
@@ -237,7 +237,8 @@ def test_apply_again_overwrites_nothing() -> None:
 
 
 def test_existing_user_and_subids_are_kept() -> None:
-    world = LinuxWorld(users={USER: 1500}, subuid={USER}, subgid={USER})
+    own = {USER: (200000, 65536)}
+    world = LinuxWorld(users={USER: 1500}, subuid=dict(own), subgid=dict(own))
     host = make(world)
     code, lines, _ = provision(host, apply=True)
     assert code == 0, lines
@@ -281,6 +282,59 @@ def test_a_file_that_appears_after_the_plan_is_not_overwritten() -> None:
     code, lines, _ = provision(host, apply=True)
     assert code == 2 and "exit code 1" in lines[-1]
     assert world.files[linux.DELEGATE_PATH] == b"written by someone else\n"
+
+
+def test_a_free_subid_range_is_taken_after_every_other() -> None:
+    taken = {"runner": (100000, 65536), "carol": (300000, 70000)}
+    world = LinuxWorld(subuid=dict(taken), subgid={"runner": (100000, 65536)})
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    assert world.subuid[USER] == world.subgid[USER] == (393216, 65536)  # after 370000, aligned
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        {USER: (100000, 65536), "runner": (100000, 65536)},  # shared with another user
+        {USER: (100000, 65536), "runner": (150000, 65536)},  # partly shared
+        {USER: (100000, 1000)},  # too few ids
+    ],
+)
+def test_an_existing_bad_subid_range_is_refused(table: dict[str, tuple[int, int]]) -> None:
+    world = LinuxWorld(users={USER: 1000}, subuid=dict(table), subgid=dict(table))
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 1 and "sub-ids" in lines[-1]
+    assert host.changing_calls() == []
+
+
+def test_doctor_finds_shared_subids_wrong() -> None:
+    world, host = provisioned()
+    world.subgid["carol"] = world.subgid[USER]
+    assert statuses(host)["subids"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"bob:100000:65536\n", [("bob", 100000, 65536)]),
+        (b"1000:5:10\n\n", [("1000", 5, 10)]),
+        (b"bob:100000\n", None),
+        (b"bob:1:0\n", None),
+        (b" bob:1:2\n", None),
+        (b"\xff", None),
+    ],
+)
+def test_parse_subids(data: bytes, expected: object) -> None:
+    assert linux.parse_subids(data) == expected
+
+
+def test_launcher_refuses_an_option_before_the_subcommand() -> None:
+    text = linux.launcher().decode()
+    case = text.index('case "${1-}" in')
+    assert case < text.index("exec ")
+    assert '""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;' in text
 
 
 @pytest.mark.parametrize("probe", [2, 127])

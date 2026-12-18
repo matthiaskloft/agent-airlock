@@ -37,7 +37,7 @@ from agent_airlock.hosts.plan import (
     run_steps,
     write_new,
 )
-from agent_airlock.hosts.windows import OK
+from agent_airlock.hosts.windows import OK, WRONG
 
 APT_TIMEOUT = 1800
 PIP_TIMEOUT = 600
@@ -201,15 +201,7 @@ def base_plan(
             require_text="podman {}.{} or newer".format(*linux.MIN_PODMAN),
         ),
     ]
-    for kind, path in (("uids", "/etc/subuid"), ("gids", "/etc/subgid")):
-        plan.steps.append(
-            Step(
-                f"give {user} sub-{kind[:-1]}s for rootless podman, if it has none",
-                root("usermod", f"--add-sub{kind}", linux.SUBID_RANGE, user),
-                instance=where,
-                unless=root("grep", "-q", "-e", f"^{user}:", path),
-            )
-        )
+    plan.steps += _subid_steps(target, host, uid, fresh=fresh)
     if delegate_missing:
         plan.steps.append(
             _write(
@@ -231,6 +223,49 @@ def base_plan(
         )
     )
     return plan
+
+
+def _read_subids(target: Target, host: Host, path: str) -> linux.Subids:
+    code = host.run(list(target.root("test", "-e", path))).returncode
+    if code == 1:
+        return []
+    done = host.run(list(target.root("cat", path))) if code == 0 else None
+    entries = None if done is None or done.returncode != 0 else linux.parse_subids(done.stdout)
+    if entries is None:
+        raise InstallRefusedError(f"{path} cannot be read")
+    return entries
+
+
+def _subid_steps(target: Target, host: Host, uid: int | None, *, fresh: bool) -> list[Step]:
+    """Give the user sub-ids of its own if it has none (useradd usually gives them). An existing
+    range shared with another user is refused, never changed."""
+    user = target.user
+    if fresh:
+        shown = "<the next free range>"
+    else:
+        tables = [_read_subids(target, host, path) for path in linux.SUBID_FILES]
+        if uid is not None:
+            found = [linux.subid_status(t, user, uid) for t in tables]
+            if WRONG in found:
+                raise InstallRefusedError(
+                    f"the sub-ids of {user} overlap another user's, are fewer than"
+                    f" {linux.SUBID_COUNT} or are split; they are not changed"
+                )
+            if all(f == OK for f in found):
+                return []
+        start = linux.free_subid_start(*tables)
+        shown = f"{start}-{start + linux.SUBID_COUNT - 1}"
+    steps = []
+    for kind, path in (("uids", "/etc/subuid"), ("gids", "/etc/subgid")):
+        steps.append(
+            Step(
+                f"give {user} sub-{kind[:-1]}s of its own for rootless podman, if it has none",
+                target.root("usermod", f"--add-sub{kind}", shown, user),
+                instance=target.instance,
+                unless=target.root("grep", "-q", "-e", f"^{user}:", path),
+            )
+        )
+    return steps
 
 
 def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) -> Plan:

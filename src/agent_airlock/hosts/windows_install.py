@@ -292,6 +292,12 @@ def make_plan(
             raise InstallRefusedError("the image file does not have the pinned SHA-256")
         plan.notes.append(f"image file has the pinned SHA-256 {image.sha256}")
         shown_file = image_file
+    if not host.exists(instances_dir):
+        # wsl.exe --import makes the instance's own folder but not a missing parent (observed
+        # on WSL 3.0.5: Wsl/ERROR_PATH_NOT_FOUND).
+        plan.steps.append(
+            Step(f"make the instances folder {instances_dir}", (), make_folder=instances_dir)
+        )
     for name, user, role in to_create:
         folder = str(PureWindowsPath(instances_dir) / name)
         plan.steps += _instance_steps(name, user, role, folder, shown_file, image)
@@ -377,6 +383,10 @@ def install(
     show()
     if plan.steps and image_file is None:
         out("refused: --apply needs --image-file with the pinned image")
+        return EXIT_REFUSED
+    image = windows_host.image
+    if image_file is not None and image is not None and host.sha256(image_file) != image.sha256:
+        out("refused: the image file changed since it was checked; nothing was changed")
         return EXIT_REFUSED
     if settings.wheel_data is None:
         out(f"refused: --apply needs --wheel with the pinned wheel {settings.wheel}")

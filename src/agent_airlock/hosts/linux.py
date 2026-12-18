@@ -48,7 +48,13 @@ PACKAGES = ("podman", "uidmap", "dbus-user-session", "python3-venv")
 # import of it once that is on main.
 MIN_PODMAN = (4, 3)
 CONTROLLERS = ("cpu", "memory", "pids")
-SUBID_RANGE = "100000-165535"
+# Sub-ids: each user's range must be its own. A range shared with another user would let that
+# user's containers and the runner's share ids. No fixed range is used: an existing one is kept
+# only if it overlaps no other user's, otherwise the next free range after all others is taken.
+SUBID_COUNT = 65536
+SUBID_FLOOR = 100000
+SUBID_FILES = ("/etc/subuid", "/etc/subgid")
+_SUBID_LINE = re.compile(r"([a-z_][a-z0-9_-]{0,31}|[0-9]{1,10}):([0-9]{1,10}):([1-9][0-9]{0,9})")
 
 CHECK_NAMES: tuple[str, ...] = (
     "systemd_running",
@@ -149,6 +155,10 @@ def launcher() -> bytes:
         "#!/bin/sh\n"
         "# Written by agent-airlock install. Runs the kit with its fixed configuration and the\n"
         "# runtime folder rootless podman needs (a command started by wsl.exe has none).\n"
+        "# The subcommand must come first: no option before it can replace the configuration.\n"
+        'case "${1-}" in\n'
+        '  ""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;\n'
+        "esac\n"
         'XDG_RUNTIME_DIR="/run/user/$(id -u)"\n'
         "export XDG_RUNTIME_DIR\n"
         f'exec {VENV}/bin/airlock --config {CONFIG_PATH} "$@"\n'
@@ -158,6 +168,48 @@ def launcher() -> bytes:
 def kit_pin(wheel: str, sha256: str) -> bytes:
     """The record of the installed kit, in the form `sha256sum --check` reads."""
     return f"{sha256}  {WHEEL_DIR}/{wheel}\n".encode("ascii")
+
+
+Subids = list[tuple[str, int, int]]  # owner (name or uid), first id, count
+
+
+def parse_subids(data: bytes) -> Subids | None:
+    """The entries of /etc/subuid or /etc/subgid; None if any line is not in the plain form."""
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    entries: Subids = []
+    for line in text.splitlines():
+        if line == "":
+            continue
+        match = _SUBID_LINE.fullmatch(line)
+        if match is None:
+            return None
+        entries.append((match.group(1), int(match.group(2)), int(match.group(3))))
+    return entries
+
+
+def subid_status(entries: Subids, user: str, uid: int) -> str:
+    """ok: the user has a range of at least SUBID_COUNT ids that overlaps no one else's, and no
+    other. missing: none. wrong: overlap, a short range, or more than one."""
+    mine = [(s, c) for owner, s, c in entries if owner in (user, str(uid))]
+    others = [(s, c) for owner, s, c in entries if owner not in (user, str(uid))]
+    if not mine:
+        return MISSING
+    if len(mine) != 1 or mine[0][1] < SUBID_COUNT:
+        return WRONG
+    start, count = mine[0]
+    for other_start, other_count in others:
+        if start < other_start + other_count and other_start < start + count:
+            return WRONG
+    return OK
+
+
+def free_subid_start(*tables: Subids) -> int:
+    """The first id after every range in the tables, rounded up to a whole SUBID_COUNT."""
+    end = max([SUBID_FLOOR] + [s + c for table in tables for _, s, c in table])
+    return -(-end // SUBID_COUNT) * SUBID_COUNT
 
 
 def parse_podman_version(stdout: bytes) -> tuple[int, int] | None:
@@ -230,13 +282,21 @@ class _Doctor:
         return OK if podman_new_enough(done.stdout) else WRONG
 
     def subids(self) -> str:
-        if self.uid() is None:
+        uid = self.uid()
+        if uid is None:
             return MISSING
-        for path in ("/etc/subuid", "/etc/subgid"):
-            code = self._ok(self.t.root("grep", "-q", "-e", f"^{self.t.user}:", path)).returncode
-            if code != 0:
-                return MISSING if code == 1 else WRONG
-        return OK
+        statuses = []
+        for path in SUBID_FILES:
+            done = self._ok(self.t.root("cat", path))
+            if done.returncode != 0:
+                return MISSING
+            entries = parse_subids(done.stdout)
+            if entries is None:
+                return WRONG
+            statuses.append(subid_status(entries, self.t.user, uid))
+        if all(s == OK for s in statuses):
+            return OK
+        return WRONG if WRONG in statuses else MISSING
 
     def linger(self) -> str:
         if self.uid() is None:
