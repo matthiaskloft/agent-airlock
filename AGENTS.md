@@ -64,7 +64,7 @@ consumer accepts it.
 - `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
   `files`), the configuration (`config`), the container command (`runner`), the self-test
   checks (`selftest`), `hosts/` with the Windows adapter (`windows`: doctor, `windows_install`,
-  `windows_selftest`), the runner host (`linux`: doctor and layout, `linux_install`), the steps
+  `windows_selftest`, `windows_probe`: the launch probe), the runner host (`linux`: doctor and layout, `linux_install`), the steps
   both halves run (`plan`) and `command`, the one interface to the host; and the command line
   (`cli`, whose `entry` is the launcher).
 - `writers/`: reference writers for `export.tsv`, one per language.

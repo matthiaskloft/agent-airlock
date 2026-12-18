@@ -832,7 +832,29 @@ def runner_checks(config: Config, image_digest: str, out: Path = Path(linux.OUTP
 def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -> list[Result]: ...
 def container_checks(config: Config, host: Host, prefix: Sequence[str], image_digest: str,
                      secret: str) -> tuple[list[Result], bytes | None]: ...
-def agent_selftest(config: Config, host: Host) -> list[Result]: ...   # windows_selftest
+def agent_selftest(config: Config, host: Host, environ: Mapping[str, str] | None = None,
+                   note: Callable[[str], None] = ...) -> list[Result]: ...  # windows_selftest
+# AGENT_NAMES: agent_no_windows_drives, agent_no_windows_programs, agent_programs_counter_test,
+# agent_probe_cleanup. `note` receives information lines that are not checks.
+```
+
+The launch probe: module `agent_airlock.hosts.windows_probe` (conditions in
+`docs/install-windows.md`, section 5):
+
+```python
+@dataclass(frozen=True)
+class Probe:
+    source: str; data: bytes; sha256: str      # %SystemRoot%\System32\whoami.exe, verified
+
+@dataclass(frozen=True)
+class Launch:
+    verdict: str     # started, refused_vsock, refused_no_handler or not_run
+    reason: str; returncode: int | None; seconds: float; stderr_tail: tuple[str, ...]
+
+def load_probe(host: Host, environ: Mapping[str, str]) -> Probe | str: ...  # str: why not
+def launch(host: Host, name: str, user: str, probe: Probe) -> tuple[Launch, bool]: ...
+def classify(returncode: int, stdout: bytes, stderr: bytes) -> tuple[str, str]: ...
+RECORD_PATH = "/etc/agent-airlock-probe"  # counter_test <verdict> sha256=<64 hex>\n
 ```
 
 The launcher: `airlock` (`agent_airlock.cli:entry`) on Windows forwards the subcommands of

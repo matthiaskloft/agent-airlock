@@ -48,6 +48,10 @@ class Step:
     shown_stdin: bool = True  # False for binary input (a wheel): only its size is printed
     # A folder of the machine running install to create instead of a command (argv is empty).
     make_folder: str | None = None
+    # Instead of a command (argv is empty): a probe that prints what it found and never fails
+    # the install; `shown` describes it in the plan.
+    action: Callable[[Host, Callable[[str], None]], None] | None = None
+    shown: tuple[str, ...] = ()
 
 
 @dataclass
@@ -71,6 +75,10 @@ def print_steps(steps: Sequence[Step], out: Callable[[str], None], first: int = 
         out(f"step {number}: {step.title}")
         if step.make_folder is not None:
             out(f"  makes the folder {step.make_folder} (and any missing parent)")
+            continue
+        if step.action is not None:
+            for line in step.shown:
+                out(f"  {line}")
             continue
         if step.unless is not None:
             out(f"  only if this exits with 1: {display(list(step.unless))}")
@@ -153,6 +161,10 @@ def run_steps(
             continue
         if step.instance and step.instance not in touched:
             touched.append(step.instance)
+        if step.action is not None:
+            step.action(host, out)
+            out(f"done: step {number}: {step.title}")
+            continue
         done = host.run(list(step.argv), stdin=step.stdin, timeout=step.timeout)
         if done.returncode != 0:
             for line in error_tail(done.stderr):

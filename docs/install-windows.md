@@ -106,9 +106,21 @@ the instance's default shell, which would expand `$`, quotes and globs.)
 | 0 | make the instances folder (by install itself, no command) | if missing |
 | 1 | `wsl.exe --import <name> <folder>\<name> <image> --version 2` | both |
 | 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>` | both |
+| 2a | the counter-test of the launch probe (below); never stops install | agent |
 | 3 | `wsl.exe -d <name> -u root --exec tee /etc/wsl.conf` (file below on standard input) | both |
 | 4 | `wsl.exe -d <name> -u root --exec tee /etc/agent-airlock-instance` (marker below) | both |
 | 5 | `wsl.exe --terminate <name>` (so that `wsl.conf` applies at the next start, with systemd in the runner) | both |
+
+**Counter-test (step 2a).** In the new agent instance, before its `wsl.conf` is written, interop
+is still on (a new instance starts with the image's defaults; `wsl.conf` applies only at the
+next start). Install starts the launch probe there as the agent user, exactly as the self-test
+does later (see section 5), and expects it to start. It writes the result to
+`/etc/agent-airlock-probe` in the agent instance (`dd conv=excl`, root's, readable by all):
+`counter_test <started|refused_vsock|refused_no_handler|not_run> sha256=<probe's SHA-256>`.
+The step never stops install, whatever it finds, so the instance is locked down exactly as
+before: `wsl.conf` and the restart follow. Without a verified probe (section 5) install is
+refused before the first change. A kept agent instance gets no counter-test: it cannot be
+repeated once interop is off.
 
 Then comes the Linux half, every command as `wsl.exe -d <runner> -u root --exec <command>`,
 phase A and then phase B of [install-linux.md](install-linux.md#3-dry-run-and-apply). The
@@ -187,8 +199,10 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 
 | Check | `ok` when |
 |---|---|
-| `agent_no_windows_drives` | `doctor` finds automount off and no drive mounted in the agent instance |
-| `agent_no_windows_programs` | `doctor` finds interop off in `wsl.conf`; as the agent user, `/proc/sys/fs/binfmt_misc` can be listed and holds `register` and `status` (it is mounted); and either its `status` reads `disabled`, or every `WSLInterop*` entry reads `disabled` (or there is none). Not mounted is `not_run`: the handlers are kernel-wide on the virtual machine all instances share. **On GitHub's Windows machine (WSL 3.0.5) the `WSLInterop` handler stayed `enabled` with interop off in `wsl.conf`, so this check is `failed` there**; see "What was tested" |
+| `agent_no_windows_drives` | `doctor` finds automount off and no drive mounted in the agent instance, and the agent user's own attempts fail: a fixed script run as the agent user finds no folder `/mnt/<letter>` it can list anything in, and its `mount -t drvfs C: <new folder>` leaves that folder no mount point (`mountpoint -q`). Visible or mounted is `failed`; a missing `mount`, `mountpoint` or `mktemp`, or any other answer, is `not_run` |
+| `agent_no_windows_programs` | `doctor` finds interop off in `wsl.conf`, and the agent user's start of the launch probe is refused (below). Started is `failed`; anything but the two known refusals is `not_run` |
+| `agent_programs_counter_test` | `/etc/agent-airlock-probe` shows that at install, before lockdown, the same probe (same SHA-256) started as the agent user in this instance. Missing (an instance made before this check) or for another `whoami.exe` (Windows updated it) is `not_run`; a probe that did not start at install is `failed`, because then a refusal proves nothing |
+| `agent_probe_cleanup` | the probe's folder in the agent instance was removed (`rm -rf` exits 0) |
 | `container_no_network` | inside the run container (the exact `runner.podman_argv` command, in the runner instance): `/proc/net/dev` lists only `lo`, `/proc/net/route` has no route, and `wget` to `192.0.2.1` fails |
 | `container_unprivileged` | the process is uid and gid 65534, `CapEff` and `CapPrm` are all zero, `NoNewPrivs` is 1 |
 | `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv`, and the export read back holds the secret |
@@ -197,6 +211,35 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 | `gate_accepts_good_export` | the gate accepts an invented export under the project's own rules and matches it to its shape |
 | `secret_not_in_refusal_or_ledger` | the export with the secret, written in the data zone, is refused, and the secret appears neither in the refusal text (produced by the command line's own printing function) nor in the ledger |
 | `ledger_verifies` | a temporary ledger with the self-test's entries verifies, and a changed line is detected |
+
+**The launch probe.** It is the host's own `%SystemRoot%\System32\whoami.exe` (harmless: it
+prints the user's name). Before use it must be a PE file of at most 1 MiB whose Authenticode
+signature (embedded or catalog) is `Valid` and from Microsoft Corporation, checked with
+`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive
+-Command "Get-AuthenticodeSignature ..."`; the file is read before and after that check and
+both reads must agree. `SystemRoot` must be a plain `X:\folder`. The bytes reach the agent
+instance only through standard input, no drive is mounted for it: as root, `mktemp -d
+/tmp/airlock-probe.XXXXXXXXXX`, `dd of=<folder>/whoami.exe conv=excl`, `chmod 0755` on folder
+and file, and `sha256sum` must show the same SHA-256. The agent user then starts it with
+`wsl.exe -d <agent> -u <agent user> --exec <folder>/whoami.exe` (120 s at most; no `env` in
+between, because glibc's `execvp` would run a file without a binfmt handler as a shell
+script). Last, root removes the folder.
+
+How a launch is judged, from what real WSL 2 showed (WSL 3.0.5, kernel 6.18):
+
+- **refused, interop off** (observed): exit 1, nothing on standard output, and on standard
+  error `<3>WSL (<pid> - ) ERROR: UtilAcceptVsock:<line>: accept4 failed 110`. The kernel's
+  `WSLInterop` handler is still enabled, so WSL's `/init` runs as the interpreter and waits
+  for the Windows side, which never connects (110 is ETIMEDOUT). Only this exact form counts.
+- **refused, no handler** (not observed on any host yet): `Exec format error` and nothing on
+  standard output: the kernel has no handler for Windows programs at all.
+- **started**: exit 0; `whoami.exe` prints `<machine>\<user>`.
+- anything else, a timeout included: `not_run`.
+
+Before the checks the self-test prints `info` lines, which are not checks: the drive script's
+answer, the launch's verdict, exit code and duration with the last lines of its standard
+error, and the state of the kernel's `WSLInterop` binfmt handler. That handler is kernel-wide
+and stays enabled with interop off (observed), so it decides nothing.
 
 The rows from `container_no_network` on run inside the runner instance. The secret is a fresh
 random string of letters for each run (invented, never real data). All files are made in
@@ -267,8 +310,8 @@ Real hosts (CI):
   that `sudo` exists. With interop off in `wsl.conf` (automount off did apply), `binfmt_misc` is
   mounted and the `WSLInterop` handler is still **enabled**.
 - **Windows half** (`windows-install`, same machine): install in apply mode from a pinned
-  Ubuntu 24.04 image, doctor, both parts of the self-test, and whether the agent user can start
-  a copied-in `whoami.exe` with interop off. Results are in the pull request.
+  Ubuntu 24.04 image with the counter-test, doctor, and both parts of the self-test. The job
+  must pass in full: no check is tolerated. Results are in the pull request.
 
 Not tested:
 

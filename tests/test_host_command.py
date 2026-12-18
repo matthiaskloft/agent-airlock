@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from test_windows_install import HOST, IMAGE_FILE, SETTINGS, SHA, World, make
+from wslprobe import ENVIRON, SIGNATURE_ARGV
 
 from agent_airlock import selftest
 from agent_airlock.config import Config, ExportRules, RunSettings
@@ -95,10 +96,24 @@ def test_sha256_refuses_folders_links_and_large_files(
 def _all_argv() -> list[list[str]]:
     """Every argv install and selftest pass to the host, with values from the tests."""
     host = make(World())
-    plan = wi.make_plan(HOST, host, image_file=IMAGE_FILE, instances_dir="C:\\Air lock\\inst")
+    plan = wi.make_plan(
+        HOST, host, image_file=IMAGE_FILE, instances_dir="C:\\Air lock\\inst", environ=ENVIRON
+    )
     base, rest = wi.linux_plans(HOST, host, plan, SETTINGS)
-    steps = [s for s in plan.steps + base.steps + rest.steps if s.make_folder is None]
+    steps = [
+        s
+        for s in plan.steps + base.steps + rest.steps
+        if s.make_folder is None and s.action is None
+    ]
     commands = [list(step.argv) for step in steps]
+    # The launch probe's own commands: its signature check, and every command the counter-test
+    # and the agent's check run.
+    agents = World()
+    agents.new_instance(HOST.agent_distribution)
+    probed = make(agents)
+    wi.run_steps([s for s in plan.steps if s.action is not None], probed, lambda _line: None)
+    commands += [list(argv) for argv, _ in probed.calls]
+    commands.append(list(SIGNATURE_ARGV))
     commands += [list(step.unless) for step in steps if step.unless]
     config = Config(
         name="example",

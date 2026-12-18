@@ -3,14 +3,13 @@
 The jobs run `airlock provision --apply`, `airlock install --apply` and `airlock doctor` as an
 owner would. This script writes their configuration and runs the self-test with an image pulled
 fresh in CI, whose ID cannot be in a configuration written before (it is approved for that run
-only); it also probes whether the agent user can start a Windows program.
+only).
 
 Usage:
   runner_ci.py write-config <wheel> <out.toml> [<image url> <image sha256>]
   runner_ci.py selftest <image digest>                  (Linux, as the runner user, inside)
   runner_ci.py windows-agent-selftest <config.toml>
   runner_ci.py windows-runner-selftest <config.toml>    (selftest inside the runner instance)
-  runner_ci.py windows-interop-probe <config.toml>      (can the agent start whoami.exe?)
 """
 
 from __future__ import annotations
@@ -104,26 +103,6 @@ def windows_runner_selftest(config: Config, host: RealHost) -> int:
     return inner.returncode
 
 
-def interop_probe(config: Config, host: RealHost) -> int:
-    """With interop off and no drive mounted, can the agent user start a Windows program? The
-    program is copied in through stdin. 0: it cannot; 1: it can."""
-    win = config.windows
-    root = ["wsl.exe", "-d", win.agent_distribution, "-u", "root", "--exec"]
-    agent = ["wsl.exe", "-d", win.agent_distribution, "-u", win.agent_user, "--exec"]
-    print("== binfmt_misc in the agent instance")
-    show(host.run([*agent, "cat", "/proc/sys/fs/binfmt_misc/status"]))
-    show(host.run([*agent, "cat", "/proc/sys/fs/binfmt_misc/WSLInterop"]))
-    exe = Path(r"C:\Windows\System32\whoami.exe").read_bytes()
-    show(host.run([*root, "dd", "of=/tmp/w.exe", "status=none"], stdin=exe))
-    show(host.run([*root, "chmod", "0755", "/tmp/w.exe"]))
-    print("== run whoami.exe as the agent user")
-    done = host.run([*agent, "/tmp/w.exe"])
-    show(done)
-    started = done.returncode == 0 and b"\\" in done.stdout
-    print(f"RESULT: the agent user can start a Windows program: {started}")
-    return 1 if started else 0
-
-
 def main(argv: list[str]) -> int:
     command, args = argv[0], argv[1:]
     host = RealHost()
@@ -157,14 +136,14 @@ def main(argv: list[str]) -> int:
             print(f"{result.status:<8}{result.name}: {result.reason}")
         return selftest.exit_code(results)
     if command == "windows-agent-selftest":
-        results = windows_selftest.agent_selftest(load_config(Path(args[0])), host)
+        results = windows_selftest.agent_selftest(
+            load_config(Path(args[0])), host, note=lambda line: print(f"info    {line}")
+        )
         for result in results:
             print(f"{result.status:<8}{result.name}: {result.reason}")
         return selftest.exit_code(results)
     if command == "windows-runner-selftest":
         return windows_runner_selftest(load_config(Path(args[0])), host)
-    if command == "windows-interop-probe":
-        return interop_probe(load_config(Path(args[0])), host)
     print(f"unknown command {command}", file=sys.stderr)
     return 2
 

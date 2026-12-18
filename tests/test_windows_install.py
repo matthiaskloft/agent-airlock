@@ -3,16 +3,34 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 import pytest
 from fakehost import FakeHost, fail, ok, u16
 from linuxworld import LinuxWorld
+from wslprobe import (
+    ENVIRON,
+    FOLDER,
+    PROBE_DATA,
+    PROBE_PATH,
+    PROBE_SHA,
+    PROBE_SRC,
+    SIGNATURE_ARGV,
+    SIGNED,
+    VSOCK_ERROR,
+    ProbeInstance,
+    launch_argv,
+    windows_side,
+)
 
 from agent_airlock.config import WindowsHost, WindowsImage
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import windows_install as wi
+from agent_airlock.hosts import windows_probe as wp
+from agent_airlock.hosts import windows_selftest as ws
 from agent_airlock.hosts.windows import (
     ALL_CHECK_NAMES,
     SUDO_PROBE,
@@ -57,6 +75,7 @@ class World:
     fail_on: str | None = None  # a word: the first command holding it fails
     sudo_present: bool = False  # a minimal image has no sudo
     grep_code: int | None = None  # the answer of the sub-id probes, if not the default
+    probes: dict[str, ProbeInstance] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for name in self.listed:  # instances that exist before install: plain images
@@ -67,6 +86,7 @@ class World:
         world = LinuxWorld(systemd=False, sudo_present=self.sudo_present, grep_code=self.grep_code)
         self.listed.append(name)
         self.instances[name] = world
+        self.probes[name] = ProbeInstance()
         return world
 
     def responder(self, argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
@@ -84,15 +104,22 @@ class World:
             return ok()
         if argv[:2] == ("wsl.exe", "--terminate"):
             world = self.instances[argv[2]]
+            self.probes[argv[2]].restart(world.files.get("/etc/wsl.conf", b""))
             if b"[boot]\nsystemd = true\n" in world.files.get("/etc/wsl.conf", b""):
                 world.dirs.add("/run/systemd/system")
             return ok()
+        launched = launch_argv(argv)
+        if launched is not None and launched[0] in self.probes:
+            return self.probes[launched[0]].start(launched[1], launched[2])
         if argv[:2] != ("wsl.exe", "-d") or argv[3] != "-u" or argv[5:8] != ("--exec", ENV, FIXED):
-            return None
+            return windows_side(argv, stdin)
         dist, user, cmd = argv[2], argv[4], argv[8:]
         if dist not in self.listed:
             return fail(1)
         world = self.instances[dist]
+        answer = self.probes.setdefault(dist, ProbeInstance()).handle(user, cmd, stdin)
+        if answer is not None:
+            return answer
         if cmd[0] == "tee":
             assert stdin is not None
             world.files[cmd[1]] = stdin
@@ -114,6 +141,7 @@ def make(world: World, *, hashes: dict[str, str] | None = None) -> FakeHost:
     return FakeHost(
         responders=[world.responder],
         hashes={IMAGE_FILE: SHA} if hashes is None else hashes,
+        files={PROBE_SRC: PROBE_DATA},
     )
 
 
@@ -145,15 +173,24 @@ def run_install(
         image_file=image_file,
         instances_dir=instances_dir,
         settings=settings,
+        environ=ENVIRON,
     )
     return code, lines, asked
 
 
 def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
     inside = ("wsl.exe", "-d", name, "-u", "root", "--exec", ENV, FIXED)
+    # The agent instance: the counter-test's changes while interop is still on.
+    counter = [
+        (*inside, "dd", f"of={PROBE_PATH}", "conv=excl", "status=none"),
+        (*inside, "chmod", "0755", FOLDER, PROBE_PATH),
+        (*inside, "rm", "-rf", "--", FOLDER),
+        (*inside, "dd", f"of={wp.RECORD_PATH}", "conv=excl", "status=none"),
+    ]
     return [
         ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
         (*inside, "useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user),
+        *(counter if name == AGENT_D else []),
         (*inside, "tee", "/etc/wsl.conf"),
         (*inside, "tee", wi.MARKER_PATH),
         ("wsl.exe", "--terminate", name),
@@ -165,6 +202,10 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
 MAKE_DIR = ("make-folder", DIR)
 WINDOWS_STEPS = [MAKE_DIR, *_windows_steps(AGENT_D, AGENT_U), *_windows_steps(RUNNER_D, RUNNER_U)]
 RUNNER_ROOT = ("wsl.exe", "-d", RUNNER_D, "-u", "root", "--exec", ENV, FIXED)
+
+
+def is_counter(argv: tuple[str, ...]) -> bool:
+    return any(FOLDER in a or wp.RECORD_PATH in a for a in argv)
 
 
 def linux_steps(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
@@ -231,7 +272,13 @@ def test_dry_run_prints_every_step_in_order_and_changes_nothing() -> None:
     assert asked == []
     assert host.changing_calls() == []
     runs = [line.removeprefix("  run: ") for line in lines if line.startswith("  run: ")]
-    commands = WINDOWS_STEPS[1:]
+    # The counter-test is an action of install, described rather than shown as commands.
+    commands = [c for c in WINDOWS_STEPS[1:] if not is_counter(c)]
+    assert any(line.startswith("step 4: counter-test: start whoami.exe as alice") for line in lines)
+    assert any(line.startswith("  starts: wsl.exe -d lab-agents -u alice --exec") for line in lines)
+    assert any(
+        line.startswith(f"checked: {PROBE_SRC} is a Windows program signed") for line in lines
+    )
     assert f"  makes the folder {DIR} (and any missing parent)" in lines
     assert runs[: len(commands)] == [wi.display(list(step)) for step in commands]
     prefix = wi.display(list(RUNNER_ROOT))
@@ -519,7 +566,11 @@ def test_apply_reports_a_failing_doctor() -> None:
     def no_podman(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
         return fail(1) if "podman" in argv and "info" in argv else None
 
-    host = FakeHost(responders=[no_podman, world.responder], hashes={IMAGE_FILE: SHA})
+    host = FakeHost(
+        responders=[no_podman, world.responder],
+        hashes={IMAGE_FILE: SHA},
+        files={PROBE_SRC: PROBE_DATA},
+    )
     code, lines, _ = run_install(host, apply=True)
     assert code == 1
     assert "wrong   runner_podman_rootless" in lines
@@ -531,7 +582,12 @@ def test_commands_are_lists_and_no_shell_is_used() -> None:
     for argv, _ in host.calls:
         if argv == MAKE_DIR:
             continue  # made by install itself, no command
+        if argv == SIGNATURE_ARGV:
+            continue  # the probe's signature, read by PowerShell (a fixed script of the kit)
         assert argv[0] == "wsl.exe"
+        if launch_argv(argv) is not None:
+            assert argv[6] == PROBE_PATH  # the counter-test: the probe itself, no env, no shell
+            continue
         if argv[1] == "-d":
             # Inside an instance: always --exec, so no shell of the instance reads the line.
             assert argv[3] == "-u" and argv[5:8] == ("--exec", ENV, FIXED), argv
@@ -564,7 +620,7 @@ def test_failed_step_explains_removal_of_what_was_made() -> None:
     assert code == 2
     assert f"remove:   wsl.exe --unregister {AGENT_D}" in lines
     assert f"remove:   wsl.exe --unregister {RUNNER_D}" in lines
-    assert lines[-1].startswith("failed: step 12")
+    assert lines[-1].startswith("failed: step 13")
 
 
 def test_failed_doctor_explains_removal() -> None:
@@ -573,7 +629,11 @@ def test_failed_doctor_explains_removal() -> None:
     def no_podman(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
         return fail(1) if "podman" in argv and "info" in argv else None
 
-    host = FakeHost(responders=[no_podman, world.responder], hashes={IMAGE_FILE: SHA})
+    host = FakeHost(
+        responders=[no_podman, world.responder],
+        hashes={IMAGE_FILE: SHA},
+        files={PROBE_SRC: PROBE_DATA},
+    )
     code, lines, _ = run_install(host, apply=True)
     assert code == 1
     assert f"remove:   wsl.exe --unregister {RUNNER_D}" in lines
@@ -613,3 +673,98 @@ def test_unsafe_url_is_refused_before_printing() -> None:
     code, lines, _ = run_install(make(World()), image_file=None, windows=windows)
     assert code == 1
     assert not any("curl.exe" in line for line in lines)
+
+
+# --- the counter-test of the launch probe ----------------------------------------------------
+
+
+def agent_results(world: World, host: FakeHost) -> dict[str, str]:
+    """The agent part of selftest, on the host install left."""
+    config = SimpleNamespace(windows=HOST)
+    results = ws.agent_selftest(config, host, environ=ENVIRON)  # type: ignore[arg-type]
+    return {r.name: r.status for r in results}
+
+
+def _with_probe(world: World, probe: ProbeInstance) -> Callable[[str], LinuxWorld]:
+    original = world.new_instance
+
+    def new_instance(name: str) -> LinuxWorld:
+        made = original(name)
+        if name == AGENT_D:
+            world.probes[name] = probe
+        return made
+
+    return new_instance
+
+
+def test_counter_test_starts_the_probe_before_lockdown_and_records_it() -> None:
+    world = World()
+    host = make(world)
+    code, lines, _ = run_install(host, apply=True)
+    assert code == 0, lines
+    probe = world.probes[AGENT_D]
+    # Started as the agent user while interop was still on, then removed.
+    assert probe.log == [(AGENT_U, ("launch", PROBE_PATH))]
+    assert probe.files[wp.RECORD_PATH] == f"counter_test started sha256={PROBE_SHA}\n".encode()
+    assert PROBE_PATH not in probe.files and FOLDER not in probe.folders
+    assert wp.RECORD_PATH not in world.probes[RUNNER_D].files  # only the agent instance
+    assert any("counter-test: launch probe: started, exit 0" in line for line in lines)
+    # After the restart interop is off: the same probe is refused, and the record shows that it
+    # would have started. The whole agent part of selftest passes on this host.
+    assert set(agent_results(world, host).values()) == {"ok"}
+    assert len(probe.log) == 2
+
+
+def test_a_counter_test_that_does_not_start_never_stops_install() -> None:
+    world = World()
+    world.new_instance = _with_probe(world, ProbeInstance(launch=VSOCK_ERROR))  # type: ignore[method-assign]
+    host = make(world)
+    code, lines, _ = run_install(host, apply=True)
+    assert code == 0, lines
+    agent = world.instances[AGENT_D]
+    assert agent.files["/etc/wsl.conf"] == wi.wsl_conf(AGENT_U)  # locked down as before
+    record = world.probes[AGENT_D].files[wp.RECORD_PATH]
+    assert record == f"counter_test refused_vsock sha256={PROBE_SHA}\n".encode()
+    statuses = agent_results(world, host)
+    assert statuses["agent_programs_counter_test"] == "failed"  # a refusal proved nothing
+
+
+def test_an_unrecorded_counter_test_never_stops_install() -> None:
+    world = World(fail_on=f"of={wp.RECORD_PATH}")
+    code, lines, _ = run_install(make(world), apply=True)
+    assert code == 0, lines
+    assert any("could not be recorded" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("files", "signature", "reason"),
+    [
+        ({}, SIGNED, "cannot be read"),
+        ({PROBE_SRC: b"MZ not a program"}, SIGNED, "is not a Windows program"),
+        ({PROBE_SRC: PROBE_DATA}, ok(b"NotSigned|\r\n"), "not validly signed"),
+        ({PROBE_SRC: PROBE_DATA}, ok(b"Valid|CN=Someone, O=Other Corp, C=US\r\n"), "not validly"),
+        ({PROBE_SRC: PROBE_DATA}, fail(1), "not validly signed"),
+    ],
+)
+def test_install_without_a_verified_probe_is_refused(
+    files: dict[str, bytes], signature: CommandResult, reason: str
+) -> None:
+    def signed(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return signature if argv == SIGNATURE_ARGV else None
+
+    world = World()
+    host = FakeHost(responders=[signed, world.responder], hashes={IMAGE_FILE: SHA}, files=files)
+    code, lines, _ = run_install(host, apply=True)
+    assert code == 1
+    assert lines[-1].startswith("refused: the counter-test cannot run:") and reason in lines[-1]
+    assert host.changing_calls() == []
+
+
+def test_a_kept_agent_instance_needs_no_probe() -> None:
+    world = World()
+    world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
+    host = make(world)
+    host.files.clear()
+    code, lines, _ = run_install(host)
+    assert code == 0, lines
+    assert not any("counter-test" in line for line in lines)

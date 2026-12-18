@@ -15,6 +15,21 @@ from fakehost import FakeHost, fail, ok, u16
 from linuxworld import LinuxWorld, LocalLinux
 from test_linux_install import EXPECTED, provisioned
 from test_linux_install import TARGET as PROVISIONED_TARGET
+from wslprobe import (
+    ENVIRON,
+    POWERSHELL,
+    PROBE_DATA,
+    PROBE_PATH,
+    PROBE_SHA,
+    PROBE_SRC,
+    SIGNATURE_ARGV,
+    SIGNED,
+    STARTED,
+    VSOCK_ERROR,
+    ProbeInstance,
+    launch_argv,
+    windows_side,
+)
 
 from agent_airlock import export
 from agent_airlock import selftest as st
@@ -22,6 +37,7 @@ from agent_airlock.config import Config, ExportRules, RunSettings, WindowsHost
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows_selftest as ws
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
+from agent_airlock.hosts.windows_probe import RECORD_PATH
 
 DIGEST = "sha256:" + "1f" * 32
 RULES = ExportRules(max_lines=1, estimate_digits=4, n_base=10, count_base=5, count_mask_below=10)
@@ -298,8 +314,8 @@ BINFMT_LIST = b"WSLInterop\nregister\nstatus\n"
 
 
 def windows_responder(
+    probe: ProbeInstance,
     *,
-    status: CommandResult | None = None,
     interop: CommandResult | None = None,
     listing: CommandResult | None = None,
 ) -> Respond:
@@ -312,13 +328,21 @@ def windows_responder(
             return ok(
                 u16("  NAME STATE VERSION\r\n* lab-agents Running 2\r\n  lab-runner Stopped 2\r\n")
             )
+        launched = launch_argv(argv)
+        if launched is not None:
+            assert launched[:2] == ("lab-agents", "alice")
+            return probe.start(launched[1], launched[2])
         if argv[:2] != ("wsl.exe", "-d"):
-            return None
+            return windows_side(argv, stdin)
         assert argv[5] == "--exec" and argv[6:8] == (
             "/usr/bin/env",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
         cmd = argv[8:]
+        if argv[2] == "lab-agents":
+            answer = probe.handle(argv[4], cmd, stdin)
+            if answer is not None:
+                return answer
         if cmd == ("cat", "/etc/wsl.conf"):
             return ok(CONF)
         if cmd == ("cat", "/proc/mounts"):
@@ -337,59 +361,158 @@ def windows_responder(
             return ok(PODMAN_OK)
         if cmd == ("ls", "-A", ws.BINFMT):
             return listing or ok(BINFMT_LIST)
-        if cmd == ("cat", f"{ws.BINFMT}/status"):
-            return status or ok(b"enabled\n")
         if cmd == ("cat", f"{ws.BINFMT}/WSLInterop"):
-            return interop or ok(b"disabled\ninterpreter /init\n")
+            # As observed: the handler stays enabled with interop off.
+            return interop or ok(b"enabled\ninterpreter /init\nflags: PF\noffset 0\nmagic 4d5a\n")
         return None
 
     return respond
 
 
-def run_windows(*first: Respond, **kwargs: CommandResult) -> dict[str, str]:
-    host = FakeHost(responders=[*first, windows_responder(**kwargs)])
-    results = ws.agent_selftest(CONFIG, host)
+def installed_probe(**options: object) -> ProbeInstance:
+    """The agent instance as install leaves it: interop off, the counter-test recorded."""
+    probe = ProbeInstance(interop_on=False, **options)  # type: ignore[arg-type]
+    probe.files[RECORD_PATH] = f"counter_test started sha256={PROBE_SHA}\n".encode()
+    return probe
+
+
+def run_windows(
+    *first: Respond,
+    probe: ProbeInstance | None = None,
+    files: dict[str, bytes] | None = None,
+    notes: list[str] | None = None,
+    **kwargs: CommandResult,
+) -> dict[str, str]:
+    probe = installed_probe() if probe is None else probe
+    host = FakeHost(
+        responders=[*first, windows_responder(probe, **kwargs)],
+        files={PROBE_SRC: PROBE_DATA} if files is None else files,
+    )
+    results = ws.agent_selftest(
+        CONFIG, host, environ=ENVIRON, note=(notes if notes is not None else []).append
+    )
     for argv, _ in host.calls:
         assert "--unregister" not in argv and "--import" not in argv
-        assert "cmd.exe" not in argv and "powershell.exe" not in argv
+        assert "cmd.exe" not in argv
+        if POWERSHELL in argv:
+            assert argv == SIGNATURE_ARGV
     return {r.name: r.status for r in results}
 
 
 def test_windows_selftest_all_ok() -> None:
-    statuses = run_windows()
+    notes: list[str] = []
+    statuses = run_windows(notes=notes)
     # Everything about the runner runs inside the runner instance (runner_selftest).
-    assert list(statuses) == ["agent_no_windows_drives", "agent_no_windows_programs"]
+    assert list(statuses) == list(ws.AGENT_NAMES)
     assert set(statuses.values()) == {"ok"}, statuses
+    # The binfmt_misc handler is only information, and here enabled (as observed).
+    assert notes[0] == "drive attempts: exit 0, refused 32"
+    assert "binfmt_misc (information, not a check): a WSLInterop handler is enabled" in notes[1]
+    assert notes[2] == "launch probe: refused_vsock, exit 1 after 0 s"
 
 
-def test_globally_disabled_binfmt_is_ok() -> None:
-    assert run_windows(status=ok(b"disabled\n"))["agent_no_windows_programs"] == "ok"
+def test_the_binfmt_handler_decides_nothing() -> None:
+    disabled = ok(b"disabled\n")
+    assert set(run_windows(interop=disabled).values()) == {"ok"}
+    assert set(run_windows(listing=NOT_STARTED).values()) == {"ok"}
 
 
-def test_no_interop_handler_registered_is_ok() -> None:
-    listing = ok(b"register\nstatus\n")
-    assert run_windows(listing=listing)["agent_no_windows_programs"] == "ok"
+def test_a_started_windows_program_fails() -> None:
+    statuses = run_windows(probe=installed_probe(launch=STARTED))
+    assert statuses["agent_no_windows_programs"] == "failed"
+    statuses = run_windows(probe=installed_probe(launch=ok(b"")))
+    assert statuses["agent_no_windows_programs"] == "failed"
 
 
-def test_enabled_interop_handler_fails() -> None:
-    assert run_windows(interop=ok(b"enabled\n"))["agent_no_windows_programs"] == "failed"
+def test_a_missing_handler_is_a_refusal() -> None:
+    no_handler = CommandResult(1, b"", b"execvpe(/tmp/x) failed: Exec format error\n")
+    statuses = run_windows(probe=installed_probe(launch=no_handler))
+    assert statuses["agent_no_windows_programs"] == "ok"
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    "launch",
     [
-        {"listing": NOT_STARTED},
-        {"listing": ok(b"")},  # binfmt_misc not mounted: nothing can be concluded
-        {"listing": ok(b"WSLInterop\n")},
-        {"listing": ok(b"register\nstatus\nbad name\n")},
-        {"status": NOT_STARTED},
-        {"status": ok(b"maybe\n")},
-        {"interop": NOT_STARTED},
-        {"interop": ok(b"")},
+        NOT_STARTED,  # timeout: no answer
+        fail(1),  # exit 1 without the interop error
+        CommandResult(1, b"something\n", VSOCK_ERROR.stderr),  # output: not the refusal seen
+        CommandResult(2, b"", VSOCK_ERROR.stderr),  # another exit code
+        CommandResult(1, b"", b"execvpe failed: Permission denied\n"),
     ],
 )
-def test_interop_probe_that_could_not_look_is_not_run(kwargs: dict[str, CommandResult]) -> None:
-    assert run_windows(**kwargs)["agent_no_windows_programs"] == "not_run"
+def test_a_launch_that_ended_otherwise_is_not_run(launch: CommandResult) -> None:
+    statuses = run_windows(probe=installed_probe(launch=launch))
+    assert statuses["agent_no_windows_programs"] == "not_run"
+
+
+def test_a_changed_probe_in_the_instance_is_not_run() -> None:
+    statuses = run_windows(probe=installed_probe(other_hash=True))
+    assert statuses["agent_no_windows_programs"] == "not_run"
+
+
+@pytest.mark.parametrize(
+    ("files", "signature"),
+    [
+        ({}, SIGNED),
+        ({PROBE_SRC: b"no program"}, SIGNED),
+        (
+            {PROBE_SRC: PROBE_DATA},
+            ok(b"HashMismatch|CN=Microsoft Windows, O=Microsoft Corporation, C=US"),
+        ),
+    ],
+)
+def test_without_a_verified_probe_nothing_is_run(
+    files: dict[str, bytes], signature: CommandResult
+) -> None:
+    def signed(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return signature if argv == SIGNATURE_ARGV else None
+
+    probe = installed_probe()
+    statuses = run_windows(signed, probe=probe, files=files)
+    assert statuses["agent_no_windows_programs"] == "not_run"
+    assert statuses["agent_programs_counter_test"] == "not_run"
+    assert probe.log == []
+
+
+def test_the_probe_is_removed_or_the_cleanup_fails() -> None:
+    probe = installed_probe()
+    run_windows(probe=probe)
+    assert probe.folders == set() and PROBE_PATH not in probe.files
+    statuses = run_windows(probe=installed_probe(rm_code=1))
+    assert statuses["agent_probe_cleanup"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("record", "status"),
+    [
+        (None, "not_run"),  # an instance made before the counter-test existed
+        (b"garbage\n", "not_run"),
+        (f"counter_test refused_vsock sha256={PROBE_SHA}\n".encode(), "failed"),
+        (f"counter_test not_run sha256={PROBE_SHA}\n".encode(), "failed"),
+        (f"counter_test started sha256={'1' * 64}\n".encode(), "not_run"),  # another whoami.exe
+    ],
+)
+def test_the_counter_test_record(record: bytes | None, status: str) -> None:
+    probe = installed_probe()
+    if record is None:
+        del probe.files[RECORD_PATH]
+    else:
+        probe.files[RECORD_PATH] = record
+    statuses = run_windows(probe=probe)
+    assert statuses["agent_programs_counter_test"] == status
+    assert statuses["agent_no_windows_programs"] == "ok"  # the probe itself still ran
+
+
+def test_interop_left_on_in_wsl_conf_fails_without_a_launch() -> None:
+    def conf_on(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if argv[8:] == ("cat", "/etc/wsl.conf") and argv[2] == "lab-agents":
+            return ok(b"[automount]\nenabled = false\n\n[interop]\nenabled = true\n")
+        return None
+
+    probe = installed_probe()
+    statuses = run_windows(conf_on, probe=probe)
+    assert statuses["agent_no_windows_programs"] == "failed"
+    assert probe.log == []
 
 
 def test_drives_fail_when_doctor_sees_a_drive() -> None:
@@ -399,6 +522,24 @@ def test_drives_fail_when_doctor_sees_a_drive() -> None:
         return None
 
     assert run_windows(drive)["agent_no_windows_drives"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (ok(b"refused 32\n"), "ok"),
+        (ok(b"refused 1\n"), "ok"),
+        (ok(b"visible\n"), "failed"),
+        (ok(b"mounted\n"), "failed"),
+        (ok(b"missing mountpoint\n"), "not_run"),
+        (ok(b"no_folder\n"), "not_run"),
+        (ok(b"refused 0\n"), "not_run"),
+        (ok(b""), "not_run"),
+        (NOT_STARTED, "not_run"),
+    ],
+)
+def test_the_agent_users_attempts_to_reach_a_drive(answer: CommandResult, status: str) -> None:
+    assert run_windows(probe=installed_probe(drives=answer))["agent_no_windows_drives"] == status
 
 
 def test_drives_not_run_when_the_agent_instance_is_missing() -> None:

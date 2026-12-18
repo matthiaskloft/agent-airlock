@@ -48,6 +48,7 @@ class FakeHost:
     responders: list[Responder] = field(default_factory=list)
     paths: set[str] = field(default_factory=set)
     hashes: dict[str, str] = field(default_factory=dict)
+    files: dict[str, bytes] = field(default_factory=dict)
     calls: list[tuple[tuple[str, ...], bytes | None]] = field(default_factory=list)
 
     def run(
@@ -67,6 +68,10 @@ class FakeHost:
 
     def sha256(self, path: str) -> str | None:
         return self.hashes.get(path)
+
+    def read_bytes(self, path: str, limit: int) -> bytes | None:
+        data = self.files.get(path)
+        return data if data is not None and len(data) <= limit else None
 
     def make_folder(self, path: str) -> bool:
         self.calls.append((("make-folder", path), None))

@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from typing import IO, Protocol
 
-from agent_airlock.files import ReadError, sha256_limited
+from agent_airlock.files import ReadError, read_limited, sha256_limited
 from agent_airlock.hosts.windows import CommandResult
 
 # Return code reported when a command could not be started, timed out or printed too much.
@@ -37,6 +37,10 @@ class Host(Protocol):
 
     def sha256(self, path: str) -> str | None:
         """SHA-256 in lower-case hex of a regular file; None if it is not one or unreadable."""
+        ...
+
+    def read_bytes(self, path: str, limit: int) -> bytes | None:
+        """The bytes of a regular file of at most `limit` bytes; None otherwise."""
         ...
 
     def make_folder(self, path: str) -> bool:
@@ -111,6 +115,12 @@ class RealHost:
     def sha256(self, path: str) -> str | None:
         try:
             return sha256_limited(Path(path), MAX_IMAGE_BYTES)
+        except ReadError:
+            return None
+
+    def read_bytes(self, path: str, limit: int) -> bytes | None:
+        try:
+            return read_limited(Path(path), limit)
         except ReadError:
             return None
 

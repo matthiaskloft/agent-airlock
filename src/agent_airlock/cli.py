@@ -204,7 +204,9 @@ def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
         print("refused: --image is not sha256:<64 lower-case hex digits>")
         return EXIT_USAGE
     if sys.platform == "win32":
-        results = windows_selftest.agent_selftest(config, RealHost())
+        results = windows_selftest.agent_selftest(
+            config, RealHost(), note=lambda line: print(f"info    {line}")
+        )
         for result in results:
             print(f"{result.status:<8}{result.name}: {result.reason}")
         print(f"then, inside {config.windows.runner_distribution}: airlock selftest")

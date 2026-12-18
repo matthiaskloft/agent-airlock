@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from fakehost import FakeHost, ok, u16
+from wslprobe import ENVIRON, PROBE_DATA, PROBE_SRC, windows_side
 
 from agent_airlock import cli
 from agent_airlock.hosts import linux, windows
@@ -73,7 +74,11 @@ def fresh_host() -> FakeHost:
             return ok(b"")
         return None
 
-    return FakeHost(responders=[respond], hashes={"C:\\img\\a.tar": SHA})  # type: ignore[list-item]
+    return FakeHost(
+        responders=[respond, windows_side],  # type: ignore[list-item]
+        hashes={"C:\\img\\a.tar": SHA},
+        files={PROBE_SRC: PROBE_DATA},
+    )
 
 
 def test_install_is_the_windows_half(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,6 +109,7 @@ def test_install_without_apply_is_a_dry_run(
     host = fresh_host()
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: host)
+    monkeypatch.setenv("SystemRoot", ENVIRON["SystemRoot"])
     monkeypatch.setattr("builtins.input", lambda _: pytest.fail("a dry run must not ask"))
     code = cli.main(
         [

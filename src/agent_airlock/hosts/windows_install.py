@@ -17,12 +17,13 @@ change. In a kept runner instance the Linux half runs again; it changes only wha
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import PureWindowsPath
 
 from agent_airlock.config import WindowsHost, WindowsImage
-from agent_airlock.hosts import linux, linux_install, windows
+from agent_airlock.hosts import linux, linux_install, windows, windows_probe
 from agent_airlock.hosts.command import Host, display
 from agent_airlock.hosts.plan import (
     EXIT_OK,
@@ -140,8 +141,61 @@ def _role_checks(checks: Sequence[Check], role: str) -> bool:
     return bool(mine) and all(c.status == windows.OK for c in mine)
 
 
+def counter_test(name: str, user: str, probe: windows_probe.Probe) -> Step:
+    """Start the probe as `user` in the new instance while interop is still on (its wsl.conf is
+    not written yet), and record the result there for selftest. Never stops install, so the
+    instance is locked down as before whatever happens."""
+
+    def act(host: Host, out: Callable[[str], None]) -> None:
+        found, removed = windows_probe.launch(host, name, user, probe)
+        out(f"  counter-test: {windows_probe.describe(found)}: {found.reason}")
+        for line in found.stderr_tail:
+            out(f"  stderr | {line}")
+        if not removed:
+            out("  warning: the probe's folder in /tmp could not be removed")
+        verdict = found.verdict
+        wrote = host.run(
+            list(
+                _inside(
+                    name,
+                    "root",
+                    "dd",
+                    f"of={windows_probe.RECORD_PATH}",
+                    "conv=excl",
+                    "status=none",
+                )
+            ),
+            stdin=windows_probe.record(verdict, probe),
+        )
+        if wrote.returncode != 0:
+            out("  warning: the counter-test could not be recorded; selftest will say not_run")
+
+    return Step(
+        f"counter-test: start {windows_probe.PROBE_NAME} as {user} in {name} while interop is"
+        " still on, and record the result (never stops install)",
+        (),
+        instance=name,
+        action=act,
+        shown=(
+            f"copies {probe.source} ({len(probe.data)} bytes, SHA-256 {probe.sha256}, signed"
+            " by Microsoft Corporation) through standard input into a new folder"
+            " /tmp/airlock-probe.<random> (mktemp -d, dd conv=excl, sha256sum must agree)",
+            f"starts: {display([WSL, '-d', name, '-u', user, '--exec', '<folder>/whoami.exe'])}",
+            "removes the folder (rm -rf), then writes"
+            f" {windows_probe.RECORD_PATH} in {name} (dd conv=excl):"
+            f" counter_test <result> sha256={probe.sha256}",
+        ),
+    )
+
+
 def _instance_steps(
-    name: str, user: str, role: str, folder: str, image_file: str, image: WindowsImage
+    name: str,
+    user: str,
+    role: str,
+    folder: str,
+    image_file: str,
+    image: WindowsImage,
+    probe: windows_probe.Probe | None = None,
 ) -> list[Step]:
     steps = [
         Step(
@@ -160,6 +214,8 @@ def _instance_steps(
             timeout=USER_TIMEOUT,
         ),
     ]
+    if probe is not None:
+        steps.append(counter_test(name, user, probe))
     steps += [
         Step(
             f"write {CONF_PATH} in {name}",
@@ -194,7 +250,12 @@ def _doctor(
 
 
 def make_plan(
-    windows_host: WindowsHost, host: Host, *, image_file: str | None, instances_dir: str
+    windows_host: WindowsHost,
+    host: Host,
+    *,
+    image_file: str | None,
+    instances_dir: str,
+    environ: Mapping[str, str] | None = None,
 ) -> Plan:
     """Read the host and build the plan. Only read commands. Raises InstallRefusedError."""
     for name in (windows_host.agent_distribution, windows_host.runner_distribution):
@@ -300,9 +361,22 @@ def make_plan(
         plan.steps.append(
             Step(f"make the instances folder {instances_dir}", (), make_folder=instances_dir)
         )
+    probe: windows_probe.Probe | None = None
+    if any(role == AGENT for _, _, role in to_create):
+        # The counter-test of selftest's launch probe needs the verified probe.
+        loaded = windows_probe.load_probe(host, os.environ if environ is None else environ)
+        if isinstance(loaded, str):
+            raise InstallRefusedError(f"the counter-test cannot run: {loaded}")
+        probe = loaded
+        plan.notes.append(
+            f"{loaded.source} is a Windows program signed by Microsoft Corporation,"
+            f" SHA-256 {loaded.sha256}"
+        )
     for name, user, role in to_create:
         folder = str(PureWindowsPath(instances_dir) / name)
-        plan.steps += _instance_steps(name, user, role, folder, shown_file, image)
+        plan.steps += _instance_steps(
+            name, user, role, folder, shown_file, image, probe if role == AGENT else None
+        )
     return plan
 
 
@@ -358,10 +432,13 @@ def install(
     image_file: str | None,
     instances_dir: str,
     settings: linux_install.Settings,
+    environ: Mapping[str, str] | None = None,
 ) -> int:
     """Dry run (default) or apply. Returns the exit code: 0 ok, 1 refused, 2 could not run."""
     try:
-        plan = make_plan(windows_host, host, image_file=image_file, instances_dir=instances_dir)
+        plan = make_plan(
+            windows_host, host, image_file=image_file, instances_dir=instances_dir, environ=environ
+        )
         base, rest = linux_plans(windows_host, host, plan, settings)
     except InstallRefusedError as err:
         for line in removal_lines(err.remove, instances_dir):
