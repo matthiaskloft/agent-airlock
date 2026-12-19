@@ -1200,3 +1200,54 @@ def test_runner_listeners_need_a_line_with_a_process() -> None:
     assert statuses(Fake(listeners=ok(b"")))["runner_no_listeners"] == "wrong"
     plain = b"tcp LISTEN 0 128 127.0.0.1:631 0.0.0.0:*\n"
     assert statuses(Fake(listeners=ok(plain)))["runner_no_listeners"] == "wrong"
+
+
+ROUTE = (
+    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+    "eth0\t00000000\t01D015AC\t0003\t0\t0\t0\t00000000\n"  # default via 172.21.208.1
+    "eth0\t00D015AC\t00000000\t0001\t0\t0\t0\t00F0FFFF\n"  # 172.21.208.0/20 (private)
+    "eth1\t007100CB\t00000000\t0001\t0\t0\t0\t00FFFFFF\n"  # 203.0.113.0/24 (public)
+)
+
+
+def net_script_output(tmp_path: Path, resolvers: str) -> list[str]:
+    import subprocess
+    import sys
+
+    route, resolv = tmp_path / "route", tmp_path / "resolv"
+    route.write_text(ROUTE)
+    resolv.write_text(resolvers)
+    code = agent_room.NET_SCRIPT.replace("/proc/net/route", route.as_posix()).replace(
+        agent_room.RESOLV_COPY, resolv.as_posix()
+    )
+    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.splitlines()
+
+
+def test_net_script_refuses_this_starts_public_networks_and_keeps_only_safe_resolvers(
+    tmp_path: Path,
+) -> None:
+    lines = net_script_output(
+        tmp_path,
+        "nameserver 10.255.255.254\n"  # WSL's tunnel: kept
+        "nameserver 172.21.208.1\n"  # the gateway (the Windows host in NAT mode): kept
+        "nameserver 192.168.7.7\n"  # another private address, from the shared file: dropped
+        "nameserver 127.0.0.9\n"  # loopback: dropped
+        "nameserver 198.51.100.53\n"  # public: kept
+        "nameserver ::1\n",  # IPv6: dropped
+    )
+    assert lines == [
+        "add element inet airlock_agent blocked4 { 203.0.113.0/24 }",
+        "add element inet airlock_agent dns4 { 10.255.255.254, 172.21.208.1, 198.51.100.53 }",
+    ]
+    # It never creates the table: without the rules loaded its commands fail.
+    assert "add table" not in agent_room.NET_SCRIPT
+
+
+def test_the_boot_script_stops_when_a_rule_load_fails_or_the_rules_are_absent() -> None:
+    boot = agent_room.BOOT_SCRIPT.decode()
+    assert f"nft -f {agent_room.NFT_PATH} || exit 1\n" in boot
+    assert f"then nft -f {agent_room.NET_PATH} || exit 1; fi" in boot
+    gate = boot[boot.index("nft list table") : boot.index(agent_room.READY_PATH)]
+    assert f"grep -qF 'meta skuid {AGENT_UID} jump agent' || exit 1" in gate

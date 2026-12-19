@@ -75,5 +75,19 @@ def test_the_linux_selftest_set_is_what_runner_selftest_returns() -> None:
     ci = runner_ci()
     assert "runner_host" in inspect.getsource(selftest.runner_selftest)
     assert ci.NAMES["linux-selftest"] == (
-        "runner_host", *selftest.RUNNER_NAMES, *selftest.CONTAINER_NAMES, *selftest.FLOW_NAMES
-    )  # fmt: skip
+        "runner_host",
+        *selftest.RUNNER_NAMES,
+        *selftest.CONTAINER_NAMES,
+        selftest.CLEANUP_NAME,
+        *selftest.FLOW_NAMES,
+    )
+
+
+def test_the_linux_selftest_set_matches_a_simulated_run() -> None:
+    """The set CI expects is exactly what runner_selftest returns on a working host."""
+    import test_selftest as ts
+
+    ci = runner_ci()
+    world, _ = ts.provisioned()
+    names = tuple(r.name for r in ts.run_runner(world))
+    assert names == ci.NAMES["linux-selftest"]

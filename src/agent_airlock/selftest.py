@@ -55,6 +55,8 @@ _TEMP_DIR = re.compile(r"/tmp/airlock-selftest\.[A-Za-z0-9]{8,32}\n?", re.ASCII)
 _SECRET = re.compile(r"[a-z]{6,64}", re.ASCII)
 
 CONTAINER_NAMES = ("container_no_network", "container_unprivileged", "container_secret_export")
+# Printed after the container checks once a temporary folder was made: is it gone again.
+CLEANUP_NAME = "selftest_cleanup"
 
 
 @dataclass(frozen=True)
@@ -428,11 +430,11 @@ def container_checks(
     # `test -e` exits 1 exactly when nothing is there; any other code is no evidence.
     gone = run("test", "-e", folder)[0]
     if gone == 1:
-        results.append(ok("selftest_cleanup", "the temporary folder was removed"))
+        results.append(ok(CLEANUP_NAME, "the temporary folder was removed"))
     elif gone == 0:
-        results.append(failed("selftest_cleanup", "the temporary folder is still there"))
+        results.append(failed(CLEANUP_NAME, "the temporary folder is still there"))
     else:
-        results.append(not_run("selftest_cleanup", "whether the folder is gone cannot be seen"))
+        results.append(not_run(CLEANUP_NAME, "whether the folder is gone cannot be seen"))
     return results, planted
 
 

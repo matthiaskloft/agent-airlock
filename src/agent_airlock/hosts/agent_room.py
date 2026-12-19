@@ -133,19 +133,24 @@ NFT_LOADED_LINES = (
 # that add to the agent's sets what this start of the instance has: every gateway and on-link
 # network of /proc/net/route not already in a private range (in WSL's NAT mode all are; with
 # mirrored networking they are the real network's), and the IPv4 resolvers of the resolver
-# copy (DNS to those only). Always prints one harmless command, so the output is never empty.
-# No single quote in it.
+# copy (DNS to those only). The resolver file comes from the shared /mnt/wsl, which root of any
+# instance can write: a resolver is kept only if it is WSL's tunnel, a gateway of this start
+# (the Windows host in NAT mode) or a public address (where port 53 changes little), never
+# another private or loopback address. It never creates the table: without the table loaded
+# from NFT_PATH its commands fail, and so does the boot script. Prints nothing when there is
+# nothing to add. No single quote in it.
 NET_SCRIPT = f"""
 import ipaddress, socket
 private = [ipaddress.ip_network(n) for n in "{" ".join(PRIVATE4)}".split()]
 def addr(word):
     return socket.inet_ntoa(bytes.fromhex(word)[::-1])
-blocked, dns = set(), set()
+blocked, dns, gateways = set(), set(), set()
 for line in open("/proc/net/route").read().splitlines()[1:]:
     f = line.split()
     if len(f) < 8:
         continue
     if addr(f[2]) != "0.0.0.0":
+        gateways.add(addr(f[2]))
         blocked.add(ipaddress.ip_network(addr(f[2]) + "/32"))
     elif addr(f[1]) != "0.0.0.0":
         blocked.add(ipaddress.ip_network(addr(f[1]) + "/" + addr(f[7]), strict=False))
@@ -157,14 +162,14 @@ try:
                 a = ipaddress.ip_address(w[1])
             except ValueError:
                 continue
-            if a.version == 4:
+            public = not any(a in p for p in private)
+            if a.version == 4 and (str(a) in ("{DNS_TUNNEL}", *gateways) or public):
                 dns.add(str(a))
 except OSError:
     pass
 def new(n):
     return n.prefixlen >= 8 and not any(n.subnet_of(p) for p in private)
 extra = sorted(str(n) for n in blocked if new(n))
-print("add table inet airlock_agent")
 if extra:
     print("add element inet airlock_agent {BLOCKED_SET} {{ " + ", ".join(extra) + " }}")
 if dns:
@@ -233,7 +238,7 @@ BOOT_SCRIPT = (
     "# Written by agent-airlock install. WSL runs it as root at every start of this instance\n"
     "# ([boot] command in /etc/wsl.conf). Changing it can undo the isolation.\n"
     "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
-    f"nft -f {NFT_PATH}\n"
+    f"nft -f {NFT_PATH} || exit 1\n"
     "# /etc/resolv.conf links to /mnt/wsl/resolv.conf, which WSL writes into the shared tmpfs\n"
     "# (observed): keep a copy, and put it back into this instance's own /mnt/wsl afterwards.\n"
     "# Every user of every instance can write there: only a regular file, never a link, at most\n"
@@ -242,7 +247,7 @@ BOOT_SCRIPT = (
     f"python3 -I -c '{RESOLV_FILTER}'\n"
     "# DNS only to the resolvers found, and this start's own networks refused (NET_SCRIPT).\n"
     f"python3 -I -c '{NET_SCRIPT}' > {NET_PATH} || exit 1\n"
-    f"nft -f {NET_PATH} || exit 1\n"
+    f"if [ -s {NET_PATH} ]; then nft -f {NET_PATH} || exit 1; fi\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     "  n=0\n"
     '  while mountpoint -q "$m" && [ "$n" -lt 20 ]; do\n'
@@ -257,7 +262,8 @@ BOOT_SCRIPT = (
     "# WSL starts the first session while this script still runs (observed: the first command\n"
     "# after a start saw every share mounted and no rules). The agent user's shell waits for the\n"
     "# marker, written only if everything above holds: a failure leaves sessions refused.\n"
-    "nft list table inet airlock_agent >/dev/null 2>&1 || exit 1\n"
+    f"nft list table inet airlock_agent | grep -qF 'meta skuid {AGENT_UID} jump agent' || exit 1\n"
+    "nft list table inet airlock_agent | grep -qF 'meta nfproto ipv6 reject' || exit 1\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     '  ! mountpoint -q "$m" || exit 1\n'
     "done\n"

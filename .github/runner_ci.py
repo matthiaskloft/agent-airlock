@@ -158,12 +158,14 @@ NAMES = {
         "runner_host",
         *selftest.RUNNER_NAMES,
         *selftest.CONTAINER_NAMES,
+        selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
     ),
     "linux-selftest": (
         "runner_host",
         *selftest.RUNNER_NAMES,
         *selftest.CONTAINER_NAMES,
+        selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
     ),
 }

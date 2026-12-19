@@ -170,7 +170,8 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
 
 - **One fixed `[boot] command`** in its `wsl.conf`: WSL runs `/usr/local/sbin/airlock-agent-boot`
   as root at every start of the instance. The script loads the network rules
-  (`nft -f /etc/airlock-agent.nft`), copies the resolver file (below), adds this start's own
+  (`nft -f /etc/airlock-agent.nft`; a failed load stops the script, and before the marker it
+  checks the loaded table holds the agent's rules, not only that a table exists), copies the resolver file (below), adds this start's own
   networks and resolvers to the rules (next points but one), then unmounts `/tmp/.X11-unix`, `/mnt/wslg` (with
   everything under it), `/mnt/wsl`, `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (`umount -R
   -l`, repeated while the path is still a mount point). Ubuntu's `/etc/resolv.conf` links to
@@ -223,7 +224,9 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   still answers in the owner's other instances (CI checks both). In the agent's chain, in
   order:
   - DNS (port 53, UDP and TCP) only to the resolvers in the instance's resolver file, read at
-    each start (with WSL's DNS tunneling: `10.255.255.254`, on `lo`);
+    each start (with WSL's DNS tunneling: `10.255.255.254`, on `lo`), and of those only WSL's
+    tunnel, a gateway of that start (the Windows host in NAT mode) or a public address: the
+    file comes from the shared `/mnt/wsl`, so a private address written there is ignored;
   - nothing else over `lo` (`reject`: a refusal at once; this covers every instance's listeners
     on any of the shared namespace's own addresses, `127/8` or not);
   - no IPv6 at all (refused; the agent needs none: WSL's resolver and the tunnel are IPv4);
