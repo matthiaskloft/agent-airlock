@@ -172,7 +172,10 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   everything under it), `/mnt/wsl`, `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (`umount -R
   -l`, repeated while the path is still a mount point). Ubuntu's `/etc/resolv.conf` links to
   `/mnt/wsl/resolv.conf`, which WSL writes into the shared tmpfs (observed: without it the
-  agent user had no DNS), so the script copies that file to `/run` first and puts it back into
+  agent user had no DNS), so the script copies that file to `/run` first (only a regular file,
+  never a link, at most 4 KiB, only `nameserver`, `search`, `domain` and `options` lines: any
+  user of any instance can write there; one could still point the agent's DNS elsewhere) and
+  puts it back into
   the instance's own, now unshared `/mnt/wsl` folder (root's, `0644`; the folder is root's
   `0755`, so the agent user cannot write there). Last, only if the table is loaded and
   no closed path is a mount point any more, it writes the marker `/run/airlock-agent-ready`
@@ -314,7 +317,7 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 | `agent_no_wslg` | the agent user's connections (Python, `AF_UNIX`) to WSLg's X server's abstract socket `@/tmp/.X11-unix/X0`, to `/tmp/.X11-unix/X0`, `/mnt/wslg/.X11-unix/X0`, `/mnt/wslg/runtime-dir/wayland-0` and `/mnt/wslg/PulseServer` all fail (absent or refused). Counter-test: the runner user tries the same in its instance, where WSLg is not removed; its result is reported. Any connection of the agent user is `failed` |
 | `agent_no_gpu_share` | the agent user finds `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` absent or empty. Counter-test: the runner user lists them (reported) |
 | `agent_no_local_listener` | the runner user starts a listener on `127.0.0.1:<random port>` in the runner instance. Root in the agent instance (whom the rules do not narrow) connects to it: that is the counter-test, the attempt without the rule. Then the agent user's connection must fail, and the listener must have counted only root's connection. Root unable to connect is `not_run` |
-| `agent_no_windows_host` | the self-test listens on the Windows host, on the agent instance's default gateway (the Windows host in WSL's NAT mode), on a free port. Root in the agent instance connects (counter-test); the agent user's connection must fail, and the listener must count no connection of it. Root unable to connect (a Windows firewall rule; mirrored networking, where the gateway is not Windows) is `not_run` |
+| `agent_no_windows_host` | the self-test listens on the Windows host, on the agent instance's default gateway (the Windows host in WSL's NAT mode), on a free port. Root in the agent instance connects (counter-test); the agent user's connection must fail, and the listener must count no connection of it. Root unable to connect is `not_run`: Windows' firewall blocks such a listener by default (observed on GitHub's machine: root timed out), and with mirrored networking the gateway is not Windows. On such a host the Windows firewall is what keeps the agent out; to see the agent's own rule at work, allow it for the run in an administrator PowerShell, then remove it: `New-NetFirewallRule -DisplayName "airlock selftest" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 1024-65535 -RemoteAddress 172.16.0.0/12` and afterwards `Remove-NetFirewallRule -DisplayName "airlock selftest"`. CI does this on its disposable machine |
 | `container_no_network` | inside the run container (the exact `runner.podman_argv` command, in the runner instance): `/proc/net/dev` lists only `lo`, `/proc/net/route` has no route, and `wget` to `192.0.2.1` fails |
 | `container_unprivileged` | the process is uid and gid 65534, `CapEff` and `CapPrm` are all zero, `NoNewPrivs` is 1 |
 | `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv`, and the export read back holds the secret |

@@ -143,6 +143,15 @@ jobs:
       - name: The pinned test image into the runner user's store (the owner's step after install)
         shell: pwsh
         run: uv run python .github/runner_ci.py windows-pull-image "$env:RUNNER_TEMP\airlock.toml"
+      - name: Let WSL's network reach this machine (disposable; for agent_no_windows_host)
+        # The self-test listens on the Windows host; its counter-test (root in the agent instance)
+        # must get through for the agent user's refusal to show the agent's rules. GitHub's
+        # firewall blocks it (observed: root timed out). This rule exists on this machine only.
+        shell: pwsh
+        run: >-
+          New-NetFirewallRule -DisplayName "airlock selftest (CI only)" -Direction Inbound
+          -Action Allow -Protocol TCP -LocalPort 1024-65535 -RemoteAddress 172.16.0.0/12
+          -Profile Any | Format-List DisplayName,Enabled,Action
       - name: Self-test, exactly as the owner runs it (every check ok)
         if: always()
         shell: pwsh

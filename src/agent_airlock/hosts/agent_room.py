@@ -52,7 +52,13 @@ BOOT_SCRIPT = (
     f"nft -f {NFT_PATH}\n"
     "# /etc/resolv.conf links to /mnt/wsl/resolv.conf, which WSL writes into the shared tmpfs\n"
     "# (observed): keep a copy, and put it back into this instance's own /mnt/wsl afterwards.\n"
-    f"[ -f /mnt/wsl/resolv.conf ] && cp /mnt/wsl/resolv.conf {RESOLV_COPY}\n"
+    "# Every user of every instance can write there: only a regular file, never a link, at most\n"
+    "# 4 KiB, and only resolver lines are kept.\n"
+    "f=/mnt/wsl/resolv.conf\n"
+    'if [ -f "$f" ] && [ ! -L "$f" ]; then\n'
+    "  head -c 4096 \"$f\" | grep -E '^(nameserver|search|domain|options)[[:space:]]'"
+    f" > {RESOLV_COPY}\n"
+    "fi\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     "  n=0\n"
     '  while mountpoint -q "$m" && [ "$n" -lt 20 ]; do\n'
@@ -61,7 +67,7 @@ BOOT_SCRIPT = (
     "  done\n"
     "done\n"
     f"if [ -f {RESOLV_COPY} ] && ! mountpoint -q /mnt/wsl; then\n"
-    f"  cp {RESOLV_COPY} /mnt/wsl/resolv.conf && chmod 0644 /mnt/wsl/resolv.conf\n"
+    f"  cp -P {RESOLV_COPY} /mnt/wsl/resolv.conf && chmod 0644 /mnt/wsl/resolv.conf\n"
     "fi\n"
     "# WSL starts the first session while this script still runs (observed: the first command\n"
     "# after a start saw every share mounted and no rules). The agent user's shell waits for the\n"
