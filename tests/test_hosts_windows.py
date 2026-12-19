@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import pytest
 
@@ -998,3 +1002,24 @@ def test_a_boot_script_that_never_finished_fails_the_rules_check() -> None:
 def test_the_agent_users_shell_must_be_the_waiting_one() -> None:
     passwd = ok(f"alice:x:{AGENT_UID}:{AGENT_UID}::/var/lib/alice:/bin/sh\n".encode())
     assert statuses(Fake(passwd=passwd))["agent_boot_files_exact"] == "wrong"
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "mkfifo"), reason="POSIX")
+@pytest.mark.parametrize("kind", ["file", "link", "fifo"])
+def test_the_resolver_filter_reads_only_a_regular_file(tmp_path: Path, kind: str) -> None:
+    shared, copy = tmp_path / "resolv.conf", tmp_path / "copy"
+    secret = tmp_path / "secret"
+    secret.write_text("nameserver 10.0.0.1\n")
+    if kind == "file":
+        shared.write_text("# made by WSL\nnameserver 10.255.255.254\nevil line\nsearch lab\n")
+    elif kind == "link":
+        shared.symlink_to(secret)
+    else:
+        os.mkfifo(shared)
+    code = agent_room.RESOLV_FILTER.replace("/mnt/wsl/resolv.conf", str(shared))
+    code = code.replace(agent_room.RESOLV_COPY, str(copy))
+    subprocess.run([sys.executable, "-I", "-c", code], check=True, timeout=10)
+    if kind == "file":
+        assert copy.read_text() == "nameserver 10.255.255.254\nsearch lab\n"
+    else:
+        assert not copy.exists()

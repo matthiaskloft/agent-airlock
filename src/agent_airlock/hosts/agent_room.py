@@ -44,6 +44,23 @@ CLOSED_MOUNTS = (
     "/usr/lib/wsl/lib",
 )
 
+# Run by the boot script as root (python3 -I -c): reads WSL's resolver file in the shared tmpfs,
+# which any user of any instance can replace, safely, and keeps only resolver lines. No single
+# quote in it: the boot script passes it in single quotes.
+RESOLV_FILTER = f"""
+import os, re, stat
+try:
+    fd = os.open("/mnt/wsl/resolv.conf", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except OSError:
+    raise SystemExit(0)
+if stat.S_ISREG(os.fstat(fd).st_mode):
+    text = os.read(fd, 4096).decode("ascii", "replace")
+    pattern = re.compile(r"(nameserver|search|domain|options)[ \\t]")
+    keep = [line for line in text.splitlines() if pattern.match(line)]
+    with open("{RESOLV_COPY}", "w") as out:
+        out.write("".join(line + chr(10) for line in keep))
+"""
+
 BOOT_SCRIPT = (
     "#!/bin/sh\n"
     "# Written by agent-airlock install. WSL runs it as root at every start of this instance\n"
@@ -54,11 +71,8 @@ BOOT_SCRIPT = (
     "# (observed): keep a copy, and put it back into this instance's own /mnt/wsl afterwards.\n"
     "# Every user of every instance can write there: only a regular file, never a link, at most\n"
     "# 4 KiB, and only resolver lines are kept.\n"
-    "f=/mnt/wsl/resolv.conf\n"
-    'if [ -f "$f" ] && [ ! -L "$f" ]; then\n'
-    "  head -c 4096 \"$f\" | grep -E '^(nameserver|search|domain|options)[[:space:]]'"
-    f" > {RESOLV_COPY}\n"
-    "fi\n"
+    "# Opened once, without following a link or blocking on a pipe, checked on that descriptor.\n"
+    f"python3 -I -c '{RESOLV_FILTER}'\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     "  n=0\n"
     '  while mountpoint -q "$m" && [ "$n" -lt 20 ]; do\n'
