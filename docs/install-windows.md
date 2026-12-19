@@ -442,6 +442,11 @@ Known limits:
   `localhost` in the runner instance is reachable from the agent instance, abstract Unix sockets
   are shared, and the Windows host is reachable over the network. `doctor` reports the mounts;
   nothing reports the network. Closing them is an owner decision (see the pull request).
+- The stronger option, set aside for now (not planned work): the agent room as its own Hyper-V
+  virtual machine instead of a WSL instance. It removes these channels by construction: its own
+  kernel, its own network, no folder shared with the runner instance or Windows. Measures inside
+  WSL can only narrow them, and some (abstract sockets in the shared network namespace) cannot be
+  closed there at all.
 - The runner instance has network during install (`apt-get`) and between runs; only the run
   container has none. All WSL 2 instances share one virtual machine and kernel, and root in any
   instance can reach the others' disks: the agent user must have no way to root.
