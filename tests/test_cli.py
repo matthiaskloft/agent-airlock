@@ -697,3 +697,10 @@ def test_approve_from_the_windows_launcher_is_refused(
     argv += ["--ledger", "l.jsonl", "--by", "alice"]
     assert cli._entry(argv) == cli.EXIT_REFUSED
     assert capsys.readouterr().out.startswith("refused: on Windows, approve")
+
+
+def test_agent_takes_a_command_after_double_dash() -> None:
+    args = cli.build_parser().parse_args(["agent", "--", "claude", "--resume"])
+    assert args.func is cli.cmd_agent
+    assert args.agent_command[-2:] == ["claude", "--resume"]
+    assert cli.build_parser().parse_args(["agent"]).agent_command == []

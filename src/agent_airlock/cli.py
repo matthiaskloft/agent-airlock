@@ -268,6 +268,25 @@ def cmd_clear(config: Config, _args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _session(argv: list[str]) -> int:
+    """An interactive session: this console's input and output, its exit code."""
+    try:
+        return subprocess.run(argv, check=False).returncode
+    except OSError:
+        return EXIT_USAGE
+
+
+def cmd_agent(config: Config, args: argparse.Namespace) -> int:
+    """The one supported start of an agent session on Windows: waits until the agent instance
+    is closed off (its boot script's marker), refuses otherwise."""
+    if sys.platform != "win32":
+        print("agent: Windows only (it starts the agent instance)", file=sys.stderr)
+        return EXIT_USAGE
+    given = list(args.agent_command)
+    command = given[1:] if given[:1] == ["--"] else given
+    return windows.start_agent(config.windows, windows.real_runner, _session, print, command)
+
+
 def runner_user(config: Config, caller: str) -> str:
     """The runner user whose host the self-test checks: [hosts.linux] user, or inside the
     runner instance of a Windows host (where the launcher runs as [hosts.windows] runner_user)
@@ -551,6 +570,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--image", required=True, help="approved image digest, sha256:<64 hex>")
     p.set_defaults(func=cmd_selftest)
+
+    p = sub.add_parser(
+        "agent",
+        help="start an agent session in the agent instance, once it is closed off (Windows)",
+    )
+    p.add_argument(
+        "agent_command",
+        nargs=argparse.REMAINDER,
+        help="a command to run in the session instead of the shell, after --",
+    )
+    p.set_defaults(func=cmd_agent)
 
     p = sub.add_parser(
         "clear",

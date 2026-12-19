@@ -35,6 +35,7 @@ CHECK_NAMES: tuple[str, ...] = (
     "agent_no_shared_mounts",
     "agent_uid_unique",
     "agent_boot_files_exact",
+    "agent_home_gated",
     "agent_net_rules_loaded",
     "agent_no_route_to_root",
     "runner_distribution_exists",
@@ -627,6 +628,49 @@ class _Host:
             )
         return _combine(*statuses)
 
+    def home_gated(self, ready: bool) -> str:
+        """The agent user's home sits behind its boot script (hosts/agent_room.py): the home in
+        /etc/passwd is HOME_PATH; the vault is root's (0700) and the data in it the user's
+        (0700); beneath the mount HOME_PATH is root's, 0755 and empty (seen in a private mount
+        namespace); and, once the boot script has finished, the data is mounted there."""
+        if (blocked := self._usable()) is not None:
+            return blocked
+        if self.user_exists() != OK:
+            return self.user_exists()
+        entry = self.run(_inside(self.dist, "root", ["getent", "passwd", self.user]))
+        fields = (_decode_utf8(entry.stdout) or "").rstrip("\n").split(":")
+        statuses = [
+            OK if entry.returncode == 0 and fields[5:6] == [agent_room.HOME_PATH] else WRONG
+        ]
+        for path, owner in ((agent_room.VAULT_PATH, "root"), (agent_room.DATA_PATH, self.user)):
+            probe = owned_probe(path, "0700", "d", owner)
+            statuses.append(owned_status(self.run(_inside(self.dist, "root", probe)), path))
+        beneath = self.run(
+            _inside(
+                self.dist,
+                "root",
+                ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-c",
+                 agent_room.UNDER_HOME],
+            )
+        )  # fmt: skip
+        home_line = f"{agent_room.HOME_PATH}\n".encode()
+        statuses.append(OK if beneath.returncode == 0 and beneath.stdout == home_line else WRONG)
+        if not ready:
+            return _combine(*statuses, WRONG)
+        source = self.run(
+            _inside(
+                self.dist,
+                "root",
+                ["findmnt", "-n", "-r", "-o", "SOURCE", "-M", agent_room.HOME_PATH],
+            )
+        )
+        text = (_decode_utf8(source.stdout) or "").rstrip("\n")
+        if source.returncode != 0:
+            statuses.append(MISSING)
+        else:
+            statuses.append(OK if text.endswith(f"[{agent_room.DATA_PATH}]") else WRONG)
+        return _combine(*statuses)
+
     def net_rules_loaded(self, ready: bool) -> str:
         """The boot script has finished (its marker is there) and the agent's table is loaded
         in the shared network namespace now: `nft list table` shows the hook, the exemption of
@@ -755,6 +799,38 @@ def wait_ready(run: Runner, dist: str) -> bool:
     return False
 
 
+AGENT_REFUSED = (
+    "refused: the agent instance is not closed off: its boot script has not finished within"
+    f" {READY_TRIES * READY_PAUSE:g} s, or failed (then its marker never appears). Nothing was"
+    " started. See `airlock doctor`."
+)
+
+
+def agent_session(windows: WindowsHost, command: Sequence[str]) -> list[str]:
+    """The session `airlock agent` starts: as the agent user, through its login shell (which
+    waits for the marker too), in its home; a command, if given, runs through that shell."""
+    argv = [_WSL, "-d", windows.agent_distribution, "-u", windows.agent_user]
+    argv += ["--cd", agent_room.HOME_PATH]
+    return [*argv, "--", *command] if command else argv
+
+
+def start_agent(
+    windows: WindowsHost,
+    run: Runner,
+    start: Callable[[list[str]], int],
+    out: Callable[[str], None],
+    command: Sequence[str] = (),
+) -> int:
+    """`airlock agent`: start the agent instance (as root, so that no process of the agent user
+    exists before the marker), wait for its boot script's marker, and only then start the
+    agent's session. Without the marker: refused (exit 1), nothing started. Otherwise the
+    session's own exit code."""
+    if not wait_ready(run, windows.agent_distribution):
+        out(AGENT_REFUSED)
+        return 1
+    return start(agent_session(windows, command))
+
+
 def unexpected_listeners(text: str) -> list[str] | None:
     """From `ss -H -l -n -p -t -u -x` in an instance: the listeners of that instance's own
     processes (the lines with `users:`; the namespace is shared, so other instances' sockets
@@ -817,6 +893,8 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
         shares_distribution=same,
     )
     runner.extra_mounts = (("/srv/airlock/out", "tmpfs"),)
+    # The agent user's home, which its boot script bind-mounts from the instance's own disk.
+    agent.extra_mounts = ((agent_room.HOME_PATH, "ext4"),)
     if not installed:
         statuses = [MISSING] * len(CHECK_NAMES)
     else:
@@ -837,6 +915,7 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             agent.no_shared_mounts(),
             agent.uid_unique(runner),
             agent.boot_files_exact(),
+            agent.home_gated(ready),
             agent.net_rules_loaded(ready),
             agent.no_route_to_root(),
             runner.distribution_exists(),

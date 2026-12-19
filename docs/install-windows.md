@@ -105,7 +105,8 @@ the instance's default shell, which would expand `$`, quotes and globs.)
 |---|---|---|
 | 0 | make the instances folder (by install itself, no command) | if missing |
 | 1 | `wsl.exe --import <name> <folder>\<name> <image> --version 2` | both |
-| 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>`; in the agent instance with `--uid 47000 -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0` and `--shell /usr/local/sbin/airlock-agent-shell` (below) | both |
+| 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>`; in the agent instance with `--no-create-home --home-dir /srv/airlock-agent` instead of `--create-home`, and with `--uid 47000 -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0` and `--shell /usr/local/sbin/airlock-agent-shell` (below) | both |
+| 2' | `install -d -m 0700 -o root -g root /var/lib/airlock-agent`; `install -d -m 0700 -o <user> -g <user> /var/lib/airlock-agent/home`; `install -d -m 0755 -o root -g root /srv/airlock-agent` (the agent's home behind the boot script, below) | agent |
 | 2a | the counter-test of the launch probe (below); never stops install | agent |
 | 2b | `env DEBIAN_FRONTEND=noninteractive apt-get update`, then `... apt-get install --yes --no-install-recommends nftables python3` (skipped when `dpkg-query` shows both `ii`) | agent |
 | 2c | `tee /etc/airlock-agent.nft` (the rules below), `chown root:root`, `chmod 0644`; `tee /usr/local/sbin/airlock-agent-boot` (the script below) and `tee /usr/local/sbin/airlock-agent-shell` (the agent user's shell), each `chown root:root`, `chmod 0755` | agent |
@@ -177,19 +178,32 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   user of any instance can write there; one could still point the agent's DNS elsewhere) and
   puts it back into
   the instance's own, now unshared `/mnt/wsl` folder (root's, `0644`; the folder is root's
-  `0755`, so the agent user cannot write there). Last, only if the table is loaded and
-  no closed path is a mount point any more, it writes the marker `/run/airlock-agent-ready`
-  (`/run` is a tmpfs WSL mounts anew at every start, root's). The unmount happens in this
-  instance's own mount namespace; the other instances keep their mounts.
-- **The agent user's shell waits for it.** WSL starts the first session while the boot command
-  still runs: on GitHub's machine the first command after a cold start saw every share mounted
-  and no rules, 2 s later all closed. So the agent user's login shell is
+  `0755`, so the agent user cannot write there). Then, only if the table is loaded and no
+  closed path is a mount point any more, it stops every process of the agent user, mounts the
+  agent's home (next point) and writes the marker `/run/airlock-agent-ready` (`/run` is a tmpfs
+  WSL mounts anew at every start, root's); a failure of any of these leaves no home and no
+  marker. The unmount happens in this instance's own mount namespace; the other instances keep
+  their mounts.
+- **What the agent works with exists only after that.** WSL starts sessions while the boot
+  command still runs (observed: the first command after a cold start saw every share mounted
+  and no rules; 2 s later all was closed). A program started as the agent user in that gap
+  finds nothing of the agent's: its home (its workspace and any credentials kept there) lies in
+  `/var/lib/airlock-agent/home` (the user's, `0700`), inside `/var/lib/airlock-agent` (root's,
+  `0700`), which the agent user cannot pass. The home in `/etc/passwd`, `/srv/airlock-agent`,
+  is an empty folder of root's (`0755`). The boot script's last step, after the rules and the
+  unmounts, first stops every process of the agent user (as that user, `kill(-1)`, which
+  signals all of them at once, repeated until none is alive; refused after 20 rounds), so
+  nothing started in the gap outlives it with what it opened then (a connection to a WSLg
+  socket, a folder in the shared `/mnt/wsl`); then it bind-mounts the data onto
+  `/srv/airlock-agent`; then the marker. Why the agent user can neither undo nor anticipate
+  it: mounts do not survive a stop of the instance (every start begins with the empty folder),
+  the agent user cannot mount (no root) and cannot pass the vault to reach the data by another
+  path, and the empty folder and `/srv` are root's. Keep credentials, the workspace and
+  anything else the agent needs in its home, nowhere else in the instance.
+- **The agent user's shell waits for it.** The agent user's login shell is
   `/usr/local/sbin/airlock-agent-shell` (root's, `0755`): it waits up to 30 s for the marker,
-  then runs `/bin/sh`; without the marker it refuses the session. `wsl.exe -d <agent>` and
-  `wsl.exe -d <agent> -- <command>` go through it. **`wsl.exe --exec` does not**: a program
-  started that way as the agent user right after a start can run before the boot command has
-  finished. Start the agent through its shell. `doctor` and the self-test wait for the marker
-  before they look.
+  then runs `/bin/sh`; without the marker it refuses the session. `doctor` and the self-test
+  wait for the marker before they look.
 - **The network narrowed for the agent user's uid** with nftables: one table, `inet
   airlock_agent`, with an `output` hook. Packets of any socket not owned by uid 47000 pass
   untouched. For the agent user: over `lo` only DNS to WSL's tunneling resolver
@@ -212,6 +226,31 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   `newgidmap` are refused set-uid programs (`agent_no_route_to_root`). DNS to a private
   address on port 53 stays open (the resolver). A distribution of the owner's whose user happened to have
   47000 would be narrowed too: no escape, only a restriction of that user.
+
+### Starting an agent session: `airlock agent`, the one supported start
+
+```powershell
+uv run airlock agent
+uv run airlock agent -- claude
+```
+
+It starts the agent instance as root (so no process of the agent user exists before the
+marker), waits up to 20 s for the boot script's marker, and only then starts the session as the
+agent user, in `/srv/airlock-agent`, through its login shell; a command after `--` runs in
+that shell instead of an interactive one (`wsl.exe` joins its words for the shell: give one
+word per argument, no quoting). Without the marker it refuses (exit 1) and starts nothing; a
+boot script that failed leaves no marker, so every later attempt is refused too, until
+`doctor` shows what is wrong. Otherwise its exit code is the session's.
+
+What the other ways do instead:
+
+- `wsl.exe -d <agent>` and `wsl.exe -d <agent> -- <command>` go through the waiting shell. Run
+  in the gap, the session is ended by the boot script's last step (it stops every process of
+  the agent user); after the marker it works like `airlock agent`, without the check.
+- `wsl.exe -d <agent> -u <user> --exec <program>` skips the shell. In the gap the program
+  runs with WSL's shares mounted and no rules, but finds no home, no workspace and no
+  credentials, and is stopped by the boot script's last step (CI shows both, section "What was
+  tested"). After the marker it runs like any session.
 
 Where the rules live, and who can remove them: all WSL 2 instances share one network namespace,
 so the table is there for every instance (it narrows only uid 47000). **Any root in any WSL
@@ -266,6 +305,7 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `agent_uid_unique` | the agent user's uid is 47000, `/etc/subuid` and `/etc/subgid` hold no line for it (by name or number), and `getent passwd 47000` in the runner instance finds no one |
 | `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot`, `/etc/airlock-agent.nft` and `/usr/local/sbin/airlock-agent-shell` are byte for byte what install writes, `root:root`, modes `0755`, `0644` and `0755`, and the agent user's shell (`getent passwd`) is that waiting shell |
 | `agent_net_rules_loaded` | the boot script's marker is there (doctor waits up to 20 s for it first), and `nft list table inet airlock_agent` shows the `output` chain, the exemption of every other uid and the loopback refusal. Read from configuration: the self-test's connection attempts are the proof |
+| `agent_home_gated` | the agent's home sits behind the boot script: `getent passwd <user>` gives `/srv/airlock-agent`; `/var/lib/airlock-agent` is `root:root 0700` and `/var/lib/airlock-agent/home` is `<user>:<user> 0700` (directories, not links); beneath its mount, `/srv/airlock-agent` is `root:root 0755` and empty (seen in a private mount namespace that ends with the command, `unshare --mount --propagation private`, which changes nothing outside it); once the marker is there, `findmnt` shows the data mounted on it. `wrong` without the marker |
 | `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), `sudo -l -U <user>` lists no rule (where `sudo` exists), and every set-uid or set-gid file on the root file system is root's, not writable by group or others, in a folder packages use (`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec`, `/bin`, `/sbin`) and not `pkexec`, `newuidmap` or `newgidmap`. **Not covered:** a flaw in one of those programs or in the kernel, file capabilities, a polkit or D-Bus service that runs actions as root, and anything root in another instance does |
 | `runner_no_listeners` | no process of the runner instance listens on TCP or UDP, or on an abstract Unix socket (`ss -H -l -n -p -t -u -x`, the lines with a process), except systemd-resolved's stub on `127.0.0.53`/`127.0.0.54` port 53 (which the agent user's rules refuse). A socket in the runner's file system is not reachable from the agent instance's mount namespace; an abstract socket is, and no rule can narrow it |
 | `*_no_shared_mounts` | **every** line of `/proc/mounts` is on an allow-list of expected mounts by mount point and type (the root file system, `/proc`, `/sys` and its parts, `/dev` and its parts, `/run`, `/run/user/<uid>`, cgroup2, `binfmt_misc`, WSL's kernel modules and headers, the runner's `/srv/airlock/out` tmpfs in the runner only). Anything else is reported by name: a 9p of any `aname`, virtiofs, drvfs, CIFS or NFS; `/mnt/wsl` (a tmpfs shared by every instance, writable by all); `/mnt/wslg` and `/tmp/.X11-unix` (WSLg); `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (folders of Windows) |
@@ -379,9 +419,10 @@ Windows half for the runner instance. Otherwise the whole install is refused bef
 In a kept runner instance the Linux half runs again and changes only what is missing, so a
 Linux half that failed can be finished by running install again; `apt-get` runs only if a
 required package is missing. An agent instance made by an earlier version of the kit (its user has uid 1000, its
-`wsl.conf` has no `[boot] command`) is not intact any more: install refuses. It holds nothing
+`wsl.conf` has no `[boot] command`, or its home is a plain `/home/<user>`) is not intact any more: install refuses. It holds nothing
 (no data, no ledger): remove it (section 7, the agent instance only) and run install again,
-which makes it anew with the counter-test. The runner instance is kept.
+which makes it anew with the counter-test. Copy out anything of the agent's own home you keep
+first; nothing of the kit's lives there. The runner instance is kept.
 
 The counter-test is not repeated in a kept agent instance (it
 cannot be once interop is off), and it does not need to be: a later Windows update of
@@ -444,6 +485,10 @@ At the moment it ran, a self-test with every check `ok` shows:
   see the GPU share or the runner's `/mnt/wsl`, and cannot reach a listener on `localhost` in
   the runner instance or on the Windows host, while root in the agent instance can (so the
   refusals come from the agent user's rules, not from an absent listener).
+- (From `doctor`, not the self-test.) The agent's home is behind the boot script
+  (`agent_home_gated`). That a program started in the start-up gap finds no home and does not
+  outlive the boot script is shown by CI after a cold start, not by the self-test: it needs
+  `wsl --shutdown`, which would stop the owner's other distributions.
 - Both instances' `wsl.conf` are exactly what install wrote, a plain session runs as the
   instance's user, the files install wrote are root's with the expected modes.
 - The run container has no network interface but `lo`, no route, no privilege (uid 65534, no
@@ -554,6 +599,14 @@ Known limits:
 - **One kernel** for all WSL 2 instances (and WSLg's system distribution): a kernel flaw
   reachable by the agent user reaches everything. The runner instance keeps WSL's shares
   (`/mnt/wsl`, WSLg, the GPU share) and its network.
+- **The start-up gap is not closed, only emptied.** For about 2 s after each start of the agent
+  instance, a program started as the agent user with `wsl.exe --exec` (or a `wsl.exe -d`
+  session) runs with WSL's shares mounted and no rules: it can use the open network and the
+  shares. It finds nothing of the agent's to use them with (no home, no workspace, no
+  credentials) and is stopped before the home is mounted. The agent itself is never running
+  then (`airlock agent` starts it only after the marker), and only someone on the Windows side,
+  who has all of this anyway, can start a program there. What such a program could leave behind
+  outside the home (a file in `/tmp`, say) stays there and the agent could read it later.
 - The agent user reaches the internet (outbound, any public address) and DNS. That is what was
   asked for its tools; it is also a way out for anything it can read, which is why the agent
   instance holds no data.

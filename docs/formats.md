@@ -728,6 +728,11 @@ def doctor(windows: WindowsHost, run: Runner,
 # Without `expected`: the checks of CHECK_NAMES. With it, also the runner host's checks of
 # agent_airlock.hosts.linux (LINUX_CHECK_NAMES), prefixed runner_: ALL_CHECK_NAMES.
 def real_runner(argv: Sequence[str]) -> CommandResult: ...   # subprocess, 30 s timeout
+def wait_ready(run: Runner, dist: str) -> bool: ...  # the agent's boot-script marker, as root
+def agent_session(windows: WindowsHost, command: Sequence[str]) -> list[str]: ...
+def start_agent(windows: WindowsHost, run: Runner, start: Callable[[list[str]], int],
+                out: Callable[[str], None], command: Sequence[str] = ()) -> int: ...
+# `airlock agent`: wait_ready, else AGENT_REFUSED and 1; then start(agent_session(...)).
 ```
 
 Checks, always all of them and in this order. A check that cannot be made is `missing` if the

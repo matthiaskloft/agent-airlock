@@ -117,6 +117,7 @@ it is decided where approvals are made from.
 | `airlock install` | Windows. Creates the two WSL instances from a pinned image, then runs the Linux half inside the runner instance. A dry run unless `--apply`; never removes or overwrites anything; safe to run twice. Run by a person, not by an agent. Guide: `docs/install-windows.md`. |
 | `airlock provision` | Linux. The Linux half on a plain Linux machine: the runner user, rootless Podman with cgroup delegation, a capped output area, the kit from a pinned wheel. Same rules as `install`. Guide: `docs/install-linux.md`. |
 | `airlock selftest` | Checks the installation with invented marker data, one named check at a time; the runner part runs on the runner host. Run by a person. What it proves and what it does not: `docs/install-windows.md`, section 9. |
+| `airlock agent` | Windows. The one supported start of an agent session: starts the agent instance, waits until its boot script has closed WSL's channels and mounted the agent's home, refuses otherwise (exit 1); `-- <command>` runs a command instead of a shell. Guide: `docs/install-windows.md`, section 4. |
 | `airlock clear` | After an interrupted run or self-test: removes containers of runs and empties the output area, under the run lock. Forwarded on Windows. |
 | `airlock preview <commit>` | Runs a commit on stand-in data and asks for approval of the export's shape. |
 | `airlock run <commit>` | Runs a commit on the real data. |

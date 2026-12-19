@@ -215,6 +215,35 @@ jobs:
           wsl.exe --shutdown
           wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/true
           uv run python .github/runner_ci.py expect - -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest --image (uv run python .github/runner_ci.py image-id id)
+      - name: The start-up gap after a cold start (round 8)
+        # A program started as the agent user from the first moment (wsl --exec skips the
+        # waiting shell) must find no home and no credentials before the boot script's marker,
+        # and must not outlive its last step; after the marker: credentials there, shares gone.
+        if: always()
+        shell: pwsh
+        run: uv run python .github/gap_probe.py gated airlock-agents-nodata agent
+      - name: Counter-test of the start-up gap, in a throwaway copy without the measure
+        if: always()
+        shell: pwsh
+        run: |
+          $c = "airlock-gap-counter"; $tar = "$env:RUNNER_TEMP\agent-copy.tar"
+          wsl.exe --export airlock-agents-nodata $tar; if ($LASTEXITCODE) { exit 1 }
+          wsl.exe --import $c "$env:RUNNER_TEMP\gap-counter" $tar --version 2; if ($LASTEXITCODE) { exit 1 }
+          Remove-Item $tar
+          uv run python .github/gap_probe.py counter $c agent; $code = $LASTEXITCODE
+          wsl.exe --unregister $c
+          exit $code
+      - name: airlock agent after a cold start (the one supported start)
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe --shutdown
+          # wsl.exe joins a command's words for the login shell: one word each, no quoting.
+          $id = uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" agent -- id -u; $c1 = $LASTEXITCODE
+          $wd = uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" agent -- pwd; $c2 = $LASTEXITCODE
+          "id -u: $id (exit $c1); pwd: $wd (exit $c2)"
+          if ($c1 -or $c2 -or "$id" -ne '47000' -or "$wd" -ne '/srv/airlock-agent') { exit 1 }
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
       - name: The output area across a stop of the runner instance (finding 11; information)
         if: always()
         continue-on-error: true

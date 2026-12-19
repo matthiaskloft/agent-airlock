@@ -13,6 +13,15 @@ instance closes them for itself alone, with no global `.wslconfig` change:
   instance's traffic; its rules narrow only sockets owned by AGENT_UID, a uid install gives the
   agent user and no other instance's user has. Any root in any WSL instance can delete the
   table; it comes back at the next start of the agent instance, and doctor reports it missing.
+- The start-up gap: WSL starts sessions while the boot script still runs, so a program started
+  early (`wsl --exec` skips the agent user's waiting shell) sees the shares and no rules. What
+  the agent works with is not there yet: its home (workspace, credentials) lives under
+  VAULT_PATH, root's and mode 0700, which the agent user cannot pass; HOME_PATH, the home in
+  /etc/passwd, is an empty root-owned folder. The boot script's last step stops every process
+  of the agent user, bind-mounts DATA_PATH onto HOME_PATH and writes the marker. Mounts do not
+  survive a stop of the instance, so at every start the home is closed again before anything
+  runs; the agent user can neither mount nor pass the vault, so it can neither undo nor
+  anticipate that step.
 """
 
 from __future__ import annotations
@@ -29,6 +38,19 @@ READY_PATH = "/run/airlock-agent-ready"
 # The boot script's copy of WSL's resolver file (see BOOT_SCRIPT).
 RESOLV_COPY = "/run/airlock-agent-resolv.conf"
 NFT_PATH = "/etc/airlock-agent.nft"
+# The agent user's home (see the module's docstring): the path in /etc/passwd, an empty folder
+# of root's (0755) until the boot script mounts DATA_PATH onto it; DATA_PATH, the agent user's
+# (0700), inside VAULT_PATH, root's (0700).
+HOME_PATH = "/srv/airlock-agent"
+VAULT_PATH = "/var/lib/airlock-agent"
+DATA_PATH = "/var/lib/airlock-agent/home"
+# Run by doctor as root (unshare --mount, /bin/sh -c): in a private mount namespace that ends
+# with the command, removes the home's mount and prints HOME_PATH exactly when the folder
+# beneath is root's, mode 0755 and empty. Changes nothing outside that namespace.
+UNDER_HOME = (
+    f"umount -l {HOME_PATH} 2>/dev/null; exec find {HOME_PATH} -maxdepth 0 -type d"
+    " -user root -group root -perm 0755 -empty -print"
+)
 NFT_TABLE = ("inet", "airlock_agent")
 # The packages the agent instance needs: nft for the rules; python3 for the self-test's socket
 # attempts (a connect to a Unix or TCP socket, which sh cannot make).
@@ -61,6 +83,45 @@ if stat.S_ISREG(os.fstat(fd).st_mode):
         out.write("".join(line + chr(10) for line in keep))
 """
 
+# Run by the boot script as root (python3 -I -c), after the rules are loaded and every share is
+# gone: stops every live process of the agent user, so that nothing started during the start-up
+# gap outlives it (with what it opened then). kill(-1) is sent as the agent user, from a child:
+# the kernel signals every process of that uid at once, and one that is being killed cannot
+# fork. Exits 1 if one is still alive after 20 rounds. No single quote in it.
+STOP_AGENT = f"""
+import os, time
+UID = "{AGENT_UID}"
+def alive():
+    count = 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/" + pid + "/status") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        fields = dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
+        if UID in fields.get("Uid", "").split() and fields.get("State", "").split()[:1] != ["Z"]:
+            count += 1
+    return count
+for attempt in range(20):
+    if not alive():
+        raise SystemExit(0)
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setgroups([])
+            os.setgid(int(UID))
+            os.setuid(int(UID))
+            os.kill(-1, 9)
+        finally:
+            os._exit(0)
+    os.waitpid(child, 0)
+    time.sleep(0.1)
+raise SystemExit(1)
+"""
+
 BOOT_SCRIPT = (
     "#!/bin/sh\n"
     "# Written by agent-airlock install. WSL runs it as root at every start of this instance\n"
@@ -90,6 +151,12 @@ BOOT_SCRIPT = (
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     '  ! mountpoint -q "$m" || exit 1\n'
     "done\n"
+    "# Only now what the agent works with: every process of the agent user (started during the\n"
+    "# gap) is stopped, then its home is mounted. Before this step HOME_PATH is an empty folder\n"
+    "# of root's, and the data lies in a folder of root's (0700) the agent user cannot pass.\n"
+    f"python3 -I -c '{STOP_AGENT}' || exit 1\n"
+    f"mountpoint -q {HOME_PATH} || mount --bind {DATA_PATH} {HOME_PATH} || exit 1\n"
+    f"mountpoint -q {HOME_PATH} || exit 1\n"
     f": > {READY_PATH}\n"
     "exit 0\n"
 ).encode("ascii")

@@ -49,6 +49,8 @@ class LinuxWorld:
     packages: bool = False  # every package installed (dpkg-query shows ii)
     nft_loaded: bool = False  # the agent's table is in the (shared) network namespace
     shells: dict[str, str] = field(default_factory=dict)
+    homes: dict[str, str] = field(default_factory=dict)  # useradd --home-dir
+    home_mounted: bool = False  # the agent's boot script bind-mounted its home
     log: list[tuple[str, ...]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -149,7 +151,8 @@ class LinuxWorld:
             if uid is None:
                 return fail(2)
             shell = self.shells.get(cmd[2], "/bin/sh")
-            return ok(f"{cmd[2]}:x:{uid}:{uid}::/var/lib/{cmd[2]}:{shell}\n".encode())
+            home = self.homes.get(cmd[2], f"/var/lib/{cmd[2]}")
+            return ok(f"{cmd[2]}:x:{uid}:{uid}::{home}:{shell}\n".encode())
         if name == "env" and "podman" in cmd and "info" in cmd:
             assert cmd[1:4] == ("-i", "-C", "/"), cmd  # a clean environment, started in /
             assert any(a.startswith("HOME=/") for a in cmd), cmd
@@ -164,6 +167,9 @@ class LinuxWorld:
             return ok(f"{self.page}\n".encode())
         if name == "useradd":
             self.shells[cmd[-1]] = cmd[cmd.index("--shell") + 1]
+            if "--home-dir" in cmd:
+                assert "--no-create-home" in cmd and "--create-home" not in cmd
+                self.homes[cmd[-1]] = cmd[cmd.index("--home-dir") + 1]
             if "--uid" in cmd:
                 assert "SUB_UID_COUNT=0" in cmd and "SUB_GID_COUNT=0" in cmd
                 self.users[cmd[-1]] = int(cmd[cmd.index("--uid") + 1])
@@ -321,6 +327,17 @@ class LinuxWorld:
                 return fail(1)
             lines = "".join(f"\t\t{line}\n" for line in agent_room.NFT_LOADED_LINES[1:])
             return ok(f"table inet airlock_agent {{\n\tchain output {{\n{lines}\t}}\n}}\n".encode())
+        if cmd[:5] == ("unshare", "--mount", "--propagation", "private", "/bin/sh"):
+            assert cmd[5:] == ("-c", agent_room.UNDER_HOME), cmd
+            home = agent_room.HOME_PATH
+            empty = not any(p.startswith(home + "/") for p in self.files | dict.fromkeys(self.dirs))
+            good = home in self.dirs and self.meta.get(home) == ("root", 0o755) and empty
+            return ok(f"{home}\n".encode() if good else b"")
+        if cmd[0] == "findmnt":
+            assert cmd == ("findmnt", "-n", "-r", "-o", "SOURCE", "-M", agent_room.HOME_PATH)
+            return (
+                ok(f"/dev/sdc[{agent_room.DATA_PATH}]\n".encode()) if self.home_mounted else fail(1)
+            )
         if cmd[0] == "ss":
             return ok(b"")
         if cmd[:2] == ("sh", "-c") and cmd[2] == SUDO_PROBE:

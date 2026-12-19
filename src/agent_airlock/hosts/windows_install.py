@@ -215,6 +215,12 @@ def _instance_steps(
         if role == AGENT
         else ()
     )
+    # The agent user's home is mounted by its boot script, last (hosts/agent_room.py).
+    home = (
+        ("--no-create-home", "--home-dir", agent_room.HOME_PATH)
+        if role == AGENT
+        else ("--create-home",)
+    )
     steps = [
         Step(
             f"create instance {name} from image {image.name}",
@@ -229,7 +235,7 @@ def _instance_steps(
                 name,
                 "root",
                 "useradd",
-                "--create-home",
+                *home,
                 "--user-group",
                 *uid,
                 "--shell",
@@ -240,6 +246,8 @@ def _instance_steps(
             timeout=USER_TIMEOUT,
         ),
     ]
+    if role == AGENT:
+        steps += home_steps(name, user)
     if probe is not None:
         steps.append(counter_test(name, user, probe))
     if role == AGENT:
@@ -282,6 +290,24 @@ def agent_packages_query(name: str) -> tuple[str, ...]:
 
 def _agent_packages_installed(stdout: bytes) -> bool:
     return stdout == b"ii \n" * len(agent_room.AGENT_PACKAGES)
+
+
+def home_steps(name: str, user: str) -> list[Step]:
+    """The agent user's home behind its boot script (hosts/agent_room.py): the vault, root's
+    (0700); the home's data inside it, the user's (0700); the path in /etc/passwd, an empty
+    folder of root's (0755) the boot script mounts the data onto."""
+    return [
+        Step(
+            f"create {path} in {name}: {what}",
+            _inside(name, "root", "install", "-d", "-m", mode, "-o", owner, "-g", owner, path),
+            instance=name,
+        )
+        for path, owner, mode, what in (
+            (agent_room.VAULT_PATH, "root", "0700", "root's, closed to the agent user"),
+            (agent_room.DATA_PATH, user, "0700", f"the home of {user}, inside it"),
+            (agent_room.HOME_PATH, "root", "0755", "empty; the boot script mounts the home here"),
+        )
+    ]
 
 
 def hardening_steps(name: str) -> list[Step]:

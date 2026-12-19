@@ -114,6 +114,7 @@ class World:
             boot = f"command = {agent_room.BOOT_PATH}\n".encode()
             if boot in conf and world.files.get(agent_room.BOOT_PATH) == agent_room.BOOT_SCRIPT:
                 world.nft_loaded = True
+                world.home_mounted = agent_room.DATA_PATH in world.dirs
                 world.files[agent_room.READY_PATH] = b""
             return ok()
         if argv[:2] == ("wsl.exe", "-d") and argv[3:] == ("--exec", "/usr/bin/id", "-u"):
@@ -168,6 +169,15 @@ class World:
             world.files[agent_room.SHELL_PATH] = agent_room.SHELL_SCRIPT
             world.meta[agent_room.SHELL_PATH] = ("root", 0o755)
             world.shells[user] = agent_room.SHELL_PATH
+            world.homes[user] = agent_room.HOME_PATH
+            for path, owner, mode in (
+                (agent_room.VAULT_PATH, "root", 0o700),
+                (agent_room.DATA_PATH, user, 0o700),
+                (agent_room.HOME_PATH, "root", 0o755),
+            ):
+                world.dirs.add(path)
+                world.meta[path] = (owner, mode)
+            world.home_mounted = True
             world.files[agent_room.READY_PATH] = b""
             world.packages = True
             world.nft_loaded = True
@@ -246,10 +256,17 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
         else ()
     )
     shell = agent_room.SHELL_PATH if name == AGENT_D else "/bin/sh"
+    agent = name == AGENT_D
+    home = ("--no-create-home", "--home-dir", agent_room.HOME_PATH) if agent else ("--create-home",)
+    folders = [
+        (*inside, "install", "-d", "-m", "0700", "-o", "root", "-g", "root", agent_room.VAULT_PATH),
+        (*inside, "install", "-d", "-m", "0700", "-o", user, "-g", user, agent_room.DATA_PATH),
+        (*inside, "install", "-d", "-m", "0755", "-o", "root", "-g", "root", agent_room.HOME_PATH),
+    ]
     return [
         ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
-        (*inside, "useradd", "--create-home", "--user-group", *uid, "--shell", shell, user),
-        *(counter + hardening if name == AGENT_D else []),
+        (*inside, "useradd", *home, "--user-group", *uid, "--shell", shell, user),
+        *(folders + counter + hardening if agent else []),
         (*inside, "tee", "/etc/wsl.conf"),
         (*inside, "chown", "root:root", "/etc/wsl.conf"),
         (*inside, "chmod", "0644", "/etc/wsl.conf"),
@@ -337,7 +354,7 @@ def test_dry_run_prints_every_step_in_order_and_changes_nothing() -> None:
     runs = [line.removeprefix("  run: ") for line in lines if line.startswith("  run: ")]
     # The counter-test is an action of install, described rather than shown as commands.
     commands = [c for c in WINDOWS_STEPS[1:] if not is_counter(c)]
-    assert any(line.startswith("step 4: counter-test: start whoami.exe as alice") for line in lines)
+    assert any(line.startswith("step 7: counter-test: start whoami.exe as alice") for line in lines)
     assert any(line.startswith("  starts: wsl.exe -d lab-agents -u alice --exec") for line in lines)
     assert any(
         line.startswith(f"checked: {PROBE_SRC} is a Windows program signed") for line in lines

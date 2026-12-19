@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from agent_airlock.config import WindowsHost
-from agent_airlock.hosts import agent_room
+from agent_airlock.hosts import agent_room, windows
 from agent_airlock.hosts.windows import (
     CHECK_NAMES,
     SHARE_CHECKS,
@@ -112,6 +112,15 @@ def fail(code: int = 1, out: bytes = b"") -> CommandResult:
     return CommandResult(code, out, b"")
 
 
+VAULT_PROBE = ["find", agent_room.VAULT_PATH, "-maxdepth", "0", "-type", "d", "-user", "root",
+               "-group", "root", "-perm", "0700", "-print"]  # fmt: skip
+DATA_PROBE = ["find", agent_room.DATA_PATH, "-maxdepth", "0", "-type", "d", "-user", AGENT_U,
+              "-group", AGENT_U, "-perm", "0700", "-print"]  # fmt: skip
+BENEATH = ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-c",
+           agent_room.UNDER_HOME]  # fmt: skip
+FINDMNT = ["findmnt", "-n", "-r", "-o", "SOURCE", "-M", agent_room.HOME_PATH]
+
+
 @dataclass
 class Fake:
     """A fake host; every field can be turned into a fault."""
@@ -154,10 +163,18 @@ class Fake:
     ready: CommandResult = field(default_factory=ok)
     passwd: CommandResult = field(
         default_factory=lambda: ok(
-            f"alice:x:{AGENT_UID}:{AGENT_UID}::/var/lib/alice:{agent_room.SHELL_PATH}\n".encode()
+            f"alice:x:{AGENT_UID}:{AGENT_UID}::{agent_room.HOME_PATH}:{agent_room.SHELL_PATH}\n".encode()
         )
     )
     shell: CommandResult = field(default_factory=lambda: ok(agent_room.SHELL_SCRIPT))
+    # The home behind the boot script: vault and data folders, the folder beneath the mount,
+    # the mount's source.
+    vault: CommandResult = field(default_factory=lambda: ok(f"{agent_room.VAULT_PATH}\n".encode()))
+    data: CommandResult = field(default_factory=lambda: ok(f"{agent_room.DATA_PATH}\n".encode()))
+    beneath: CommandResult = field(default_factory=lambda: ok(f"{agent_room.HOME_PATH}\n".encode()))
+    home_source: CommandResult = field(
+        default_factory=lambda: ok(f"/dev/sdc[{agent_room.DATA_PATH}]\n".encode())
+    )
     runner_default: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     # Paths that are root's with mode 0644; a path in `loose` exists with another mode.
     files: dict[str, set[str]] = field(
@@ -242,6 +259,14 @@ class Fake:
             return self.passwd
         if cmd == ["cat", agent_room.SHELL_PATH]:
             return self.shell
+        if cmd == VAULT_PROBE:
+            return self.vault
+        if cmd == DATA_PROBE:
+            return self.data
+        if cmd == BENEATH:
+            return self.beneath
+        if cmd == FINDMNT:
+            return self.home_source
         expected_mode = (
             "0755" if cmd[1:2] in ([agent_room.BOOT_PATH], [agent_room.SHELL_PATH]) else "0644"
         )
@@ -270,7 +295,7 @@ def test_all_ok() -> None:
 
 
 def test_check_names_fixed() -> None:
-    assert len(CHECK_NAMES) == 29
+    assert len(CHECK_NAMES) == 30
     assert CHECK_NAMES[0] == "wsl_installed"
     assert CHECK_NAMES[-1] == "runner_no_listeners"
     assert SHARE_CHECKS == ("runner_no_shared_mounts",)
@@ -417,6 +442,7 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
             "agent_uid_unique",
             "agent_no_route_to_root",
             "agent_boot_files_exact",
+            "agent_home_gated",
         },
     ),
     ("agent_user_no_sudo", Fake(agent_sudo=ok()), set()),
@@ -781,6 +807,10 @@ ALLOWED_INSIDE = [
     ["find", agent_room.SHELL_PATH, "-maxdepth", "0", "-type", "f", "-user", "root", "-group",
      "root", "-perm", "0755", "-print"],
     ["test", "-e", "/etc/subgid"],
+    VAULT_PROBE,
+    [*DATA_PROBE[:7], "{user}", "-group", "{user}", *DATA_PROBE[10:]],
+    BENEATH,
+    FINDMNT,
 ]  # fmt: skip
 ALLOWED_OUTSIDE = [
     ["wsl.exe", "--version"],
@@ -1023,3 +1053,87 @@ def test_the_resolver_filter_reads_only_a_regular_file(tmp_path: Path, kind: str
         assert copy.read_text() == "nameserver 10.255.255.254\nsearch lab\n"
     else:
         assert not copy.exists()
+
+
+@pytest.mark.parametrize(
+    ("fault", "status"),
+    [
+        ({"vault": ok(b"")}, "wrong"),  # exists, another owner or mode
+        ({"vault": fail(1)}, "missing"),
+        ({"data": ok(b"")}, "wrong"),
+        ({"beneath": ok(b"")}, "wrong"),  # the folder beneath is not empty, or not root's
+        ({"beneath": fail(1)}, "wrong"),
+        ({"home_source": fail(1)}, "missing"),  # not mounted
+        ({"home_source": ok(b"/dev/sdc[/srv/elsewhere]\n")}, "wrong"),
+        ({"ready": fail(1)}, "wrong"),  # the boot script never finished: the home is closed
+        (
+            {
+                "passwd": ok(
+                    f"alice:x:{AGENT_UID}:{AGENT_UID}::/var/lib/alice:{agent_room.SHELL_PATH}\n".encode()
+                )
+            },
+            "wrong",
+        ),
+    ],
+)
+def test_the_home_behind_the_boot_script_is_checked(
+    fault: dict[str, CommandResult], status: str
+) -> None:
+    assert statuses(Fake(**fault))["agent_home_gated"] == status  # type: ignore[arg-type]
+
+
+def test_the_boot_script_mounts_the_home_last() -> None:
+    text = agent_room.BOOT_SCRIPT.decode()
+    stop = text.index(f"python3 -I -c '{agent_room.STOP_AGENT}' || exit 1")
+    mount = text.index(f"mount --bind {agent_room.DATA_PATH} {agent_room.HOME_PATH}")
+    assert text.index("nft list table inet airlock_agent") < stop < mount
+    assert text.index('! mountpoint -q "$m" || exit 1') < stop
+    assert mount < text.index(f": > {agent_room.READY_PATH}")
+    assert "'" not in agent_room.STOP_AGENT
+    compile(agent_room.STOP_AGENT, "stop", "exec")
+
+
+def test_the_home_mount_is_allowed_in_the_agent_instance_only() -> None:
+    line = f"/dev/sdc {agent_room.HOME_PATH} ext4 rw 0 0\n"
+    s = statuses(
+        Fake(agent_mounts=ok((MOUNTS + line).encode()), runner_mounts=ok((MOUNTS + line).encode()))
+    )
+    assert s["agent_no_shared_mounts"] == "ok"
+    assert s["runner_no_shared_mounts"] == "wrong"
+
+
+def test_airlock_agent_waits_for_the_marker_then_starts_the_session() -> None:
+    fake = Fake(ready=fail(1))
+    answers = iter([fail(1), fail(1), ok()])
+    started: list[list[str]] = []
+
+    def run(argv: Sequence[str]) -> CommandResult:
+        fake.calls.append(list(argv))
+        return next(answers)
+
+    code = windows.start_agent(HOST, run, lambda a: started.append(a) or 7, print, ["claude"])
+    assert code == 7  # the session's own exit code
+    # Only root asked, before the agent user's session: no process of it before the marker.
+    assert all(
+        c[3:5] == ["-u", "root"] and c[-2:] == ["-e", agent_room.READY_PATH] for c in fake.calls
+    )
+    assert started == [
+        ["wsl.exe", "-d", AGENT_D, "-u", AGENT_U, "--cd", agent_room.HOME_PATH, "--", "claude"]
+    ]
+
+
+def test_airlock_agent_refuses_without_the_marker() -> None:
+    said: list[str] = []
+    started: list[list[str]] = []
+    code = windows.start_agent(HOST, lambda argv: fail(1), started.append, said.append)  # type: ignore[arg-type,func-returns-value]
+    assert code == 1 and started == []
+    assert said == [windows.AGENT_REFUSED]
+    # An instance that cannot be asked at all (wsl.exe fails): refused as well.
+    assert windows.start_agent(HOST, lambda argv: fail(127), started.append, said.append) == 1  # type: ignore[arg-type,func-returns-value]
+    assert started == []
+
+
+def test_airlock_agent_without_a_command_starts_the_login_shell() -> None:
+    assert windows.agent_session(HOST, []) == [
+        "wsl.exe", "-d", AGENT_D, "-u", AGENT_U, "--cd", agent_room.HOME_PATH
+    ]  # fmt: skip
