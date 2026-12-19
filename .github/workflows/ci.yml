@@ -161,7 +161,7 @@ jobs:
           got="sha256:$(as_runner podman image inspect --format '{{.Id}}' "$ref")"
           test "$got" = "$pinned" || { echo "image ID $got, pinned $pinned"; exit 1; }
           # Exactly the owner's command, as the runner user, through the installed launcher.
-          ci expect - -- sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+          ci expect - linux-selftest -- sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
             HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
             /usr/local/bin/airlock selftest --image "$pinned"
       - name: Owner and mode of what provision wrote (doctor checks them; for the record)

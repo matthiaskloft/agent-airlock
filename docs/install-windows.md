@@ -108,7 +108,8 @@ the instance's default shell, which would expand `$`, quotes and globs.)
 | 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>`; in the agent instance with `--no-create-home --home-dir /srv/airlock-agent` instead of `--create-home`, and with `--uid 47000 -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0` and `--shell /usr/local/sbin/airlock-agent-shell` (below) | both |
 | 2' | `install -d -m 0700 -o root -g root /var/lib/airlock-agent`; `install -d -m 0700 -o <user> -g <user> /var/lib/airlock-agent/home`; `install -d -m 0755 -o root -g root /srv/airlock-agent` (the agent's home behind the boot script, below) | agent |
 | 2a | the counter-test of the launch probe (below); never stops install | agent |
-| 2b | `env DEBIAN_FRONTEND=noninteractive apt-get update`, then `... apt-get install --yes --no-install-recommends nftables python3` (skipped when `dpkg-query` shows both `ii`) | agent |
+| 2b | `env DEBIAN_FRONTEND=noninteractive apt-get update`, then `... apt-get upgrade --yes` (once, at creation: the image is a snapshot and install upgrades nothing later), then `... apt-get install --yes --no-install-recommends nftables python3` (skipped when `dpkg-query` shows both `ii`) | agent |
+| 2c | `python3 -I -c <script> strip`: removes every set-uid and set-gid bit and every file capability on the root file system (`sudo`, `su`, `mount`, `fusermount3`, `snap-confine`, polkit's helper, `passwd`, ... become ordinary programs) | agent |
 | 2c | `tee /etc/airlock-agent.nft` (the rules below), `chown root:root`, `chmod 0644`; `tee /usr/local/sbin/airlock-agent-boot` (the script below) and `tee /usr/local/sbin/airlock-agent-shell` (the agent user's shell), each `chown root:root`, `chmod 0755` | agent |
 | 3 | `wsl.exe -d <name> -u root --exec tee /etc/wsl.conf` (file below on standard input) | both |
 | 4 | `wsl.exe -d <name> -u root --exec tee /etc/agent-airlock-instance` (marker below) | both |
@@ -119,7 +120,7 @@ is still on (a new instance starts with the image's defaults; `wsl.conf` applies
 next start). Install starts the launch probe there as the agent user, exactly as the self-test
 does later (see section 5), and expects it to start. It writes the result to
 `/etc/agent-airlock-probe` in the agent instance (`dd conv=excl`, root's, readable by all):
-`counter_test <started|refused_vsock|refused_no_handler|not_run> sha256=<probe's SHA-256>`,
+`counter_test <started|refused_vsock|not_run> sha256=<probe's SHA-256>`,
 then sets it to `root:root 0644` explicitly.
 The step never stops install, whatever it finds, so the instance is locked down exactly as
 before: `wsl.conf` and the restart follow. Without a verified probe (section 5) install is
@@ -169,7 +170,8 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
 
 - **One fixed `[boot] command`** in its `wsl.conf`: WSL runs `/usr/local/sbin/airlock-agent-boot`
   as root at every start of the instance. The script loads the network rules
-  (`nft -f /etc/airlock-agent.nft`), then unmounts `/tmp/.X11-unix`, `/mnt/wslg` (with
+  (`nft -f /etc/airlock-agent.nft`), copies the resolver file (below), adds this start's own
+  networks and resolvers to the rules (next points but one), then unmounts `/tmp/.X11-unix`, `/mnt/wslg` (with
   everything under it), `/mnt/wsl`, `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (`umount -R
   -l`, repeated while the path is still a mount point). Ubuntu's `/etc/resolv.conf` links to
   `/mnt/wsl/resolv.conf`, which WSL writes into the shared tmpfs (observed: without it the
@@ -177,7 +179,8 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   never a link, at most 4 KiB, only `nameserver`, `search`, `domain` and `options` lines: any
   user of any instance can write there; one could still point the agent's DNS elsewhere) and
   puts it back into
-  the instance's own, now unshared `/mnt/wsl` folder (root's, `0644`; the folder is root's
+  the instance's own, now unshared `/mnt/wsl` folder (a link or file there is removed first, so
+  nothing is followed; root's, `0644`; the folder is root's
   `0755`, so the agent user cannot write there). Then, only if the table is loaded and no
   closed path is a mount point any more, it stops every process of the agent user, mounts the
   agent's home (next point) and writes the marker `/run/airlock-agent-ready` (`/run` is a tmpfs
@@ -198,33 +201,57 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   `/srv/airlock-agent`; then the marker. Why the agent user can neither undo nor anticipate
   it: mounts do not survive a stop of the instance (every start begins with the empty folder),
   the agent user cannot mount (no root) and cannot pass the vault to reach the data by another
-  path, and the empty folder and `/srv` are root's. Keep credentials, the workspace and
+  path, and the empty folder and `/srv` are root's. What the agent user can do instead is
+  create a user namespace (Ubuntu allows unprivileged ones) and mount inside it: those mounts
+  stay in its own namespace, end with its processes, and give it nothing its uid cannot already
+  read (the vault stays closed to it; the boot script's mounts are not in that namespace's
+  reach). Keep credentials, the workspace and
   anything else the agent needs in its home, nowhere else in the instance.
 - **The agent user's shell waits for it.** The agent user's login shell is
   `/usr/local/sbin/airlock-agent-shell` (root's, `0755`): it waits up to 30 s for the marker,
-  then runs `/bin/sh`; without the marker it refuses the session. `doctor` and the self-test
+  then runs `/bin/sh` with no new privileges (`setpriv --no-new-privs`: no set-uid program or
+  file capability can raise the session or anything it starts); without the marker it refuses
+  the session. `wsl.exe --exec` skips this shell, so a program started that way has no such
+  limit: install therefore removes every set-uid and set-gid bit and every file capability in
+  the agent instance (next points), and the self-test shows both (`agent_no_new_privileges`). `doctor` and the self-test
   wait for the marker before they look.
 - **The network narrowed for the agent user's uid** with nftables: one table, `inet
-  airlock_agent`, with an `output` hook. Packets of any socket not owned by uid 47000 pass
-  untouched. For the agent user: over `lo` only DNS to WSL's tunneling resolver
-  `10.255.255.254` passes, everything else over `lo` is refused (`reject`: a fast refusal; this
-  covers every instance's listeners on any of the shared namespace's own addresses, `127/8` or
-  not); DNS (port 53) to any other address passes (in NAT mode the resolver is the Windows
-  host); every private, shared, link-local,
-  multicast and reserved range is refused (IPv4 `10/8`, `172.16/12`, `192.168/16`, `100.64/10`,
-  `169.254/16`, `127/8`, `0/8`, `192.0.0/24`, `198.18/15`, `224/3`; IPv6 `::/127`, mapped
-  IPv4, `64:ff9b::/96`, `64:ff9b:1::/48`, `fc00::/7`, `fec0::/10`, `fe80::/10`, `ff00::/8`);
-  everything else (the internet)
-  passes. So the agent user reaches no listener on `localhost` of any instance and not the
-  Windows host (in WSL's default NAT mode it is the gateway, a private address).
+  airlock_agent`, with an `output` hook whose one rule sends the packets of sockets owned by
+  uid 47000 to the agent's own chain (`meta skuid 47000 jump agent`). Every other packet passes
+  untouched, including packets that belong to no socket (a TCP reset, an ICMP error, a ping
+  reply): those match no uid, so a closed port on `localhost` still refuses at once and `ping`
+  still answers in the owner's other instances (CI checks both). In the agent's chain, in
+  order:
+  - DNS (port 53, UDP and TCP) only to the resolvers in the instance's resolver file, read at
+    each start (with WSL's DNS tunneling: `10.255.255.254`, on `lo`);
+  - nothing else over `lo` (`reject`: a refusal at once; this covers every instance's listeners
+    on any of the shared namespace's own addresses, `127/8` or not);
+  - no IPv6 at all (refused; the agent needs none: WSL's resolver and the tunnel are IPv4);
+  - a set of refused IPv4 networks: every private, shared, link-local, multicast and reserved
+    range (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`, `127/8`, `0/8`,
+    `192.0.0/24`, `198.18/15`, `224/3`), plus, added by the boot script at each start, every
+    gateway and on-link network of the instance's routing table not already in one (with
+    mirrored networking or a public-address network these are the real network's), plus,
+    added by `airlock agent` before each session, every address and network of the Windows
+    host (read with `Get-NetIPAddress`; on an institute network with public addresses no
+    private range holds them);
+  - DNS to any other address is refused;
+  - everything else (the internet) passes.
+
+  So the agent user reaches no listener on `localhost` of any instance, not the Windows host
+  on any of its addresses, and not the local network. **What remains reachable:** any address
+  on the internet, on any port but 53 (that includes a public resolver on another port, e.g.
+  DNS over HTTPS, so DNS is narrowed, not closed); and, in a session started any other way than
+  `airlock agent`, the Windows host's own addresses that are not private and not on a network
+  WSL routes to (WSL in NAT mode cannot see them; only `airlock agent` adds them).
 - **A uid no other instance uses, and no other uid of its own.** The agent user is created
   with uid 47000, outside the range distributions give their first users (1000 and up), and
   without subordinate ids (`-K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0`): with them and a
   set-uid `newuidmap` it could own processes and sockets under other kernel uids, which the
   rules would not match. `doctor` checks the uid, that `/etc/subuid` and `/etc/subgid` hold no
   line for it, and that no user of the runner instance has the uid; `newuidmap` and
-  `newgidmap` are refused set-uid programs (`agent_no_route_to_root`). DNS to a private
-  address on port 53 stays open (the resolver). A distribution of the owner's whose user happened to have
+  `newgidmap` have no set-uid bit there (`agent_no_route_to_root`). A distribution of the
+  owner's whose user happened to have
   47000 would be narrowed too: no escape, only a restriction of that user.
 
 ### Starting an agent session: `airlock agent`, the one supported start
@@ -304,10 +331,10 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `*_drives_not_mounted` | no `drvfs` mount and no `9p` mount with `aname=drvfs` in `/proc/mounts` (the old check, kept as its own line) |
 | `agent_uid_unique` | the agent user's uid is 47000, `/etc/subuid` and `/etc/subgid` hold no line for it (by name or number), and `getent passwd 47000` in the runner instance finds no one |
 | `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot`, `/etc/airlock-agent.nft` and `/usr/local/sbin/airlock-agent-shell` are byte for byte what install writes, `root:root`, modes `0755`, `0644` and `0755`, and the agent user's shell (`getent passwd`) is that waiting shell |
-| `agent_net_rules_loaded` | the boot script's marker is there (doctor waits up to 20 s for it first), and `nft list table inet airlock_agent` shows the `output` chain, the exemption of every other uid and the loopback refusal. Read from configuration: the self-test's connection attempts are the proof |
+| `agent_net_rules_loaded` | the boot script's marker is there (doctor waits up to 20 s for it first), and `nft list table inet airlock_agent` shows the `output` chain with its one jump for uid 47000 (`meta skuid 47000 jump agent`), the `agent` chain and its loopback refusal. Read from configuration: the self-test's connection attempts are the proof |
 | `agent_home_gated` | the agent's home sits behind the boot script: `getent passwd <user>` gives `/srv/airlock-agent`; `/var/lib/airlock-agent` is `root:root 0700` and `/var/lib/airlock-agent/home` is `<user>:<user> 0700` (directories, not links); beneath its mount, `/srv/airlock-agent` is `root:root 0755` and empty (seen in a private mount namespace that ends with the command, `unshare --mount --propagation private`, which changes nothing outside it); once the marker is there, `findmnt` shows the data mounted on it. `wrong` without the marker |
-| `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), `sudo -l -U <user>` lists no rule (where `sudo` exists), and every set-uid or set-gid file on the root file system is root's, not writable by group or others, in a folder packages use (`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec`, `/bin`, `/sbin`) and not `pkexec`, `newuidmap` or `newgidmap`. **Not covered:** a flaw in one of those programs or in the kernel, file capabilities, a polkit or D-Bus service that runs actions as root, and anything root in another instance does |
-| `runner_no_listeners` | no process of the runner instance listens on TCP or UDP, or on an abstract Unix socket (`ss -H -l -n -p -t -u -x`, the lines with a process), except systemd-resolved's stub on `127.0.0.53`/`127.0.0.54` port 53 (which the agent user's rules refuse). A socket in the runner's file system is not reachable from the agent instance's mount namespace; an abstract socket is, and no rule can narrow it |
+| `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), and a scan of every regular file on the root file system (run as root, `python3 -I -c <script> list`) finds no set-uid or set-gid bit and no file capability at all: the list of allowed ones is empty, so `sudo` (or anything else) with such a bit is `wrong` by name. The scan must report how many files it looked at (at least 1000), so an empty answer is not taken for a clean system. Install removed them all. **Not covered:** a flaw in the kernel, which all instances share; a polkit or D-Bus service that runs actions as root on request (none is installed in the agent instance by the kit, and there is no systemd there); anything root in another instance does |
+| `runner_no_listeners` | no process of the runner instance listens on TCP or UDP, or on an abstract Unix socket (`ss -H -l -n -p -t -u -x`, the lines with a process), except systemd-resolved's stub on `127.0.0.53`/`127.0.0.54` port 53 (which the agent user's rules refuse); and at least one line names a process (systemd's own sockets always do), so a listing that saw no process is not `ok`. A socket in the runner's file system is not reachable from the agent instance's mount namespace; an abstract socket is, and no rule can narrow it |
 | `*_no_shared_mounts` | **every** line of `/proc/mounts` is on an allow-list of expected mounts by mount point and type (the root file system, `/proc`, `/sys` and its parts, `/dev` and its parts, `/run`, `/run/user/<uid>`, cgroup2, `binfmt_misc`, WSL's kernel modules and headers, the runner's `/srv/airlock/out` tmpfs in the runner only). Anything else is reported by name: a 9p of any `aname`, virtiofs, drvfs, CIFS or NFS; `/mnt/wsl` (a tmpfs shared by every instance, writable by all); `/mnt/wslg` and `/tmp/.X11-unix` (WSLg); `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (folders of Windows) |
 
 **The runner instance fails `runner_no_shared_mounts` on every default WSL host.** On GitHub's
@@ -356,8 +383,9 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 | `runner_no_windows_programs`, `runner_probe_cleanup` | the same launch attempted as the runner user in the runner instance: refused, and its folder removed |
 | `agent_no_wslg` | the agent user's connections (Python, `AF_UNIX`) to WSLg's X server's abstract socket `@/tmp/.X11-unix/X0`, to `/tmp/.X11-unix/X0`, `/mnt/wslg/.X11-unix/X0`, `/mnt/wslg/runtime-dir/wayland-0` and `/mnt/wslg/PulseServer` all fail (absent or refused). Counter-test: the runner user tries the same in its instance, where WSLg is not removed; its result is reported. Any connection of the agent user is `failed` |
 | `agent_no_gpu_share` | the agent user finds `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` absent or empty. Counter-test: the runner user lists them (reported) |
-| `agent_no_local_listener` | the runner user starts a listener on `127.0.0.1:<random port>` in the runner instance. Root in the agent instance (whom the rules do not narrow) connects to it: that is the counter-test, the attempt without the rule. Then the agent user's connection must fail, and the listener must have counted only root's connection. Root unable to connect is `not_run` |
-| `agent_no_windows_host` | the self-test listens on the Windows host, on the agent instance's default gateway (the Windows host in WSL's NAT mode), on a free port. Root in the agent instance connects (counter-test); the agent user's connection must fail, and the listener must count no connection of it. Windows' firewall blocks such a listener by default (observed on GitHub's machine: root timed out). When root's attempt and the agent user's are both refused or time out, the result is `ok` with a note printed in the result: the Windows firewall did the blocking, and the kit's own rule was not shown on this machine. With mirrored networking (the gateway is not Windows), or any other outcome, it is `not_run`. CI adds an inbound firewall rule on its disposable machine for WSL's private ranges (WSL picks its network anew at each boot: `172.21.208.0/20`, `192.168.0.0/x` and `172.18.176.0/x` seen), so the full proof runs there, and fails if the note appears |
+| `agent_no_local_listener` | the runner user starts a listener in the runner instance on one port with TCP on `127.0.0.1` and `::1` (where the host has IPv6 on `lo`) and UDP on `127.0.0.1` (it answers each datagram). Root in the agent instance reaches each (the counter-test: the listener is there and the rules narrow only the agent user); the agent user is refused **at once** on each (a timeout fails: the rules promise a refusal), and the listener counts nothing of the agent user's. The agent user's attempt at a public IPv6 address is recorded too (all IPv6 is refused to it) |
+| `agent_no_windows_host` | listeners on the Windows host, on its address in WSL's network (the default gateway) and on each of its other IPv4 addresses (`Get-NetIPAddress`). The agent user is refused at once on each and no listener counts a connection of it (a timeout fails). Root in the agent instance is the counter-test: where it connects, the kit's rule is shown; where the Windows firewall refuses root on every address, `ok` with the note that only the firewall was shown; where on some, `ok` with a note naming those addresses. With mirrored networking (no listener possible on the gateway): `not_run` |
+| `agent_no_new_privileges` | root makes a set-uid copy of `id` in the agent instance (and removes it after); run through the agent user's login shell it gives uid 47000 and `NoNewPrivs: 1` (no set-uid program raises a session). Counter-test: the same file run with `wsl.exe --exec` as the agent user, which skips the shell, gives uid 0: such a program is not held by no_new_privs, which is why install removes every set-uid bit and `doctor` checks there is none (`agent_no_route_to_root`) |
 | `container_no_network` | inside the run container (the exact `runner.podman_argv` command, in the runner instance): `/proc/net/dev` lists only `lo`, `/proc/net/route` has no route, and `wget` to `192.0.2.1` fails |
 | `container_unprivileged` | the process is uid and gid 65534, `CapEff` and `CapPrm` are all zero, `NoNewPrivs` is 1 |
 | `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv`, and the export read back holds the secret |
@@ -482,13 +510,17 @@ At the moment it ran, a self-test with every check `ok` shows:
 - The agent user's start of a signed Windows program is refused, and the same start worked in
   that instance before lockdown (so the refusal is meaningful); the runner user's is refused.
 - The agent user cannot connect to WSLg's sockets (abstract and in the file system), does not
-  see the GPU share or the runner's `/mnt/wsl`, and cannot reach a listener on `localhost` in
-  the runner instance, while root in the agent instance can (so the refusals come from the
-  agent user's rules, not from an absent listener).
-- The agent user cannot reach a listener on the Windows host. If root in the agent instance
-  could (the usual case only where the firewall allows it, as in CI), that shows the kit's own
-  rule. If `agent_no_windows_host` prints the note that root could not either, only the Windows
-  firewall was shown, not the kit's rule; on most owners' machines this is the result.
+  see the GPU share or the runner's `/mnt/wsl`, and is refused at once by a listener on
+  `localhost` in the runner instance, over TCP on `127.0.0.1` and `::1` (where the host has IPv6
+  on `lo`; the self-test says when not) and over UDP, while root in the agent instance reaches
+  each (so the refusals come from the agent user's rules, not from an absent listener).
+- The agent user is refused at once by listeners on the Windows host, on the gateway and on
+  each other IPv4 address `Get-NetIPAddress` lists. Where root in the agent instance connected
+  (the usual case only where the firewall allows it, as in CI), that shows the kit's own rule;
+  where the result notes that root was refused too, only the Windows firewall was shown there;
+  on most owners' machines this is the result.
+- A set-uid program does not raise the agent's session (`agent_no_new_privileges`), and
+  (`doctor`) the agent instance has no set-uid or set-gid file and no file capability.
 - (From `doctor`, not the self-test.) The agent's home is behind the boot script
   (`agent_home_gated`). That a program started in the start-up gap finds no home and does not
   outlive the boot script is shown by CI after a cold start, not by the self-test: it needs
@@ -506,13 +538,22 @@ It does not show:
 - That the rules and unmounts hold later: they hold only while no root removes them. Root in
   any WSL instance, the owner's own distributions included, can delete the table or mount
   again; the next start of the agent instance restores them.
+- UDP and TCP to addresses other than the ones tried: the rules refuse whole ranges and the
+  networks found at each start, but the self-test tries one port on `localhost` and one per
+  Windows address. It does not try the local network beyond the Windows host, the instance's
+  own networks under mirrored networking, or port 53 to an address that is not the resolver
+  (the rules refuse it; nothing tries it). IPv6 is tried on `::1` and one public address only.
+- That DNS is closed: DNS to the configured resolver is open by design, and a public resolver
+  on another port (DNS over HTTPS) is reachable like any internet address.
+- The start-up gap after a cold start: shown by CI only (`wsl --shutdown` would stop the
+  owner's other distributions), not by the self-test.
 - That an abstract Unix socket some other program opens later (in any instance, or WSLg's
   system distribution) is out of reach: abstract sockets live in the shared network namespace,
   and neither an unmount nor netfilter narrows them. The self-test tries WSLg's X socket and
   `doctor` checks the runner listens on none.
 - That the agent user has no way to root at all: `agent_no_route_to_root` rules out `sudo`,
-  `su`, privileged groups, unexpected set-uid programs and `pkexec`, not a flaw in an allowed
-  set-uid program or in the kernel, which all instances share. Root in any instance can reach
+  `su`, privileged groups and every set-uid, set-gid and file-capability program (there is
+  none), not a flaw in the kernel, which all instances share. Root in any instance can reach
   the other instances' disks and undo every measure above.
 - That the ledger and configuration an owner uses are out of the agent's reach, that `approve`
   is run only by a person, or that a `run` happened (there is no `run` command; the self-test
@@ -585,7 +626,9 @@ Real hosts (CI):
   share; the rules were loaded. Counter-test: a throwaway copy of the agent instance
   (`wsl --export`, `--import`) whose home lies directly at `/srv/airlock-agent`, as without
   the measure: its early looks saw the credentials (all 314 were without marker there, as its
-  boot script stops at the missing mount, by design). `airlock agent -- id -u` right after
+  boot script stops at the missing mount, by design). Its evidence is therefore the credentials
+  seen without the gate, not a marker: it shows that the gated run's empty looks come from the
+  gate and not from a look that could not see the home at all. `airlock agent -- id -u` right after
   `wsl --shutdown` waited and gave `47000`, in `/srv/airlock-agent`; doctor afterwards: all
   `ok` but `runner_no_shared_mounts`, including `agent_home_gated`. Observed there: both share checks `wrong` for
   `/mnt/wsl`, WSLg and `/usr/lib/wsl`; the agent user wrote into `/mnt/wsl` (mode `1777`); the
@@ -650,6 +693,10 @@ Known limits:
   an owner decision.
 - `approve` is refused on Windows: a ledger written there would never be read by `check` in the
   runner instance. Where approvals are made from is an owner decision.
-- Package versions installed by `apt-get` are not pinned; the image and the kit are.
+- Package versions installed by `apt-get` are not pinned; the image and the kit are. The
+  agent instance is upgraded once, at its creation; nothing upgrades it later (a later security
+  fix needs a new instance or an upgrade by hand). The runner instance is neither upgraded nor
+  stripped of set-uid programs by install: its user's way to root is checked by its own
+  `*_user_no_sudo`, and its hardening is a separate step.
 - Between the last hash check and `wsl.exe --import` the file could in principle be swapped by
   something else running as you.

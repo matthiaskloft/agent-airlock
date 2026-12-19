@@ -313,8 +313,10 @@ def home_steps(name: str, user: str) -> list[Step]:
 def hardening_steps(name: str) -> list[Step]:
     """The agent instance's own closing of WSL's shared channels (hosts/agent_room.py): nft and
     python3, the boot script and the rule file; wsl.conf's [boot] command (written next) runs
-    the script at every start. apt runs while the instance still has its network unnarrowed and
-    only if a package is missing."""
+    the script at every start. Only at the instance's creation: apt runs while its network is
+    still unnarrowed; the lists are updated and every package upgraded (the image is a snapshot),
+    the two packages installed only if missing; then every set-uid and set-gid bit and file
+    capability is removed (agent_room.PRIVILEGED_SCRIPT)."""
     apt = ("env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
     skip = {
         "unless": agent_packages_query(name),
@@ -327,7 +329,13 @@ def hardening_steps(name: str) -> list[Step]:
             _inside(name, "root", *apt, "update"),
             instance=name,
             timeout=linux_install.APT_TIMEOUT,
-            **skip,  # type: ignore[arg-type]
+        ),
+        Step(
+            f"upgrade every package in {name}, once, at its creation (the image is a"
+            " snapshot: its packages may have known flaws)",
+            _inside(name, "root", *apt, "upgrade", "--yes"),
+            instance=name,
+            timeout=linux_install.APT_TIMEOUT,
         ),
         Step(
             f"install {' and '.join(agent_room.AGENT_PACKAGES)} in {name}",
@@ -343,6 +351,13 @@ def hardening_steps(name: str) -> list[Step]:
             instance=name,
             timeout=linux_install.APT_TIMEOUT,
             **skip,  # type: ignore[arg-type]
+        ),
+        Step(
+            f"remove every set-uid and set-gid bit and file capability in {name}: no program"
+            " there can raise a user's privileges",
+            _inside(name, "root", "python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "strip"),
+            instance=name,
+            timeout=linux_install.APT_TIMEOUT,
         ),
         Step(
             f"write {agent_room.NFT_PATH} in {name}: the agent user's network rules",
@@ -620,7 +635,9 @@ def install(
         return EXIT_REFUSED
     done = run_steps(plan.steps, host, out)
     touched = list(done.touched)
+    planned = list(dict.fromkeys(s.instance for s in plan.steps if s.instance))
     if done.code == EXIT_OK:
+        planned += [n for n in (windows_host.runner_distribution,) if n not in planned]
         # Phase A is planned again from the runner instance's own answers: the dry run's plan
         # was for an instance that did not exist yet.
         done = linux_install.apply_both(
@@ -630,7 +647,9 @@ def install(
     created = created_instances(plan, touched)
     if done.code != EXIT_OK:
         out("nothing was removed.")
-        kept = [name for name in touched if name not in created]
+        # Every instance this run keeps (no import step), whether or not a step on it ran:
+        # never to be removed.
+        kept = [n for n in planned if n not in created_instances(plan, planned)]
         if kept:
             out(
                 f"kept instances ({' '.join(kept)}) are not removed and must not be: run install"

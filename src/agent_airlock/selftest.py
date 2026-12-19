@@ -103,6 +103,11 @@ def bad_export(_rules: ExportRules) -> bytes:
     return (HEADER + "selftest\tall\tgroup\tcount\t1\n").encode("ascii")
 
 
+# What `airlock check` prints for bad_export, exactly: the masking rule's finding on its data
+# line (line 2 of the file, after the header).
+BAD_REFUSAL = "refused: line 2: bad_value (value)\n"
+
+
 def secret_export(secret: str) -> bytes:
     return (HEADER + f"selftest\tall\tgroup\tcount\t{secret}\n").encode("ascii")
 
@@ -178,15 +183,29 @@ def gate_checks(
             planted.write_bytes(planted_export)
         results: list[Result] = []
 
+        accepted = _accept(config, kit, good, good_data, shape_file, path, image_digest)
+        # With an approval and a run in the ledger, so that only the rules can refuse: the
+        # refusal must be exactly the masking rule's finding, not any refusal (with an empty
+        # ledger "no approval" would refuse whatever the rules do).
         code, out = kit("check", str(bad), "--ledger", str(path))
-        if code == 1 and (_decode(out) or "").startswith("refused: "):
-            results.append(ok(names[0], "`airlock check` refuses a count of 1 that is not masked"))
+        if accepted.status != "ok":
+            results.append(not_run(names[0], "no approval could be recorded to check against"))
+        elif code == 1 and _decode(out) == BAD_REFUSAL:
+            results.append(
+                ok(names[0], "`airlock check` refuses a count of 1 that is not masked, by name:"
+                   f" {BAD_REFUSAL.strip()}, with an approval in the ledger")
+            )  # fmt: skip
         elif code == 0:
             results.append(failed(names[0], "`airlock check` accepted a bad export"))
+        elif code == 1:
+            results.append(
+                failed(names[0], "`airlock check` refuses the bad export, but not by the masking"
+                       " rule")
+            )  # fmt: skip
         else:
             results.append(not_run(names[0], "`airlock check` did not run"))
 
-        results.append(_accept(config, kit, good, good_data, shape_file, path, image_digest))
+        results.append(accepted)
 
         if planted_export is None or secret.encode("ascii") not in planted_export:
             results.append(not_run(names[2], "no export was written from the data zone"))

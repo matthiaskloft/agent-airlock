@@ -13,6 +13,7 @@ Responder = Callable[[tuple[str, ...], bytes | None], CommandResult | None]
 CHANGING = frozenset(
     {
         "--import",
+        "strip",  # agent_room.PRIVILEGED_SCRIPT removing set-uid bits
         "--terminate",
         "--unregister",
         "useradd",

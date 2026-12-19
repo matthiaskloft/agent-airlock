@@ -54,9 +54,17 @@ AGENT_NAMES = (
     "agent_no_gpu_share",
     "agent_no_local_listener",
     "agent_no_windows_host",
+    "agent_no_new_privileges",
 )
 # The results of agent_room.CONNECT that are not a connection.
-_NOT_CONNECTED = ("refused", "timeout", "absent")
+_NOT_CONNECTED = ("refused", "timeout", "absent", "error PermissionError")
+# The agent user's refusals by its rules: at once (a TCP or UDP refusal, or a datagram the
+# local rules drop before it leaves). A timeout instead means the refusal's answer was lost.
+_FAST = ("refused", "error PermissionError")
+# An IPv6 address off this host (the documentation prefix: nothing answers there) the agent user
+# tries: every IPv6 packet of its is refused at once, whatever the address. Root's attempt is
+# only recorded.
+PUBLIC_V6 = "2001:db8::1"
 MARKER_PREFIX = "/mnt/wsl/airlock-marker."
 # Run as the agent user; prints "visible" or "none". Drive folders are /mnt/<letter>
 # (automount's root); with automount off none may hold anything the user can list. A mount
@@ -242,38 +250,64 @@ def gpu_check(host: Host, name: str, user: str, runner: tuple[str, str], note: N
 def local_listener_check(
     host: Host, name: str, user: str, runner: tuple[str, str], note: Note, port: int
 ) -> Result:
-    """A listener the runner user starts on 127.0.0.1 (the network namespace all instances
-    share): root in the agent instance reaches it, the agent user does not, and the listener
-    counts no connection of the agent user's."""
+    """A listener the runner user starts on <port> (the network namespace all instances share):
+    TCP on 127.0.0.1 and ::1 and UDP on 127.0.0.1. Root in the agent instance reaches each; the
+    agent user is refused at once on each, and the listener counts nothing of the agent user's.
+    A public IPv6 address is tried as well (all IPv6 is refused to the agent user)."""
     check = "agent_no_local_listener"
     heard: list[CommandResult] = []
     listen = _as(*runner, "python3", "-I", "-c", agent_room.LISTEN, str(port), "60")
     thread = threading.Thread(target=lambda: heard.append(host.run(listen, timeout=90)))
     thread.start()
+    targets = (("tcp", "127.0.0.1"), ("udp", "127.0.0.1"), ("tcp", "::1"))
+    root: dict[str, str] = {}
+    mine: dict[str, str] = {}
     try:
-        counter = _connect(host, name, "root", "tcp", "127.0.0.1", port, tries=20)
-        mine = (
-            _connect(host, name, user, "tcp", "127.0.0.1", port, tries=2)
-            if counter == "connected"
-            else "not tried"
-        )
+        root["tcp 127.0.0.1"] = _connect(host, name, "root", "tcp", "127.0.0.1", port, tries=20)
+        for kind, address in targets[1:]:
+            root[f"{kind} {address}"] = _connect(host, name, "root", kind, address, port, tries=2)
+        for kind, address in targets:
+            mine[f"{kind} {address}"] = _connect(host, name, user, kind, address, port, tries=2)
     finally:
         done = _connect(host, name, "root", "tcp", "127.0.0.1", port, tries=3, message="quit")
         thread.join(timeout=120)
     answer = heard[0].stdout.decode("ascii", "replace") if heard else ""
+    words = answer.split()
+    v6 = "v6" in words[:2]
+    counts = dict(w.split("=", 1) for w in words if "=" in w)
+    net_root = _connect(host, name, "root", "tcp", PUBLIC_V6, 443, tries=1)
+    net_mine = _connect(host, name, user, "tcp", PUBLIC_V6, 443, tries=1)
     note(
-        f"listener on 127.0.0.1:{port} in the runner instance: root {counter}, agent user {mine},"
-        f" quit {done}, listener said {' '.join(answer.split())[:40] or 'nothing'}"
+        f"listener on port {port} in the runner instance (IPv6 on lo: {'yes' if v6 else 'no'}):"
+        f" root {root}, agent user {mine}, quit {done}, listener counted {counts or 'nothing'};"
+        f" IPv6 {PUBLIC_V6}: root {net_root}, agent user {net_mine}"
     )
-    if mine == "connected" or "accepted 2" in answer:
-        return failed(check, "the agent user reaches a listener of another instance on localhost")
-    if counter != "connected":
-        return not_run(check, "root in the agent instance cannot reach the listener either")
-    if mine in _NOT_CONNECTED and done == "connected" and answer.endswith("accepted 1\n"):
+    if not v6:
+        root.pop("tcp ::1")
+        mine.pop("tcp ::1")
+    if "connected" in mine.values() or net_mine == "connected":
+        return failed(check, "the agent user reaches a listener of another instance, or IPv6")
+    expected = {"tcp4": "1", "udp": "1", "tcp6": "1" if v6 else "0"}
+    if counts and any(int(counts.get(k, "0")) > int(v) for k, v in expected.items()):
+        return failed(check, "the listener counted a connection of the agent user's")
+    if any(r != "connected" for r in root.values()):
+        return not_run(check, f"root in the agent instance cannot reach the listener ({root})")
+    slow = [k for k, r in mine.items() if r == "timeout"]
+    if slow:
+        return failed(
+            check, f"the agent user's attempt timed out instead of a refusal at once: {slow}"
+        )
+    if (
+        all(r in _FAST for r in mine.values())
+        and done == "connected"
+        and counts == {k: v for k, v in expected.items()}
+    ):
+        shown = "TCP on 127.0.0.1" + (" and ::1" if v6 else "") + " and UDP on 127.0.0.1"
+        v6_note = "; IPv6 on lo is absent on this host, so ::1 was not tried" if not v6 else ""
         return ok(
             check,
-            "the agent user cannot reach a listener on 127.0.0.1 in the runner instance; root"
-            " in the agent instance can (the rules narrow the agent user only)",
+            f"the agent user is refused at once on {shown} in the runner instance; root in"
+            f" the agent instance reaches each (the rules narrow the agent user only){v6_note}",
         )
     return not_run(check, "the attempt to reach the listener could not be judged")
 
@@ -340,49 +374,125 @@ FIREWALL_NOTE = (
 
 
 def windows_host_check(
-    host: Host, name: str, user: str, note: Note, listen: Callable[[str], Listener | str]
+    host: Host,
+    name: str,
+    user: str,
+    note: Note,
+    listen: Callable[[str], Listener | str],
+    addresses: Sequence[str] = (),
 ) -> Result:
-    """A listener on the Windows host's address in WSL's network (the default gateway): root
-    in the agent instance reaches it, the agent user does not."""
+    """Listeners on the Windows host: on its address in WSL's network (the default gateway) and
+    on each of its other addresses (`addresses`). The agent user is refused at once on each,
+    and no listener counts a connection of it. Root in the agent instance is the counter-test:
+    where it connects, the kit's own rule is shown; where the Windows firewall refuses root too,
+    only the firewall is."""
     check = "agent_no_windows_host"
     gateway = _connect(host, name, "root", "gateway", "gateway")
     try:
         socket.inet_aton(gateway)
     except OSError:
         return not_run(check, f"the Windows host's address cannot be found ({gateway})")
-    opened = listen(gateway)
-    if isinstance(opened, str):
-        return not_run(check, opened + ": with mirrored networking the gateway is not Windows")
+    targets = [gateway] + [a for a in addresses if a != gateway]
+    opened: dict[str, Listener] = {}
+    for address in targets:
+        made = listen(address)
+        if isinstance(made, str):
+            if address == gateway:
+                for other in opened.values():
+                    other.close()
+                return not_run(
+                    check, made + ": with mirrored networking the gateway is not Windows"
+                )
+            note(f"listener on the Windows host {address}: {made}; not tried")
+            continue
+        opened[address] = made
+    root: dict[str, str] = {}
+    mine: dict[str, str] = {}
+    counted: dict[str, int] = {}
     try:
-        counter = _connect(host, name, "root", "tcp", gateway, opened.port, tries=3)
-        before = opened.accepted()
-        # Tried also when root's fails: Windows' firewall blocks such a listener by default
-        # (observed), and the agent user must then be blocked as well.
-        mine = _connect(host, name, user, "tcp", gateway, opened.port, tries=2)
-        after = opened.accepted()
+        for address, made in opened.items():
+            root[address] = _connect(host, name, "root", "tcp", address, made.port, tries=3)
+            before = made.accepted()
+            mine[address] = _connect(host, name, user, "tcp", address, made.port, tries=2)
+            counted[address] = made.accepted() - before
     finally:
-        opened.close()
-    note(f"listener on the Windows host {gateway}:{opened.port}: root {counter}, agent user {mine}")
-    if mine == "connected" or after > before:
-        return failed(check, "the agent user reaches a listener on the Windows host")
-    if counter in _NOT_CONNECTED and mine in _NOT_CONNECTED:
-        return ok(check, FIREWALL_NOTE)
-    if counter != "connected":
-        return not_run(check, "root in the agent instance's attempt could not be made")
-    if mine in _NOT_CONNECTED:
-        return ok(
-            check,
-            "the agent user cannot reach a listener on the Windows host; root in the agent"
-            " instance can",
+        for made in opened.values():
+            made.close()
+    for address in opened:
+        note(
+            f"listener on the Windows host {address}:{opened[address].port}: root"
+            f" {root[address]}, agent user {mine[address]}"
         )
-    return not_run(check, "the attempt to reach the Windows host could not be made")
+    if "connected" in mine.values() or any(counted.values()):
+        return failed(check, "the agent user reaches a listener on the Windows host")
+    slow = [a for a, r in mine.items() if r == "timeout"]
+    if slow:
+        return failed(
+            check, f"the agent user's attempt timed out instead of a refusal at once: {slow}"
+        )
+    if not all(r in _FAST for r in mine.values()):
+        return not_run(check, "the attempt to reach the Windows host could not be made")
+    if not all(r == "connected" or r in _NOT_CONNECTED for r in root.values()):
+        return not_run(check, "root in the agent instance's attempt could not be made")
+    reached = [a for a, r in root.items() if r == "connected"]
+    if not reached:
+        return ok(check, FIREWALL_NOTE)
+    walled = [a for a in root if a not in reached]
+    text = (
+        f"the agent user is refused at once on the Windows host ({', '.join(root)}); root in"
+        f" the agent instance reaches {', '.join(reached)}"
+    )
+    if walled:
+        text += (
+            f". NOTE: on {', '.join(walled)} root is refused too: there the Windows firewall did"
+            " the blocking, and the kit's own rule was not shown"
+        )
+    return ok(check, text)
+
+
+def nnp_check(host: Host, name: str, user: str, note: Note) -> Result:
+    """No new privileges in the agent's sessions: a set-uid copy of `id` (made by the self-test
+    and removed again) run through the agent user's login shell keeps the agent user's uid. The
+    counter-test runs the same file with `wsl --exec`, which skips the shell: there the set-uid
+    bit works, which is why install removes every set-uid bit (doctor: agent_no_route_to_root)."""
+    check = "agent_no_new_privileges"
+    folder, program = agent_room.NNP_DIR, agent_room.NNP_PROGRAM
+    made = host.run(
+        _as(name, "root", "sh", "-c",
+            f"install -d -m 0755 -o root -g root {folder} && cp /usr/bin/id {program}"
+            f" && chown root:root {program} && chmod 4755 {program}")
+    )  # fmt: skip
+    try:
+        if made.returncode != 0:
+            return not_run(check, "the set-uid test program could not be made")
+        shell = host.run(_as(name, user, agent_room.SHELL_PATH, "-c", agent_room.NNP_LOOK))
+        bare = host.run(_as(name, user, program, "-u"))
+    finally:
+        host.run(_as(name, "root", "rm", "-rf", "--", folder))
+    seen = shell.stdout.decode("ascii", "replace").split() if shell.returncode == 0 else []
+    counter = bare.stdout.decode("ascii", "replace").strip() if bare.returncode == 0 else ""
+    note(f"set-uid id: through the agent's shell {' '.join(seen) or 'no answer'}; with wsl --exec"
+         f" {counter or 'no answer'}")  # fmt: skip
+    if seen[:1] == ["0"]:
+        return failed(check, "a set-uid program raises the agent's session to root")
+    if seen != [str(agent_room.AGENT_UID), "NoNewPrivs:", "1"]:
+        return not_run(check, "the attempt through the agent's shell could not be judged")
+    if counter != "0":
+        return not_run(
+            check, "the counter-test (the same program with wsl --exec) did not gain root"
+        )
+    return ok(
+        check,
+        "a set-uid program does not raise the agent's session (no new privileges); with"
+        " wsl --exec, which skips the shell, it does: install removes every set-uid bit",
+    )
 
 
 def mounts_note(host: Host, name: str, user: str) -> str:
     """The mounts of the agent instance that are not on the allow-list, for the owner."""
     result = host.run(_as(name, "root", "cat", "/proc/mounts"))
     text = result.stdout.decode("utf-8", "replace") if result.returncode == 0 else ""
-    found = windows.unexpected_mounts(text)
+    found = windows.unexpected_mounts(text, ((agent_room.HOME_PATH, "ext4"),))
     if found is None:
         return "mounts: /proc/mounts cannot be read"
     return "mounts not on the list: " + ("; ".join(found) if found else "none")
@@ -523,16 +633,31 @@ def agent_checks(
     runner = (win.runner_distribution, win.runner_user)
     env = os.environ if environ is None else environ
     interop = _status(checks, "agent_interop_off")
-    # doctor (run just before) waited for the boot script; the instance may have stopped and
-    # started again since, so wait again before any attempt.
-    ready = windows.wait_ready(lambda argv: host.run(list(argv)), name)
+    run = lambda argv: host.run(list(argv))  # noqa: E731
+    port = random.randint(20000, 60999) if port is None else port
+
+    def gated(names: Sequence[str], attempt: Callable[[], Result | list[Result]]) -> list[Result]:
+        # Before every attempt in the agent instance: WSL may have stopped it while idle (the
+        # runner's probe takes over 10 s), and an attempt in the start-up gap would mislead.
+        if not windows.wait_ready(run, name):
+            return [not_run(n, "the agent instance's boot script had not finished") for n in names]
+        found = attempt()
+        return found if isinstance(found, list) else [found]
+
+    ready = windows.wait_ready(run, name)
     note("the agent instance's boot script: " + ("finished" if ready else "not finished"))
     note(mounts_note(host, name, user))
-    port = random.randint(20000, 60999) if port is None else port
+
+    def host_addresses() -> list[str]:
+        found = windows.host_interfaces(run, env)
+        addresses = [str(i.ip) for i in found or [] if not i.ip.is_link_local]
+        note("the Windows host's addresses: " + (", ".join(addresses) or "none found"))
+        return addresses
+
     return [
-        drives_check(host, name, user, checks, note),
-        shared_check(host, name, user, note, runner),
-        *programs_checks(host, name, user, interop, env, note),
+        *gated(AGENT_NAMES[:1], lambda: drives_check(host, name, user, checks, note)),
+        *gated(AGENT_NAMES[1:2], lambda: shared_check(host, name, user, note, runner)),
+        *gated(AGENT_NAMES[2:5], lambda: programs_checks(host, name, user, interop, env, note)),
         *runner_programs_checks(
             host,
             win.runner_distribution,
@@ -541,10 +666,16 @@ def agent_checks(
             env,
             note,
         ),
-        wslg_check(host, name, user, runner, note),
-        gpu_check(host, name, user, runner, note),
-        local_listener_check(host, name, user, runner, note, port),
-        windows_host_check(host, name, user, note, listen),
+        *gated(AGENT_NAMES[7:8], lambda: wslg_check(host, name, user, runner, note)),
+        *gated(AGENT_NAMES[8:9], lambda: gpu_check(host, name, user, runner, note)),
+        *gated(
+            AGENT_NAMES[9:10], lambda: local_listener_check(host, name, user, runner, note, port)
+        ),
+        *gated(
+            AGENT_NAMES[10:11],
+            lambda: windows_host_check(host, name, user, note, listen, host_addresses()),
+        ),
+        *gated(AGENT_NAMES[11:12], lambda: nnp_check(host, name, user, note)),
     ]
 
 

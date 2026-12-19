@@ -120,6 +120,8 @@ jobs:
           "runner listeners:"; wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/ss -H -l -n -p -t -u -x
           "agent set-uid files:"; wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/find / -xdev -type f -perm /6000 -printf "%u %m %p\n"
           "agent subordinate ids:"; wsl.exe -d airlock-agents-nodata -u root --exec /bin/grep -c agent /etc/subuid /etc/subgid
+          "agent sudo version (the upgrade at creation; dpkg.log has old and new):"
+          wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "grep -h ' upgrade sudo:' /var/log/dpkg.log || echo 'sudo not upgraded (the image had the newest)'; dpkg-query -W sudo"
           "agent user: DNS and the internet (allowed by the rules):"
           wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/getent ahosts github.com; "getent exit $LASTEXITCODE"
           wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/python3 -I -c "import socket; socket.create_connection(('github.com', 443), 10).close(); print('internet reachable')"
@@ -129,7 +131,7 @@ jobs:
         if: always()
         shell: pwsh
         run: >-
-          uv run python .github/runner_ci.py expect runner_no_shared_mounts --
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts windows-doctor --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
       - name: Owner and mode of what install wrote (the doctor checks them; for the record)
         if: always()
@@ -157,9 +159,26 @@ jobs:
         if: always()
         shell: pwsh
         run: >-
-          uv run python .github/runner_ci.py expect - --
+          uv run python .github/runner_ci.py expect - windows-selftest --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
           --image (uv run python .github/runner_ci.py image-id id)
+      - name: Other instances' traffic is untouched by the agent's rules (round 9)
+        # Packets without a socket (a TCP reset, an ICMP reply) match no uid and must pass: a
+        # closed localhost port refuses at once, ping answers, from inside and from Windows.
+        if: always()
+        shell: pwsh
+        run: |
+          $r = "airlock-runner-offline"; $fail = 0
+          $closed = "import socket, time; t = time.monotonic(); s = socket.socket(); s.settimeout(5); e = s.connect_ex(('127.0.0.1', 9)); print('errno', e, round(time.monotonic() - t, 2))"
+          foreach ($u in "root", "runner") {
+            $out = wsl.exe -d $r -u $u --exec /usr/bin/python3 -I -c $closed; "runner instance, $u, closed port 9 on 127.0.0.1: $out"
+            if (-not ("$out" -match '^errno 111 0\.')) { $fail = 1 }  # ECONNREFUSED within a second
+          }
+          wsl.exe -d $r -u root --exec /bin/ping -c 2 -W 2 127.0.0.1; "ping 127.0.0.1 in the runner instance: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
+          wsl.exe -d airlock-agents-nodata -u root --exec /bin/ping -c 2 -W 2 127.0.0.1; "ping 127.0.0.1 as root in the agent instance: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
+          $ip = (wsl.exe -d $r -u root --exec /bin/hostname -I).Trim().Split(" ")[0]
+          ping.exe -n 2 -w 2000 $ip; "ping from Windows to $ip: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
+          exit $fail
       - name: Cold start of the WSL VM with the agent instance first (round 7; information)
         # Settles: does WSL mount its shares again after the boot script's unmount; can root in
         # the agent instance reach the shared /mnt/wsl again; are the rules there when the agent
@@ -208,14 +227,14 @@ jobs:
         run: |
           wsl.exe --shutdown
           wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/true
-          uv run python .github/runner_ci.py expect runner_no_shared_mounts -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts windows-doctor -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
       - name: Self-test after a cold start with the agent instance first
         if: always()
         shell: pwsh
         run: |
           wsl.exe --shutdown
           wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/true
-          uv run python .github/runner_ci.py expect - -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest --image (uv run python .github/runner_ci.py image-id id)
+          uv run python .github/runner_ci.py expect - windows-selftest -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest --image (uv run python .github/runner_ci.py image-id id)
       - name: The start-up gap after a cold start (round 8)
         # A program started as the agent user from the first moment (wsl --exec skips the
         # waiting shell) must find no home and no credentials before the boot script's marker,
@@ -244,7 +263,7 @@ jobs:
           $wd = uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" agent -- pwd; $c2 = $LASTEXITCODE
           "id -u: $id (exit $c1); pwd: $wd (exit $c2)"
           if ($c1 -or $c2 -or "$id" -ne '47000' -or "$wd" -ne '/srv/airlock-agent') { exit 1 }
-          uv run python .github/runner_ci.py expect runner_no_shared_mounts -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts windows-doctor -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
       - name: The output area across a stop of the runner instance (finding 11; information)
         if: always()
         continue-on-error: true

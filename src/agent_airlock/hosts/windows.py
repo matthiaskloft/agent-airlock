@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import configparser
+import ipaddress
+import os
 import re
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -691,9 +693,11 @@ class _Host:
 
     def no_route_to_root(self) -> str:
         """Beyond sudo and groups (no_sudo): root's and the user's passwords are locked (so su
-        and a sudo that asks for a password cannot work), sudo lists no rule for the user, and
-        every set-uid or set-gid file is root's, not writable by others, in a folder packages
-        use, and not pkexec."""
+        cannot work), and no regular file on the root file system has a set-uid or set-gid bit
+        or a file capability beyond PRIVILEGED_ALLOWED (none): install removed them all, so
+        sudo, su, mount, fusermount3 and the like cannot raise anyone's privileges. The scan
+        must report how many files it looked at, at least PRIVILEGED_MIN_SCANNED: an empty
+        answer is not taken for a clean system."""
         if self.user_exists() != OK:
             return self.user_exists()
         shadow = self.run(_inside(self.dist, "root", ["getent", "shadow", "root", self.user]))
@@ -703,30 +707,14 @@ class _Host:
         entries = [line.split(":") for line in text.splitlines()]
         if len(entries) != 2 or any(len(e) < 2 or not e[1].startswith(("!", "*")) for e in entries):
             return WRONG
-        sudo = self.run(_inside(self.dist, "root", ["sh", "-c", SUDO_PROBE]))
-        if sudo.returncode != 0 or sudo.stdout not in (b"absent\n", b"present\n"):
-            return WRONG
-        if sudo.stdout == b"present\n":
-            listed = self.run(
-                _inside(self.dist, "root", ["env", "LC_ALL=C", "sudo", "-l", "-U", self.user])
+        return privileged_status(
+            self.run(
+                _inside(
+                    self.dist, "root",
+                    ["python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "list"],
+                )
             )
-            words = _decode_utf8(listed.stdout) or ""
-            if "is not allowed to run sudo" not in words:
-                return WRONG
-        found = self.run(_inside(self.dist, "root", ["sh", "-c", agent_room.SETID_SCRIPT]))
-        text = _decode_utf8(found.stdout) if found.returncode == 0 else None
-        if text is None or not text.endswith("end\n"):
-            return WRONG
-        for line in text.splitlines()[:-1]:
-            owner, _, rest = line.partition(" ")
-            mode, _, path = rest.partition(" ")
-            if owner != "root" or not mode.isdigit() or int(mode, 8) & 0o022:
-                return WRONG
-            if not path.startswith(agent_room.SETID_FOLDERS) or "/../" in path:
-                return WRONG
-            if path.rsplit("/", 1)[-1] in agent_room.SETID_REFUSED:
-                return WRONG
-        return OK
+        )  # fmt: skip
 
     def no_listeners(self) -> str:
         """No process of this instance listens on TCP or UDP, or on an abstract Unix socket,
@@ -741,7 +729,10 @@ class _Host:
             return MISSING
         text = _decode_utf8(done.stdout)
         found = None if text is None else unexpected_listeners(text)
-        return WRONG if found is None or found else OK
+        # The runner's systemd always listens on Unix sockets of its own: a listing with no
+        # line naming a process shows that `ss -p` did not see this instance's processes.
+        seen = text is not None and any("users:(" in line for line in text.splitlines())
+        return WRONG if found is None or found or not seen else OK
 
     def drives_not_mounted(self) -> str:
         if (blocked := self._usable()) is not None:
@@ -806,6 +797,55 @@ AGENT_REFUSED = (
 )
 
 
+# The Windows host's IPv4 addresses with their prefix lengths, one `<address>/<prefix>` a line.
+ADDRESSES_COMMAND = (
+    "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress + '/' + $_.PrefixLength }"
+)
+
+
+def addresses_argv(powershell: str) -> list[str]:
+    return [powershell, "-NoProfile", "-NonInteractive", "-Command", ADDRESSES_COMMAND]
+
+
+def host_interfaces(
+    run: Runner, environ: Mapping[str, str]
+) -> list[ipaddress.IPv4Interface] | None:
+    """The Windows host's IPv4 addresses and networks (loopback left out), or None if they
+    cannot be read."""
+    from agent_airlock.hosts import windows_probe  # here: windows_probe imports this module
+
+    powershell = windows_probe._powershell(environ)
+    if powershell is None:
+        return None
+    done = run(addresses_argv(powershell))
+    text = _decode_utf8(done.stdout) if done.returncode == 0 else None
+    if text is None:
+        return None
+    found: list[ipaddress.IPv4Interface] = []
+    for line in text.split():
+        try:
+            interface = ipaddress.IPv4Interface(line)
+        except ValueError:
+            return None
+        if not interface.ip.is_loopback and interface not in found:
+            found.append(interface)
+    return found or None
+
+
+def host_blocks(interfaces: Sequence[ipaddress.IPv4Interface]) -> list[str]:
+    """What `airlock agent` adds to the agent's blocked set: each address of the Windows host
+    and each of its networks (a prefix of 8 or longer), as far as no private range holds it."""
+    private = [ipaddress.IPv4Network(n) for n in agent_room.PRIVATE4]
+    wanted: list[ipaddress.IPv4Network] = []
+    for interface in interfaces:
+        for net in (ipaddress.IPv4Network(f"{interface.ip}/32"), interface.network):
+            if net.prefixlen < 8 or any(net.subnet_of(p) for p in private):
+                continue
+            if not any(net.subnet_of(w) for w in wanted):
+                wanted = [w for w in wanted if not w.subnet_of(net)] + [net]
+    return sorted(str(n) for n in wanted)
+
+
 def agent_session(windows: WindowsHost, command: Sequence[str]) -> list[str]:
     """The session `airlock agent` starts: as the agent user, through its login shell (which
     waits for the marker too), in its home; a command, if given, runs through that shell."""
@@ -814,21 +854,75 @@ def agent_session(windows: WindowsHost, command: Sequence[str]) -> list[str]:
     return [*argv, "--", *command] if command else argv
 
 
+ADDRESSES_REFUSED = (
+    "refused: the Windows host's addresses cannot be read (Get-NetIPAddress), so they cannot be"
+    " added to the agent user's refused addresses. Nothing was started."
+)
+BLOCK_REFUSED = (
+    "refused: the Windows host's addresses could not be added to the agent user's refused"
+    " addresses (nft in the agent instance). Nothing was started. See `airlock doctor`."
+)
+
+
 def start_agent(
     windows: WindowsHost,
     run: Runner,
     start: Callable[[list[str]], int],
     out: Callable[[str], None],
     command: Sequence[str] = (),
+    environ: Mapping[str, str] | None = None,
 ) -> int:
     """`airlock agent`: start the agent instance (as root, so that no process of the agent user
-    exists before the marker), wait for its boot script's marker, and only then start the
-    agent's session. Without the marker: refused (exit 1), nothing started. Otherwise the
+    exists before the marker), wait for its boot script's marker, add the Windows host's own
+    addresses and networks to the agent user's refused addresses (WSL cannot see them in NAT
+    mode; on a network with public addresses no private range holds them), and only then start
+    the agent's session. Any step failing: refused (exit 1), nothing started. Otherwise the
     session's own exit code."""
     if not wait_ready(run, windows.agent_distribution):
         out(AGENT_REFUSED)
         return 1
+    interfaces = host_interfaces(run, os.environ if environ is None else environ)
+    if interfaces is None:
+        out(ADDRESSES_REFUSED)
+        return 1
+    blocks = host_blocks(interfaces)
+    if blocks:
+        family, table = agent_room.NFT_TABLE
+        added = run(
+            _inside(
+                windows.agent_distribution,
+                "root",
+                ["nft", "add", "element", family, table, agent_room.BLOCKED_SET,
+                 "{ " + ", ".join(blocks) + " }"],
+            )
+        )  # fmt: skip
+        if added.returncode != 0:
+            out(BLOCK_REFUSED)
+            return 1
+    shown = ", ".join(blocks) or "none beyond the private ranges"
+    out(f"the Windows host's addresses refused to the agent user: {shown}")
     return start(agent_session(windows, command))
+
+
+def privileged_status(done: CommandResult) -> str:
+    """OK when agent_room.PRIVILEGED_SCRIPT's listing names no file but the allowed ones and
+    ends with a scan of at least PRIVILEGED_MIN_SCANNED files."""
+    text = _decode_utf8(done.stdout) if done.returncode == 0 else None
+    if text is None or not text.endswith("\n"):
+        return WRONG
+    lines = text.splitlines()
+    last = lines[-1].split(" ")
+    if len(last) != 2 or last[0] != "scanned" or not last[1].isdigit():
+        return WRONG
+    if int(last[1]) < agent_room.PRIVILEGED_MIN_SCANNED:
+        return WRONG
+    for line in lines[:-1]:
+        words = line.split(" ", 2)
+        if len(words) != 3 or words[0] != "privileged":
+            return WRONG
+        if words[2] not in agent_room.PRIVILEGED_ALLOWED:
+            return WRONG
+    return OK
 
 
 def unexpected_listeners(text: str) -> list[str] | None:

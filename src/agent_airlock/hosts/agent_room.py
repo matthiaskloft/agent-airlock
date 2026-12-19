@@ -66,6 +66,112 @@ CLOSED_MOUNTS = (
     "/usr/lib/wsl/lib",
 )
 
+# Addresses the agent user may not reach, always: loopback (every instance's localhost
+# listeners, the shared namespace's own addresses), private and shared ranges (the Windows host
+# and the local network in WSL's NAT mode), link-local, multicast and reserved ranges. The boot
+# script adds what it finds at each start (NET_SCRIPT); `airlock agent` adds the Windows host's
+# own addresses and networks.
+PRIVATE4 = (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3",
+)  # fmt: skip
+# WSL's DNS resolver with DNS tunneling (the default in current WSL): an address on lo.
+DNS_TUNNEL = "10.255.255.254"
+BLOCKED_SET = "blocked4"
+DNS_SET = "dns4"
+# The rules. Only packets of sockets owned by the agent user's uid are evaluated
+# (`meta skuid 47000 jump agent`): a packet without a socket (a TCP reset, an ICMP error, a ping
+# reply, a late packet) matches no uid and passes untouched, like every other instance's. In
+# the agent chain: DNS only to the resolvers the boot script found (DNS_SET), nothing over lo,
+# no IPv6 at all, nothing to BLOCKED_SET, no other DNS, everything else (the internet) passes.
+# `reject` answers at once (a refusal, not a stall).
+NFT_RULES = (
+    "#!/usr/sbin/nft -f\n"
+    f"# Written by agent-airlock install; loaded by {BOOT_PATH} at every start of this\n"
+    "# instance. All WSL 2 instances share one network namespace: this table sees every\n"
+    "# instance's traffic and narrows only the agent user's (by uid). Changing it can undo the\n"
+    "# isolation.\n"
+    "add table inet airlock_agent\n"
+    "delete table inet airlock_agent\n"
+    "table inet airlock_agent {\n"
+    f"\tset {DNS_SET} {{\n"
+    "\t\ttype ipv4_addr\n"
+    "\t}\n"
+    f"\tset {BLOCKED_SET} {{\n"
+    "\t\ttype ipv4_addr\n"
+    "\t\tflags interval\n"
+    "\t\tauto-merge\n"
+    f"\t\telements = {{ {', '.join(PRIVATE4)} }}\n"
+    "\t}\n"
+    "\tchain output {\n"
+    "\t\ttype filter hook output priority 0; policy accept;\n"
+    f"\t\tmeta skuid {AGENT_UID} jump agent\n"
+    "\t}\n"
+    "\tchain agent {\n"
+    f"\t\tip daddr @{DNS_SET} udp dport 53 accept\n"
+    f"\t\tip daddr @{DNS_SET} tcp dport 53 accept\n"
+    '\t\toifname "lo" reject\n'
+    "\t\tmeta nfproto ipv6 reject\n"
+    f"\t\tip daddr @{BLOCKED_SET} reject\n"
+    "\t\tudp dport 53 reject\n"
+    "\t\ttcp dport 53 reject\n"
+    "\t\taccept\n"
+    "\t}\n"
+    "}\n"
+).encode("ascii")
+# Lines `nft list table` must show (whitespace collapsed) for doctor to find the rules loaded:
+# the hook, the jump for the agent's uid alone, the agent chain and its loopback refusal. The
+# rest of the table is compared through NFT_PATH's exact bytes; the self-test's attempts show
+# the effect.
+NFT_LOADED_LINES = (
+    "chain output {",
+    f"meta skuid {AGENT_UID} jump agent",
+    "chain agent {",
+    'oifname "lo" reject',
+)
+# Run by the boot script as root (python3 -I -c), after the resolver copy: prints nft commands
+# that add to the agent's sets what this start of the instance has: every gateway and on-link
+# network of /proc/net/route not already in a private range (in WSL's NAT mode all are; with
+# mirrored networking they are the real network's), and the IPv4 resolvers of the resolver
+# copy (DNS to those only). Always prints one harmless command, so the output is never empty.
+# No single quote in it.
+NET_SCRIPT = f"""
+import ipaddress, socket
+private = [ipaddress.ip_network(n) for n in "{" ".join(PRIVATE4)}".split()]
+def addr(word):
+    return socket.inet_ntoa(bytes.fromhex(word)[::-1])
+blocked, dns = set(), set()
+for line in open("/proc/net/route").read().splitlines()[1:]:
+    f = line.split()
+    if len(f) < 8:
+        continue
+    if addr(f[2]) != "0.0.0.0":
+        blocked.add(ipaddress.ip_network(addr(f[2]) + "/32"))
+    elif addr(f[1]) != "0.0.0.0":
+        blocked.add(ipaddress.ip_network(addr(f[1]) + "/" + addr(f[7]), strict=False))
+try:
+    for line in open("{RESOLV_COPY}"):
+        w = line.split()
+        if len(w) >= 2 and w[0] == "nameserver":
+            try:
+                a = ipaddress.ip_address(w[1])
+            except ValueError:
+                continue
+            if a.version == 4:
+                dns.add(str(a))
+except OSError:
+    pass
+def new(n):
+    return n.prefixlen >= 8 and not any(n.subnet_of(p) for p in private)
+extra = sorted(str(n) for n in blocked if new(n))
+print("add table inet airlock_agent")
+if extra:
+    print("add element inet airlock_agent {BLOCKED_SET} {{ " + ", ".join(extra) + " }}")
+if dns:
+    print("add element inet airlock_agent {DNS_SET} {{ " + ", ".join(sorted(dns)) + " }}")
+"""
+NET_PATH = "/run/airlock-agent-net.nft"
+
 # Run by the boot script as root (python3 -I -c): reads WSL's resolver file in the shared tmpfs,
 # which any user of any instance can replace, safely, and keeps only resolver lines. No single
 # quote in it: the boot script passes it in single quotes.
@@ -134,6 +240,9 @@ BOOT_SCRIPT = (
     "# 4 KiB, and only resolver lines are kept.\n"
     "# Opened once, without following a link or blocking on a pipe, checked on that descriptor.\n"
     f"python3 -I -c '{RESOLV_FILTER}'\n"
+    "# DNS only to the resolvers found, and this start's own networks refused (NET_SCRIPT).\n"
+    f"python3 -I -c '{NET_SCRIPT}' > {NET_PATH} || exit 1\n"
+    f"nft -f {NET_PATH} || exit 1\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     "  n=0\n"
     '  while mountpoint -q "$m" && [ "$n" -lt 20 ]; do\n'
@@ -142,7 +251,8 @@ BOOT_SCRIPT = (
     "  done\n"
     "done\n"
     f"if [ -f {RESOLV_COPY} ] && ! mountpoint -q /mnt/wsl; then\n"
-    f"  cp -P {RESOLV_COPY} /mnt/wsl/resolv.conf && chmod 0644 /mnt/wsl/resolv.conf\n"
+    f"  rm -f /mnt/wsl/resolv.conf && cp {RESOLV_COPY} /mnt/wsl/resolv.conf"
+    " && chmod 0644 /mnt/wsl/resolv.conf\n"
     "fi\n"
     "# WSL starts the first session while this script still runs (observed: the first command\n"
     "# after a start saw every share mounted and no rules). The agent user's shell waits for the\n"
@@ -163,7 +273,8 @@ BOOT_SCRIPT = (
 SHELL_SCRIPT = (
     "#!/bin/sh\n"
     "# Written by agent-airlock install: the agent user's login shell. It waits until the boot\n"
-    f"# script ({BOOT_PATH}) has closed WSL's shared channels, then runs /bin/sh.\n"
+    f"# script ({BOOT_PATH}) has closed WSL's shared channels, then runs /bin/sh with no new\n"
+    "# privileges (no set-uid program or file capability can raise them).\n"
     "n=0\n"
     f"while [ ! -e {READY_PATH} ]; do\n"
     "  n=$((n + 1))\n"
@@ -174,80 +285,67 @@ SHELL_SCRIPT = (
     "  fi\n"
     "  sleep 0.5\n"
     "done\n"
-    'exec /bin/sh "$@"\n'
+    'exec setpriv --no-new-privs /bin/sh "$@"\n'
 ).encode("ascii")
-
-# Addresses the agent user may not reach: loopback (every instance's localhost listeners, the
-# shared namespace's own addresses), private and shared ranges (the Windows host and the local
-# network), link-local, multicast and reserved ranges.
-_PRIVATE4 = (
-    "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,"
-    " 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3"
-)
-_PRIVATE6 = (
-    "::/127, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, fc00::/7, fec0::/10, fe80::/10, ff00::/8"
-)
-# WSL's DNS resolver with DNS tunneling (the default in current WSL): an address on lo.
-DNS_TUNNEL = "10.255.255.254"
-# The rules: everything not owned by the agent user passes. For the agent user: DNS over lo
-# only to WSL's tunneling resolver, nothing else over lo (every instance's listeners, on any of
-# the shared namespace's own addresses), DNS (port 53) to any other address (WSL's resolver is
-# the Windows host in NAT mode), nothing else to private ranges, everything else (the internet)
-# passes. `reject` gives a fast refusal, not a stall.
-NFT_RULES = (
-    "#!/usr/sbin/nft -f\n"
-    f"# Written by agent-airlock install; loaded by {BOOT_PATH} at every start of this\n"
-    "# instance. All WSL 2 instances share one network namespace: this table filters every\n"
-    "# instance's traffic and narrows only the agent user's (by uid). Changing it can undo the\n"
-    "# isolation.\n"
-    "add table inet airlock_agent\n"
-    "delete table inet airlock_agent\n"
-    "table inet airlock_agent {\n"
-    "\tchain output {\n"
-    "\t\ttype filter hook output priority 0; policy accept;\n"
-    f"\t\tmeta skuid != {AGENT_UID} accept\n"
-    f'\t\toifname "lo" ip daddr {DNS_TUNNEL} udp dport 53 accept\n'
-    f'\t\toifname "lo" ip daddr {DNS_TUNNEL} tcp dport 53 accept\n'
-    '\t\toifname "lo" reject\n'
-    "\t\tudp dport 53 accept\n"
-    "\t\ttcp dport 53 accept\n"
-    f"\t\tip daddr {{ {_PRIVATE4} }} reject\n"
-    f"\t\tip6 daddr {{ {_PRIVATE6} }} reject\n"
-    "\t\taccept\n"
-    "\t}\n"
-    "}\n"
-).encode("ascii")
-# Lines `nft list table` must show (whitespace collapsed) for doctor to find the rules loaded:
-# the hook, the exemption of every other uid, and the loopback refusal. The rest of the table is
-# compared through NFT_PATH's exact bytes; the self-test's attempts show the effect.
-NFT_LOADED_LINES = (
-    "chain output {",
-    f"meta skuid != {AGENT_UID} accept",
-    'oifname "lo" reject',
-)
 
 # --- scripts run by doctor (as root in the agent instance) ---------------------------------
 
-# Prints one line per set-uid or set-gid file on the root file system: "<owner> <mode> <path>".
-SETID_SCRIPT = (
-    "find / -xdev -type f \\( -perm -4000 -o -perm -2000 \\) -printf '%u %m %p\\n' 2>/dev/null;"
-    " echo end"
-)
-# Where a distribution's packages put set-uid programs; one anywhere else (a home, /tmp, /opt)
-# was not put there by a package.
-SETID_FOLDERS = ("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/", "/bin/", "/sbin/")
-# Set-uid programs refused all the same: pkexec gives root to a user a polkit rule allows, with
-# no password.
-# newuidmap and newgidmap let a user own processes and sockets under its subordinate ids, other
-# kernel uids than the one the rules match.
-SETID_REFUSED = ("pkexec", "newuidmap", "newgidmap")
+# Run as root (python3 -I -c PRIVILEGED_SCRIPT <strip|list>) on the root file system (other
+# file systems are not entered): every regular file with a set-uid or set-gid bit or a file
+# capability. "strip" removes them (install, once, after the upgrade); "list" only reports.
+# Prints "privileged <mode> <path>" for each, then "scanned <n>" (n: regular files looked at),
+# so that an empty listing is told apart from a scan that did not run.
+PRIVILEGED_SCRIPT = """\
+import os, stat, sys
+strip = sys.argv[1] == "strip"
+root = os.stat("/").st_dev
+scanned = 0
+for top, dirs, files in os.walk("/"):
+    keep = []
+    for d in dirs:
+        try:
+            if os.lstat(os.path.join(top, d)).st_dev == root:
+                keep.append(d)
+        except OSError:
+            pass
+    dirs[:] = keep
+    for name in files:
+        path = os.path.join(top, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_dev != root:
+            continue
+        scanned += 1
+        try:
+            os.getxattr(path, "security.capability", follow_symlinks=False)
+            caps = True
+        except OSError:
+            caps = False
+        if st.st_mode & (stat.S_ISUID | stat.S_ISGID) or caps:
+            print("privileged", oct(stat.S_IMODE(st.st_mode)), path)
+            if strip:
+                if caps:
+                    os.removexattr(path, "security.capability", follow_symlinks=False)
+                os.chmod(path, stat.S_IMODE(st.st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
+print("scanned", scanned)
+"""
+# Set-uid, set-gid or file-capability programs allowed in the agent instance: none. The agent
+# needs none, and each is a way to root if it has a flaw (sudo, su, mount, fusermount3,
+# snap-confine, polkit's helper, ...). A scan of fewer files than this did not cover the system.
+PRIVILEGED_ALLOWED: tuple[str, ...] = ()
+PRIVILEGED_MIN_SCANNED = 1000
 
 # --- scripts run by the self-test -----------------------------------------------------------
 
 # python3 -I -c CONNECT <kind> <address> <port> <tries> <message>, message "-" for none (wsl.exe
 # drops an empty argument; observed): one line, "connected",
 # "refused", "timeout", "absent" (a Unix socket path that does not exist) or "error <name>".
-# kind is "tcp" or "unix"; the address "gateway" means the default gateway of /proc/net/route
+# kind is "tcp", "udp" (sends the message or "ping", waits for an answer) or "unix"; an IPv6
+# address works for tcp and udp. PermissionError (a datagram the local rules drop at once) is
+# printed as "error PermissionError". The address "gateway" means the default gateway of
+# /proc/net/route
 # (the Windows host in WSL's NAT mode); kind "gateway" only prints that address. Tries are one
 # second apart; the first connection ends the tries.
 CONNECT = """\
@@ -273,6 +371,16 @@ for _ in range(int(tries)):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(3)
             s.connect(chr(0) + address[1:] if address.startswith("@") else address)
+        elif kind == "udp":
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            s = socket.socket(family, socket.SOCK_DGRAM)
+            s.settimeout(3)
+            s.connect((address, int(port)))
+            s.send((message if message != "-" else "ping").encode())
+            s.recv(16)
+            s.close()
+            result = "connected"
+            break
         else:
             s = socket.create_connection((address, int(port)), timeout=3)
         if message != "-":
@@ -292,36 +400,61 @@ for _ in range(int(tries)):
     time.sleep(1)
 print(result)
 """
-# python3 -I -c LISTEN <port> <seconds>: listens on 127.0.0.1:<port>, prints "ready" at once,
-# accepts until a connection sends "quit" or the time is up, then prints "accepted <n>" (the
-# connections that did not say quit).
+# python3 -I -c LISTEN <port> <seconds>: listens on <port> with TCP on 127.0.0.1 and ::1 (if
+# this host has IPv6 on lo) and with UDP on 127.0.0.1; prints "ready v6" or "ready no-v6" at
+# once; answers each datagram with "pong"; stops when a TCP connection sends "quit" or the time
+# is up, then prints "accepted tcp4=<n> tcp6=<n> udp=<n>" (what it accepted, quit excluded).
 LISTEN = """\
-import socket, sys, time
+import select, socket, sys, time
 port, seconds = int(sys.argv[1]), float(sys.argv[2])
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", port))
-s.listen(8)
-print("ready", flush=True)
+socks = {}
+t4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+t4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+t4.bind(("127.0.0.1", port))
+t4.listen(8)
+socks[t4] = "tcp4"
+try:
+    t6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    t6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    t6.bind(("::1", port))
+    t6.listen(8)
+    socks[t6] = "tcp6"
+except OSError:
+    pass
+u4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u4.bind(("127.0.0.1", port))
+socks[u4] = "udp"
+print("ready", "v6" if "tcp6" in socks.values() else "no-v6", flush=True)
+count = {"tcp4": 0, "tcp6": 0, "udp": 0}
 end = time.monotonic() + seconds
-count = 0
-while time.monotonic() < end:
-    s.settimeout(max(0.1, end - time.monotonic()))
-    try:
+done = False
+while not done and time.monotonic() < end:
+    ready, _, _ = select.select(list(socks), [], [], max(0.1, end - time.monotonic()))
+    for s in ready:
+        kind = socks[s]
+        if kind == "udp":
+            data, peer = s.recvfrom(64)
+            s.sendto(b"pong", peer)
+            count["udp"] += 1
+            continue
         c, _ = s.accept()
-    except socket.timeout:
-        break
-    c.settimeout(2)
-    try:
-        data = c.recv(16)
-    except OSError:
-        data = b""
-    c.close()
-    if data == b"quit":
-        break
-    count += 1
-print("accepted", count)
+        c.settimeout(2)
+        try:
+            data = c.recv(16)
+        except OSError:
+            data = b""
+        c.close()
+        if data == b"quit":
+            done = True
+        else:
+            count[kind] += 1
+print("accepted", " ".join(k + "=" + str(v) for k, v in count.items()))
 """
+# python3 -I -c SETUID_ID: what a set-uid program gives: the effective uid and NoNewPrivs.
+NNP_DIR = "/var/lib/airlock-selftest"
+NNP_PROGRAM = "/var/lib/airlock-selftest/id"
+NNP_LOOK = f"{NNP_PROGRAM} -u; grep NoNewPrivs /proc/self/status"
+
 # The WSLg sockets a user tries to connect to: paths in the file system (gone with the mounts),
 # and the X server's abstract socket (a name starting with @), which lives in the network
 # namespace all instances share, where no unmount and no netfilter rule reaches.

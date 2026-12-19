@@ -51,6 +51,7 @@ class LinuxWorld:
     shells: dict[str, str] = field(default_factory=dict)
     homes: dict[str, str] = field(default_factory=dict)  # useradd --home-dir
     home_mounted: bool = False  # the agent's boot script bind-mounted its home
+    setid_left: bool = False  # a set-uid file install did not strip (the image has some)
     log: list[tuple[str, ...]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -318,10 +319,11 @@ class LinuxWorld:
             return ok(json.dumps(info).encode())
         if cmd[:2] == ("getent", "shadow"):
             return ok("".join(f"{n}:!:19000:0:99999:7:::\n" for n in cmd[2:]).encode())
-        if cmd[:5] == ("env", "LC_ALL=C", "sudo", "-l", "-U"):
-            return ok(f"User {cmd[5]} is not allowed to run sudo on lab.\n".encode())
-        if cmd == ("sh", "-c", agent_room.SETID_SCRIPT):
-            return ok(b"root 4755 /usr/bin/su\nroot 4755 /usr/bin/passwd\nend\n")
+        if cmd[:4] == ("python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT):
+            left = b"privileged 0o4755 /usr/bin/sudo\n" if self.setid_left else b""
+            if cmd[4] == "strip":
+                self.setid_left = False
+            return ok(left + b"scanned 48211\n")
         if cmd == ("nft", "list", "table", *agent_room.NFT_TABLE):
             if not self.nft_loaded:
                 return fail(1)
@@ -338,8 +340,11 @@ class LinuxWorld:
             return (
                 ok(f"/dev/sdc[{agent_room.DATA_PATH}]\n".encode()) if self.home_mounted else fail(1)
             )
-        if cmd[0] == "ss":
-            return ok(b"")
+        if cmd[0] == "ss":  # systemd's own socket, as every running instance has
+            return ok(
+                b"u_str LISTEN 0 4096 /run/systemd/private 1234 * 0"
+                b' users:(("systemd",pid=1,fd=40))\n'
+            )
         if cmd[:2] == ("sh", "-c") and cmd[2] == SUDO_PROBE:
             return ok(b"present\n" if self.sudo_present else b"absent\n")
         if cmd[:2] == ("sudo", "-n"):

@@ -730,9 +730,14 @@ def doctor(windows: WindowsHost, run: Runner,
 def real_runner(argv: Sequence[str]) -> CommandResult: ...   # subprocess, 30 s timeout
 def wait_ready(run: Runner, dist: str) -> bool: ...  # the agent's boot-script marker, as root
 def agent_session(windows: WindowsHost, command: Sequence[str]) -> list[str]: ...
+def host_interfaces(run: Runner, environ: Mapping[str, str]) -> list[IPv4Interface] | None: ...
+def host_blocks(interfaces: Sequence[IPv4Interface]) -> list[str]: ...  # not in a private range
 def start_agent(windows: WindowsHost, run: Runner, start: Callable[[list[str]], int],
-                out: Callable[[str], None], command: Sequence[str] = ()) -> int: ...
-# `airlock agent`: wait_ready, else AGENT_REFUSED and 1; then start(agent_session(...)).
+                out: Callable[[str], None], command: Sequence[str] = (),
+                environ: Mapping[str, str] | None = None) -> int: ...
+# `airlock agent`: wait_ready, else AGENT_REFUSED and 1; the Windows host's addresses
+# (host_interfaces, else ADDRESSES_REFUSED and 1) added to the agent's refused set as root
+# (else BLOCK_REFUSED and 1); then start(agent_session(...)).
 ```
 
 Checks, always all of them and in this order. A check that cannot be made is `missing` if the
@@ -1086,10 +1091,12 @@ def agent_selftest(config: Config, host: Host, environ: Mapping[str, str] | None
 # AGENT_NAMES: agent_no_windows_drives, agent_cannot_write_mnt_wsl, agent_no_windows_programs,
 # agent_programs_counter_test, agent_probe_cleanup, runner_no_windows_programs,
 # runner_probe_cleanup, agent_no_wslg, agent_no_gpu_share, agent_no_local_listener,
-# agent_no_windows_host. `note` receives information lines that are not checks; `listen` opens
+# agent_no_windows_host, agent_no_new_privileges. Every attempt in the agent instance waits for
+# its marker first (not_run without it). `note` receives information lines that are not checks; `listen` opens
 # the listener on the Windows host, `port` is the runner listener's (random if None). The fixed
 # texts install writes into the agent instance and the scripts run there are in
-# agent_airlock.hosts.agent_room (BOOT_SCRIPT, NFT_RULES, AGENT_UID, CONNECT, LISTEN, ...).
+# agent_airlock.hosts.agent_room (BOOT_SCRIPT, NFT_RULES, NET_SCRIPT, PRIVILEGED_SCRIPT,
+# AGENT_UID, CONNECT, LISTEN, ...).
 ```
 
 The launch probe: module `agent_airlock.hosts.windows_probe` (conditions in
@@ -1102,7 +1109,7 @@ class Probe:
 
 @dataclass(frozen=True)
 class Launch:
-    verdict: str     # started, refused_vsock, refused_no_handler or not_run
+    verdict: str     # started, refused_vsock or not_run
     reason: str; returncode: int | None; seconds: float; stderr_tail: tuple[str, ...]
 
 def load_probe(host: Host, environ: Mapping[str, str]) -> Probe | str: ...  # str: why not

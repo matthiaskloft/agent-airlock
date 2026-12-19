@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from fakehost import ok
 
-from agent_airlock.hosts import agent_room
+from agent_airlock.hosts import agent_room, windows
 from agent_airlock.hosts import windows_probe as wp
 from agent_airlock.hosts import windows_selftest as ws
 from agent_airlock.hosts.windows import CommandResult
@@ -111,10 +111,18 @@ class ProbeInstance:
         return answer
 
 
+# The Windows host's IPv4 addresses (Get-NetIPAddress): its address in WSL's network, a public
+# one on the institute's network, loopback.
+ADDRESSES_ARGV = tuple(windows.addresses_argv(POWERSHELL))
+HOST_ADDRESSES = b"172.20.0.1/20\r\n203.0.113.7/24\r\n127.0.0.1/8\r\n"
+
+
 def windows_side(argv: tuple[str, ...], _stdin: bytes | None) -> CommandResult | None:
-    """PowerShell's answer for the probe's signature."""
+    """PowerShell's answers: the probe's signature, the host's addresses."""
     if argv == SIGNATURE_ARGV:
         return SIGNED
+    if argv == ADDRESSES_ARGV:
+        return CommandResult(0, HOST_ADDRESSES, b"")
     return None
 
 
@@ -128,8 +136,8 @@ def launch_argv(argv: tuple[str, ...]) -> tuple[str, str, str] | None:
 class FakeListener:
     """The self-test's listener on the Windows host."""
 
-    def __init__(self) -> None:
-        self.port = 50123
+    def __init__(self, port: int = 50123) -> None:
+        self.port = port
         self.count = 0
         self.closed = False
 
@@ -154,17 +162,31 @@ class Room:
     # The X server's abstract socket refuses the agent user (unknown on real WSL: CI shows).
     abstract_refused: bool = True
     gateway: str = "172.20.0.1"
+    # The Windows host's other addresses, as windows_side lists them; root reaches those in
+    # `reached` (the Windows firewall decides, per address).
+    others: tuple[str, ...] = ("203.0.113.7",)
+    reached: tuple[str, ...] = ("203.0.113.7",)
+    v6: bool = True  # IPv6 on lo: the listener also listens on ::1
+    # How the agent user's refusals arrive: "refused" (at once, as the rules promise) or
+    # "timeout" (the refusal's answer was lost, as round 9's review found on real WSL).
+    refusal: str = "refused"
+    nnp: bool = True  # the waiting shell sets no_new_privs
     marker: str | None = None
-    local_accepted: int = 0
+    local_accepted: dict[str, int] = field(default_factory=lambda: {"tcp4": 0, "tcp6": 0, "udp": 0})
     listener: FakeListener | None = None
+    listeners: dict[str, FakeListener] = field(default_factory=dict)
     quit: threading.Event = field(default_factory=threading.Event)
+    nnp_made: bool = False
 
     def listen(self, address: str) -> FakeListener | str:
-        assert address == self.gateway
+        assert address in (self.gateway, *self.others), address
         if not self.windows_listen:
             return f"cannot listen on {address} (OSError)"
-        self.listener = FakeListener()
-        return self.listener
+        made = FakeListener(50123 + len(self.listeners))
+        self.listeners[address] = made
+        if address == self.gateway:
+            self.listener = made
+        return made
 
     def handle(self, dist: str, user: str, cmd: tuple[str, ...]) -> CommandResult | None:
         agent = dist == self.agent_dist
@@ -184,24 +206,53 @@ class Room:
                 if agent and self.closed:
                     return ok(b"absent\n")
                 return ok(b"connected\n" if self.wslg else b"refused\n")
-            if address == "127.0.0.1":
+            if address in ("127.0.0.1", "::1"):
                 if narrowed:
-                    return ok(b"refused\n")
+                    return ok(f"{self.refusal}\n".encode())
+                if address == "::1" and not self.v6:
+                    return ok(b"error OSError\n")
                 if message == "quit":
                     self.quit.set()
                 else:
-                    self.local_accepted += 1
+                    key = "udp" if kind == "udp" else ("tcp6" if address == "::1" else "tcp4")
+                    self.local_accepted[key] += 1
                 return ok(b"connected\n")
-            assert address == self.gateway and self.listener is not None
-            assert int(port) == self.listener.port
-            if narrowed or not self.windows_open:
-                return ok(b"refused\n" if narrowed else b"timeout\n")
-            self.listener.count += 1
+            if ":" in address:  # a public IPv6 address
+                return ok(f"{self.refusal}\n".encode() if narrowed else b"error OSError\n")
+            made = self.listeners[address]
+            assert int(port) == made.port and kind == "tcp"
+            if narrowed:
+                return ok(f"{self.refusal}\n".encode())
+            open_here = self.windows_open and (address == self.gateway or address in self.reached)
+            if not open_here:
+                return ok(b"timeout\n")
+            made.count += 1
             return ok(b"connected\n")
         if cmd[:4] == ("python3", "-I", "-c", agent_room.LISTEN):
             assert not agent and user != "root"
             self.quit.wait(5)
-            return ok(f"ready\naccepted {self.local_accepted}\n".encode())
+            counts = " ".join(f"{k}={v}" for k, v in self.local_accepted.items())
+            return ok(f"ready {'v6' if self.v6 else 'no-v6'}\naccepted {counts}\n".encode())
+        if (
+            agent
+            and user == "root"
+            and cmd[:2] == ("sh", "-c")
+            and agent_room.NNP_PROGRAM in cmd[2]
+        ):
+            self.nnp_made = True
+            return ok()
+        if agent and cmd == (agent_room.SHELL_PATH, "-c", agent_room.NNP_LOOK):
+            assert self.nnp_made and user != "root"
+            look = (
+                f"{agent_room.AGENT_UID}\nNoNewPrivs:\t1\n" if self.nnp else "0\nNoNewPrivs:\t0\n"
+            )
+            return ok(look.encode())
+        if agent and cmd == (agent_room.NNP_PROGRAM, "-u"):
+            assert self.nnp_made and user != "root"
+            return ok(b"0\n")
+        if agent and cmd == ("rm", "-rf", "--", agent_room.NNP_DIR):
+            self.nnp_made = False
+            return ok()
         if cmd == ("sh", "-c", agent_room.GPU_SCRIPT):
             state = "absent" if agent and self.closed else "visible"
             return ok(f"/usr/lib/wsl/drivers {state}\n/usr/lib/wsl/lib {state}\n".encode())

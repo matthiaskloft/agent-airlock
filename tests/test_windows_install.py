@@ -75,6 +75,7 @@ class World:
     version: CommandResult = field(default_factory=lambda: ok(VERSION_OUT))
     fail_on: str | None = None  # a word: the first command holding it fails
     sudo_present: bool = False  # a minimal image has no sudo
+    setid_left: bool = False  # the image has set-uid files (real images do)
     grep_code: int | None = None  # the answer of the sub-id probes, if not the default
     probes: dict[str, ProbeInstance] = field(default_factory=dict)
     room: Room = field(default_factory=lambda: Room(agent_dist=AGENT_D))
@@ -85,7 +86,12 @@ class World:
 
     def new_instance(self, name: str) -> LinuxWorld:
         # systemd starts only once wsl.conf asks for it and the instance has been restarted.
-        world = LinuxWorld(systemd=False, sudo_present=self.sudo_present, grep_code=self.grep_code)
+        world = LinuxWorld(
+            systemd=False,
+            sudo_present=self.sudo_present,
+            grep_code=self.grep_code,
+            setid_left=self.setid_left,
+        )
         self.listed.append(name)
         self.instances[name] = world
         self.probes[name] = ProbeInstance()
@@ -239,7 +245,9 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
     apt = (*inside, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
     hardening = [
         (*apt, "update"),
+        (*apt, "upgrade", "--yes"),
         (*apt, "install", "--yes", "--no-install-recommends", *agent_room.AGENT_PACKAGES),
+        (*inside, "python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "strip"),
         (*inside, "tee", agent_room.NFT_PATH),
         (*inside, "chown", "root:root", agent_room.NFT_PATH),
         (*inside, "chmod", "0644", agent_room.NFT_PATH),
@@ -685,7 +693,6 @@ def test_commands_are_lists_and_no_shell_is_used() -> None:
             # The shells are doctor's fixed probes, texts of the kit.
             assert argv[8:] in {
                 ("sh", "-c", SUDO_PROBE),
-                ("sh", "-c", agent_room.SETID_SCRIPT),
             }, argv
 
 
@@ -881,3 +888,29 @@ def test_a_kept_agent_instance_needs_no_probe() -> None:
     code, lines, _ = run_install(host)
     assert code == 0, lines
     assert not any("counter-test" in line for line in lines)
+
+
+def test_a_failed_import_is_not_offered_for_removal() -> None:
+    """Round 9: an instance counts as created only once its import ran; a failed import (or a
+    name that appeared after planning) gets no unregister advice."""
+    world = World()
+
+    def no_import(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return fail(1) if argv[:2] == ("wsl.exe", "--import") else None
+
+    host = FakeHost(
+        responders=[no_import, world.responder],
+        hashes={IMAGE_FILE: SHA},
+        files={PROBE_SRC: PROBE_DATA},
+    )
+    code, lines, _ = run_install(host, apply=True)
+    assert code != 0
+    assert not any("--unregister" in line for line in lines), lines
+
+
+def test_the_agent_instance_is_upgraded_once_and_stripped() -> None:
+    world = World(setid_left=True)
+    code, lines, _ = run_install(make(world), apply=True)
+    assert code == 0, lines
+    assert not world.instances[AGENT_D].setid_left
+    assert any("upgrade every package in lab-agents, once" in line for line in lines)

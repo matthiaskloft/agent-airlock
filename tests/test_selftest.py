@@ -18,6 +18,7 @@ from linuxworld import LinuxWorld, LocalLinux
 from test_linux_install import EXPECTED, provisioned
 from test_linux_install import TARGET as PROVISIONED_TARGET
 from wslprobe import (
+    ADDRESSES_ARGV,
     ENVIRON,
     POWERSHELL,
     PROBE_DATA,
@@ -427,7 +428,7 @@ def run_windows(
         assert "--unregister" not in argv and "--import" not in argv
         assert "cmd.exe" not in argv
         if POWERSHELL in argv:
-            assert argv == SIGNATURE_ARGV
+            assert argv in (SIGNATURE_ARGV, ADDRESSES_ARGV)
     if reasons is not None:
         reasons.update({r.name: r.reason for r in results})
     return {r.name: r.status for r in results}
@@ -450,7 +451,8 @@ def test_windows_selftest_all_ok() -> None:
     assert notes[7].startswith("lab-agents: launch probe stderr | <3>WSL (137 - ) ERROR")
     assert notes[8] == "lab-runner: launch probe: refused_vsock, exit 1 after 10 s"
     assert any(
-        n.startswith("listener on 127.0.0.1:40123 in the runner instance: root") for n in notes
+        n.startswith("listener on port 40123 in the runner instance (IPv6 on lo: yes): root")
+        for n in notes
     )
 
 
@@ -861,12 +863,12 @@ def test_counter_tests_that_fail_make_the_attempt_prove_nothing() -> None:
     assert reasons["agent_no_windows_host"] == ws.FIREWALL_NOTE
     assert "the Windows firewall did the blocking" in ws.FIREWALL_NOTE
     assert "kit's own rule was not shown" in ws.FIREWALL_NOTE
-    # Root and the agent user both blocked, but the agent's own rules missing: still ok here
-    # (only the firewall was shown), with the same note.
+    # Root and the agent user both blocked, but the agent's own rules missing: the agent user's
+    # attempt times out instead of a refusal at once, so the kit's rule is shown missing.
     reasons.clear()
     statuses = run_windows(room=Room(windows_open=False, rules=False), reasons=reasons)
-    assert statuses["agent_no_windows_host"] == "ok"
-    assert reasons["agent_no_windows_host"] == ws.FIREWALL_NOTE
+    assert statuses["agent_no_windows_host"] == "failed"
+    assert "timed out" in reasons["agent_no_windows_host"]
     statuses = run_windows(room=Room(windows_listen=False))
     assert statuses["agent_no_windows_host"] == "not_run"  # mirrored networking
 
@@ -901,7 +903,7 @@ def test_the_local_listener_counts_the_agent_users_connection() -> None:
 
     def lying(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
         if argv[-6:-2] == ("python3", "-I", "-c", agent_room.LISTEN):
-            return ok(b"ready\naccepted 2\n")
+            return ok(b"ready v6\naccepted tcp4=2 tcp6=1 udp=1\n")
         return None
 
     statuses = run_windows(lying)
@@ -927,10 +929,75 @@ def test_the_windows_listener_counts_connections() -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["CONNECT", "LISTEN", "GPU_SCRIPT", "MARKER_SCRIPT", "SETID_SCRIPT"],
+    ["CONNECT", "LISTEN", "GPU_SCRIPT", "MARKER_SCRIPT", "PRIVILEGED_SCRIPT", "NNP_LOOK"],
 )
 def test_scripts_passed_as_arguments_survive_a_windows_command_line(name: str) -> None:
     """A NUL ends a Windows command-line argument, and wsl.exe drops an empty one (observed):
     every script passed on the command line is printable ASCII, newlines and tabs."""
     text = getattr(agent_room, name)
     assert text and all(c in "\n\t" or " " <= c <= "~" for c in text), name
+
+
+def test_a_refusal_that_times_out_fails_the_listener_and_windows_host_checks() -> None:
+    """Round 9: the rules promise a refusal at once; a lost refusal (a timeout) fails."""
+    reasons: dict[str, str] = {}
+    statuses = run_windows(room=Room(refusal="timeout"), reasons=reasons)
+    assert statuses["agent_no_local_listener"] == "failed"
+    assert statuses["agent_no_windows_host"] == "failed"
+    assert "timed out" in reasons["agent_no_local_listener"]
+
+
+def test_udp_and_ipv6_on_lo_are_attempted_and_counted() -> None:
+    notes: list[str] = []
+    room = Room()
+    statuses = run_windows(room=room, notes=notes)
+    assert statuses["agent_no_local_listener"] == "ok"
+    assert room.local_accepted == {"tcp4": 1, "tcp6": 1, "udp": 1}  # root's, one each
+    # Without IPv6 on lo, ::1 is left out and said so.
+    reasons: dict[str, str] = {}
+    statuses = run_windows(room=Room(v6=False), reasons=reasons)
+    assert statuses["agent_no_local_listener"] == "ok"
+    assert "::1 was not tried" in reasons["agent_no_local_listener"]
+
+
+def test_every_address_of_the_windows_host_is_attempted() -> None:
+    reasons: dict[str, str] = {}
+    room = Room()
+    statuses = run_windows(room=room, reasons=reasons)
+    assert statuses["agent_no_windows_host"] == "ok"
+    assert set(room.listeners) == {"172.20.0.1", "203.0.113.7"}
+    assert all(m.count == 1 for m in room.listeners.values())  # root's, the counter-test
+    assert "203.0.113.7" in reasons["agent_no_windows_host"]
+    # The firewall refuses root on the public address only: ok, with a note naming it.
+    reasons.clear()
+    statuses = run_windows(room=Room(reached=()), reasons=reasons)
+    assert statuses["agent_no_windows_host"] == "ok"
+    assert "on 203.0.113.7 root is refused too" in reasons["agent_no_windows_host"]
+
+
+def test_a_set_uid_program_raises_nothing_in_the_agents_session() -> None:
+    room = Room()
+    statuses = run_windows(room=room)
+    assert statuses["agent_no_new_privileges"] == "ok"
+    assert not room.nnp_made  # the set-uid copy is removed again
+    statuses = run_windows(room=Room(nnp=False))
+    assert statuses["agent_no_new_privileges"] == "failed"
+
+
+def test_every_agent_attempt_waits_for_the_marker() -> None:
+    """WSL may stop the idle agent instance between checks: each attempt waits for the
+    marker first, and one that cannot is not_run, not a false result."""
+    waits: list[int] = []
+
+    def no_marker(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if argv[-3:] == ("test", "-e", agent_room.READY_PATH):
+            waits.append(1)
+            return CommandResult(1, b"", b"")
+        return None
+
+    statuses = run_windows(no_marker)
+    runner_side = ws.AGENT_NAMES[5:7]  # attempted in the runner instance: no marker needed
+    assert {n: s for n, s in statuses.items() if n not in runner_side} == {
+        n: "not_run" for n in ws.AGENT_NAMES if n not in runner_side
+    }
+    assert len(waits) > 40 * 5  # it waited before each attempt

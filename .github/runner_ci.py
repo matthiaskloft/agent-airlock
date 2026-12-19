@@ -11,11 +11,13 @@ Usage:
   runner_ci.py probe-signature                         (what the probe's check sees)
   runner_ci.py windows-pull-image <config.toml>         (the pinned image, as the owner pulls it)
   runner_ci.py image-id ref|id                          (the pinned test image)
-  runner_ci.py expect <open checks, comma-separated or -> -- <command...>
+  runner_ci.py expect <open checks, comma-separated or -> <names> -- <command...>
+                                  names: windows-doctor, windows-selftest, linux-selftest
 
-`expect` runs an owner's command, prints all it printed, and passes only if every check line
-(`<status> <name>`) is ok except exactly the named open ones, which must not be ok: a known gap
-(WSL's own shares, owner decision pending) stays visible in the log and is proved to be found.
+`expect` runs an owner's command, prints all it printed, and passes only if it printed every
+check of <names> exactly once and no other, each `ok` except exactly the named open ones (which
+must not be ok), and exited 0 (1 when a check is open): a known gap (WSL's own shares) stays
+visible in the log and is proved to be found.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from agent_airlock import selftest
 from agent_airlock.config import Config, load_config
 from agent_airlock.hosts import (
     windows,
@@ -147,27 +150,57 @@ def probe_signature(host: RealHost) -> int:
 _CHECK_LINE = re.compile(r"(ok|failed|not_run|missing|wrong) +([a-z0-9_]+)(:.*)?")
 
 
-def expect(open_names: set[str], command: list[str]) -> int:
+# The exact check names each owner's command must print.
+NAMES = {
+    "windows-doctor": (*windows.ALL_CHECK_NAMES, "project_config_is_installed"),
+    "windows-selftest": (
+        *windows_selftest.AGENT_NAMES,
+        "runner_host",
+        *selftest.RUNNER_NAMES,
+        *selftest.CONTAINER_NAMES,
+        *selftest.FLOW_NAMES,
+    ),
+    "linux-selftest": (
+        "runner_host",
+        *selftest.RUNNER_NAMES,
+        *selftest.CONTAINER_NAMES,
+        *selftest.FLOW_NAMES,
+    ),
+}
+
+
+def expect(open_names: set[str], names: tuple[str, ...], command: list[str]) -> int:
     done = subprocess.run(command, capture_output=True, check=False)
     text = done.stdout.decode("utf-8", "replace")
     print(text, end="")
     print(done.stderr.decode("utf-8", "replace"), end="", file=sys.stderr)
     seen: dict[str, str] = {}
+    order: list[str] = []
     for line in text.splitlines():
         match = _CHECK_LINE.fullmatch(line.strip())
         if match is not None:
             seen[match.group(2)] = match.group(1)
+            order.append(match.group(2))
     bad = [n for n, s in seen.items() if s != "ok" and n not in open_names]
     # CI's firewall rule lets root reach the Windows host: the full proof must run here, not the
     # firewall-only ok an owner's machine usually gives.
-    if windows_selftest.FIREWALL_NOTE in text:
+    if windows_selftest.FIREWALL_NOTE in text or "the kit's own rule was not shown" in text:
         bad.append("agent_no_windows_host (firewall only; the kit's rule was not shown)")
     unseen = [n for n in open_names if n not in seen]
     closed = [n for n in open_names if seen.get(n) == "ok"]
-    print(f"== exit {done.returncode}; {len(seen)} checks")
+    # The exit code an owner sees: 0 when every check is ok, 1 when a named one is open.
+    want_code = 1 if open_names else 0
+    missing = [n for n in names if n not in seen]
+    extra = [n for n in seen if n not in names]
+    twice = sorted({n for n in order if order.count(n) > 1})
+    print(f"== exit {done.returncode} (expected {want_code}); {len(seen)} checks")
     print(f"== open as expected (tolerated, visible): {sorted(open_names) or 'none'}")
-    if bad or unseen or closed or not seen:
-        print(f"== FAILED: not ok {bad}; expected open but absent {unseen}; now ok {closed}")
+    if bad or unseen or closed or missing or extra or twice or done.returncode != want_code:
+        print(
+            f"== FAILED: not ok {bad}; expected open but absent {unseen}; now ok {closed};"
+            f" missing {missing}; unexpected {extra}; twice {twice};"
+            f" exit {done.returncode} not {want_code}"
+        )
         return 1
     return 0
 
@@ -175,9 +208,9 @@ def expect(open_names: set[str], command: list[str]) -> int:
 def main(argv: list[str]) -> int:
     command, args = argv[0], argv[1:]
     if command == "expect":
-        names = set() if args[0] == "-" else set(args[0].split(","))
-        assert args[1] == "--"
-        return expect(names, args[2:])
+        open_names = set() if args[0] == "-" else set(args[0].split(","))
+        assert args[2] == "--"
+        return expect(open_names, NAMES[args[1]], args[3:])
     host = RealHost()
     if command == "write-config":
         wheel = Path(args[0])

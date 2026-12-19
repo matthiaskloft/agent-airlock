@@ -168,10 +168,9 @@ def run_steps(
                 )
             out(f"done: step {number}: {step.title}")
             continue
-        if step.instance and step.instance not in touched:
-            touched.append(step.instance)
         if step.action is not None:
             step.action(host, out)
+            _touch(touched, step)
             out(f"done: step {number}: {step.title}")
             continue
         done = host.run(list(step.argv), stdin=step.stdin, timeout=step.timeout)
@@ -184,11 +183,20 @@ def run_steps(
                 f"failed: step {number}: {step.title}: exit code {done.returncode}",
             )
         if step.require is not None and not step.require(done.stdout):
+            _touch(touched, step)
             return Outcome(
                 EXIT_REFUSED,
                 touched,
                 f"refused: step {number}: {step.title}: its output does not show"
                 f" {step.require_text}",
             )
+        _touch(touched, step)
         out(f"done: step {number}: {step.title}")
     return Outcome(EXIT_OK, touched)
+
+
+def _touch(touched: list[str], step: Step) -> None:
+    """An instance counts as changed by this run only once a step on it has succeeded: a failed
+    import made nothing (and the name may be someone else's)."""
+    if step.instance and step.instance not in touched:
+        touched.append(step.instance)

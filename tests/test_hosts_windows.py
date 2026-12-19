@@ -39,15 +39,17 @@ NFT_LISTING = (
     "table inet airlock_agent {\n"
     "\tchain output {\n"
     "\t\ttype filter hook output priority filter; policy accept;\n"
-    f"\t\tmeta skuid != {AGENT_UID} accept\n"
+    f"\t\tmeta skuid {AGENT_UID} jump agent\n"
+    "\t}\n"
+    "\tchain agent {\n"
     '\t\toifname "lo" reject\n'
     "\t\taccept\n"
     "\t}\n"
     "}\n"
 ).encode()
 SHADOW = b"root:*:19000:0:99999:7:::\nalice:!:19000:0:99999:7:::\n"
-SUDO_LIST = b"User alice is not allowed to run sudo on lab.\n"
-SETID = b"root 4755 /usr/bin/su\nroot 4755 /usr/bin/passwd\nroot 2755 /usr/sbin/unix_chkpwd\nend\n"
+# agent_room.PRIVILEGED_SCRIPT's listing after install removed every set-uid bit.
+SETID = b"scanned 48211\n"
 # `ss -H -l -n -p -t -u -x` in the runner instance: systemd-resolved's stub only.
 LISTENERS = (
     b'udp UNCONN 0 0 127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=80,fd=19))\n'
@@ -112,6 +114,7 @@ def fail(code: int = 1, out: bytes = b"") -> CommandResult:
     return CommandResult(code, out, b"")
 
 
+PRIVILEGED_LIST = ["python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "list"]
 VAULT_PROBE = ["find", agent_room.VAULT_PATH, "-maxdepth", "0", "-type", "d", "-user", "root",
                "-group", "root", "-perm", "0700", "-print"]  # fmt: skip
 DATA_PROBE = ["find", agent_room.DATA_PATH, "-maxdepth", "0", "-type", "d", "-user", AGENT_U,
@@ -156,7 +159,6 @@ class Fake:
     loaded: CommandResult = field(default_factory=lambda: ok(NFT_LISTING))
     uid_taken: CommandResult = field(default_factory=lambda: fail(2))
     shadow: CommandResult = field(default_factory=lambda: ok(SHADOW))
-    sudo_list: CommandResult = field(default_factory=lambda: ok(SUDO_LIST))
     setid: CommandResult = field(default_factory=lambda: ok(SETID))
     listeners: CommandResult = field(default_factory=lambda: ok(LISTENERS))
     subuid: CommandResult = field(default_factory=lambda: ok(b"bob:100000:65536\n"))
@@ -243,9 +245,7 @@ class Fake:
             return self.uid_taken
         if cmd[:2] == ["getent", "shadow"]:
             return self.shadow
-        if cmd == ["env", "LC_ALL=C", "sudo", "-l", "-U", AGENT_U]:
-            return self.sudo_list
-        if cmd == ["sh", "-c", agent_room.SETID_SCRIPT]:
+        if cmd == PRIVILEGED_LIST:
             return self.setid
         if cmd == ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"]:
             return self.listeners
@@ -795,8 +795,7 @@ ALLOWED_INSIDE = [
     ["nft", "list", "table", "inet", "airlock_agent"],
     ["getent", "passwd", str(AGENT_UID)],
     ["getent", "shadow", "root", "{user}"],
-    ["env", "LC_ALL=C", "sudo", "-l", "-U", "{user}"],
-    ["sh", "-c", agent_room.SETID_SCRIPT],
+    PRIVILEGED_LIST,
     ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"],
     ["cat", "/etc/subuid"],
     ["cat", "/etc/subgid"],
@@ -921,32 +920,31 @@ def test_the_runner_checks_are_the_linux_doctor_checks() -> None:
 
 
 @pytest.mark.parametrize(
-    ("line", "found"),
+    "listing",
     [
-        (b"root 4755 /srv/tools/sh\n", True),  # not where packages put programs
-        (b"alice 4755 /usr/bin/su\n", True),  # not root's
-        (b"root 4777 /usr/bin/su\n", True),  # writable by others
-        (b"root 4755 /usr/bin/pkexec\n", True),  # root through polkit, no password
-        (b"root 4755 /usr/bin/newuidmap\n", True),  # sockets under subordinate ids
-        (b"root 4755 /usr/lib/openssh/ssh-keysign\n", False),
+        b"privileged 0o4755 /usr/bin/sudo\nscanned 48211\n",  # sudo is refused outright
+        b"privileged 0o4755 /usr/lib/openssh/ssh-keysign\nscanned 48211\n",  # none allowed
+        b"privileged 0o755 /usr/bin/ping\nscanned 48211\n",  # a file capability
+        b"",  # a scan that printed nothing is not a clean system
+        b"scanned 12\n",  # too few files: not the whole system
+        b"privileged 0o4755 /usr/bin/su\n",  # cut short: no count
+        b"scanned many\n",
     ],
 )
-def test_route_to_root_by_setid_programs(line: bytes, found: bool) -> None:
-    s = statuses(Fake(setid=ok(line + b"end\n")))
-    assert (s["agent_no_route_to_root"] == "wrong") is found
+def test_route_to_root_by_privileged_files(listing: bytes) -> None:
+    assert statuses(Fake(setid=ok(listing)))["agent_no_route_to_root"] == "wrong"
+
+
+def test_route_to_root_with_locked_passwords_and_no_privileged_file_is_ok() -> None:
+    assert statuses(Fake())["agent_no_route_to_root"] == "ok"
+    assert agent_room.PRIVILEGED_ALLOWED == ()
 
 
 @pytest.mark.parametrize(
     "fake",
     [
-        Fake(
-            sudo_list=ok(
-                b"User alice may run the following commands on lab:\n"
-                b"    (ALL) NOPASSWD: /usr/bin/apt\n"
-            )
-        ),
         Fake(shadow=ok(b"root:$6$salt$hash:1::::::\nalice:!:1::::::\n")),  # su with a password
-        Fake(setid=ok(b"root 4755 /usr/bin/su\n")),  # the list was cut short
+        Fake(setid=fail(1)),  # the scan did not run
     ],
 )
 def test_route_to_root_other_faults(fake: Fake) -> None:
@@ -1009,11 +1007,18 @@ def test_absent_subordinate_id_tables_are_fine() -> None:
     assert statuses(Fake(subuid=fail(1)))["agent_uid_unique"] == "ok"
 
 
-def test_rules_refuse_dns_over_lo_but_to_the_tunnel() -> None:
+def test_rules_evaluate_the_agents_sockets_only_and_dns_only_to_the_resolvers() -> None:
     rules = agent_room.NFT_RULES.decode()
-    lo_reject = rules.index('oifname "lo" reject')
-    assert rules.index(f'oifname "lo" ip daddr {agent_room.DNS_TUNNEL} udp dport 53') < lo_reject
-    assert lo_reject < rules.index("\t\tudp dport 53 accept")
+    output = rules[rules.index("chain output {") : rules.index("chain agent {")]
+    # A positive match: a packet without a socket matches no uid and is never evaluated.
+    assert f"meta skuid {AGENT_UID} jump agent" in output and "!=" not in rules
+    assert "reject" not in output
+    agent = rules[rules.index("chain agent {") :]
+    lo_reject = agent.index('oifname "lo" reject')
+    assert agent.index("ip daddr @dns4 udp dport 53 accept") < lo_reject
+    assert lo_reject < agent.index("meta nfproto ipv6 reject") < agent.index("@blocked4 reject")
+    assert agent.index("@blocked4 reject") < agent.index("udp dport 53 reject")
+    assert "udp dport 53 accept" not in agent.replace("ip daddr @dns4 udp dport 53 accept", "")
     boot = agent_room.BOOT_SCRIPT.decode()
     # The marker comes last, only after the rules and the unmounts are verified.
     assert boot.index("nft list table inet airlock_agent") < boot.index(agent_room.READY_PATH)
@@ -1102,21 +1107,34 @@ def test_the_home_mount_is_allowed_in_the_agent_instance_only() -> None:
     assert s["runner_no_shared_mounts"] == "wrong"
 
 
+ENV_WIN = {"SystemRoot": "C:\\Windows"}
+ADDRESSES = b"172.21.208.1/20\r\n203.0.113.7/24\r\n127.0.0.1/8\r\n10.1.0.4/16\r\n"
+
+
 def test_airlock_agent_waits_for_the_marker_then_starts_the_session() -> None:
-    fake = Fake(ready=fail(1))
-    answers = iter([fail(1), fail(1), ok()])
-    started: list[list[str]] = []
+    calls: list[list[str]] = []
+    marker = iter([fail(1), fail(1), ok()])
 
     def run(argv: Sequence[str]) -> CommandResult:
-        fake.calls.append(list(argv))
-        return next(answers)
+        calls.append(list(argv))
+        if argv[-2:] == ["-e", agent_room.READY_PATH]:
+            return next(marker)
+        if "Get-NetIPAddress" in argv[-1]:
+            return ok(ADDRESSES)
+        return ok()
 
-    code = windows.start_agent(HOST, run, lambda a: started.append(a) or 7, print, ["claude"])
-    assert code == 7  # the session's own exit code
-    # Only root asked, before the agent user's session: no process of it before the marker.
-    assert all(
-        c[3:5] == ["-u", "root"] and c[-2:] == ["-e", agent_room.READY_PATH] for c in fake.calls
+    started: list[list[str]] = []
+    code = windows.start_agent(
+        HOST, run, lambda a: started.append(a) or 7, print, ["claude"], ENV_WIN
     )
+    assert code == 7  # the session's own exit code
+    # Only root acts in the instance before the agent user's session: no process of it before
+    # the marker. The Windows host's public address and network are refused to the agent user.
+    inside = [c for c in calls if c[0] == "wsl.exe"]
+    assert all(c[3:5] == ["-u", "root"] for c in inside)
+    assert inside[-1][8:] == [
+        "nft", "add", "element", "inet", "airlock_agent", "blocked4", "{ 203.0.113.0/24 }"
+    ]  # fmt: skip
     assert started == [
         ["wsl.exe", "-d", AGENT_D, "-u", AGENT_U, "--cd", agent_room.HOME_PATH, "--", "claude"]
     ]
@@ -1137,3 +1155,48 @@ def test_airlock_agent_without_a_command_starts_the_login_shell() -> None:
     assert windows.agent_session(HOST, []) == [
         "wsl.exe", "-d", AGENT_D, "-u", AGENT_U, "--cd", agent_room.HOME_PATH
     ]  # fmt: skip
+
+
+def test_the_windows_hosts_addresses_are_refused_unless_a_private_range_holds_them() -> None:
+    import ipaddress
+
+    found = [ipaddress.IPv4Interface(x) for x in ("203.0.113.7/24", "10.1.0.4/16", "192.0.2.8/32")]
+    assert windows.host_blocks(found) == ["192.0.2.8/32", "203.0.113.0/24"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (fail(1), "ADDRESSES_REFUSED"),
+        (ok(b"not an address\r\n"), "ADDRESSES_REFUSED"),
+    ],
+)
+def test_airlock_agent_refuses_when_the_hosts_addresses_cannot_be_read(
+    answer: CommandResult, said: str
+) -> None:
+    lines: list[str] = []
+    started: list[list[str]] = []
+
+    def run(argv: Sequence[str]) -> CommandResult:
+        return answer if "Get-NetIPAddress" in argv[-1] else ok()
+
+    code = windows.start_agent(HOST, run, started.append, lines.append, (), ENV_WIN)  # type: ignore[arg-type,func-returns-value]
+    assert code == 1 and started == [] and lines == [getattr(windows, said)]
+
+
+def test_airlock_agent_refuses_when_the_addresses_cannot_be_added() -> None:
+    lines: list[str] = []
+
+    def run(argv: Sequence[str]) -> CommandResult:
+        if "Get-NetIPAddress" in argv[-1]:
+            return ok(ADDRESSES)
+        return fail(1) if "nft" in argv else ok()
+
+    code = windows.start_agent(HOST, run, lambda a: 0, lines.append, (), ENV_WIN)
+    assert code == 1 and lines == [windows.BLOCK_REFUSED]
+
+
+def test_runner_listeners_need_a_line_with_a_process() -> None:
+    assert statuses(Fake(listeners=ok(b"")))["runner_no_listeners"] == "wrong"
+    plain = b"tcp LISTEN 0 128 127.0.0.1:631 0.0.0.0:*\n"
+    assert statuses(Fake(listeners=ok(plain)))["runner_no_listeners"] == "wrong"
