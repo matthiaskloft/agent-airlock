@@ -189,12 +189,21 @@ KIT_PATHS = (KIT_DIR, CONFIG_DIR, LAUNCHER)  # root's alone: the runner user wri
 
 
 def find_loose() -> tuple[str, ...]:
-    """Prints the first path of the kit not owned by root or writable by group or others.
+    """Prints the first path of the kit not owned by root or writable by group or others, or a
+    symbolic link that may lead out of the kit.
 
     A symbolic link's own mode is always 0777 and means nothing (the virtual environment has
-    links such as bin/python), so links are checked for their owner only."""
-    return ("find", *KIT_PATHS, "(", "!", "-user", "root", "-o", "(", "!", "-type", "l",
-            "-perm", "/022", ")", ")", "-print", "-quit")  # fmt: skip
+    links such as bin/python), so a link is checked for its owner and its target: `find` never
+    follows links, so a link is allowed only where it cannot lead to a file the runner user may
+    change: relative without `..` (it stays inside the kit, whose every file this same command
+    checks), or absolute into `/usr` (the system's Python, root's by the distribution). Any
+    other link (absolute elsewhere, or with `..`) is printed. `-lname` matches without treating
+    `/` specially, so `/usr/*` covers every depth."""
+    return ("find", *KIT_PATHS, "(", "!", "-user", "root",
+            "-o", "(", "!", "-type", "l", "-perm", "/022", ")",
+            "-o", "(", "-type", "l", "(", "-lname", "/*", "!", "-lname", "/usr/*",
+            "-o", "-lname", "*..*", ")", ")",
+            ")", "-print", "-quit")  # fmt: skip
 
 
 def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:

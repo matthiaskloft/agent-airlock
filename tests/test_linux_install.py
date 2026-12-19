@@ -242,6 +242,36 @@ def test_existing_user_and_subids_are_kept() -> None:
     assert b"uid=1500,gid=1500" in world.files[linux.OUTPUT_UNIT_PATH]
 
 
+def test_a_range_kept_under_the_numeric_uid_is_not_added_to() -> None:
+    """usermod --add-subuids adds a range: a table that already holds the user's, recorded by
+    uid, must get no step (Codex review)."""
+    world = LinuxWorld(users={USER: 1500}, subuid={"1500": (200000, 65536)}, subgid={})
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    assert world.subuid == {"1500": (200000, 65536)}  # untouched, no second range
+    assert USER in world.subgid
+    assert statuses(host)["subids"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("target", "found"),
+    [
+        ("/usr/bin/python3", False),  # the system's Python, as venv makes it
+        ("python", False),  # inside the kit
+        ("/tmp/elsewhere/airlock.py", True),  # absolute outside /usr
+        ("../../../tmp/x", True),  # climbs out
+        ("/usr/../tmp/x", True),
+    ],
+)
+def test_a_kit_link_that_may_lead_out_is_loose(target: str, found: bool) -> None:
+    """find never follows links: a root-owned link into a folder the runner may write would
+    pass an owner and mode check (Codex review). Such links are reported instead."""
+    world, host = provisioned()
+    world.links[f"{linux.VENV}/bin/python3"] = target
+    assert (statuses(host)["kit_installed"] == "wrong") is found
+
+
 @pytest.mark.parametrize("typed", ["", "root", "alice", None])
 def test_apply_needs_the_typed_user_name(typed: str | None) -> None:
     host = make(LinuxWorld())

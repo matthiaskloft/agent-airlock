@@ -286,6 +286,7 @@ def _subid_steps(target: Target, host: Host, uid: int | None, *, fresh: bool) ->
     """Give the user sub-ids of its own if it has none (useradd usually gives them). An existing
     range shared with another user is refused, never changed."""
     user = target.user
+    needed = list(linux.SUBID_FILES)
     if fresh:
         shown = "<the next free range>"
     else:
@@ -299,10 +300,15 @@ def _subid_steps(target: Target, host: Host, uid: int | None, *, fresh: bool) ->
                 )
             if all(f == OK for f in found):
                 return []
+            # A table that already holds the user's range (by name or by uid) is left alone:
+            # usermod --add-sub*ids adds a range, it never replaces one.
+            needed = [p for p, f in zip(linux.SUBID_FILES, found, strict=True) if f != OK]
         start = linux.free_subid_start(*tables)
         shown = f"{start}-{start + linux.SUBID_COUNT - 1}"
     steps = []
     for kind, path in (("uids", "/etc/subuid"), ("gids", "/etc/subgid")):
+        if path not in needed:
+            continue
         steps.append(
             Step(
                 f"give {user} sub-{kind[:-1]}s of its own for rootless podman, if it has none",

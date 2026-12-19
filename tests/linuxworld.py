@@ -42,6 +42,7 @@ class LinuxWorld:
     mounted: bool = False
     loose_umask: bool = False  # root's umask lets pip make group- or world-writable files
     loose: set[str] = field(default_factory=set)  # paths not root's alone
+    links: dict[str, str] = field(default_factory=dict)  # symbolic links in the kit: target
     # Owner and mode of what provisioning creates, as the kernel would keep them: dd and
     # parents made by `install -d` take root's umask (022, or 0 with loose_umask).
     meta: dict[str, tuple[str, int]] = field(default_factory=dict)
@@ -268,7 +269,13 @@ class LinuxWorld:
                 for p, (o, m) in self.meta.items()
                 if p.startswith(linux.KIT_PATHS) and (o != "root" or m & 0o022)
             ]
-            first = sorted(self.loose | set(under))[:1]
+            # As find_loose's -lname tests: absolute outside /usr, or with "..".
+            leaving = [
+                p
+                for p, target in self.links.items()
+                if (target.startswith("/") and not target.startswith("/usr/")) or ".." in target
+            ]
+            first = sorted(self.loose | set(under) | set(leaving))[:1]
             return ok("".join(f"{p}\n" for p in first).encode())
         if name == "find" and cmd[2:5] == ("-maxdepth", "0", "-type") and "-perm" in cmd:
             return self._owned(cmd)
