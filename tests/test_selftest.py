@@ -358,6 +358,8 @@ def windows_responder(
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
         cmd = argv[8:]
+        if cmd == ("test", "-e", agent_room.READY_PATH):
+            return ok()
         answer = room.handle(argv[2], argv[4], cmd)
         if answer is None:
             answer = (probe if argv[2] == "lab-agents" else runner).handle(argv[4], cmd, stdin)
@@ -435,14 +437,15 @@ def test_windows_selftest_all_ok() -> None:
     assert list(statuses) == list(ws.AGENT_NAMES)
     assert set(statuses.values()) == {"ok"}, statuses
     # The binfmt_misc handler is only information, and here enabled (as observed).
-    assert notes[0] == "mounts not on the list: none"
-    assert notes[1] == "drive attempt: exit 0, none"
-    assert notes[2] == "write attempt in /mnt/wsl: exit 0, absent"
-    assert notes[3] == "the runner's marker in /mnt/wsl, as the agent user: exit 1"
-    assert "binfmt_misc (information, not a check): a WSLInterop handler is enabled" in notes[4]
-    assert notes[5] == "lab-agents: launch probe: refused_vsock, exit 1 after 10 s"
-    assert notes[6].startswith("lab-agents: launch probe stderr | <3>WSL (137 - ) ERROR")
-    assert notes[7] == "lab-runner: launch probe: refused_vsock, exit 1 after 10 s"
+    assert notes[0] == "the agent instance's boot script: finished"
+    assert notes[1] == "mounts not on the list: none"
+    assert notes[2] == "drive attempt: exit 0, none"
+    assert notes[3] == "write attempt in /mnt/wsl: exit 0, absent"
+    assert notes[4] == "the runner's marker in /mnt/wsl, as the agent user: exit 1"
+    assert "binfmt_misc (information, not a check): a WSLInterop handler is enabled" in notes[5]
+    assert notes[6] == "lab-agents: launch probe: refused_vsock, exit 1 after 10 s"
+    assert notes[7].startswith("lab-agents: launch probe stderr | <3>WSL (137 - ) ERROR")
+    assert notes[8] == "lab-runner: launch probe: refused_vsock, exit 1 after 10 s"
     assert any(
         n.startswith("listener on 127.0.0.1:40123 in the runner instance: root") for n in notes
     )

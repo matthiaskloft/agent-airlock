@@ -233,7 +233,7 @@ def _instance_steps(
                 "--user-group",
                 *uid,
                 "--shell",
-                "/bin/sh",
+                agent_room.SHELL_PATH if role == AGENT else "/bin/sh",
                 user,
             ),
             instance=name,
@@ -334,6 +334,14 @@ def hardening_steps(name: str) -> list[Step]:
             instance=name,
         ),
         *own_steps(name, agent_room.BOOT_PATH, "0755"),
+        Step(
+            f"write {agent_room.SHELL_PATH} in {name}: the agent user's shell, which waits for it",
+            _inside(name, "root", "tee", agent_room.SHELL_PATH),
+            stdin=agent_room.SHELL_SCRIPT,
+            writes=f"{agent_room.SHELL_PATH} in {name}",
+            instance=name,
+        ),
+        *own_steps(name, agent_room.SHELL_PATH, "0755"),
     ]
 
 

@@ -171,6 +171,7 @@ class Room:
         narrowed = agent and user != "root" and self.rules
         if cmd[:4] == ("python3", "-I", "-c", agent_room.CONNECT):
             kind, address, port, _tries, message = cmd[4:9]
+            assert "" not in cmd, cmd  # wsl.exe drops an empty argument (observed)
             if kind == "gateway":
                 assert agent and user == "root"
                 return ok(f"{self.gateway}\n".encode())

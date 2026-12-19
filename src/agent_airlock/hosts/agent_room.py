@@ -21,6 +21,11 @@ from __future__ import annotations
 # (1000 and up), so that a rule by uid narrows the agent user alone in the shared namespace.
 AGENT_UID = 47000
 BOOT_PATH = "/usr/local/sbin/airlock-agent-boot"
+# The agent user's login shell: waits for READY_PATH, then runs /bin/sh.
+SHELL_PATH = "/usr/local/sbin/airlock-agent-shell"
+# Written by the boot script, last, only once the rules are loaded and every closed mount is
+# gone. /run is a tmpfs WSL mounts anew at every start of the instance, root's (0755).
+READY_PATH = "/run/airlock-agent-ready"
 NFT_PATH = "/etc/airlock-agent.nft"
 NFT_TABLE = ("inet", "airlock_agent")
 # The packages the agent instance needs: nft for the rules; python3 for the self-test's socket
@@ -50,11 +55,31 @@ BOOT_SCRIPT = (
     "    n=$((n + 1))\n"
     "  done\n"
     "done\n"
-    "# A process of the agent user's that started before this script finished (a race with the\n"
-    "# instance's first command) could hold a share open or a connection made before the rules:\n"
-    "# end them all.\n"
-    f"pkill -KILL -U {AGENT_UID}\n"
+    "# WSL starts the first session while this script still runs (observed: the first command\n"
+    "# after a start saw every share mounted and no rules). The agent user's shell waits for the\n"
+    "# marker, written only if everything above holds: a failure leaves sessions refused.\n"
+    "nft list table inet airlock_agent >/dev/null 2>&1 || exit 1\n"
+    f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
+    '  ! mountpoint -q "$m" || exit 1\n'
+    "done\n"
+    f": > {READY_PATH}\n"
     "exit 0\n"
+).encode("ascii")
+SHELL_SCRIPT = (
+    "#!/bin/sh\n"
+    "# Written by agent-airlock install: the agent user's login shell. It waits until the boot\n"
+    f"# script ({BOOT_PATH}) has closed WSL's shared channels, then runs /bin/sh.\n"
+    "n=0\n"
+    f"while [ ! -e {READY_PATH} ]; do\n"
+    "  n=$((n + 1))\n"
+    '  if [ "$n" -gt 60 ]; then\n'
+    "    echo 'airlock: this instance is not closed off yet (boot script unfinished or failed);"
+    " refused' >&2\n"
+    "    exit 1\n"
+    "  fi\n"
+    "  sleep 0.5\n"
+    "done\n"
+    'exec /bin/sh "$@"\n'
 ).encode("ascii")
 
 # Addresses the agent user may not reach: loopback (every instance's localhost listeners, the
@@ -124,7 +149,8 @@ SETID_REFUSED = ("pkexec", "newuidmap", "newgidmap")
 
 # --- scripts run by the self-test -----------------------------------------------------------
 
-# python3 -I -c CONNECT <kind> <address> <port> <tries> <message>: one line, "connected",
+# python3 -I -c CONNECT <kind> <address> <port> <tries> <message>, message "-" for none (wsl.exe
+# drops an empty argument; observed): one line, "connected",
 # "refused", "timeout", "absent" (a Unix socket path that does not exist) or "error <name>".
 # kind is "tcp" or "unix"; the address "gateway" means the default gateway of /proc/net/route
 # (the Windows host in WSL's NAT mode); kind "gateway" only prints that address. Tries are one
@@ -154,7 +180,7 @@ for _ in range(int(tries)):
             s.connect("\0" + address[1:] if address.startswith("@") else address)
         else:
             s = socket.create_connection((address, int(port)), timeout=3)
-        if message:
+        if message != "-":
             s.sendall(message.encode())
         s.close()
         result = "connected"

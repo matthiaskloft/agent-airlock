@@ -84,6 +84,7 @@ FILES = {
         "/etc/agent-airlock-probe",
         agent_room.BOOT_PATH,
         agent_room.NFT_PATH,
+        agent_room.SHELL_PATH,
     },
     RUNNER_D: {"/etc/wsl.conf", "/etc/agent-airlock-instance"},
 }
@@ -146,6 +147,13 @@ class Fake:
     setid: CommandResult = field(default_factory=lambda: ok(SETID))
     listeners: CommandResult = field(default_factory=lambda: ok(LISTENERS))
     subuid: CommandResult = field(default_factory=lambda: ok(b"bob:100000:65536\n"))
+    ready: CommandResult = field(default_factory=ok)
+    passwd: CommandResult = field(
+        default_factory=lambda: ok(
+            f"alice:x:{AGENT_UID}:{AGENT_UID}::/var/lib/alice:{agent_room.SHELL_PATH}\n".encode()
+        )
+    )
+    shell: CommandResult = field(default_factory=lambda: ok(agent_room.SHELL_SCRIPT))
     runner_default: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     # Paths that are root's with mode 0644; a path in `loose` exists with another mode.
     files: dict[str, set[str]] = field(
@@ -222,9 +230,17 @@ class Fake:
             return self.listeners
         if cmd in (["cat", "/etc/subuid"], ["cat", "/etc/subgid"]):
             return self.subuid
+        if cmd == ["test", "-e", agent_room.READY_PATH]:
+            return self.ready
         if cmd[:2] == ["test", "-e"]:
             return fail(1)
-        expected_mode = "0755" if cmd[1:2] == [agent_room.BOOT_PATH] else "0644"
+        if cmd == ["getent", "passwd", AGENT_U]:
+            return self.passwd
+        if cmd == ["cat", agent_room.SHELL_PATH]:
+            return self.shell
+        expected_mode = (
+            "0755" if cmd[1:2] in ([agent_room.BOOT_PATH], [agent_room.SHELL_PATH]) else "0644"
+        )
         if cmd[0] == "find" and cmd[2:] == [
             "-maxdepth", "0", "-type", "f", "-user", "root", "-group", "root", "-perm",
             expected_mode, "-print",
@@ -391,7 +407,13 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
     (
         "agent_user_exists",
         Fake(agent_id=fail(1)),
-        {"agent_user_no_sudo", "agent_default_user", "agent_uid_unique", "agent_no_route_to_root"},
+        {
+            "agent_user_no_sudo",
+            "agent_default_user",
+            "agent_uid_unique",
+            "agent_no_route_to_root",
+            "agent_boot_files_exact",
+        },
     ),
     ("agent_user_no_sudo", Fake(agent_sudo=ok()), set()),
     ("agent_drives_not_mounted", Fake(agent_drive=ok(b"Users\nWindows\n")), set()),
@@ -749,6 +771,11 @@ ALLOWED_INSIDE = [
     ["cat", "/etc/subuid"],
     ["cat", "/etc/subgid"],
     ["test", "-e", "/etc/subuid"],
+    ["test", "-e", agent_room.READY_PATH],
+    ["getent", "passwd", "{user}"],
+    ["cat", agent_room.SHELL_PATH],
+    ["find", agent_room.SHELL_PATH, "-maxdepth", "0", "-type", "f", "-user", "root", "-group",
+     "root", "-perm", "0755", "-print"],
     ["test", "-e", "/etc/subgid"],
 ]  # fmt: skip
 ALLOWED_OUTSIDE = [
@@ -953,4 +980,21 @@ def test_rules_refuse_dns_over_lo_but_to_the_tunnel() -> None:
     lo_reject = rules.index('oifname "lo" reject')
     assert rules.index(f'oifname "lo" ip daddr {agent_room.DNS_TUNNEL} udp dport 53') < lo_reject
     assert lo_reject < rules.index("\t\tudp dport 53 accept")
-    assert "pkill -KILL -U 47000" in agent_room.BOOT_SCRIPT.decode()
+    boot = agent_room.BOOT_SCRIPT.decode()
+    # The marker comes last, only after the rules and the unmounts are verified.
+    assert boot.index("nft list table inet airlock_agent") < boot.index(agent_room.READY_PATH)
+    assert boot.rstrip().endswith(f": > {agent_room.READY_PATH}\nexit 0")
+    assert agent_room.READY_PATH in agent_room.SHELL_SCRIPT.decode()
+
+
+def test_a_boot_script_that_never_finished_fails_the_rules_check() -> None:
+    fake = Fake(ready=fail(1))
+    s = statuses(fake)
+    assert s["agent_net_rules_loaded"] == "wrong"
+    waits = [c for c in fake.calls if c[-3:] == ["test", "-e", agent_room.READY_PATH]]
+    assert len(waits) == 40  # it waited, then gave up
+
+
+def test_the_agent_users_shell_must_be_the_waiting_one() -> None:
+    passwd = ok(f"alice:x:{AGENT_UID}:{AGENT_UID}::/var/lib/alice:/bin/sh\n".encode())
+    assert statuses(Fake(passwd=passwd))["agent_boot_files_exact"] == "wrong"

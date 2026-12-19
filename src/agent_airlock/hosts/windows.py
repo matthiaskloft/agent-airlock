@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import re
 import subprocess
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -596,15 +597,25 @@ class _Host:
         done = self.run(_inside(other.dist, "root", ["getent", "passwd", str(self.uid)]))
         return OK if done.returncode == 2 else WRONG
 
+    def wait_ready(self) -> bool:
+        return self._usable() is None and wait_ready(self.run, self.dist)
+
     def boot_files_exact(self) -> str:
-        """The boot script and the rule file are byte for byte what install writes, root's,
-        modes 0755 and 0644."""
+        """The boot script, the rule file and the agent user's shell are byte for byte what
+        install writes, root's, modes 0755, 0644 and 0755, and the shell is the user's."""
         if (blocked := self._usable()) is not None:
             return blocked
-        statuses = []
+        if self.user_exists() != OK:
+            return self.user_exists()
+        entry = self.run(_inside(self.dist, "root", ["getent", "passwd", self.user]))
+        fields = (_decode_utf8(entry.stdout) or "").rstrip("\n").split(":")
+        statuses = [
+            OK if entry.returncode == 0 and fields[-1:] == [agent_room.SHELL_PATH] else WRONG
+        ]
         for path, data, mode in (
             (agent_room.BOOT_PATH, agent_room.BOOT_SCRIPT, "0755"),
             (agent_room.NFT_PATH, agent_room.NFT_RULES, "0644"),
+            (agent_room.SHELL_PATH, agent_room.SHELL_SCRIPT, "0755"),
         ):
             done = self.run(_inside(self.dist, "root", ["cat", path]))
             if done.returncode != 0:
@@ -616,11 +627,14 @@ class _Host:
             )
         return _combine(*statuses)
 
-    def net_rules_loaded(self) -> str:
-        """The agent's table is loaded in the shared network namespace now: `nft list table`
-        shows the hook, the exemption of every other uid and the loopback refusal."""
+    def net_rules_loaded(self, ready: bool) -> str:
+        """The boot script has finished (its marker is there) and the agent's table is loaded
+        in the shared network namespace now: `nft list table` shows the hook, the exemption of
+        every other uid and the loopback refusal."""
         if (blocked := self._usable()) is not None:
             return blocked
+        if not ready:
+            return WRONG
         family, table = agent_room.NFT_TABLE
         done = self.run(_inside(self.dist, "root", ["nft", "list", "table", family, table]))
         if done.returncode != 0:
@@ -720,6 +734,25 @@ class _Host:
 
 
 _RESOLVED_STUB = ("127.0.0.53:53", "127.0.0.54:53")
+# How long doctor and the self-test wait for the agent instance's boot script.
+READY_TRIES = 40
+READY_PAUSE = 0.5
+PAUSE: Callable[[float], None] = time.sleep
+
+
+def wait_ready(run: Runner, dist: str) -> bool:
+    """Wait (at most READY_TRIES * READY_PAUSE seconds) for the agent instance's boot-script
+    marker: WSL starts commands while the script still runs, so a look before it would see the
+    shares and miss the rules (observed)."""
+    for attempt in range(READY_TRIES):
+        done = run(_inside(dist, "root", ["test", "-e", agent_room.READY_PATH]))
+        if done.returncode == 0:
+            return True
+        if done.returncode != 1:
+            return False
+        if attempt + 1 < READY_TRIES:
+            PAUSE(READY_PAUSE)
+    return False
 
 
 def unexpected_listeners(text: str) -> list[str] | None:
@@ -787,6 +820,8 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
     if not installed:
         statuses = [MISSING] * len(CHECK_NAMES)
     else:
+        # Before anything is read in the agent instance: its boot script must have finished.
+        ready = agent.wait_ready()
         statuses = [
             OK,
             agent.distribution_exists(),
@@ -802,7 +837,7 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             agent.no_shared_mounts(),
             agent.uid_unique(runner),
             agent.boot_files_exact(),
-            agent.net_rules_loaded(),
+            agent.net_rules_loaded(ready),
             agent.no_route_to_root(),
             runner.distribution_exists(),
             runner.wsl2(),

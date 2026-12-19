@@ -48,6 +48,7 @@ class LinuxWorld:
     meta: dict[str, tuple[str, int]] = field(default_factory=dict)
     packages: bool = False  # every package installed (dpkg-query shows ii)
     nft_loaded: bool = False  # the agent's table is in the (shared) network namespace
+    shells: dict[str, str] = field(default_factory=dict)
     log: list[tuple[str, ...]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -147,7 +148,8 @@ class LinuxWorld:
             uid = self.users.get(cmd[2])
             if uid is None:
                 return fail(2)
-            return ok(f"{cmd[2]}:x:{uid}:{uid}::/var/lib/{cmd[2]}:/bin/sh\n".encode())
+            shell = self.shells.get(cmd[2], "/bin/sh")
+            return ok(f"{cmd[2]}:x:{uid}:{uid}::/var/lib/{cmd[2]}:{shell}\n".encode())
         if name == "env" and "podman" in cmd and "info" in cmd:
             assert cmd[1:4] == ("-i", "-C", "/"), cmd  # a clean environment, started in /
             assert any(a.startswith("HOME=/") for a in cmd), cmd
@@ -161,6 +163,7 @@ class LinuxWorld:
         if cmd == ("getconf", "PAGESIZE"):
             return ok(f"{self.page}\n".encode())
         if name == "useradd":
+            self.shells[cmd[-1]] = cmd[cmd.index("--shell") + 1]
             if "--uid" in cmd:
                 assert "SUB_UID_COUNT=0" in cmd and "SUB_GID_COUNT=0" in cmd
                 self.users[cmd[-1]] = int(cmd[cmd.index("--uid") + 1])

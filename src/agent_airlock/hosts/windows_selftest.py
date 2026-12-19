@@ -181,7 +181,7 @@ def _runner_marker(host: Host, runner: tuple[str, str], note: Note) -> str | Non
 
 def _connect(
     host: Host, name: str, user: str, kind: str, address: str, port: int = 0, *, tries: int = 1,
-    message: str = "",
+    message: str = "-",
 ) -> str:  # fmt: skip
     """One of agent_room.CONNECT's results, or "not_started"."""
     argv = _as(name, user, "python3", "-I", "-c", agent_room.CONNECT, kind, address)
@@ -513,6 +513,10 @@ def agent_checks(
     runner = (win.runner_distribution, win.runner_user)
     env = os.environ if environ is None else environ
     interop = _status(checks, "agent_interop_off")
+    # doctor (run just before) waited for the boot script; the instance may have stopped and
+    # started again since, so wait again before any attempt.
+    ready = windows.wait_ready(lambda argv: host.run(list(argv)), name)
+    note("the agent instance's boot script: " + ("finished" if ready else "not finished"))
     note(mounts_note(host, name, user))
     port = random.randint(20000, 60999) if port is None else port
     return [
