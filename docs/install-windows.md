@@ -170,7 +170,11 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   as root at every start of the instance. The script loads the network rules
   (`nft -f /etc/airlock-agent.nft`), then unmounts `/tmp/.X11-unix`, `/mnt/wslg` (with
   everything under it), `/mnt/wsl`, `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (`umount -R
-  -l`, repeated while the path is still a mount point). Last, only if the table is loaded and
+  -l`, repeated while the path is still a mount point). Ubuntu's `/etc/resolv.conf` links to
+  `/mnt/wsl/resolv.conf`, which WSL writes into the shared tmpfs (observed: without it the
+  agent user had no DNS), so the script copies that file to `/run` first and puts it back into
+  the instance's own, now unshared `/mnt/wsl` folder (root's, `0644`; the folder is root's
+  `0755`, so the agent user cannot write there). Last, only if the table is loaded and
   no closed path is a mount point any more, it writes the marker `/run/airlock-agent-ready`
   (`/run` is a tmpfs WSL mounts anew at every start, root's). The unmount happens in this
   instance's own mount namespace; the other instances keep their mounts.

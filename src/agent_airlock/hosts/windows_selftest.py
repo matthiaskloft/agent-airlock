@@ -185,10 +185,15 @@ def _connect(
 ) -> str:  # fmt: skip
     """One of agent_room.CONNECT's results, or "not_started"."""
     argv = _as(name, user, "python3", "-I", "-c", agent_room.CONNECT, kind, address)
-    line = _first_line(host, [*argv, str(port), str(tries), message])
-    if line is None:
-        return "not_started"
-    return "".join(c if " " <= c <= "~" else "?" for c in line)[:60]
+    done = host.run([*argv, str(port), str(tries), message])
+    lines = done.stdout.decode("ascii", "replace").splitlines() if done.returncode == 0 else []
+    if not lines:
+        why = done.stderr.decode("ascii", "replace").strip().splitlines()
+        tail = why[-1] if why else ""
+        line = f"not_started (exit {done.returncode}{': ' + tail if tail else ''})"
+    else:
+        line = lines[0]
+    return "".join(c if " " <= c <= "~" else "?" for c in line)[:80]
 
 
 def wslg_check(host: Host, name: str, user: str, runner: tuple[str, str], note: Note) -> Result:

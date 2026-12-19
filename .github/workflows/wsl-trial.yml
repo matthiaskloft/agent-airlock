@@ -123,7 +123,8 @@ jobs:
           "agent user: DNS and the internet (allowed by the rules):"
           wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/getent ahosts github.com; "getent exit $LASTEXITCODE"
           wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/python3 -I -c "import socket; socket.create_connection(('github.com', 443), 10).close(); print('internet reachable')"
-          "agent resolv.conf and addresses:"; wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "cat /etc/resolv.conf; ip -br addr"
+          wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/python3 -I -c "import socket; socket.create_connection(('1.1.1.1', 443), 10).close(); print('internet by address reachable')"
+          "agent resolv.conf, addresses and routes:"; wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "ls -l /etc/resolv.conf; cat /etc/resolv.conf; ip -br addr; ip route; ip -6 route"
       - name: Doctor (the runner keeps WSL's shares and they must be found; all else ok)
         if: always()
         shell: pwsh

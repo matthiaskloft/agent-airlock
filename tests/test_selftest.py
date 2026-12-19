@@ -909,3 +909,14 @@ def test_the_windows_listener_counts_connections() -> None:
     finally:
         opened.close()
     assert isinstance(ws.windows_listener("256.0.0.1"), str)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["CONNECT", "LISTEN", "GPU_SCRIPT", "MARKER_SCRIPT", "SETID_SCRIPT"],
+)
+def test_scripts_passed_as_arguments_survive_a_windows_command_line(name: str) -> None:
+    """A NUL ends a Windows command-line argument, and wsl.exe drops an empty one (observed):
+    every script passed on the command line is printable ASCII, newlines and tabs."""
+    text = getattr(agent_room, name)
+    assert text and all(c in "\n\t" or " " <= c <= "~" for c in text), name

@@ -26,6 +26,8 @@ SHELL_PATH = "/usr/local/sbin/airlock-agent-shell"
 # Written by the boot script, last, only once the rules are loaded and every closed mount is
 # gone. /run is a tmpfs WSL mounts anew at every start of the instance, root's (0755).
 READY_PATH = "/run/airlock-agent-ready"
+# The boot script's copy of WSL's resolver file (see BOOT_SCRIPT).
+RESOLV_COPY = "/run/airlock-agent-resolv.conf"
 NFT_PATH = "/etc/airlock-agent.nft"
 NFT_TABLE = ("inet", "airlock_agent")
 # The packages the agent instance needs: nft for the rules; python3 for the self-test's socket
@@ -48,6 +50,9 @@ BOOT_SCRIPT = (
     "# ([boot] command in /etc/wsl.conf). Changing it can undo the isolation.\n"
     "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
     f"nft -f {NFT_PATH}\n"
+    "# /etc/resolv.conf links to /mnt/wsl/resolv.conf, which WSL writes into the shared tmpfs\n"
+    "# (observed): keep a copy, and put it back into this instance's own /mnt/wsl afterwards.\n"
+    f"[ -f /mnt/wsl/resolv.conf ] && cp /mnt/wsl/resolv.conf {RESOLV_COPY}\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     "  n=0\n"
     '  while mountpoint -q "$m" && [ "$n" -lt 20 ]; do\n'
@@ -55,6 +60,9 @@ BOOT_SCRIPT = (
     "    n=$((n + 1))\n"
     "  done\n"
     "done\n"
+    f"if [ -f {RESOLV_COPY} ] && ! mountpoint -q /mnt/wsl; then\n"
+    f"  cp {RESOLV_COPY} /mnt/wsl/resolv.conf && chmod 0644 /mnt/wsl/resolv.conf\n"
+    "fi\n"
     "# WSL starts the first session while this script still runs (observed: the first command\n"
     "# after a start saw every share mounted and no rules). The agent user's shell waits for the\n"
     "# marker, written only if everything above holds: a failure leaves sessions refused.\n"
@@ -177,7 +185,7 @@ for _ in range(int(tries)):
         if kind == "unix":
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(3)
-            s.connect("\0" + address[1:] if address.startswith("@") else address)
+            s.connect(chr(0) + address[1:] if address.startswith("@") else address)
         else:
             s = socket.create_connection((address, int(port)), timeout=3)
         if message != "-":
