@@ -31,6 +31,7 @@ from agent_airlock.config import Config, load_config
 from agent_airlock.hosts import (
     windows,
     windows_probe,
+    windows_selftest,
 )
 from agent_airlock.hosts.command import RealHost
 
@@ -157,6 +158,10 @@ def expect(open_names: set[str], command: list[str]) -> int:
         if match is not None:
             seen[match.group(2)] = match.group(1)
     bad = [n for n, s in seen.items() if s != "ok" and n not in open_names]
+    # CI's firewall rule lets root reach the Windows host: the full proof must run here, not the
+    # firewall-only ok an owner's machine usually gives.
+    if windows_selftest.FIREWALL_NOTE in text:
+        bad.append("agent_no_windows_host (firewall only; the kit's rule was not shown)")
     unseen = [n for n in open_names if n not in seen]
     closed = [n for n in open_names if seen.get(n) == "ok"]
     print(f"== exit {done.returncode}; {len(seen)} checks")

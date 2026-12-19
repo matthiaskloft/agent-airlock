@@ -405,6 +405,7 @@ def run_windows(
     files: dict[str, bytes] | None = None,
     notes: list[str] | None = None,
     room: Room | None = None,
+    reasons: dict[str, str] | None = None,
     **kwargs: CommandResult,
 ) -> dict[str, str]:
     probe = installed_probe() if probe is None else probe
@@ -427,6 +428,8 @@ def run_windows(
         assert "cmd.exe" not in argv
         if POWERSHELL in argv:
             assert argv == SIGNATURE_ARGV
+    if reasons is not None:
+        reasons.update({r.name: r.reason for r in results})
     return {r.name: r.status for r in results}
 
 
@@ -851,8 +854,19 @@ def test_shares_closed_but_rules_missing_fails_only_the_network() -> None:
 
 
 def test_counter_tests_that_fail_make_the_attempt_prove_nothing() -> None:
-    statuses = run_windows(room=Room(windows_open=False))
-    assert statuses["agent_no_windows_host"] == "not_run"  # Windows firewall: root fails too
+    # Windows' firewall: root is refused too. ok, with the note in the printed result.
+    reasons: dict[str, str] = {}
+    statuses = run_windows(room=Room(windows_open=False), reasons=reasons)
+    assert statuses["agent_no_windows_host"] == "ok"
+    assert reasons["agent_no_windows_host"] == ws.FIREWALL_NOTE
+    assert "the Windows firewall did the blocking" in ws.FIREWALL_NOTE
+    assert "kit's own rule was not shown" in ws.FIREWALL_NOTE
+    # Root and the agent user both blocked, but the agent's own rules missing: still ok here
+    # (only the firewall was shown), with the same note.
+    reasons.clear()
+    statuses = run_windows(room=Room(windows_open=False, rules=False), reasons=reasons)
+    assert statuses["agent_no_windows_host"] == "ok"
+    assert reasons["agent_no_windows_host"] == ws.FIREWALL_NOTE
     statuses = run_windows(room=Room(windows_listen=False))
     assert statuses["agent_no_windows_host"] == "not_run"  # mirrored networking
 

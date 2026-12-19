@@ -146,7 +146,8 @@ jobs:
       - name: Let WSL's network reach this machine (disposable; for agent_no_windows_host)
         # The self-test listens on the Windows host; its counter-test (root in the agent instance)
         # must get through for the agent user's refusal to show the agent's rules. GitHub's
-        # firewall blocks it (observed: root timed out). This rule exists on this machine only.
+        # firewall blocks it (observed: root timed out; the check would then be ok with a
+        # firewall-only note, which runner_ci.py expect refuses). This rule exists here only.
         shell: pwsh
         run: >-
           New-NetFirewallRule -DisplayName "airlock selftest (CI only)" -Direction Inbound

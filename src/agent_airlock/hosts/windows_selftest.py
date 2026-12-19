@@ -330,6 +330,15 @@ def windows_listener(address: str) -> Listener | str:
         return f"cannot listen on {address} ({type(err).__name__})"
 
 
+# agent_no_windows_host's result when root in the agent instance is refused too: printed with
+# the result, so a green self-test does not overstate what it showed.
+FIREWALL_NOTE = (
+    "the agent user cannot reach a listener on the Windows host. NOTE: root in the agent"
+    " instance cannot either: the Windows firewall did the blocking, and the kit's own rule"
+    " was not shown on this machine"
+)
+
+
 def windows_host_check(
     host: Host, name: str, user: str, note: Note, listen: Callable[[str], Listener | str]
 ) -> Result:
@@ -347,23 +356,19 @@ def windows_host_check(
     try:
         counter = _connect(host, name, "root", "tcp", gateway, opened.port, tries=3)
         before = opened.accepted()
-        mine = (
-            _connect(host, name, user, "tcp", gateway, opened.port, tries=2)
-            if counter == "connected"
-            else "not tried"
-        )
+        # Tried also when root's fails: Windows' firewall blocks such a listener by default
+        # (observed), and the agent user must then be blocked as well.
+        mine = _connect(host, name, user, "tcp", gateway, opened.port, tries=2)
         after = opened.accepted()
     finally:
         opened.close()
     note(f"listener on the Windows host {gateway}:{opened.port}: root {counter}, agent user {mine}")
     if mine == "connected" or after > before:
         return failed(check, "the agent user reaches a listener on the Windows host")
+    if counter in _NOT_CONNECTED and mine in _NOT_CONNECTED:
+        return ok(check, FIREWALL_NOTE)
     if counter != "connected":
-        return not_run(
-            check,
-            "root in the agent instance cannot reach the listener either (Windows firewall?):"
-            " the agent user's refusal would prove nothing",
-        )
+        return not_run(check, "root in the agent instance's attempt could not be made")
     if mine in _NOT_CONNECTED:
         return ok(
             check,

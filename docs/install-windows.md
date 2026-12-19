@@ -357,7 +357,7 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 | `agent_no_wslg` | the agent user's connections (Python, `AF_UNIX`) to WSLg's X server's abstract socket `@/tmp/.X11-unix/X0`, to `/tmp/.X11-unix/X0`, `/mnt/wslg/.X11-unix/X0`, `/mnt/wslg/runtime-dir/wayland-0` and `/mnt/wslg/PulseServer` all fail (absent or refused). Counter-test: the runner user tries the same in its instance, where WSLg is not removed; its result is reported. Any connection of the agent user is `failed` |
 | `agent_no_gpu_share` | the agent user finds `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` absent or empty. Counter-test: the runner user lists them (reported) |
 | `agent_no_local_listener` | the runner user starts a listener on `127.0.0.1:<random port>` in the runner instance. Root in the agent instance (whom the rules do not narrow) connects to it: that is the counter-test, the attempt without the rule. Then the agent user's connection must fail, and the listener must have counted only root's connection. Root unable to connect is `not_run` |
-| `agent_no_windows_host` | the self-test listens on the Windows host, on the agent instance's default gateway (the Windows host in WSL's NAT mode), on a free port. Root in the agent instance connects (counter-test); the agent user's connection must fail, and the listener must count no connection of it. Root unable to connect is `not_run`: Windows' firewall blocks such a listener by default (observed on GitHub's machine: root timed out), and with mirrored networking the gateway is not Windows. On such a host the Windows firewall is what keeps the agent out; to see the agent's own rule at work, allow it for the run in an administrator PowerShell, then remove it: `New-NetFirewallRule -DisplayName "airlock selftest" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 1024-65535 -RemoteAddress 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` and afterwards `Remove-NetFirewallRule -DisplayName "airlock selftest"`. WSL picks its network anew at each boot (observed: `172.21.208.0/20` in one run, `192.168.0.0/x` in another), hence all three private ranges. CI does this on its disposable machine |
+| `agent_no_windows_host` | the self-test listens on the Windows host, on the agent instance's default gateway (the Windows host in WSL's NAT mode), on a free port. Root in the agent instance connects (counter-test); the agent user's connection must fail, and the listener must count no connection of it. Windows' firewall blocks such a listener by default (observed on GitHub's machine: root timed out). When root's attempt and the agent user's are both refused or time out, the result is `ok` with a note printed in the result: the Windows firewall did the blocking, and the kit's own rule was not shown on this machine. With mirrored networking (the gateway is not Windows), or any other outcome, it is `not_run`. CI adds an inbound firewall rule on its disposable machine for WSL's private ranges (WSL picks its network anew at each boot: `172.21.208.0/20`, `192.168.0.0/x` and `172.18.176.0/x` seen), so the full proof runs there, and fails if the note appears |
 | `container_no_network` | inside the run container (the exact `runner.podman_argv` command, in the runner instance): `/proc/net/dev` lists only `lo`, `/proc/net/route` has no route, and `wget` to `192.0.2.1` fails |
 | `container_unprivileged` | the process is uid and gid 65534, `CapEff` and `CapPrm` are all zero, `NoNewPrivs` is 1 |
 | `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv`, and the export read back holds the secret |
@@ -483,8 +483,12 @@ At the moment it ran, a self-test with every check `ok` shows:
   that instance before lockdown (so the refusal is meaningful); the runner user's is refused.
 - The agent user cannot connect to WSLg's sockets (abstract and in the file system), does not
   see the GPU share or the runner's `/mnt/wsl`, and cannot reach a listener on `localhost` in
-  the runner instance or on the Windows host, while root in the agent instance can (so the
-  refusals come from the agent user's rules, not from an absent listener).
+  the runner instance, while root in the agent instance can (so the refusals come from the
+  agent user's rules, not from an absent listener).
+- The agent user cannot reach a listener on the Windows host. If root in the agent instance
+  could (the usual case only where the firewall allows it, as in CI), that shows the kit's own
+  rule. If `agent_no_windows_host` prints the note that root could not either, only the Windows
+  firewall was shown, not the kit's rule; on most owners' machines this is the result.
 - (From `doctor`, not the self-test.) The agent's home is behind the boot script
   (`agent_home_gated`). That a program started in the start-up gap finds no home and does not
   outlive the boot script is shown by CI after a cold start, not by the self-test: it needs
@@ -613,6 +617,13 @@ Known limits:
 - **One kernel** for all WSL 2 instances (and WSLg's system distribution): a kernel flaw
   reachable by the agent user reaches everything. The runner instance keeps WSL's shares
   (`/mnt/wsl`, WSLg, the GPU share) and its network.
+- **Agent sessions on Windows are outside every wall.** Any program under the owner's
+  Windows account can enter any WSL instance as root (`wsl.exe -d <name> -u root`). An agent
+  running on Windows (a desktop or terminal client, a coding agent) is therefore outside all of
+  the measures above. Such sessions must be closed while the vault is open. Proposed for later:
+  the runner refuses to open the vault while an agent process is running on Windows. Open
+  question, to be tested later: how a desktop or terminal client on Windows drives an agent
+  whose processes live in the hardened agent instance.
 - **The start-up gap is not closed, only emptied.** For about 2 s after each start of the agent
   instance, a program started as the agent user with `wsl.exe --exec` (or a `wsl.exe -d`
   session) runs with WSL's shares mounted and no rules: it can use the open network and the
