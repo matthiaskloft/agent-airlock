@@ -570,13 +570,25 @@ class _Host:
     # --- the agent instance's hardening (hosts/agent_room.py) ------------------------------
 
     def uid_unique(self, other: _Host) -> str:
-        """The agent user has the fixed agent_room.AGENT_UID and no user of the other
-        instance has it (`getent passwd <uid>` exits 2 there: no such entry). Without the other
-        instance there is no user there to share it."""
+        """The agent user has the fixed agent_room.AGENT_UID and no subordinate ids (other
+        uids it could own sockets under, which the rules would not match), and no user of the
+        other instance has the uid (`getent passwd <uid>` exits 2 there: no such entry).
+        Without the other instance there is no user there to share it."""
         if self.user_exists() != OK:
             return self.user_exists()
         if self.uid != agent_room.AGENT_UID:
             return WRONG
+        owners = {self.user, str(self.uid)}
+        for table in ("/etc/subuid", "/etc/subgid"):
+            done = self.run(_inside(self.dist, "root", ["cat", table]))
+            if done.returncode != 0:
+                absent = self.run(_inside(self.dist, "root", ["test", "-e", table]))
+                if absent.returncode != 1:
+                    return WRONG
+                continue
+            text = _decode_utf8(done.stdout)
+            if text is None or any(line.split(":", 1)[0] in owners for line in text.splitlines()):
+                return WRONG
         if other.distribution_exists() == MISSING:
             return OK
         if (blocked := other._usable()) is not None:

@@ -162,6 +162,7 @@ class LinuxWorld:
             return ok(f"{self.page}\n".encode())
         if name == "useradd":
             if "--uid" in cmd:
+                assert "SUB_UID_COUNT=0" in cmd and "SUB_GID_COUNT=0" in cmd
                 self.users[cmd[-1]] = int(cmd[cmd.index("--uid") + 1])
                 return ok()
             self.users[cmd[-1]] = 1000 + len(self.users)

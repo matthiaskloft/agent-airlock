@@ -119,6 +119,11 @@ jobs:
           "agent rules:"; wsl.exe -d airlock-agents-nodata -u root --exec /usr/sbin/nft list table inet airlock_agent
           "runner listeners:"; wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/ss -H -l -n -p -t -u -x
           "agent set-uid files:"; wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/find / -xdev -type f -perm /6000 -printf "%u %m %p\n"
+          "agent subordinate ids:"; wsl.exe -d airlock-agents-nodata -u root --exec /bin/grep -c agent /etc/subuid /etc/subgid
+          "agent user: DNS and the internet (allowed by the rules):"
+          wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/getent ahosts github.com; "getent exit $LASTEXITCODE"
+          wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/python3 -I -c "import socket; socket.create_connection(('github.com', 443), 10).close(); print('internet reachable')"
+          "agent resolv.conf and addresses:"; wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "cat /etc/resolv.conf; ip -br addr"
       - name: Doctor (the runner keeps WSL's shares and they must be found; all else ok)
         if: always()
         shell: pwsh

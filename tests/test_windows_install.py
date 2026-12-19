@@ -232,7 +232,11 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
         (*inside, "chown", "root:root", agent_room.BOOT_PATH),
         (*inside, "chmod", "0755", agent_room.BOOT_PATH),
     ]
-    uid = ("--uid", str(agent_room.AGENT_UID)) if name == AGENT_D else ()
+    uid = (
+        ("--uid", str(agent_room.AGENT_UID), "-K", "SUB_UID_COUNT=0", "-K", "SUB_GID_COUNT=0")
+        if name == AGENT_D
+        else ()
+    )
     return [
         ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
         (*inside, "useradd", "--create-home", "--user-group", *uid, "--shell", "/bin/sh", user),

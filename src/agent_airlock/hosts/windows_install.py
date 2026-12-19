@@ -208,8 +208,13 @@ def _instance_steps(
     image: WindowsImage,
     probe: windows_probe.Probe | None = None,
 ) -> list[Step]:
-    # The agent user gets the fixed uid its network rules narrow (hosts/agent_room.py).
-    uid = ("--uid", str(agent_room.AGENT_UID)) if role == AGENT else ()
+    # The agent user gets the fixed uid its network rules narrow (hosts/agent_room.py), and no
+    # subordinate ids: with them it could own sockets under other uids than the rules match.
+    uid = (
+        ("--uid", str(agent_room.AGENT_UID), "-K", "SUB_UID_COUNT=0", "-K", "SUB_GID_COUNT=0")
+        if role == AGENT
+        else ()
+    )
     steps = [
         Step(
             f"create instance {name} from image {image.name}",

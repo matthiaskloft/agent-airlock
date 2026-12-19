@@ -170,20 +170,32 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   as root at every start of the instance. The script loads the network rules
   (`nft -f /etc/airlock-agent.nft`), then unmounts `/tmp/.X11-unix`, `/mnt/wslg` (with
   everything under it), `/mnt/wsl`, `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (`umount -R
-  -l`, repeated while the path is still a mount point). The unmount happens in this instance's
-  own mount namespace; the other instances keep their mounts.
+  -l`, repeated while the path is still a mount point), and last ends every process of the
+  agent user's (`pkill -KILL -U 47000`): one that started before the script finished (a race
+  with the instance's first command) could otherwise keep a share open or a connection made
+  before the rules. The unmount happens in this instance's own mount namespace; the other
+  instances keep their mounts.
 - **The network narrowed for the agent user's uid** with nftables: one table, `inet
   airlock_agent`, with an `output` hook. Packets of any socket not owned by uid 47000 pass
-  untouched. For the agent user: DNS (port 53) to any address but loopback passes; everything
-  else over loopback is refused (`reject`: a fast refusal); every private, shared, link-local,
+  untouched. For the agent user: over `lo` only DNS to WSL's tunneling resolver
+  `10.255.255.254` passes, everything else over `lo` is refused (`reject`: a fast refusal; this
+  covers every instance's listeners on any of the shared namespace's own addresses, `127/8` or
+  not); DNS (port 53) to any other address passes (in NAT mode the resolver is the Windows
+  host); every private, shared, link-local,
   multicast and reserved range is refused (IPv4 `10/8`, `172.16/12`, `192.168/16`, `100.64/10`,
   `169.254/16`, `127/8`, `0/8`, `192.0.0/24`, `198.18/15`, `224/3`; IPv6 `::/127`, mapped
-  IPv4, `fc00::/7`, `fe80::/10`, `ff00::/8`, `64:ff9b:1::/48`); everything else (the internet)
+  IPv4, `64:ff9b::/96`, `64:ff9b:1::/48`, `fc00::/7`, `fec0::/10`, `fe80::/10`, `ff00::/8`);
+  everything else (the internet)
   passes. So the agent user reaches no listener on `localhost` of any instance and not the
   Windows host (in WSL's default NAT mode it is the gateway, a private address).
-- **A uid no other instance uses.** The agent user is created with uid 47000, outside the range
-  distributions give their first users (1000 and up). `doctor` checks the uid and that no user
-  of the runner instance has it. A distribution of the owner's whose user happened to have
+- **A uid no other instance uses, and no other uid of its own.** The agent user is created
+  with uid 47000, outside the range distributions give their first users (1000 and up), and
+  without subordinate ids (`useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0`): with them and a
+  set-uid `newuidmap` it could own processes and sockets under other kernel uids, which the
+  rules would not match. `doctor` checks the uid, that `/etc/subuid` and `/etc/subgid` hold no
+  line for it, and that no user of the runner instance has the uid; `newuidmap` and
+  `newgidmap` are refused set-uid programs (`agent_no_route_to_root`). DNS to a private
+  address on port 53 stays open (the resolver). A distribution of the owner's whose user happened to have
   47000 would be narrowed too: no escape, only a restriction of that user.
 
 Where the rules live, and who can remove them: all WSL 2 instances share one network namespace,
@@ -236,10 +248,10 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `*_wsl_files_owned` | `/etc/wsl.conf` and the marker are regular files, `root:root`, mode exactly `0644`; the agent's probe record likewise when it exists |
 | `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. For the agent user `agent_no_route_to_root` goes further |
 | `*_drives_not_mounted` | no `drvfs` mount and no `9p` mount with `aname=drvfs` in `/proc/mounts` (the old check, kept as its own line) |
-| `agent_uid_unique` | the agent user's uid is 47000, and `getent passwd 47000` in the runner instance finds no one |
+| `agent_uid_unique` | the agent user's uid is 47000, `/etc/subuid` and `/etc/subgid` hold no line for it (by name or number), and `getent passwd 47000` in the runner instance finds no one |
 | `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot` and `/etc/airlock-agent.nft` are byte for byte what install writes, `root:root`, modes `0755` and `0644` |
 | `agent_net_rules_loaded` | `nft list table inet airlock_agent` shows the `output` chain, the exemption of every other uid and the loopback refusal. Read from configuration: the self-test's connection attempts are the proof |
-| `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), `sudo -l -U <user>` lists no rule (where `sudo` exists), and every set-uid or set-gid file on the root file system is root's, not writable by group or others, in a folder packages use (`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec`, `/bin`, `/sbin`) and not `pkexec`. **Not covered:** a flaw in one of those programs or in the kernel, file capabilities, a polkit or D-Bus service that runs actions as root, and anything root in another instance does |
+| `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), `sudo -l -U <user>` lists no rule (where `sudo` exists), and every set-uid or set-gid file on the root file system is root's, not writable by group or others, in a folder packages use (`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec`, `/bin`, `/sbin`) and not `pkexec`, `newuidmap` or `newgidmap`. **Not covered:** a flaw in one of those programs or in the kernel, file capabilities, a polkit or D-Bus service that runs actions as root, and anything root in another instance does |
 | `runner_no_listeners` | no process of the runner instance listens on TCP or UDP, or on an abstract Unix socket (`ss -H -l -n -p -t -u -x`, the lines with a process), except systemd-resolved's stub on `127.0.0.53`/`127.0.0.54` port 53 (which the agent user's rules refuse). A socket in the runner's file system is not reachable from the agent instance's mount namespace; an abstract socket is, and no rule can narrow it |
 | `*_no_shared_mounts` | **every** line of `/proc/mounts` is on an allow-list of expected mounts by mount point and type (the root file system, `/proc`, `/sys` and its parts, `/dev` and its parts, `/run`, `/run/user/<uid>`, cgroup2, `binfmt_misc`, WSL's kernel modules and headers, the runner's `/srv/airlock/out` tmpfs in the runner only). Anything else is reported by name: a 9p of any `aname`, virtiofs, drvfs, CIFS or NFS; `/mnt/wsl` (a tmpfs shared by every instance, writable by all); `/mnt/wslg` and `/tmp/.X11-unix` (WSLg); `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (folders of Windows) |
 

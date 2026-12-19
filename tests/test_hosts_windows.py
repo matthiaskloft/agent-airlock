@@ -145,6 +145,7 @@ class Fake:
     sudo_list: CommandResult = field(default_factory=lambda: ok(SUDO_LIST))
     setid: CommandResult = field(default_factory=lambda: ok(SETID))
     listeners: CommandResult = field(default_factory=lambda: ok(LISTENERS))
+    subuid: CommandResult = field(default_factory=lambda: ok(b"bob:100000:65536\n"))
     runner_default: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     # Paths that are root's with mode 0644; a path in `loose` exists with another mode.
     files: dict[str, set[str]] = field(
@@ -219,6 +220,10 @@ class Fake:
             return self.setid
         if cmd == ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"]:
             return self.listeners
+        if cmd in (["cat", "/etc/subuid"], ["cat", "/etc/subgid"]):
+            return self.subuid
+        if cmd[:2] == ["test", "-e"]:
+            return fail(1)
         expected_mode = "0755" if cmd[1:2] == [agent_room.BOOT_PATH] else "0644"
         if cmd[0] == "find" and cmd[2:] == [
             "-maxdepth", "0", "-type", "f", "-user", "root", "-group", "root", "-perm",
@@ -741,6 +746,10 @@ ALLOWED_INSIDE = [
     ["env", "LC_ALL=C", "sudo", "-l", "-U", "{user}"],
     ["sh", "-c", agent_room.SETID_SCRIPT],
     ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"],
+    ["cat", "/etc/subuid"],
+    ["cat", "/etc/subgid"],
+    ["test", "-e", "/etc/subuid"],
+    ["test", "-e", "/etc/subgid"],
 ]  # fmt: skip
 ALLOWED_OUTSIDE = [
     ["wsl.exe", "--version"],
@@ -857,6 +866,7 @@ def test_the_runner_checks_are_the_linux_doctor_checks() -> None:
         (b"alice 4755 /usr/bin/su\n", True),  # not root's
         (b"root 4777 /usr/bin/su\n", True),  # writable by others
         (b"root 4755 /usr/bin/pkexec\n", True),  # root through polkit, no password
+        (b"root 4755 /usr/bin/newuidmap\n", True),  # sockets under subordinate ids
         (b"root 4755 /usr/lib/openssh/ssh-keysign\n", False),
     ],
 )
@@ -911,3 +921,36 @@ def test_agent_conf_has_the_one_boot_command() -> None:
     assert f"[boot]\ncommand = {agent_room.BOOT_PATH}\n" in GOOD_CONF
     with pytest.raises(ValueError):
         wsl_conf(AGENT_U, boot_command="mount -a")
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        ok(b"alice:165536:65536\n"),  # the agent user's subordinate ids: other kernel uids
+        ok(b"47000:165536:65536\n"),
+        fail(2),  # unreadable, and not simply absent
+    ],
+)
+def test_agent_subordinate_ids_are_found(table: CommandResult) -> None:
+    fake = Fake(subuid=table)
+    if table.returncode != 0:
+        fake = Fake(subuid=table)
+        original = fake._inside
+
+        def present(dist: str, cmd: list[str]) -> CommandResult:
+            return ok() if cmd[:2] == ["test", "-e"] else original(dist, cmd)
+
+        fake._inside = present  # type: ignore[method-assign]
+    assert statuses(fake)["agent_uid_unique"] == "wrong"
+
+
+def test_absent_subordinate_id_tables_are_fine() -> None:
+    assert statuses(Fake(subuid=fail(1)))["agent_uid_unique"] == "ok"
+
+
+def test_rules_refuse_dns_over_lo_but_to_the_tunnel() -> None:
+    rules = agent_room.NFT_RULES.decode()
+    lo_reject = rules.index('oifname "lo" reject')
+    assert rules.index(f'oifname "lo" ip daddr {agent_room.DNS_TUNNEL} udp dport 53') < lo_reject
+    assert lo_reject < rules.index("\t\tudp dport 53 accept")
+    assert "pkill -KILL -U 47000" in agent_room.BOOT_SCRIPT.decode()

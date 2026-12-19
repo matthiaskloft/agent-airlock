@@ -50,6 +50,10 @@ BOOT_SCRIPT = (
     "    n=$((n + 1))\n"
     "  done\n"
     "done\n"
+    "# A process of the agent user's that started before this script finished (a race with the\n"
+    "# instance's first command) could hold a share open or a connection made before the rules:\n"
+    "# end them all.\n"
+    f"pkill -KILL -U {AGENT_UID}\n"
     "exit 0\n"
 ).encode("ascii")
 
@@ -60,11 +64,16 @@ _PRIVATE4 = (
     "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,"
     " 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3"
 )
-_PRIVATE6 = "::/127, ::ffff:0:0/96, 64:ff9b:1::/48, fc00::/7, fe80::/10, ff00::/8"
-# The rules: everything not owned by the agent user passes. For the agent user: DNS (port 53)
-# to any address but loopback (WSL's resolver is the Windows host or, with DNS tunneling, an
-# address on lo), nothing else over loopback, nothing to private ranges, everything else (the
-# internet) passes. `reject` gives a fast refusal, not a stall.
+_PRIVATE6 = (
+    "::/127, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, fc00::/7, fec0::/10, fe80::/10, ff00::/8"
+)
+# WSL's DNS resolver with DNS tunneling (the default in current WSL): an address on lo.
+DNS_TUNNEL = "10.255.255.254"
+# The rules: everything not owned by the agent user passes. For the agent user: DNS over lo
+# only to WSL's tunneling resolver, nothing else over lo (every instance's listeners, on any of
+# the shared namespace's own addresses), DNS (port 53) to any other address (WSL's resolver is
+# the Windows host in NAT mode), nothing else to private ranges, everything else (the internet)
+# passes. `reject` gives a fast refusal, not a stall.
 NFT_RULES = (
     "#!/usr/sbin/nft -f\n"
     f"# Written by agent-airlock install; loaded by {BOOT_PATH} at every start of this\n"
@@ -77,9 +86,11 @@ NFT_RULES = (
     "\tchain output {\n"
     "\t\ttype filter hook output priority 0; policy accept;\n"
     f"\t\tmeta skuid != {AGENT_UID} accept\n"
-    "\t\tudp dport 53 ip daddr != 127.0.0.0/8 accept\n"
-    "\t\ttcp dport 53 ip daddr != 127.0.0.0/8 accept\n"
+    f'\t\toifname "lo" ip daddr {DNS_TUNNEL} udp dport 53 accept\n'
+    f'\t\toifname "lo" ip daddr {DNS_TUNNEL} tcp dport 53 accept\n'
     '\t\toifname "lo" reject\n'
+    "\t\tudp dport 53 accept\n"
+    "\t\ttcp dport 53 accept\n"
     f"\t\tip daddr {{ {_PRIVATE4} }} reject\n"
     f"\t\tip6 daddr {{ {_PRIVATE6} }} reject\n"
     "\t\taccept\n"
@@ -105,9 +116,11 @@ SETID_SCRIPT = (
 # Where a distribution's packages put set-uid programs; one anywhere else (a home, /tmp, /opt)
 # was not put there by a package.
 SETID_FOLDERS = ("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/", "/bin/", "/sbin/")
-# Set-uid programs that are a route to root for a user with no password and no sudo rule all
-# the same: pkexec gives root to a user a polkit rule allows, with no password.
-SETID_REFUSED = ("pkexec",)
+# Set-uid programs refused all the same: pkexec gives root to a user a polkit rule allows, with
+# no password.
+# newuidmap and newgidmap let a user own processes and sockets under its subordinate ids, other
+# kernel uids than the one the rules match.
+SETID_REFUSED = ("pkexec", "newuidmap", "newgidmap")
 
 # --- scripts run by the self-test -----------------------------------------------------------
 
