@@ -105,10 +105,10 @@ the instance's default shell, which would expand `$`, quotes and globs.)
 |---|---|---|
 | 0 | make the instances folder (by install itself, no command) | if missing |
 | 1 | `wsl.exe --import <name> <folder>\<name> <image> --version 2` | both |
-| 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>`; in the agent instance with `--uid 47000` (below) | both |
+| 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>`; in the agent instance with `--uid 47000 -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0` and `--shell /usr/local/sbin/airlock-agent-shell` (below) | both |
 | 2a | the counter-test of the launch probe (below); never stops install | agent |
 | 2b | `env DEBIAN_FRONTEND=noninteractive apt-get update`, then `... apt-get install --yes --no-install-recommends nftables python3` (skipped when `dpkg-query` shows both `ii`) | agent |
-| 2c | `tee /etc/airlock-agent.nft` (the rules below), `chown root:root`, `chmod 0644`; `tee /usr/local/sbin/airlock-agent-boot` (the script below), `chown root:root`, `chmod 0755` | agent |
+| 2c | `tee /etc/airlock-agent.nft` (the rules below), `chown root:root`, `chmod 0644`; `tee /usr/local/sbin/airlock-agent-boot` (the script below) and `tee /usr/local/sbin/airlock-agent-shell` (the agent user's shell), each `chown root:root`, `chmod 0755` | agent |
 | 3 | `wsl.exe -d <name> -u root --exec tee /etc/wsl.conf` (file below on standard input) | both |
 | 4 | `wsl.exe -d <name> -u root --exec tee /etc/agent-airlock-instance` (marker below) | both |
 | 5 | `wsl.exe --terminate <name>` (so that `wsl.conf` applies at the next start, with systemd in the runner) | both |
@@ -170,11 +170,19 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   as root at every start of the instance. The script loads the network rules
   (`nft -f /etc/airlock-agent.nft`), then unmounts `/tmp/.X11-unix`, `/mnt/wslg` (with
   everything under it), `/mnt/wsl`, `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (`umount -R
-  -l`, repeated while the path is still a mount point), and last ends every process of the
-  agent user's (`pkill -KILL -U 47000`): one that started before the script finished (a race
-  with the instance's first command) could otherwise keep a share open or a connection made
-  before the rules. The unmount happens in this instance's own mount namespace; the other
-  instances keep their mounts.
+  -l`, repeated while the path is still a mount point). Last, only if the table is loaded and
+  no closed path is a mount point any more, it writes the marker `/run/airlock-agent-ready`
+  (`/run` is a tmpfs WSL mounts anew at every start, root's). The unmount happens in this
+  instance's own mount namespace; the other instances keep their mounts.
+- **The agent user's shell waits for it.** WSL starts the first session while the boot command
+  still runs: on GitHub's machine the first command after a cold start saw every share mounted
+  and no rules, 2 s later all closed. So the agent user's login shell is
+  `/usr/local/sbin/airlock-agent-shell` (root's, `0755`): it waits up to 30 s for the marker,
+  then runs `/bin/sh`; without the marker it refuses the session. `wsl.exe -d <agent>` and
+  `wsl.exe -d <agent> -- <command>` go through it. **`wsl.exe --exec` does not**: a program
+  started that way as the agent user right after a start can run before the boot command has
+  finished. Start the agent through its shell. `doctor` and the self-test wait for the marker
+  before they look.
 - **The network narrowed for the agent user's uid** with nftables: one table, `inet
   airlock_agent`, with an `output` hook. Packets of any socket not owned by uid 47000 pass
   untouched. For the agent user: over `lo` only DNS to WSL's tunneling resolver
@@ -190,7 +198,7 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
   Windows host (in WSL's default NAT mode it is the gateway, a private address).
 - **A uid no other instance uses, and no other uid of its own.** The agent user is created
   with uid 47000, outside the range distributions give their first users (1000 and up), and
-  without subordinate ids (`useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0`): with them and a
+  without subordinate ids (`-K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0`): with them and a
   set-uid `newuidmap` it could own processes and sockets under other kernel uids, which the
   rules would not match. `doctor` checks the uid, that `/etc/subuid` and `/etc/subgid` hold no
   line for it, and that no user of the runner instance has the uid; `newuidmap` and
@@ -249,8 +257,8 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. For the agent user `agent_no_route_to_root` goes further |
 | `*_drives_not_mounted` | no `drvfs` mount and no `9p` mount with `aname=drvfs` in `/proc/mounts` (the old check, kept as its own line) |
 | `agent_uid_unique` | the agent user's uid is 47000, `/etc/subuid` and `/etc/subgid` hold no line for it (by name or number), and `getent passwd 47000` in the runner instance finds no one |
-| `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot` and `/etc/airlock-agent.nft` are byte for byte what install writes, `root:root`, modes `0755` and `0644` |
-| `agent_net_rules_loaded` | `nft list table inet airlock_agent` shows the `output` chain, the exemption of every other uid and the loopback refusal. Read from configuration: the self-test's connection attempts are the proof |
+| `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot`, `/etc/airlock-agent.nft` and `/usr/local/sbin/airlock-agent-shell` are byte for byte what install writes, `root:root`, modes `0755`, `0644` and `0755`, and the agent user's shell (`getent passwd`) is that waiting shell |
+| `agent_net_rules_loaded` | the boot script's marker is there (doctor waits up to 20 s for it first), and `nft list table inet airlock_agent` shows the `output` chain, the exemption of every other uid and the loopback refusal. Read from configuration: the self-test's connection attempts are the proof |
 | `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), `sudo -l -U <user>` lists no rule (where `sudo` exists), and every set-uid or set-gid file on the root file system is root's, not writable by group or others, in a folder packages use (`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec`, `/bin`, `/sbin`) and not `pkexec`, `newuidmap` or `newgidmap`. **Not covered:** a flaw in one of those programs or in the kernel, file capabilities, a polkit or D-Bus service that runs actions as root, and anything root in another instance does |
 | `runner_no_listeners` | no process of the runner instance listens on TCP or UDP, or on an abstract Unix socket (`ss -H -l -n -p -t -u -x`, the lines with a process), except systemd-resolved's stub on `127.0.0.53`/`127.0.0.54` port 53 (which the agent user's rules refuse). A socket in the runner's file system is not reachable from the agent instance's mount namespace; an abstract socket is, and no rule can narrow it |
 | `*_no_shared_mounts` | **every** line of `/proc/mounts` is on an allow-list of expected mounts by mount point and type (the root file system, `/proc`, `/sys` and its parts, `/dev` and its parts, `/run`, `/run/user/<uid>`, cgroup2, `binfmt_misc`, WSL's kernel modules and headers, the runner's `/srv/airlock/out` tmpfs in the runner only). Anything else is reported by name: a 9p of any `aname`, virtiofs, drvfs, CIFS or NFS; `/mnt/wsl` (a tmpfs shared by every instance, writable by all); `/mnt/wslg` and `/tmp/.X11-unix` (WSLg); `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (folders of Windows) |
@@ -500,7 +508,16 @@ Real hosts (CI):
   the WSL virtual machine (`wsl --shutdown`) with the agent instance started first and alone,
   and an information step records whether WSL mounts its shares again later, whether root in
   the agent instance can still reach the shared `/mnt/wsl` (PID 1's mount namespace, any
-  process's view), and what `.wslconfig` `[wsl2] gpuSupport=false` does. Observed there: both share checks `wrong` for
+  process's view), and what `.wslconfig` `[wsl2] gpuSupport=false` does. Observed (WSL 3.0.5):
+  the first command right after a start races the boot command (shares mounted, no rules); 2 s
+  and 15 s later every share is gone and the rules are loaded, also after the runner instance
+  starts; WSL does not mount them again while the instance runs (a later "mounted" was the
+  instance stopping idle and starting again, the same race); root in the agent instance does
+  not see `/mnt/wsl` any more (PID 1 shares its mount namespace, no process's `mountinfo` has
+  it, `/proc/1/root/mnt/wsl` is empty); `gpuSupport=false` exists and removes
+  `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` for **every** instance (WSLg stays), so a global
+  switch exists but the per-instance unmount is used instead. `wsl.exe` drops an empty
+  argument. Observed there: both share checks `wrong` for
   `/mnt/wsl`, WSLg and `/usr/lib/wsl`; the agent user wrote into `/mnt/wsl` (mode `1777`); the
   runner user's launch refused like the agent's; root's umask `0022`. Observed: the counter-test started `whoami.exe` as
   the agent user before lockdown (exit 0, 1 s); after lockdown the same file was refused with
