@@ -569,7 +569,21 @@ Real hosts (CI):
   it, `/proc/1/root/mnt/wsl` is empty); `gpuSupport=false` exists and removes
   `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` for **every** instance (WSLg stays), so a global
   switch exists but the per-instance unmount is used instead. `wsl.exe` drops an empty
-  argument. Observed there: both share checks `wrong` for
+  argument.
+  The start-up gap (`.github/gap_probe.py`, after `wsl --shutdown`): a dummy credentials file
+  is planted in the agent's home; from the first moment one long-lived program and four
+  threads of short programs run as the agent user with `wsl.exe --exec` for 25 s. Each look
+  reads the home first, then the marker (so a look without the marker was made before the boot
+  script's last step), then the marker again, then the credentials and the shares. Observed:
+  303 looks, 10 before the marker, every one of them with WSL's shares still mounted and no
+  home and no credentials; the long-lived program saw nothing in its 11 looks and was killed
+  (`SIGKILL`) by the boot script; every look after the marker found the credentials and no
+  share; the rules were loaded. Counter-test: a throwaway copy of the agent instance
+  (`wsl --export`, `--import`) whose home lies directly at `/srv/airlock-agent`, as without
+  the measure: its early looks saw the credentials (all 314 were without marker there, as its
+  boot script stops at the missing mount, by design). `airlock agent -- id -u` right after
+  `wsl --shutdown` waited and gave `47000`, in `/srv/airlock-agent`; doctor afterwards: all
+  `ok` but `runner_no_shared_mounts`, including `agent_home_gated`. Observed there: both share checks `wrong` for
   `/mnt/wsl`, WSLg and `/usr/lib/wsl`; the agent user wrote into `/mnt/wsl` (mode `1777`); the
   runner user's launch refused like the agent's; root's umask `0022`. Observed: the counter-test started `whoami.exe` as
   the agent user before lockdown (exit 0, 1 s); after lockdown the same file was refused with
