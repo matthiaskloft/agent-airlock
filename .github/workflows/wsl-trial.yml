@@ -150,7 +150,7 @@ jobs:
         shell: pwsh
         run: >-
           New-NetFirewallRule -DisplayName "airlock selftest (CI only)" -Direction Inbound
-          -Action Allow -Protocol TCP -LocalPort 1024-65535 -RemoteAddress 172.16.0.0/12
+          -Action Allow -Protocol TCP -LocalPort 1024-65535 -RemoteAddress 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
           -Profile Any | Format-List DisplayName,Enabled,Action
       - name: Self-test, exactly as the owner runs it (every check ok)
         if: always()
