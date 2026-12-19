@@ -29,13 +29,14 @@ from wslprobe import (
     STARTED,
     VSOCK_ERROR,
     ProbeInstance,
+    Room,
     launch_argv,
     windows_side,
 )
 
 from agent_airlock import selftest as st
 from agent_airlock.config import Config, ExportRules, RunSettings, WindowsHost
-from agent_airlock.hosts import linux
+from agent_airlock.hosts import agent_room, linux
 from agent_airlock.hosts import windows_selftest as ws
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 from agent_airlock.hosts.windows_probe import RECORD_PATH
@@ -329,8 +330,10 @@ def windows_responder(
     runner_probe: ProbeInstance | None = None,
     interop: CommandResult | None = None,
     listing: CommandResult | None = None,
+    room: Room | None = None,
 ) -> Respond:
     runner = ProbeInstance(interop_on=False) if runner_probe is None else runner_probe
+    room = Room() if room is None else room
 
     def respond(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
         if argv == ("wsl.exe", "--version"):
@@ -355,7 +358,9 @@ def windows_responder(
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
         cmd = argv[8:]
-        answer = (probe if argv[2] == "lab-agents" else runner).handle(argv[4], cmd, stdin)
+        answer = room.handle(argv[2], argv[4], cmd)
+        if answer is None:
+            answer = (probe if argv[2] == "lab-agents" else runner).handle(argv[4], cmd, stdin)
         if answer is not None:
             return answer
         if cmd == ("cat", "/etc/wsl.conf"):
@@ -397,15 +402,23 @@ def run_windows(
     runner_probe: ProbeInstance | None = None,
     files: dict[str, bytes] | None = None,
     notes: list[str] | None = None,
+    room: Room | None = None,
     **kwargs: CommandResult,
 ) -> dict[str, str]:
     probe = installed_probe() if probe is None else probe
+    room = Room() if room is None else room
+    respond = windows_responder(probe, runner_probe=runner_probe, room=room, **kwargs)
     host = FakeHost(
-        responders=[*first, windows_responder(probe, runner_probe=runner_probe, **kwargs)],
+        responders=[*first, respond],
         files={PROBE_SRC: PROBE_DATA} if files is None else files,
     )
     results = ws.agent_selftest(
-        CONFIG, host, environ=ENVIRON, note=(notes if notes is not None else []).append
+        CONFIG,
+        host,
+        environ=ENVIRON,
+        note=(notes if notes is not None else []).append,
+        listen=room.listen,
+        port=40123,
     )
     for argv, _ in host.calls:
         assert "--unregister" not in argv and "--import" not in argv
@@ -425,10 +438,14 @@ def test_windows_selftest_all_ok() -> None:
     assert notes[0] == "mounts not on the list: none"
     assert notes[1] == "drive attempt: exit 0, none"
     assert notes[2] == "write attempt in /mnt/wsl: exit 0, absent"
-    assert "binfmt_misc (information, not a check): a WSLInterop handler is enabled" in notes[3]
-    assert notes[4] == "lab-agents: launch probe: refused_vsock, exit 1 after 10 s"
-    assert notes[5].startswith("lab-agents: launch probe stderr | <3>WSL (137 - ) ERROR")
-    assert notes[6] == "lab-runner: launch probe: refused_vsock, exit 1 after 10 s"
+    assert notes[3] == "the runner's marker in /mnt/wsl, as the agent user: exit 1"
+    assert "binfmt_misc (information, not a check): a WSLInterop handler is enabled" in notes[4]
+    assert notes[5] == "lab-agents: launch probe: refused_vsock, exit 1 after 10 s"
+    assert notes[6].startswith("lab-agents: launch probe stderr | <3>WSL (137 - ) ERROR")
+    assert notes[7] == "lab-runner: launch probe: refused_vsock, exit 1 after 10 s"
+    assert any(
+        n.startswith("listener on 127.0.0.1:40123 in the runner instance: root") for n in notes
+    )
 
 
 def test_the_runner_users_start_of_a_windows_program_is_attempted_too() -> None:
@@ -801,3 +818,91 @@ def test_expected_cpu_quota(cpus: str, line: bytes) -> None:
     config = dataclasses.replace(CONFIG, run=dataclasses.replace(CONFIG.run, cpus=cpus))
     assert st.expected_limits(config).endswith(line)
     assert st.expected_limits(config).startswith(b"268435456\n0\n64\n")
+
+
+# --- the agent instance's hardening, attempted (hosts/agent_room.py) -------------------------
+
+
+def test_an_agent_instance_without_its_boot_script_fails_every_channel() -> None:
+    """An agent instance whose boot script did not run (an old instance, or a race at start):
+    every channel open again, and the self-test says so."""
+    room = Room(closed=False, rules=False)
+    statuses = run_windows(room=room)
+    for name in (
+        "agent_cannot_write_mnt_wsl",
+        "agent_no_wslg",
+        "agent_no_gpu_share",
+        "agent_no_local_listener",
+        "agent_no_windows_host",
+    ):
+        assert statuses[name] == "failed", name
+    assert room.marker is None  # the runner's marker is removed again
+    assert room.listener is not None and room.listener.closed
+
+
+def test_shares_closed_but_rules_missing_fails_only_the_network() -> None:
+    statuses = run_windows(room=Room(rules=False))
+    assert statuses["agent_no_local_listener"] == "failed"
+    assert statuses["agent_no_windows_host"] == "failed"
+    assert statuses["agent_no_wslg"] == statuses["agent_no_gpu_share"] == "ok"
+
+
+def test_counter_tests_that_fail_make_the_attempt_prove_nothing() -> None:
+    statuses = run_windows(room=Room(windows_open=False))
+    assert statuses["agent_no_windows_host"] == "not_run"  # Windows firewall: root fails too
+    statuses = run_windows(room=Room(windows_listen=False))
+    assert statuses["agent_no_windows_host"] == "not_run"  # mirrored networking
+
+
+def test_wslg_absent_for_the_agent_is_ok_even_where_wslg_does_not_run() -> None:
+    statuses = run_windows(room=Room(wslg=False))
+    assert statuses["agent_no_wslg"] == "ok"
+
+
+def test_the_x_servers_abstract_socket_is_attempted() -> None:
+    """No unmount reaches an abstract socket: if the X server listens on one, it fails."""
+    statuses = run_windows(room=Room(abstract_refused=False))
+    assert statuses["agent_no_wslg"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [b"absent\n", b"/tmp/elsewhere\n", b"/mnt/wsl/airlock-marker.../x\n"],
+)
+def test_without_a_runner_marker_the_write_attempt_alone_decides(line: bytes) -> None:
+    def no_marker(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if argv[-3:] == ("sh", "-c", agent_room.MARKER_SCRIPT):
+            return ok(line)
+        return None
+
+    statuses = run_windows(no_marker)
+    assert statuses["agent_cannot_write_mnt_wsl"] == "ok"
+
+
+def test_the_local_listener_counts_the_agent_users_connection() -> None:
+    """The agent user's own report says refused, but the listener counted two connections."""
+
+    def lying(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if argv[-6:-2] == ("python3", "-I", "-c", agent_room.LISTEN):
+            return ok(b"ready\naccepted 2\n")
+        return None
+
+    statuses = run_windows(lying)
+    assert statuses["agent_no_local_listener"] == "failed"
+
+
+def test_the_windows_listener_counts_connections() -> None:
+    import socket
+    import time
+
+    opened = ws.windows_listener("127.0.0.1")
+    assert not isinstance(opened, str)
+    try:
+        socket.create_connection(("127.0.0.1", opened.port), timeout=3).close()
+        deadline = time.monotonic() + 5
+        while opened.accepted() < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert opened.accepted() == 1
+    finally:
+        opened.close()
+    assert isinstance(ws.windows_listener("256.0.0.1"), str)

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from fakehost import fail, ok
 
-from agent_airlock.hosts import linux
+from agent_airlock.hosts import agent_room, linux
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 
 MOUNTS = b"none / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid 0 0\n"
@@ -47,6 +47,7 @@ class LinuxWorld:
     # parents made by `install -d` take root's umask (022, or 0 with loose_umask).
     meta: dict[str, tuple[str, int]] = field(default_factory=dict)
     packages: bool = False  # every package installed (dpkg-query shows ii)
+    nft_loaded: bool = False  # the agent's table is in the (shared) network namespace
     log: list[tuple[str, ...]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -160,11 +161,15 @@ class LinuxWorld:
         if cmd == ("getconf", "PAGESIZE"):
             return ok(f"{self.page}\n".encode())
         if name == "useradd":
+            if "--uid" in cmd:
+                self.users[cmd[-1]] = int(cmd[cmd.index("--uid") + 1])
+                return ok()
             self.users[cmd[-1]] = 1000 + len(self.users)
             return ok()  # like useradd without SUB_UID_* in login.defs: no sub-ids
         if name == "env" and "apt-get" in cmd:
             if "install" in cmd:
-                self.podman = self.podman_after_apt
+                if "podman" in cmd:  # the agent instance's apt installs nft, not podman
+                    self.podman = self.podman_after_apt
                 self.packages = True
             return ok()
         if name == "dpkg-query":
@@ -301,6 +306,19 @@ class LinuxWorld:
                 }
             }
             return ok(json.dumps(info).encode())
+        if cmd[:2] == ("getent", "shadow"):
+            return ok("".join(f"{n}:!:19000:0:99999:7:::\n" for n in cmd[2:]).encode())
+        if cmd[:5] == ("env", "LC_ALL=C", "sudo", "-l", "-U"):
+            return ok(f"User {cmd[5]} is not allowed to run sudo on lab.\n".encode())
+        if cmd == ("sh", "-c", agent_room.SETID_SCRIPT):
+            return ok(b"root 4755 /usr/bin/su\nroot 4755 /usr/bin/passwd\nend\n")
+        if cmd == ("nft", "list", "table", *agent_room.NFT_TABLE):
+            if not self.nft_loaded:
+                return fail(1)
+            lines = "".join(f"\t\t{line}\n" for line in agent_room.NFT_LOADED_LINES[1:])
+            return ok(f"table inet airlock_agent {{\n\tchain output {{\n{lines}\t}}\n}}\n".encode())
+        if cmd[0] == "ss":
+            return ok(b"")
         if cmd[:2] == ("sh", "-c") and cmd[2] == SUDO_PROBE:
             return ok(b"present\n" if self.sudo_present else b"absent\n")
         if cmd[:2] == ("sudo", "-n"):

@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import PureWindowsPath
 
 from agent_airlock.config import WindowsHost, WindowsImage
-from agent_airlock.hosts import linux, linux_install, windows, windows_probe
+from agent_airlock.hosts import agent_room, linux, linux_install, windows, windows_probe
 from agent_airlock.hosts.command import Host, display
 from agent_airlock.hosts.plan import (
     EXIT_OK,
@@ -73,10 +73,10 @@ AGENT = "agent"
 RUNNER = "runner"
 
 
-def wsl_conf(default_user: str, *, systemd: bool = False) -> bytes:
+def wsl_conf(default_user: str, *, systemd: bool = False, boot_command: str = "") -> bytes:
     """The /etc/wsl.conf of an instance (windows.wsl_conf); doctor compares it byte for byte."""
     try:
-        return windows.wsl_conf(default_user, systemd=systemd)
+        return windows.wsl_conf(default_user, systemd=systemd, boot_command=boot_command)
     except ValueError:
         raise InstallRefusedError("user name is not allowed") from None
 
@@ -208,6 +208,8 @@ def _instance_steps(
     image: WindowsImage,
     probe: windows_probe.Probe | None = None,
 ) -> list[Step]:
+    # The agent user gets the fixed uid its network rules narrow (hosts/agent_room.py).
+    uid = ("--uid", str(agent_room.AGENT_UID)) if role == AGENT else ()
     steps = [
         Step(
             f"create instance {name} from image {image.name}",
@@ -219,7 +221,15 @@ def _instance_steps(
         Step(
             f"create the unprivileged user {user} in {name}",
             _inside(
-                name, "root", "useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user
+                name,
+                "root",
+                "useradd",
+                "--create-home",
+                "--user-group",
+                *uid,
+                "--shell",
+                "/bin/sh",
+                user,
             ),
             instance=name,
             timeout=USER_TIMEOUT,
@@ -227,11 +237,17 @@ def _instance_steps(
     ]
     if probe is not None:
         steps.append(counter_test(name, user, probe))
+    if role == AGENT:
+        steps += hardening_steps(name)
     steps += [
         Step(
             f"write {CONF_PATH} in {name}",
             _inside(name, "root", "tee", CONF_PATH),
-            stdin=wsl_conf(user, systemd=role == RUNNER),
+            stdin=wsl_conf(
+                user,
+                systemd=role == RUNNER,
+                boot_command=agent_room.BOOT_PATH if role == AGENT else "",
+            ),
             writes=f"{CONF_PATH} in {name}",
             instance=name,
         ),
@@ -251,6 +267,69 @@ def _instance_steps(
         ),
     ]
     return steps
+
+
+def agent_packages_query(name: str) -> tuple[str, ...]:
+    return _inside(
+        name, "root", "dpkg-query", "-W", "-f=${db:Status-Abbrev}\\n", *agent_room.AGENT_PACKAGES
+    )
+
+
+def _agent_packages_installed(stdout: bytes) -> bool:
+    return stdout == b"ii \n" * len(agent_room.AGENT_PACKAGES)
+
+
+def hardening_steps(name: str) -> list[Step]:
+    """The agent instance's own closing of WSL's shared channels (hosts/agent_room.py): nft and
+    python3, the boot script and the rule file; wsl.conf's [boot] command (written next) runs
+    the script at every start. apt runs while the instance still has its network unnarrowed and
+    only if a package is missing."""
+    apt = ("env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
+    skip = {
+        "unless": agent_packages_query(name),
+        "unless_output": _agent_packages_installed,
+        "unless_text": "every package installed (ii)",
+    }
+    return [
+        Step(
+            f"update the package lists in {name}",
+            _inside(name, "root", *apt, "update"),
+            instance=name,
+            timeout=linux_install.APT_TIMEOUT,
+            **skip,  # type: ignore[arg-type]
+        ),
+        Step(
+            f"install {' and '.join(agent_room.AGENT_PACKAGES)} in {name}",
+            _inside(
+                name,
+                "root",
+                *apt,
+                "install",
+                "--yes",
+                "--no-install-recommends",
+                *agent_room.AGENT_PACKAGES,
+            ),
+            instance=name,
+            timeout=linux_install.APT_TIMEOUT,
+            **skip,  # type: ignore[arg-type]
+        ),
+        Step(
+            f"write {agent_room.NFT_PATH} in {name}: the agent user's network rules",
+            _inside(name, "root", "tee", agent_room.NFT_PATH),
+            stdin=agent_room.NFT_RULES,
+            writes=f"{agent_room.NFT_PATH} in {name}",
+            instance=name,
+        ),
+        *own_steps(name, agent_room.NFT_PATH),
+        Step(
+            f"write {agent_room.BOOT_PATH} in {name}: closes WSL's shared channels at every start",
+            _inside(name, "root", "tee", agent_room.BOOT_PATH),
+            stdin=agent_room.BOOT_SCRIPT,
+            writes=f"{agent_room.BOOT_PATH} in {name}",
+            instance=name,
+        ),
+        *own_steps(name, agent_room.BOOT_PATH, "0755"),
+    ]
 
 
 def _doctor(

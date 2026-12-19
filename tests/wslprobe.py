@@ -5,10 +5,12 @@ and the probe's part of one instance. Invented data only."""
 from __future__ import annotations
 
 import hashlib
+import threading
 from dataclasses import dataclass, field
 
 from fakehost import ok
 
+from agent_airlock.hosts import agent_room
 from agent_airlock.hosts import windows_probe as wp
 from agent_airlock.hosts import windows_selftest as ws
 from agent_airlock.hosts.windows import CommandResult
@@ -121,3 +123,95 @@ def launch_argv(argv: tuple[str, ...]) -> tuple[str, str, str] | None:
     if len(argv) == 7 and argv[:2] == ("wsl.exe", "-d") and argv[3] == "-u" and argv[5] == "--exec":
         return argv[2], argv[4], argv[6]
     return None
+
+
+class FakeListener:
+    """The self-test's listener on the Windows host."""
+
+    def __init__(self) -> None:
+        self.port = 50123
+        self.count = 0
+        self.closed = False
+
+    def accepted(self) -> int:
+        return self.count
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class Room:
+    """WSL's shared channels as both instances see them, after the agent instance's boot script
+    (hosts/agent_room.py) has run: the attempts of the self-test, answered."""
+
+    agent_dist: str = "lab-agents"
+    closed: bool = True  # the boot script removed WSLg, /mnt/wsl and the GPU share
+    rules: bool = True  # the agent user's network rules are loaded
+    wslg: bool = True  # WSLg runs: the runner user connects
+    windows_open: bool = True  # the Windows firewall lets root reach the listener
+    windows_listen: bool = True  # this process can listen on the gateway address (NAT mode)
+    # The X server's abstract socket refuses the agent user (unknown on real WSL: CI shows).
+    abstract_refused: bool = True
+    gateway: str = "172.20.0.1"
+    marker: str | None = None
+    local_accepted: int = 0
+    listener: FakeListener | None = None
+    quit: threading.Event = field(default_factory=threading.Event)
+
+    def listen(self, address: str) -> FakeListener | str:
+        assert address == self.gateway
+        if not self.windows_listen:
+            return f"cannot listen on {address} (OSError)"
+        self.listener = FakeListener()
+        return self.listener
+
+    def handle(self, dist: str, user: str, cmd: tuple[str, ...]) -> CommandResult | None:
+        agent = dist == self.agent_dist
+        narrowed = agent and user != "root" and self.rules
+        if cmd[:4] == ("python3", "-I", "-c", agent_room.CONNECT):
+            kind, address, port, _tries, message = cmd[4:9]
+            if kind == "gateway":
+                assert agent and user == "root"
+                return ok(f"{self.gateway}\n".encode())
+            if kind == "unix":
+                assert address in agent_room.WSLG_SOCKETS
+                if address.startswith("@"):  # the shared network namespace: no mount needed
+                    if not self.wslg or (agent and self.abstract_refused):
+                        return ok(b"refused\n")
+                    return ok(b"connected\n")
+                if agent and self.closed:
+                    return ok(b"absent\n")
+                return ok(b"connected\n" if self.wslg else b"refused\n")
+            if address == "127.0.0.1":
+                if narrowed:
+                    return ok(b"refused\n")
+                if message == "quit":
+                    self.quit.set()
+                else:
+                    self.local_accepted += 1
+                return ok(b"connected\n")
+            assert address == self.gateway and self.listener is not None
+            assert int(port) == self.listener.port
+            if narrowed or not self.windows_open:
+                return ok(b"refused\n" if narrowed else b"timeout\n")
+            self.listener.count += 1
+            return ok(b"connected\n")
+        if cmd[:4] == ("python3", "-I", "-c", agent_room.LISTEN):
+            assert not agent and user != "root"
+            self.quit.wait(5)
+            return ok(f"ready\naccepted {self.local_accepted}\n".encode())
+        if cmd == ("sh", "-c", agent_room.GPU_SCRIPT):
+            state = "absent" if agent and self.closed else "visible"
+            return ok(f"/usr/lib/wsl/drivers {state}\n/usr/lib/wsl/lib {state}\n".encode())
+        if cmd == ("sh", "-c", agent_room.MARKER_SCRIPT):
+            assert not agent
+            self.marker = "/mnt/wsl/airlock-marker.Kq3ZpX0aB1"
+            return ok(f"{self.marker}\n".encode())
+        if self.marker is not None and cmd == ("test", "-e", self.marker):
+            return ok() if not (agent and self.closed) else CommandResult(1, b"", b"")
+        if self.marker is not None and cmd == ("rm", "-f", "--", self.marker):
+            assert not agent
+            self.marker = None
+            return ok()
+        return None

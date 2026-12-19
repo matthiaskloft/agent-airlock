@@ -1075,9 +1075,16 @@ def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -
 def container_checks(config: Config, host: Host, prefix: Sequence[str], image_digest: str,
                      secret: str) -> tuple[list[Result], bytes | None]: ...
 def agent_selftest(config: Config, host: Host, environ: Mapping[str, str] | None = None,
-                   note: Callable[[str], None] = ...) -> list[Result]: ...  # windows_selftest
-# AGENT_NAMES: agent_no_windows_drives, agent_no_windows_programs, agent_programs_counter_test,
-# agent_probe_cleanup. `note` receives information lines that are not checks.
+                   note: Callable[[str], None] = ..., *,
+                   listen: Callable[[str], Listener | str] = windows_listener,
+                   port: int | None = None) -> list[Result]: ...  # windows_selftest
+# AGENT_NAMES: agent_no_windows_drives, agent_cannot_write_mnt_wsl, agent_no_windows_programs,
+# agent_programs_counter_test, agent_probe_cleanup, runner_no_windows_programs,
+# runner_probe_cleanup, agent_no_wslg, agent_no_gpu_share, agent_no_local_listener,
+# agent_no_windows_host. `note` receives information lines that are not checks; `listen` opens
+# the listener on the Windows host, `port` is the runner listener's (random if None). The fixed
+# texts install writes into the agent instance and the scripts run there are in
+# agent_airlock.hosts.agent_room (BOOT_SCRIPT, NFT_RULES, AGENT_UID, CONNECT, LISTEN, ...).
 ```
 
 The launch probe: module `agent_airlock.hosts.windows_probe` (conditions in

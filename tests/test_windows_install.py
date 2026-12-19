@@ -21,12 +21,13 @@ from wslprobe import (
     SIGNED,
     VSOCK_ERROR,
     ProbeInstance,
+    Room,
     launch_argv,
     windows_side,
 )
 
 from agent_airlock.config import WindowsHost, WindowsImage
-from agent_airlock.hosts import linux
+from agent_airlock.hosts import agent_room, linux
 from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import windows_install as wi
 from agent_airlock.hosts import windows_probe as wp
@@ -76,6 +77,7 @@ class World:
     sudo_present: bool = False  # a minimal image has no sudo
     grep_code: int | None = None  # the answer of the sub-id probes, if not the default
     probes: dict[str, ProbeInstance] = field(default_factory=dict)
+    room: Room = field(default_factory=lambda: Room(agent_dist=AGENT_D))
 
     def __post_init__(self) -> None:
         for name in self.listed:  # instances that exist before install: plain images
@@ -105,8 +107,13 @@ class World:
         if argv[:2] == ("wsl.exe", "--terminate"):
             world = self.instances[argv[2]]
             self.probes[argv[2]].restart(world.files.get("/etc/wsl.conf", b""))
-            if b"[boot]\nsystemd = true\n" in world.files.get("/etc/wsl.conf", b""):
+            conf = world.files.get("/etc/wsl.conf", b"")
+            if b"[boot]\nsystemd = true\n" in conf:
                 world.dirs.add("/run/systemd/system")
+            # The agent's [boot] command runs its script at the next start: the rules load.
+            boot = f"command = {agent_room.BOOT_PATH}\n".encode()
+            if boot in conf and world.files.get(agent_room.BOOT_PATH) == agent_room.BOOT_SCRIPT:
+                world.nft_loaded = True
             return ok()
         if argv[:2] == ("wsl.exe", "-d") and argv[3:] == ("--exec", "/usr/bin/id", "-u"):
             # A plain session runs as wsl.conf's [user] default, root without one.
@@ -130,7 +137,9 @@ class World:
         if dist not in self.listed:
             return fail(1)
         world = self.instances[dist]
-        answer = self.probes.setdefault(dist, ProbeInstance()).handle(user, cmd, stdin)
+        answer = self.room.handle(dist, user, cmd)
+        if answer is None:
+            answer = self.probes.setdefault(dist, ProbeInstance()).handle(user, cmd, stdin)
         if answer is not None:
             return answer
         if cmd[0] == "tee":
@@ -142,11 +151,21 @@ class World:
     def made_by_kit(self, dist: str, user: str, role: str) -> LinuxWorld:
         """What the Windows half leaves: the user, wsl.conf and the marker."""
         world = self.new_instance(dist)
-        world.users[user] = 1000
-        world.files["/etc/wsl.conf"] = wi.wsl_conf(user, systemd=role == wi.RUNNER)
+        agent = role == wi.AGENT
+        world.users[user] = agent_room.AGENT_UID if agent else 1000
+        boot = agent_room.BOOT_PATH if agent else ""
+        world.files["/etc/wsl.conf"] = wi.wsl_conf(
+            user, systemd=role == wi.RUNNER, boot_command=boot
+        )
         world.files[wi.MARKER_PATH] = wi.marker(dist, role)
         if role == wi.RUNNER:
             world.dirs.add("/run/systemd/system")
+        if agent:
+            world.files[agent_room.BOOT_PATH] = agent_room.BOOT_SCRIPT
+            world.meta[agent_room.BOOT_PATH] = ("root", 0o755)
+            world.files[agent_room.NFT_PATH] = agent_room.NFT_RULES
+            world.packages = True
+            world.nft_loaded = True
         return world
 
 
@@ -202,10 +221,22 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
         (*inside, "chown", "root:root", wp.RECORD_PATH),
         (*inside, "chmod", "0644", wp.RECORD_PATH),
     ]
+    apt = (*inside, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
+    hardening = [
+        (*apt, "update"),
+        (*apt, "install", "--yes", "--no-install-recommends", *agent_room.AGENT_PACKAGES),
+        (*inside, "tee", agent_room.NFT_PATH),
+        (*inside, "chown", "root:root", agent_room.NFT_PATH),
+        (*inside, "chmod", "0644", agent_room.NFT_PATH),
+        (*inside, "tee", agent_room.BOOT_PATH),
+        (*inside, "chown", "root:root", agent_room.BOOT_PATH),
+        (*inside, "chmod", "0755", agent_room.BOOT_PATH),
+    ]
+    uid = ("--uid", str(agent_room.AGENT_UID)) if name == AGENT_D else ()
     return [
         ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
-        (*inside, "useradd", "--create-home", "--user-group", "--shell", "/bin/sh", user),
-        *(counter if name == AGENT_D else []),
+        (*inside, "useradd", "--create-home", "--user-group", *uid, "--shell", "/bin/sh", user),
+        *(counter + hardening if name == AGENT_D else []),
         (*inside, "tee", "/etc/wsl.conf"),
         (*inside, "chown", "root:root", "/etc/wsl.conf"),
         (*inside, "chmod", "0644", "/etc/wsl.conf"),
@@ -469,7 +500,7 @@ def test_apply_runs_both_halves_in_order_then_doctor() -> None:
     assert changes[: len(WINDOWS_STEPS)] == WINDOWS_STEPS
     assert all(argv[:8] == RUNNER_ROOT for argv in linux_steps(changes))
     agent, runner = world.instances[AGENT_D], world.instances[RUNNER_D]
-    assert agent.files["/etc/wsl.conf"] == wi.wsl_conf(AGENT_U)
+    assert agent.files["/etc/wsl.conf"] == wi.wsl_conf(AGENT_U, boot_command=agent_room.BOOT_PATH)
     assert runner.files["/etc/wsl.conf"] == wi.wsl_conf(RUNNER_U, systemd=True)
     # The kit, podman and the output area are in the runner instance only.
     assert agent.podman is None and runner.podman is not None
@@ -486,7 +517,7 @@ def test_the_linux_half_runs_after_systemd_is_on() -> None:
     run_install(host, apply=True)
     calls = [argv for argv, _ in host.calls]
     terminate = calls.index(("wsl.exe", "--terminate", RUNNER_D))
-    first_apt = next(i for i, a in enumerate(calls) if "apt-get" in a)
+    first_apt = next(i for i, a in enumerate(calls) if "apt-get" in a and RUNNER_D in a)
     assert terminate < first_apt
 
 
@@ -511,8 +542,11 @@ def test_apply_stops_at_the_first_failing_step() -> None:
     host = make(world)
     code, lines, _ = run_install(host, apply=True)
     assert code == 2
-    update = (*RUNNER_ROOT, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update")
-    assert host.changing_calls() == [*WINDOWS_STEPS, update]
+    # The agent instance's own apt update is the first step with that word.
+    agent_root = ("wsl.exe", "-d", AGENT_D, "-u", "root", "--exec", ENV, FIXED)
+    update = (*agent_root, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update")
+    first = WINDOWS_STEPS.index(update)
+    assert host.changing_calls() == WINDOWS_STEPS[: first + 1]
     assert any("nothing was removed" in line for line in lines)
 
 
@@ -618,8 +652,11 @@ def test_commands_are_lists_and_no_shell_is_used() -> None:
             assert "--" not in argv[:8]
         shells = {"sh", "bash", "cmd", "cmd.exe", "powershell.exe"} & set(argv)
         if shells:
-            # The one shell is doctor's fixed sudo probe, a text of the kit.
-            assert argv[8:] == ("sh", "-c", SUDO_PROBE), argv
+            # The shells are doctor's fixed probes, texts of the kit.
+            assert argv[8:] in {
+                ("sh", "-c", SUDO_PROBE),
+                ("sh", "-c", agent_room.SETID_SCRIPT),
+            }, argv
 
 
 # --- recovery and guards ---------------------------------------------------------------------
@@ -643,8 +680,9 @@ def test_failed_step_explains_removal_of_what_was_made() -> None:
     code, lines, _ = run_install(make(world), apply=True)
     assert code == 2
     # Both instances were created by this run and hold nothing yet: removal may be offered.
+    # The agent's apt update fails first: only the agent instance was made by this run.
     assert f"remove:   wsl.exe --unregister {AGENT_D}" in lines
-    assert f"remove:   wsl.exe --unregister {RUNNER_D}" in lines
+    assert f"remove:   wsl.exe --unregister {RUNNER_D}" not in lines
     assert lines[-1].startswith("failed: step ") and "update the package lists" in lines[-1]
 
 
@@ -718,7 +756,13 @@ def test_unsafe_url_is_refused_before_printing() -> None:
 def agent_results(world: World, host: FakeHost) -> dict[str, str]:
     """The agent part of selftest, on the host install left."""
     config = SimpleNamespace(windows=HOST)
-    results = ws.agent_selftest(config, host, environ=ENVIRON)  # type: ignore[arg-type]
+    results = ws.agent_selftest(
+        config,  # type: ignore[arg-type]
+        host,
+        environ=ENVIRON,
+        listen=world.room.listen,
+        port=40123,
+    )
     return {r.name: r.status for r in results}
 
 
@@ -759,7 +803,9 @@ def test_a_counter_test_that_does_not_start_never_stops_install() -> None:
     code, lines, _ = run_install(host, apply=True)
     assert code == 0, lines
     agent = world.instances[AGENT_D]
-    assert agent.files["/etc/wsl.conf"] == wi.wsl_conf(AGENT_U)  # locked down as before
+    assert agent.files["/etc/wsl.conf"] == wi.wsl_conf(
+        AGENT_U, boot_command=agent_room.BOOT_PATH
+    )  # locked down as before
     record = world.probes[AGENT_D].files[wp.RECORD_PATH]
     assert record == f"counter_test refused_vsock sha256={PROBE_SHA}\n".encode()
     statuses = agent_results(world, host)

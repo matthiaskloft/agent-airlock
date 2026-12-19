@@ -1,0 +1,215 @@
+"""The hardening of the agent instance on a Windows host: fixed texts install writes and the
+fixed scripts doctor and selftest run. No logic that touches a host lives here.
+
+WSL puts channels into every instance that install cannot switch off for one instance through
+`wsl.conf` (WSLg and its sockets, /mnt/wsl which all instances share, the GPU shares from
+Windows under /usr/lib/wsl), and all WSL 2 instances share one network namespace. The agent
+instance closes them for itself alone, with no global `.wslconfig` change:
+
+- `[boot] command = BOOT_PATH` in its wsl.conf: WSL runs BOOT_SCRIPT as root at every start of
+  the instance. It loads NFT_RULES, then unmounts the shared mounts in this instance's own mount
+  namespace (the other instances keep theirs).
+- NFT_RULES: one nftables table. The network namespace is shared, so the table filters every
+  instance's traffic; its rules narrow only sockets owned by AGENT_UID, a uid install gives the
+  agent user and no other instance's user has. Any root in any WSL instance can delete the
+  table; it comes back at the next start of the agent instance, and doctor reports it missing.
+"""
+
+from __future__ import annotations
+
+# The agent user's uid: fixed, outside the range distributions give their first users
+# (1000 and up), so that a rule by uid narrows the agent user alone in the shared namespace.
+AGENT_UID = 47000
+BOOT_PATH = "/usr/local/sbin/airlock-agent-boot"
+NFT_PATH = "/etc/airlock-agent.nft"
+NFT_TABLE = ("inet", "airlock_agent")
+# The packages the agent instance needs: nft for the rules; python3 for the self-test's socket
+# attempts (a connect to a Unix or TCP socket, which sh cannot make).
+AGENT_PACKAGES = ("nftables", "python3")
+# The mounts the boot script removes in the agent instance: WSLg's X socket folder and its
+# whole tree (Wayland, PulseAudio, the X socket's target), the tmpfs all instances share, and the
+# GPU driver share and libraries from Windows.
+CLOSED_MOUNTS = (
+    "/tmp/.X11-unix",
+    "/mnt/wslg",
+    "/mnt/wsl",
+    "/usr/lib/wsl/drivers",
+    "/usr/lib/wsl/lib",
+)
+
+BOOT_SCRIPT = (
+    "#!/bin/sh\n"
+    "# Written by agent-airlock install. WSL runs it as root at every start of this instance\n"
+    "# ([boot] command in /etc/wsl.conf). Changing it can undo the isolation.\n"
+    "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
+    f"nft -f {NFT_PATH}\n"
+    f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
+    "  n=0\n"
+    '  while mountpoint -q "$m" && [ "$n" -lt 20 ]; do\n'
+    '    umount -R -l "$m" 2>/dev/null || umount -l "$m" 2>/dev/null\n'
+    "    n=$((n + 1))\n"
+    "  done\n"
+    "done\n"
+    "exit 0\n"
+).encode("ascii")
+
+# Addresses the agent user may not reach: loopback (every instance's localhost listeners, the
+# shared namespace's own addresses), private and shared ranges (the Windows host and the local
+# network), link-local, multicast and reserved ranges.
+_PRIVATE4 = (
+    "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,"
+    " 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3"
+)
+_PRIVATE6 = "::/127, ::ffff:0:0/96, 64:ff9b:1::/48, fc00::/7, fe80::/10, ff00::/8"
+# The rules: everything not owned by the agent user passes. For the agent user: DNS (port 53)
+# to any address but loopback (WSL's resolver is the Windows host or, with DNS tunneling, an
+# address on lo), nothing else over loopback, nothing to private ranges, everything else (the
+# internet) passes. `reject` gives a fast refusal, not a stall.
+NFT_RULES = (
+    "#!/usr/sbin/nft -f\n"
+    f"# Written by agent-airlock install; loaded by {BOOT_PATH} at every start of this\n"
+    "# instance. All WSL 2 instances share one network namespace: this table filters every\n"
+    "# instance's traffic and narrows only the agent user's (by uid). Changing it can undo the\n"
+    "# isolation.\n"
+    "add table inet airlock_agent\n"
+    "delete table inet airlock_agent\n"
+    "table inet airlock_agent {\n"
+    "\tchain output {\n"
+    "\t\ttype filter hook output priority 0; policy accept;\n"
+    f"\t\tmeta skuid != {AGENT_UID} accept\n"
+    "\t\tudp dport 53 ip daddr != 127.0.0.0/8 accept\n"
+    "\t\ttcp dport 53 ip daddr != 127.0.0.0/8 accept\n"
+    '\t\toifname "lo" reject\n'
+    f"\t\tip daddr {{ {_PRIVATE4} }} reject\n"
+    f"\t\tip6 daddr {{ {_PRIVATE6} }} reject\n"
+    "\t\taccept\n"
+    "\t}\n"
+    "}\n"
+).encode("ascii")
+# Lines `nft list table` must show (whitespace collapsed) for doctor to find the rules loaded:
+# the hook, the exemption of every other uid, and the loopback refusal. The rest of the table is
+# compared through NFT_PATH's exact bytes; the self-test's attempts show the effect.
+NFT_LOADED_LINES = (
+    "chain output {",
+    f"meta skuid != {AGENT_UID} accept",
+    'oifname "lo" reject',
+)
+
+# --- scripts run by doctor (as root in the agent instance) ---------------------------------
+
+# Prints one line per set-uid or set-gid file on the root file system: "<owner> <mode> <path>".
+SETID_SCRIPT = (
+    "find / -xdev -type f \\( -perm -4000 -o -perm -2000 \\) -printf '%u %m %p\\n' 2>/dev/null;"
+    " echo end"
+)
+# Where a distribution's packages put set-uid programs; one anywhere else (a home, /tmp, /opt)
+# was not put there by a package.
+SETID_FOLDERS = ("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/", "/bin/", "/sbin/")
+# Set-uid programs that are a route to root for a user with no password and no sudo rule all
+# the same: pkexec gives root to a user a polkit rule allows, with no password.
+SETID_REFUSED = ("pkexec",)
+
+# --- scripts run by the self-test -----------------------------------------------------------
+
+# python3 -I -c CONNECT <kind> <address> <port> <tries> <message>: one line, "connected",
+# "refused", "timeout", "absent" (a Unix socket path that does not exist) or "error <name>".
+# kind is "tcp" or "unix"; the address "gateway" means the default gateway of /proc/net/route
+# (the Windows host in WSL's NAT mode); kind "gateway" only prints that address. Tries are one
+# second apart; the first connection ends the tries.
+CONNECT = """\
+import socket, sys, time
+kind, address, port, tries, message = sys.argv[1:6]
+if address == "gateway":
+    address = ""
+    for line in open("/proc/net/route").read().splitlines()[1:]:
+        f = line.split()
+        if len(f) > 2 and f[1] == "00000000":
+            address = socket.inet_ntoa(bytes.fromhex(f[2])[::-1])
+            break
+    if not address:
+        print("error no-gateway")
+        sys.exit(0)
+if kind == "gateway":
+    print(address)
+    sys.exit(0)
+result = "error none"
+for _ in range(int(tries)):
+    try:
+        if kind == "unix":
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(3)
+            s.connect("\0" + address[1:] if address.startswith("@") else address)
+        else:
+            s = socket.create_connection((address, int(port)), timeout=3)
+        if message:
+            s.sendall(message.encode())
+        s.close()
+        result = "connected"
+        break
+    except FileNotFoundError:
+        result = "absent"
+        break
+    except ConnectionRefusedError:
+        result = "refused"
+    except socket.timeout:
+        result = "timeout"
+    except OSError as err:
+        result = "error " + type(err).__name__
+    time.sleep(1)
+print(result)
+"""
+# python3 -I -c LISTEN <port> <seconds>: listens on 127.0.0.1:<port>, prints "ready" at once,
+# accepts until a connection sends "quit" or the time is up, then prints "accepted <n>" (the
+# connections that did not say quit).
+LISTEN = """\
+import socket, sys, time
+port, seconds = int(sys.argv[1]), float(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+print("ready", flush=True)
+end = time.monotonic() + seconds
+count = 0
+while time.monotonic() < end:
+    s.settimeout(max(0.1, end - time.monotonic()))
+    try:
+        c, _ = s.accept()
+    except socket.timeout:
+        break
+    c.settimeout(2)
+    try:
+        data = c.recv(16)
+    except OSError:
+        data = b""
+    c.close()
+    if data == b"quit":
+        break
+    count += 1
+print("accepted", count)
+"""
+# The WSLg sockets a user tries to connect to: paths in the file system (gone with the mounts),
+# and the X server's abstract socket (a name starting with @), which lives in the network
+# namespace all instances share, where no unmount and no netfilter rule reaches.
+WSLG_SOCKETS = (
+    "@/tmp/.X11-unix/X0",
+    "/tmp/.X11-unix/X0",
+    "/mnt/wslg/.X11-unix/X0",
+    "/mnt/wslg/runtime-dir/wayland-0",
+    "/mnt/wslg/PulseServer",
+)
+# Run as a user: "absent", "empty" or "visible" for each GPU share.
+GPU_SCRIPT = """\
+for d in /usr/lib/wsl/drivers /usr/lib/wsl/lib; do
+  if [ ! -e "$d" ]; then echo "$d absent";
+  elif [ -n "$(ls -A "$d" 2>/dev/null)" ]; then echo "$d visible";
+  else echo "$d empty"; fi
+done
+"""
+# Run as the runner user in the runner instance: writes a marker into /mnt/wsl (prints its
+# name, or "refused"/"absent"); the agent user then looks for it.
+MARKER_SCRIPT = """\
+[ -d /mnt/wsl ] || { echo absent; exit 0; }
+f=$(mktemp /mnt/wsl/airlock-marker.XXXXXXXXXX 2>/dev/null) || { echo refused; exit 0; }
+echo "$f"
+"""

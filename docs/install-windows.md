@@ -105,8 +105,10 @@ the instance's default shell, which would expand `$`, quotes and globs.)
 |---|---|---|
 | 0 | make the instances folder (by install itself, no command) | if missing |
 | 1 | `wsl.exe --import <name> <folder>\<name> <image> --version 2` | both |
-| 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>` | both |
+| 2 | `wsl.exe -d <name> -u root --exec useradd --create-home --user-group --shell /bin/sh <user>`; in the agent instance with `--uid 47000` (below) | both |
 | 2a | the counter-test of the launch probe (below); never stops install | agent |
+| 2b | `env DEBIAN_FRONTEND=noninteractive apt-get update`, then `... apt-get install --yes --no-install-recommends nftables python3` (skipped when `dpkg-query` shows both `ii`) | agent |
+| 2c | `tee /etc/airlock-agent.nft` (the rules below), `chown root:root`, `chmod 0644`; `tee /usr/local/sbin/airlock-agent-boot` (the script below), `chown root:root`, `chmod 0755` | agent |
 | 3 | `wsl.exe -d <name> -u root --exec tee /etc/wsl.conf` (file below on standard input) | both |
 | 4 | `wsl.exe -d <name> -u root --exec tee /etc/agent-airlock-instance` (marker below) | both |
 | 5 | `wsl.exe --terminate <name>` (so that `wsl.conf` applies at the next start, with systemd in the runner) | both |
@@ -133,8 +135,9 @@ Files it writes, inside each instance:
 ```ini
 # /etc/wsl.conf
 # Written by agent-airlock install. Changing it can undo the isolation.
-[boot]                (runner instance only)
+[boot]                (both)
 systemd = true        (runner instance only)
+command = /usr/local/sbin/airlock-agent-boot   (agent instance only)
 
 [automount]
 enabled = false
@@ -154,6 +157,49 @@ agent-airlock install
 instance=<name>
 role=agent            (or role=runner)
 ```
+
+### The agent instance's own closing of WSL's channels
+
+WSL puts channels into every instance that `wsl.conf` cannot switch off for one instance: WSLg
+(`/mnt/wslg`, the X socket folder `/tmp/.X11-unix`), `/mnt/wsl` (a tmpfs every instance mounts,
+writable by all), the GPU shares from Windows (`/usr/lib/wsl/drivers`, `/usr/lib/wsl/lib`), and
+one network namespace for all WSL 2 instances. The agent instance closes them for itself alone,
+with no `.wslconfig` change (the owner's other WSL use stays untouched):
+
+- **One fixed `[boot] command`** in its `wsl.conf`: WSL runs `/usr/local/sbin/airlock-agent-boot`
+  as root at every start of the instance. The script loads the network rules
+  (`nft -f /etc/airlock-agent.nft`), then unmounts `/tmp/.X11-unix`, `/mnt/wslg` (with
+  everything under it), `/mnt/wsl`, `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (`umount -R
+  -l`, repeated while the path is still a mount point). The unmount happens in this instance's
+  own mount namespace; the other instances keep their mounts.
+- **The network narrowed for the agent user's uid** with nftables: one table, `inet
+  airlock_agent`, with an `output` hook. Packets of any socket not owned by uid 47000 pass
+  untouched. For the agent user: DNS (port 53) to any address but loopback passes; everything
+  else over loopback is refused (`reject`: a fast refusal); every private, shared, link-local,
+  multicast and reserved range is refused (IPv4 `10/8`, `172.16/12`, `192.168/16`, `100.64/10`,
+  `169.254/16`, `127/8`, `0/8`, `192.0.0/24`, `198.18/15`, `224/3`; IPv6 `::/127`, mapped
+  IPv4, `fc00::/7`, `fe80::/10`, `ff00::/8`, `64:ff9b:1::/48`); everything else (the internet)
+  passes. So the agent user reaches no listener on `localhost` of any instance and not the
+  Windows host (in WSL's default NAT mode it is the gateway, a private address).
+- **A uid no other instance uses.** The agent user is created with uid 47000, outside the range
+  distributions give their first users (1000 and up). `doctor` checks the uid and that no user
+  of the runner instance has it. A distribution of the owner's whose user happened to have
+  47000 would be narrowed too: no escape, only a restriction of that user.
+
+Where the rules live, and who can remove them: all WSL 2 instances share one network namespace,
+so the table is there for every instance (it narrows only uid 47000). **Any root in any WSL
+instance** (the owner's own distributions included, and root in the runner instance) can list
+and delete it (`nft delete table inet airlock_agent`). The agent user cannot: it has no root
+(`agent_user_no_sudo`, `agent_no_route_to_root`). `doctor` reports the table missing
+(`agent_net_rules_loaded`); the self-test's attempts show the effect.
+
+How they come back: the table lives in the WSL virtual machine's kernel, so a cold start (`wsl
+--shutdown`, a reboot) drops it, and every start of the agent instance loads it again before
+the agent can do anything with it, whether the agent instance starts first, alone or after
+others. The file replaces the table as a whole each time (no duplicates). If the runner
+instance or another instance starts alone after a cold start, the table is absent until the
+agent instance starts: nothing for the agent user to reach in that time, since its instance is
+not running. CI tests a cold start with the agent instance first (section "What was tested").
 
 If a step fails, install stops, removes nothing and exits with code 2. What happens next
 depends on the instance:
@@ -185,21 +231,26 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | Check | `ok` when |
 |---|---|
 | `*_automount_off`, `*_interop_off`, `runner_systemd_on` | the keys in `/etc/wsl.conf` say so (kept for a clear reason when one is wrong) |
-| `*_wsl_conf_exact` | `/etc/wsl.conf` is byte for byte the file install writes (above): no other section or key, `[user] default` is the instance's user, no `[boot] command`, `mountFsTab = false` |
+| `*_wsl_conf_exact` | `/etc/wsl.conf` is byte for byte the file install writes (above): no other section or key, `[user] default` is the instance's user, `mountFsTab = false`; a `[boot] command` only in the agent instance and only the fixed one |
 | `*_default_user` | a plain `wsl.exe -d <instance> --exec /usr/bin/id -u` (no `-u`) runs as the instance's user, not root: who a session actually is, not only what the file says |
 | `*_wsl_files_owned` | `/etc/wsl.conf` and the marker are regular files, `root:root`, mode exactly `0644`; the agent's probe record likewise when it exists |
-| `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. **Not covered:** a `NOPASSWD` rule for one other command, `su` with a known password, set-uid programs, `pkexec`. The image install uses has no password for the user, so `su` and `sudo` with a password fail; nothing tests the others |
+| `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. For the agent user `agent_no_route_to_root` goes further |
 | `*_drives_not_mounted` | no `drvfs` mount and no `9p` mount with `aname=drvfs` in `/proc/mounts` (the old check, kept as its own line) |
+| `agent_uid_unique` | the agent user's uid is 47000, and `getent passwd 47000` in the runner instance finds no one |
+| `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot` and `/etc/airlock-agent.nft` are byte for byte what install writes, `root:root`, modes `0755` and `0644` |
+| `agent_net_rules_loaded` | `nft list table inet airlock_agent` shows the `output` chain, the exemption of every other uid and the loopback refusal. Read from configuration: the self-test's connection attempts are the proof |
+| `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), `sudo -l -U <user>` lists no rule (where `sudo` exists), and every set-uid or set-gid file on the root file system is root's, not writable by group or others, in a folder packages use (`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec`, `/bin`, `/sbin`) and not `pkexec`. **Not covered:** a flaw in one of those programs or in the kernel, file capabilities, a polkit or D-Bus service that runs actions as root, and anything root in another instance does |
+| `runner_no_listeners` | no process of the runner instance listens on TCP or UDP, or on an abstract Unix socket (`ss -H -l -n -p -t -u -x`, the lines with a process), except systemd-resolved's stub on `127.0.0.53`/`127.0.0.54` port 53 (which the agent user's rules refuse). A socket in the runner's file system is not reachable from the agent instance's mount namespace; an abstract socket is, and no rule can narrow it |
 | `*_no_shared_mounts` | **every** line of `/proc/mounts` is on an allow-list of expected mounts by mount point and type (the root file system, `/proc`, `/sys` and its parts, `/dev` and its parts, `/run`, `/run/user/<uid>`, cgroup2, `binfmt_misc`, WSL's kernel modules and headers, the runner's `/srv/airlock/out` tmpfs in the runner only). Anything else is reported by name: a 9p of any `aname`, virtiofs, drvfs, CIFS or NFS; `/mnt/wsl` (a tmpfs shared by every instance, writable by all); `/mnt/wslg` and `/tmp/.X11-unix` (WSLg); `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (folders of Windows) |
 
-**Every default WSL 2 instance fails `*_no_shared_mounts` today.** On GitHub's machine (WSL
-3.0.5) both instances showed `/mnt/wsl` (agent user could write in it), WSLg's mounts and the
-X socket, and the read-only 9p share `/usr/lib/wsl/drivers`. What to do about them is an owner
-decision (see the pull request); until then `doctor` reports them as `wrong` and install
-leaves them out of its "intact" decision and prints an `open:` line, so a host with such a share
-is never all green. What the check does **not** cover: the network namespace, which every WSL 2
-instance shares (a listener on `localhost` in one instance is reachable from the others and from
-Windows; abstract Unix sockets too), and anything that is not a mount.
+**The runner instance fails `runner_no_shared_mounts` on every default WSL host.** On GitHub's
+machine (WSL 3.0.5) every instance showed `/mnt/wsl`, WSLg's mounts and the X socket, and the
+read-only 9p share `/usr/lib/wsl/drivers`. The agent instance removes them at every start (see
+above), so `agent_no_shared_mounts` must be `ok`. The runner instance keeps them (the owner
+decided to harden the agent instance): `doctor` reports them as `wrong`, install leaves the
+runner's share check out of its "intact" decision and prints an `open:` line. What the mount
+check does **not** cover: the network namespace (see the rules above and `runner_no_listeners`)
+and anything that is not a mount.
 
 Exit codes: 0 done (or dry run printed), 1 refused, 2 a step could not run.
 
@@ -231,11 +282,15 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 | Check | `ok` when |
 |---|---|
 | `agent_no_windows_drives` | `doctor` finds automount off and no drive mounted in the agent instance, and a fixed script run as the agent user finds no folder `/mnt/<letter>` it can list anything in. Visible is `failed`; any other answer `not_run`. **Not attempted:** a mount as root (the agent user has no root, which `agent_user_no_sudo` checks); the agent user's own `mount -t drvfs` was removed, because it is refused for non-root whether or not drives could be mounted, so it proved nothing |
-| `agent_cannot_write_mnt_wsl` | the agent user cannot create a file in `/mnt/wsl` (or it does not exist). On every default WSL host it can (observed): this check is `failed` until the owner decides how to close `/mnt/wsl` |
+| `agent_cannot_write_mnt_wsl` | the agent user cannot create a file in `/mnt/wsl` (or it does not exist), and does not see a file the runner user has just written into the runner's `/mnt/wsl` (`test -e` exits 1). The runner's file is removed again |
 | `agent_no_windows_programs` | `doctor` finds interop off in `wsl.conf`, and the agent user's start of the launch probe is refused (below). Started is `failed`; anything but the observed refusal is `not_run` |
 | `agent_programs_counter_test` | `/etc/agent-airlock-probe` shows that at install, before lockdown, the probe started as the agent user in this instance. A record for another `whoami.exe` hash (Windows updated it since) is still `ok`, with a note: the counter-test showed this instance could start a Windows program then, which is what makes the refusal meaningful. Missing record is `not_run`; a probe that did not start at install is `failed` |
 | `agent_probe_cleanup` | the probe's folder in the agent instance was removed (`rm -rf` exits 0) |
 | `runner_no_windows_programs`, `runner_probe_cleanup` | the same launch attempted as the runner user in the runner instance: refused, and its folder removed |
+| `agent_no_wslg` | the agent user's connections (Python, `AF_UNIX`) to WSLg's X server's abstract socket `@/tmp/.X11-unix/X0`, to `/tmp/.X11-unix/X0`, `/mnt/wslg/.X11-unix/X0`, `/mnt/wslg/runtime-dir/wayland-0` and `/mnt/wslg/PulseServer` all fail (absent or refused). Counter-test: the runner user tries the same in its instance, where WSLg is not removed; its result is reported. Any connection of the agent user is `failed` |
+| `agent_no_gpu_share` | the agent user finds `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` absent or empty. Counter-test: the runner user lists them (reported) |
+| `agent_no_local_listener` | the runner user starts a listener on `127.0.0.1:<random port>` in the runner instance. Root in the agent instance (whom the rules do not narrow) connects to it: that is the counter-test, the attempt without the rule. Then the agent user's connection must fail, and the listener must have counted only root's connection. Root unable to connect is `not_run` |
+| `agent_no_windows_host` | the self-test listens on the Windows host, on the agent instance's default gateway (the Windows host in WSL's NAT mode), on a free port. Root in the agent instance connects (counter-test); the agent user's connection must fail, and the listener must count no connection of it. Root unable to connect (a Windows firewall rule; mirrored networking, where the gateway is not Windows) is `not_run` |
 | `container_no_network` | inside the run container (the exact `runner.podman_argv` command, in the runner instance): `/proc/net/dev` lists only `lo`, `/proc/net/route` has no route, and `wget` to `192.0.2.1` fails |
 | `container_unprivileged` | the process is uid and gid 65534, `CapEff` and `CapPrm` are all zero, `NoNewPrivs` is 1 |
 | `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv`, and the export read back holds the secret |
@@ -278,8 +333,9 @@ How a launch is judged, from what real WSL 2 showed (WSL 3.0.5, kernel 6.18):
 
 Before the checks the self-test prints `info` lines, which are not checks: the agent
 instance's mounts that are not on the allow-list, the drive script's answer, the `/mnt/wsl`
-write attempt, each launch's verdict, exit code and duration with the last lines of its standard
-error, and the state of the kernel's `WSLInterop` binfmt handler. That handler is kernel-wide
+attempts, each launch's verdict, exit code and duration with the last lines of its standard
+error, the state of the kernel's `WSLInterop` binfmt handler, and every connection attempt of
+the agent user and of its counter-test with its result. That handler is kernel-wide
 and stays enabled with interop off (observed), so it decides nothing.
 
 The rows from `container_no_network` on run inside the runner instance. The secret is a fresh
@@ -295,7 +351,12 @@ Install is safe to run again. For each instance that already exists, it reads
 Windows half for the runner instance. Otherwise the whole install is refused before any change.
 In a kept runner instance the Linux half runs again and changes only what is missing, so a
 Linux half that failed can be finished by running install again; `apt-get` runs only if a
-required package is missing. The counter-test is not repeated in a kept agent instance (it
+required package is missing. An agent instance made by an earlier version of the kit (its user has uid 1000, its
+`wsl.conf` has no `[boot] command`) is not intact any more: install refuses. It holds nothing
+(no data, no ledger): remove it (section 7, the agent instance only) and run install again,
+which makes it anew with the counter-test. The runner instance is kept.
+
+The counter-test is not repeated in a kept agent instance (it
 cannot be once interop is off), and it does not need to be: a later Windows update of
 `whoami.exe` does not make the record stale (see the check's row above). An
 instance whose name differs only in case is refused as well (WSL ignores case). Install never
@@ -352,6 +413,10 @@ At the moment it ran, a self-test with every check `ok` shows:
   automount off.
 - The agent user's start of a signed Windows program is refused, and the same start worked in
   that instance before lockdown (so the refusal is meaningful); the runner user's is refused.
+- The agent user cannot connect to WSLg's sockets (abstract and in the file system), does not
+  see the GPU share or the runner's `/mnt/wsl`, and cannot reach a listener on `localhost` in
+  the runner instance or on the Windows host, while root in the agent instance can (so the
+  refusals come from the agent user's rules, not from an absent listener).
 - Both instances' `wsl.conf` are exactly what install wrote, a plain session runs as the
   instance's user, the files install wrote are root's with the expected modes.
 - The run container has no network interface but `lo`, no route, no privilege (uid 65534, no
@@ -362,13 +427,17 @@ At the moment it ran, a self-test with every check `ok` shows:
 
 It does not show:
 
-- Anything about WSL's own shares while `*_no_shared_mounts` and `agent_cannot_write_mnt_wsl`
-  are `failed` (today on every default host, so today no Windows host is fully green), nor
-  about the shared network namespace (localhost listeners, abstract sockets, the Windows host
-  over the network), which no check covers.
-- That the agent user cannot become root by other means than `sudo` and privileged groups
-  (`su`, set-uid programs, a `NOPASSWD` rule for one command); root in any instance can reach
-  the other instances' disks.
+- That the rules and unmounts hold later: they hold only while no root removes them. Root in
+  any WSL instance, the owner's own distributions included, can delete the table or mount
+  again; the next start of the agent instance restores them.
+- That an abstract Unix socket some other program opens later (in any instance, or WSLg's
+  system distribution) is out of reach: abstract sockets live in the shared network namespace,
+  and neither an unmount nor netfilter narrows them. The self-test tries WSLg's X socket and
+  `doctor` checks the runner listens on none.
+- That the agent user has no way to root at all: `agent_no_route_to_root` rules out `sudo`,
+  `su`, privileged groups, unexpected set-uid programs and `pkexec`, not a flaw in an allowed
+  set-uid program or in the kernel, which all instances share. Root in any instance can reach
+  the other instances' disks and undo every measure above.
 - That the ledger and configuration an owner uses are out of the agent's reach, that `approve`
   is run only by a person, or that a `run` happened (there is no `run` command; the self-test
   records one through the library). It used a temporary ledger, not `/var/lib/airlock`.
@@ -414,9 +483,12 @@ Real hosts (CI):
   `airlock install --apply` from a pinned Ubuntu 24.04 image (with the counter-test), the
   pinned test image pulled into the runner user's store by its manifest digest, `airlock
   doctor` and `airlock selftest --image <pin>` (agent part from Windows, runner part forwarded
-  through the launcher). Every check must be `ok` except exactly the open ones, which must be
-  found: `agent_no_shared_mounts`, `runner_no_shared_mounts` and `agent_cannot_write_mnt_wsl`
-  (WSL's own shares, owner decision pending). Observed there: both share checks `wrong` for
+  through the launcher). Every check must be `ok` except exactly `runner_no_shared_mounts` (the runner keeps WSL's
+  shares), which must be found. The same doctor and self-test run again after a cold start of
+  the WSL virtual machine (`wsl --shutdown`) with the agent instance started first and alone,
+  and an information step records whether WSL mounts its shares again later, whether root in
+  the agent instance can still reach the shared `/mnt/wsl` (PID 1's mount namespace, any
+  process's view), and what `.wslconfig` `[wsl2] gpuSupport=false` does. Observed there: both share checks `wrong` for
   `/mnt/wsl`, WSLg and `/usr/lib/wsl`; the agent user wrote into `/mnt/wsl` (mode `1777`); the
   runner user's launch refused like the agent's; root's umask `0022`. Observed: the counter-test started `whoami.exe` as
   the agent user before lockdown (exit 0, 1 s); after lockdown the same file was refused with
@@ -434,14 +506,21 @@ Not tested:
 
 Known limits:
 
-- WSL shares, by default and outside install's control: `/mnt/wsl` (a tmpfs every instance
-  mounts, writable by every user: a channel between the agent instance and the runner instance),
-  WSLg (`/mnt/wslg`, the X socket in `/tmp/.X11-unix`; to the reviewer's knowledge also the
-  clipboard and windows on the owner's desktop; untested), the read-only Windows folders under
-  `/usr/lib/wsl`, and **one network namespace for all instances**: a program listening on
-  `localhost` in the runner instance is reachable from the agent instance, abstract Unix sockets
-  are shared, and the Windows host is reachable over the network. `doctor` reports the mounts;
-  nothing reports the network. Closing them is an owner decision (see the pull request).
+- The agent instance's closing of WSL's channels (section 4) holds only while no root undoes
+  it: root in **any** WSL instance (the runner's, the owner's own distributions) can delete the
+  rule table, which all instances share, and root in the agent instance could mount again. The
+  agent user must have no way to root (`agent_no_route_to_root`; what it does not cover is in
+  its row).
+- **Abstract Unix sockets** are shared by all instances (they belong to the network namespace)
+  and no measure inside WSL narrows them: no mount, no netfilter rule. The runner listens on
+  none (`runner_no_listeners`); the self-test tries WSLg's X server's. A program of the owner's
+  in another distribution that opens one is reachable from the agent instance.
+- **One kernel** for all WSL 2 instances (and WSLg's system distribution): a kernel flaw
+  reachable by the agent user reaches everything. The runner instance keeps WSL's shares
+  (`/mnt/wsl`, WSLg, the GPU share) and its network.
+- The agent user reaches the internet (outbound, any public address) and DNS. That is what was
+  asked for its tools; it is also a way out for anything it can read, which is why the agent
+  instance holds no data.
 - The stronger option, set aside for now (not planned work): the agent room as its own Hyper-V
   virtual machine instead of a WSL instance. It removes these channels by construction: its own
   kernel, its own network, no folder shared with the runner instance or Windows. Measures inside

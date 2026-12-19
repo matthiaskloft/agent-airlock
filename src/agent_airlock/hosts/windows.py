@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from agent_airlock.config import WindowsHost
+from agent_airlock.hosts import agent_room
 
 if TYPE_CHECKING:
     from agent_airlock.hosts import linux
@@ -31,6 +32,10 @@ CHECK_NAMES: tuple[str, ...] = (
     "agent_default_user",
     "agent_wsl_files_owned",
     "agent_no_shared_mounts",
+    "agent_uid_unique",
+    "agent_boot_files_exact",
+    "agent_net_rules_loaded",
+    "agent_no_route_to_root",
     "runner_distribution_exists",
     "runner_distribution_wsl2",
     "runner_automount_off",
@@ -43,11 +48,12 @@ CHECK_NAMES: tuple[str, ...] = (
     "runner_default_user",
     "runner_wsl_files_owned",
     "runner_no_shared_mounts",
+    "runner_no_listeners",
 )
-# Mounts that WSL itself puts into every instance and that install cannot remove (WSLg,
-# /mnt/wsl, the Windows driver folder): reported, never part of "intact" (owner decision
-# pending, docs/install-windows.md, known limits).
-SHARE_CHECKS = ("agent_no_shared_mounts", "runner_no_shared_mounts")
+# Mounts that WSL itself puts into every instance: the agent instance removes them at every
+# start (hosts/agent_room.py), the runner instance keeps them. Reported for the runner, never
+# part of its "intact" (docs/install-windows.md, known limits).
+SHARE_CHECKS = ("runner_no_shared_mounts",)
 # The checks of what the Linux half set up in the runner instance (hosts/linux.py), reported
 # here with the prefix runner_. linux.CHECK_NAMES without user_exists, which is checked above
 # (a copy: linux imports this module; a test keeps the two equal).
@@ -171,17 +177,25 @@ def unexpected_mounts(text: str, extra: Sequence[tuple[str, str]] = ()) -> list[
     return found
 
 
-def wsl_conf(default_user: str, *, systemd: bool = False) -> bytes:
+def wsl_conf(default_user: str, *, systemd: bool = False, boot_command: str = "") -> bytes:
     """The /etc/wsl.conf install writes, byte for byte; doctor compares the file with it.
 
     The runner's starts systemd (`systemd=True`): the output area is a systemd mount unit, and
     rootless podman needs the user's systemd manager for cgroup delegation. With systemd, fstab
     is read by systemd itself whatever mountFsTab says; mountFsTab stays false, nothing is put
     in /etc/fstab, and the mount checks read /proc/mounts, which covers any mount.
+
+    The agent's has one fixed `[boot] command` (`boot_command`, agent_room.BOOT_PATH): WSL runs
+    it as root at every start; it closes WSL's shared channels for that instance alone.
     """
     if _USER_RE.fullmatch(default_user) is None or default_user == "root":
         raise ValueError("user name is not allowed")
-    boot = "[boot]\nsystemd = true\n\n" if systemd else ""
+    if boot_command not in ("", agent_room.BOOT_PATH):
+        raise ValueError("boot command is not allowed")
+    boot_lines = ("systemd = true\n" if systemd else "") + (
+        f"command = {boot_command}\n" if boot_command else ""
+    )
+    boot = f"[boot]\n{boot_lines}\n" if boot_lines else ""
     return (
         "# Written by agent-airlock install. Changing it can undo the isolation.\n"
         f"{boot}"
@@ -497,7 +511,7 @@ class _Host:
         # failure of wsl.exe itself and does not prove that sudo is refused.
         return OK if result.returncode == 1 else WRONG
 
-    def conf_exact(self, *, systemd: bool) -> str:
+    def conf_exact(self, *, systemd: bool, boot_command: str = "") -> str:
         """/etc/wsl.conf holds exactly what install writes: no other section or key (such as
         [user] default = root or [boot] command) can be in it."""
         if (blocked := self._usable()) is not None:
@@ -507,7 +521,8 @@ class _Host:
         result = self.run(_inside(self.dist, "root", ["cat", CONF_PATH]))
         if result.returncode != 0:
             return MISSING
-        return OK if result.stdout == wsl_conf(self.user, systemd=systemd) else WRONG
+        expected = wsl_conf(self.user, systemd=systemd, boot_command=boot_command)
+        return OK if result.stdout == expected else WRONG
 
     def default_user(self) -> str:
         """Who a plain `wsl.exe -d <instance>` session runs as: the checked user, never root."""
@@ -552,6 +567,112 @@ class _Host:
 
     extra_mounts: tuple[tuple[str, str], ...] = ()
 
+    # --- the agent instance's hardening (hosts/agent_room.py) ------------------------------
+
+    def uid_unique(self, other: _Host) -> str:
+        """The agent user has the fixed agent_room.AGENT_UID and no user of the other
+        instance has it (`getent passwd <uid>` exits 2 there: no such entry). Without the other
+        instance there is no user there to share it."""
+        if self.user_exists() != OK:
+            return self.user_exists()
+        if self.uid != agent_room.AGENT_UID:
+            return WRONG
+        if other.distribution_exists() == MISSING:
+            return OK
+        if (blocked := other._usable()) is not None:
+            return blocked
+        done = self.run(_inside(other.dist, "root", ["getent", "passwd", str(self.uid)]))
+        return OK if done.returncode == 2 else WRONG
+
+    def boot_files_exact(self) -> str:
+        """The boot script and the rule file are byte for byte what install writes, root's,
+        modes 0755 and 0644."""
+        if (blocked := self._usable()) is not None:
+            return blocked
+        statuses = []
+        for path, data, mode in (
+            (agent_room.BOOT_PATH, agent_room.BOOT_SCRIPT, "0755"),
+            (agent_room.NFT_PATH, agent_room.NFT_RULES, "0644"),
+        ):
+            done = self.run(_inside(self.dist, "root", ["cat", path]))
+            if done.returncode != 0:
+                statuses.append(MISSING)
+                continue
+            statuses.append(OK if done.stdout == data else WRONG)
+            statuses.append(
+                owned_status(self.run(_inside(self.dist, "root", owned_probe(path, mode))), path)
+            )
+        return _combine(*statuses)
+
+    def net_rules_loaded(self) -> str:
+        """The agent's table is loaded in the shared network namespace now: `nft list table`
+        shows the hook, the exemption of every other uid and the loopback refusal."""
+        if (blocked := self._usable()) is not None:
+            return blocked
+        family, table = agent_room.NFT_TABLE
+        done = self.run(_inside(self.dist, "root", ["nft", "list", "table", family, table]))
+        if done.returncode != 0:
+            return MISSING
+        text = _decode_utf8(done.stdout)
+        if text is None:
+            return WRONG
+        lines = {" ".join(line.split()) for line in text.splitlines()}
+        return OK if all(want in lines for want in agent_room.NFT_LOADED_LINES) else WRONG
+
+    def no_route_to_root(self) -> str:
+        """Beyond sudo and groups (no_sudo): root's and the user's passwords are locked (so su
+        and a sudo that asks for a password cannot work), sudo lists no rule for the user, and
+        every set-uid or set-gid file is root's, not writable by others, in a folder packages
+        use, and not pkexec."""
+        if self.user_exists() != OK:
+            return self.user_exists()
+        shadow = self.run(_inside(self.dist, "root", ["getent", "shadow", "root", self.user]))
+        text = _decode_utf8(shadow.stdout) if shadow.returncode == 0 else None
+        if text is None:
+            return WRONG
+        entries = [line.split(":") for line in text.splitlines()]
+        if len(entries) != 2 or any(len(e) < 2 or not e[1].startswith(("!", "*")) for e in entries):
+            return WRONG
+        sudo = self.run(_inside(self.dist, "root", ["sh", "-c", SUDO_PROBE]))
+        if sudo.returncode != 0 or sudo.stdout not in (b"absent\n", b"present\n"):
+            return WRONG
+        if sudo.stdout == b"present\n":
+            listed = self.run(
+                _inside(self.dist, "root", ["env", "LC_ALL=C", "sudo", "-l", "-U", self.user])
+            )
+            words = _decode_utf8(listed.stdout) or ""
+            if "is not allowed to run sudo" not in words:
+                return WRONG
+        found = self.run(_inside(self.dist, "root", ["sh", "-c", agent_room.SETID_SCRIPT]))
+        text = _decode_utf8(found.stdout) if found.returncode == 0 else None
+        if text is None or not text.endswith("end\n"):
+            return WRONG
+        for line in text.splitlines()[:-1]:
+            owner, _, rest = line.partition(" ")
+            mode, _, path = rest.partition(" ")
+            if owner != "root" or not mode.isdigit() or int(mode, 8) & 0o022:
+                return WRONG
+            if not path.startswith(agent_room.SETID_FOLDERS) or "/../" in path:
+                return WRONG
+            if path.rsplit("/", 1)[-1] in agent_room.SETID_REFUSED:
+                return WRONG
+        return OK
+
+    def no_listeners(self) -> str:
+        """No process of this instance listens on TCP or UDP, or on an abstract Unix socket,
+        in the network namespace all instances share, but systemd-resolved's stub on
+        127.0.0.53 and 127.0.0.54 port 53 (which the agent user's rules refuse)."""
+        if (blocked := self._usable()) is not None:
+            return blocked
+        done = self.run(
+            _inside(self.dist, "root", ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"])
+        )
+        if done.returncode != 0:
+            return MISSING
+        text = _decode_utf8(done.stdout)
+        found = None if text is None else unexpected_listeners(text)
+        return WRONG if found is None or found else OK
+
     def drives_not_mounted(self) -> str:
         if (blocked := self._usable()) is not None:
             return blocked
@@ -584,6 +705,36 @@ class _Host:
             if kind == "drvfs" or (kind == "9p" and _DRVFS_OPTION.search(options)):
                 return WRONG
         return OK
+
+
+_RESOLVED_STUB = ("127.0.0.53:53", "127.0.0.54:53")
+
+
+def unexpected_listeners(text: str) -> list[str] | None:
+    """From `ss -H -l -n -p -t -u -x` in an instance: the listeners of that instance's own
+    processes (the lines with `users:`; the namespace is shared, so other instances' sockets
+    are listed without a process) that another instance could reach: any TCP or UDP socket but
+    systemd-resolved's stub, and any abstract Unix socket (a name starting with @). Sockets on
+    the instance's own file system are not reachable from another instance's mount namespace.
+    None if a line cannot be read."""
+    found = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split()
+        if len(fields) < 5:
+            return None
+        if "users:(" not in line:
+            continue
+        kind, local = fields[0], fields[4]
+        if kind in ("tcp", "udp"):
+            address = re.sub(r"%[^:]*:", ":", local)
+            if address in _RESOLVED_STUB and "systemd-resolve" in line:
+                continue
+            found.append(f"{kind} {address}")
+        elif kind.startswith("u_") and local.startswith("@"):
+            found.append(f"{kind} {local[:80]}")
+    return found
 
 
 def doctor(
@@ -633,10 +784,14 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             agent.user_exists(),
             agent.no_sudo(),
             agent.drives_not_mounted(),
-            agent.conf_exact(systemd=False),
+            agent.conf_exact(systemd=False, boot_command=agent_room.BOOT_PATH),
             agent.default_user(),
             agent.files_owned(probe_record=True),
             agent.no_shared_mounts(),
+            agent.uid_unique(runner),
+            agent.boot_files_exact(),
+            agent.net_rules_loaded(),
+            agent.no_route_to_root(),
             runner.distribution_exists(),
             runner.wsl2(),
             runner.conf_status([("automount", "enabled")]),
@@ -649,5 +804,6 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             runner.default_user(),
             runner.files_owned(probe_record=False),
             runner.no_shared_mounts(),
+            runner.no_listeners(),
         ]
     return tuple(Check(n, s) for n, s in zip(CHECK_NAMES, statuses, strict=True))

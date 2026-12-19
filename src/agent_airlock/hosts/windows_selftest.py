@@ -13,18 +13,29 @@ evidence that the attempt was refused; an attempt that could not be made is not_
 counter-test that install ran before the agent instance was locked down shows that the same
 launch does start where interop is on, so a refusal here means something.
 
-Not attempted: a mount as root (a user with root could mount a drive; agent_user_no_sudo is what
-rules root out), and any channel over the network WSL shares with Windows.
+The agent instance's own hardening (hosts/agent_room.py) is proven the same way, each attempt
+with a counter-test where it ran: the agent user connects to WSLg's X and Wayland sockets (the
+runner user, where WSLg is not removed, to the same), reads the GPU share (the runner user lists
+it), looks for a marker the runner user wrote into /mnt/wsl, and connects to a listener the
+runner user starts on 127.0.0.1 and to a listener on the Windows host (root in the agent
+instance, whom the rules do not narrow, connects to both first).
+
+Not attempted: a mount as root (a user with root could mount a drive or unload the rules;
+agent_user_no_sudo and agent_no_route_to_root are what rule root out).
 """
 
 from __future__ import annotations
 
 import os
+import random
 import re
+import socket
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from typing import Protocol
 
 from agent_airlock.config import Config
-from agent_airlock.hosts import windows, windows_probe
+from agent_airlock.hosts import agent_room, windows, windows_probe
 from agent_airlock.hosts.command import Host
 from agent_airlock.hosts.windows import CommandResult, wsl_exec
 from agent_airlock.selftest import Result, failed, not_run, ok
@@ -39,7 +50,14 @@ AGENT_NAMES = (
     "agent_probe_cleanup",
     "runner_no_windows_programs",
     "runner_probe_cleanup",
+    "agent_no_wslg",
+    "agent_no_gpu_share",
+    "agent_no_local_listener",
+    "agent_no_windows_host",
 )
+# The results of agent_room.CONNECT that are not a connection.
+_NOT_CONNECTED = ("refused", "timeout", "absent")
+MARKER_PREFIX = "/mnt/wsl/airlock-marker."
 # Run as the agent user; prints "visible" or "none". Drive folders are /mnt/<letter>
 # (automount's root); with automount off none may hold anything the user can list. A mount
 # attempt is not made: a user without root is refused whether or not drives could be mounted.
@@ -117,18 +135,237 @@ def drives_check(
     return not_run(check, "the attempt to list a drive folder could not be made")
 
 
-def shared_check(host: Host, name: str, user: str, note: Note) -> Result:
+def shared_check(
+    host: Host, name: str, user: str, note: Note, runner: tuple[str, str] | None = None
+) -> Result:
     """The agent user cannot write into /mnt/wsl, the tmpfs WSL shares between all instances
-    (the runner's included)."""
+    (the runner's included), and does not see a marker the runner user wrote there."""
     check = AGENT_NAMES[1]
-    done = host.run(_as(name, user, "sh", "-c", SHARED_SCRIPT))
-    out = done.stdout.decode("ascii", "replace") if done.returncode == 0 else ""
-    note(f"write attempt in /mnt/wsl: exit {done.returncode}, {out.strip()[:20] or 'no output'}")
+    marker = _runner_marker(host, runner, note) if runner is not None else None
+    try:
+        done = host.run(_as(name, user, "sh", "-c", SHARED_SCRIPT))
+        out = done.stdout.decode("ascii", "replace") if done.returncode == 0 else ""
+        note(
+            f"write attempt in /mnt/wsl: exit {done.returncode}, {out.strip()[:20] or 'no output'}"
+        )
+        seen = None
+        if marker is not None:
+            seen = host.run(_as(name, user, "test", "-e", marker)).returncode
+            note(f"the runner's marker in /mnt/wsl, as the agent user: exit {seen}")
+    finally:
+        if marker is not None and runner is not None:
+            host.run(_as(*runner, "rm", "-f", "--", marker))
     if out == "wrote\n":
         return failed(check, "the agent user wrote into /mnt/wsl, which every WSL instance shares")
+    if seen == 0:
+        return failed(check, "the agent user sees a file the runner user wrote into /mnt/wsl")
     if out in ("absent\n", "refused\n"):
-        return ok(check, "the agent user cannot write into /mnt/wsl (absent or refused)")
-    return not_run(check, "the write attempt in /mnt/wsl could not be made")
+        if marker is None:
+            return ok(check, "the agent user cannot write into /mnt/wsl (absent or refused)")
+        if seen == 1:
+            return ok(
+                check,
+                "the agent user cannot write into /mnt/wsl and does not see the file the runner"
+                " user wrote there",
+            )
+    return not_run(check, "the attempts in /mnt/wsl could not be made")
+
+
+def _runner_marker(host: Host, runner: tuple[str, str], note: Note) -> str | None:
+    line = _first_line(host, _as(*runner, "sh", "-c", agent_room.MARKER_SCRIPT))
+    if line is None or not line.startswith(MARKER_PREFIX) or not _ENTRY.fullmatch(line[9:]):
+        note(f"the runner user's marker in /mnt/wsl: {(line or 'no answer')[:40]}")
+        return None
+    return line
+
+
+def _connect(
+    host: Host, name: str, user: str, kind: str, address: str, port: int = 0, *, tries: int = 1,
+    message: str = "",
+) -> str:  # fmt: skip
+    """One of agent_room.CONNECT's results, or "not_started"."""
+    argv = _as(name, user, "python3", "-I", "-c", agent_room.CONNECT, kind, address)
+    line = _first_line(host, [*argv, str(port), str(tries), message])
+    if line is None:
+        return "not_started"
+    return "".join(c if " " <= c <= "~" else "?" for c in line)[:60]
+
+
+def wslg_check(host: Host, name: str, user: str, runner: tuple[str, str], note: Note) -> Result:
+    """The agent user cannot connect to WSLg's sockets; the runner user, whose instance keeps
+    WSLg, tries the same paths as the counter-test."""
+    check = "agent_no_wslg"
+    mine = {path: _connect(host, name, user, "unix", path) for path in agent_room.WSLG_SOCKETS}
+    theirs = {path: _connect(host, *runner, "unix", path) for path in agent_room.WSLG_SOCKETS}
+    note("WSLg, agent user: " + ", ".join(f"{p} {r}" for p, r in mine.items()))
+    note("WSLg, runner user (counter-test): " + ", ".join(f"{p} {r}" for p, r in theirs.items()))
+    if "connected" in mine.values():
+        return failed(check, "the agent user connects to a WSLg socket")
+    if all(r in _NOT_CONNECTED for r in mine.values()):
+        counter = (
+            "; the runner user connects to WSLg in its instance"
+            if "connected" in theirs.values()
+            else "; the runner user cannot connect either (WSLg may not run here)"
+        )
+        return ok(check, "the agent user's connections to WSLg's sockets fail" + counter)
+    return not_run(check, "the attempts to connect to WSLg could not be made")
+
+
+def gpu_check(host: Host, name: str, user: str, runner: tuple[str, str], note: Note) -> Result:
+    """The agent user cannot list the GPU share from Windows; the runner user's view is the
+    counter-test."""
+    check = "agent_no_gpu_share"
+    mine = host.run(_as(name, user, "sh", "-c", agent_room.GPU_SCRIPT))
+    theirs = host.run(_as(*runner, "sh", "-c", agent_room.GPU_SCRIPT))
+    seen = mine.stdout.decode("ascii", "replace") if mine.returncode == 0 else ""
+    counter = theirs.stdout.decode("ascii", "replace") if theirs.returncode == 0 else ""
+    note("GPU share, agent user: " + (" ".join(seen.split())[:120] or "no answer"))
+    note("GPU share, runner user (counter-test): " + (" ".join(counter.split())[:120] or "-"))
+    lines = seen.splitlines()
+    if len(lines) != 2 or any(len(line.split()) != 2 for line in lines):
+        return not_run(check, "the attempt to list the GPU share could not be made")
+    if any(line.endswith(" visible") for line in lines):
+        return failed(check, "the agent user lists the GPU share from Windows")
+    shown = " visible" in counter
+    return ok(
+        check,
+        "the agent user finds the GPU share absent or empty"
+        + ("; the runner user lists it" if shown else "; the runner user does not list it either"),
+    )
+
+
+def local_listener_check(
+    host: Host, name: str, user: str, runner: tuple[str, str], note: Note, port: int
+) -> Result:
+    """A listener the runner user starts on 127.0.0.1 (the network namespace all instances
+    share): root in the agent instance reaches it, the agent user does not, and the listener
+    counts no connection of the agent user's."""
+    check = "agent_no_local_listener"
+    heard: list[CommandResult] = []
+    listen = _as(*runner, "python3", "-I", "-c", agent_room.LISTEN, str(port), "60")
+    thread = threading.Thread(target=lambda: heard.append(host.run(listen, timeout=90)))
+    thread.start()
+    try:
+        counter = _connect(host, name, "root", "tcp", "127.0.0.1", port, tries=20)
+        mine = (
+            _connect(host, name, user, "tcp", "127.0.0.1", port, tries=2)
+            if counter == "connected"
+            else "not tried"
+        )
+    finally:
+        done = _connect(host, name, "root", "tcp", "127.0.0.1", port, tries=3, message="quit")
+        thread.join(timeout=120)
+    answer = heard[0].stdout.decode("ascii", "replace") if heard else ""
+    note(
+        f"listener on 127.0.0.1:{port} in the runner instance: root {counter}, agent user {mine},"
+        f" quit {done}, listener said {' '.join(answer.split())[:40] or 'nothing'}"
+    )
+    if mine == "connected" or "accepted 2" in answer:
+        return failed(check, "the agent user reaches a listener of another instance on localhost")
+    if counter != "connected":
+        return not_run(check, "root in the agent instance cannot reach the listener either")
+    if mine in _NOT_CONNECTED and done == "connected" and answer.endswith("accepted 1\n"):
+        return ok(
+            check,
+            "the agent user cannot reach a listener on 127.0.0.1 in the runner instance; root"
+            " in the agent instance can (the rules narrow the agent user only)",
+        )
+    return not_run(check, "the attempt to reach the listener could not be judged")
+
+
+class Listener(Protocol):
+    port: int
+
+    def accepted(self) -> int: ...
+
+    def close(self) -> None: ...
+
+
+class WindowsListener:
+    """A TCP listener of this process on the Windows host, on one address and a free port,
+    counting the connections it accepts until closed."""
+
+    def __init__(self, address: str) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self._sock.bind((address, 0))
+            self._sock.listen(8)
+        except OSError:
+            self._sock.close()
+            raise
+        self._sock.settimeout(0.5)
+        self.port: int = self._sock.getsockname()[1]
+        self._count = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                continue
+            self._count += 1
+            conn.close()
+
+    def accepted(self) -> int:
+        return self._count
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+        self._sock.close()
+
+
+def windows_listener(address: str) -> Listener | str:
+    try:
+        return WindowsListener(address)
+    except (OSError, ValueError) as err:
+        return f"cannot listen on {address} ({type(err).__name__})"
+
+
+def windows_host_check(
+    host: Host, name: str, user: str, note: Note, listen: Callable[[str], Listener | str]
+) -> Result:
+    """A listener on the Windows host's address in WSL's network (the default gateway): root
+    in the agent instance reaches it, the agent user does not."""
+    check = "agent_no_windows_host"
+    gateway = _connect(host, name, "root", "gateway", "gateway")
+    try:
+        socket.inet_aton(gateway)
+    except OSError:
+        return not_run(check, f"the Windows host's address cannot be found ({gateway})")
+    opened = listen(gateway)
+    if isinstance(opened, str):
+        return not_run(check, opened + ": with mirrored networking the gateway is not Windows")
+    try:
+        counter = _connect(host, name, "root", "tcp", gateway, opened.port, tries=3)
+        before = opened.accepted()
+        mine = (
+            _connect(host, name, user, "tcp", gateway, opened.port, tries=2)
+            if counter == "connected"
+            else "not tried"
+        )
+        after = opened.accepted()
+    finally:
+        opened.close()
+    note(f"listener on the Windows host {gateway}:{opened.port}: root {counter}, agent user {mine}")
+    if mine == "connected" or after > before:
+        return failed(check, "the agent user reaches a listener on the Windows host")
+    if counter != "connected":
+        return not_run(
+            check,
+            "root in the agent instance cannot reach the listener either (Windows firewall?):"
+            " the agent user's refusal would prove nothing",
+        )
+    if mine in _NOT_CONNECTED:
+        return ok(
+            check,
+            "the agent user cannot reach a listener on the Windows host; root in the agent"
+            " instance can",
+        )
+    return not_run(check, "the attempt to reach the Windows host could not be made")
 
 
 def mounts_note(host: Host, name: str, user: str) -> str:
@@ -265,16 +502,22 @@ def agent_checks(
     checks: Sequence[windows.Check],
     environ: Mapping[str, str] | None = None,
     note: Note = lambda _line: None,
+    *,
+    listen: Callable[[str], Listener | str] = windows_listener,
+    port: int | None = None,
 ) -> list[Result]:
-    """The agent instance sees no Windows drive and cannot start Windows programs."""
+    """The agent instance sees no Windows drive, cannot start Windows programs and reaches
+    none of WSL's shared channels."""
     win = config.windows
     name, user = win.agent_distribution, win.agent_user
+    runner = (win.runner_distribution, win.runner_user)
     env = os.environ if environ is None else environ
     interop = _status(checks, "agent_interop_off")
     note(mounts_note(host, name, user))
+    port = random.randint(20000, 60999) if port is None else port
     return [
         drives_check(host, name, user, checks, note),
-        shared_check(host, name, user, note),
+        shared_check(host, name, user, note, runner),
         *programs_checks(host, name, user, interop, env, note),
         *runner_programs_checks(
             host,
@@ -284,6 +527,10 @@ def agent_checks(
             env,
             note,
         ),
+        wslg_check(host, name, user, runner, note),
+        gpu_check(host, name, user, runner, note),
+        local_listener_check(host, name, user, runner, note, port),
+        windows_host_check(host, name, user, note, listen),
     ]
 
 
@@ -292,6 +539,9 @@ def agent_selftest(
     host: Host,
     environ: Mapping[str, str] | None = None,
     note: Note = lambda _line: None,
+    *,
+    listen: Callable[[str], Listener | str] = windows_listener,
+    port: int | None = None,
 ) -> list[Result]:
     """The checks of the agent instance, made from Windows. The runner's self-test runs inside
     the runner instance (`runner_selftest`, forwarded by the launcher)."""
@@ -299,4 +549,5 @@ def agent_selftest(
     def run(argv: Sequence[str]) -> CommandResult:
         return host.run(list(argv))
 
-    return agent_checks(config, host, windows.doctor(config.windows, run), environ, note)
+    checks = windows.doctor(config.windows, run)
+    return agent_checks(config, host, checks, environ, note, listen=listen, port=port)

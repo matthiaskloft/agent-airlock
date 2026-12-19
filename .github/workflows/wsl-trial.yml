@@ -116,11 +116,14 @@ jobs:
             "$d mounts:"; wsl.exe -d $d -u root --exec /bin/cat /proc/mounts
             "$d /mnt/wsl:"; wsl.exe -d $d -u root --exec /bin/ls -ld /mnt/wsl
           }
-      - name: Doctor (WSL's own shares are open and must be found; all else ok)
+          "agent rules:"; wsl.exe -d airlock-agents-nodata -u root --exec /usr/sbin/nft list table inet airlock_agent
+          "runner listeners:"; wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/ss -H -l -n -p -t -u -x
+          "agent set-uid files:"; wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/find / -xdev -type f -perm /6000 -printf "%u %m %p\n"
+      - name: Doctor (the runner keeps WSL's shares and they must be found; all else ok)
         if: always()
         shell: pwsh
         run: >-
-          uv run python .github/runner_ci.py expect agent_no_shared_mounts,runner_no_shared_mounts --
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
       - name: Owner and mode of what install wrote (the doctor checks them; for the record)
         if: always()
@@ -129,17 +132,74 @@ jobs:
           foreach ($d in "airlock-agents-nodata", "airlock-runner-offline") {
             wsl.exe -d $d -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/wsl.conf /etc/agent-airlock /etc/agent-airlock-probe
           }
+          wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/stat -c "%U:%G %a %n" /usr/local/sbin/airlock-agent-boot /etc/airlock-agent.nft
           wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock
       - name: The pinned test image into the runner user's store (the owner's step after install)
         shell: pwsh
         run: uv run python .github/runner_ci.py windows-pull-image "$env:RUNNER_TEMP\airlock.toml"
-      - name: Self-test, exactly as the owner runs it (/mnt/wsl is open)
+      - name: Self-test, exactly as the owner runs it (every check ok)
         if: always()
         shell: pwsh
         run: >-
-          uv run python .github/runner_ci.py expect agent_cannot_write_mnt_wsl --
+          uv run python .github/runner_ci.py expect - --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
           --image (uv run python .github/runner_ci.py image-id id)
+      - name: Cold start of the WSL VM with the agent instance first (round 7; information)
+        # Settles: does WSL mount its shares again after the boot script's unmount; can root in
+        # the agent instance reach the shared /mnt/wsl again; are the rules there when the agent
+        # instance starts first or alone; does a GPU-only global setting exist.
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $a = "airlock-agents-nodata"; $r = "airlock-runner-offline"
+          $watch = "/tmp/.X11-unix /mnt/wslg /mnt/wsl /usr/lib/wsl/drivers /usr/lib/wsl/lib"
+          $look = "for m in $watch; do mountpoint -q `$m && echo `"mounted `$m`" || echo `"gone `$m`"; done; nft list table inet airlock_agent >/dev/null 2>&1 && echo rules-loaded || echo rules-missing"
+          "== shutdown; the agent instance alone, first command at once (a race with [boot] command?)"
+          wsl.exe --shutdown; "shutdown exit $LASTEXITCODE"
+          wsl.exe -d $a -u root --exec /bin/sh -c $look
+          "== the same 2 s and 15 s later, still alone"
+          Start-Sleep 2; wsl.exe -d $a -u root --exec /bin/sh -c $look
+          Start-Sleep 13; wsl.exe -d $a -u root --exec /bin/sh -c $look
+          wsl.exe --list --verbose
+          "== start the runner instance, write a marker into its /mnt/wsl, look again in the agent"
+          wsl.exe -d $r -u runner --exec /bin/sh -c "touch /mnt/wsl/airlock-ci-marker; ls -A /mnt/wsl"
+          Start-Sleep 5; wsl.exe -d $a -u root --exec /bin/sh -c $look
+          "== root in the agent instance: /mnt/wsl, PID 1's mount namespace, any process's view"
+          wsl.exe -d $a -u root --exec /bin/sh -c "ls -A /mnt/wsl; echo exit `$?"
+          wsl.exe -d $a -u root --exec /bin/sh -c "nsenter -t 1 -m -- ls -A /mnt/wsl; echo exit `$?"
+          wsl.exe -d $a -u root --exec /bin/sh -c "readlink /proc/self/ns/mnt /proc/1/ns/mnt; grep -l ' /mnt/wsl ' /proc/[0-9]*/mountinfo; echo grep `$?"
+          wsl.exe -d $a -u root --exec /bin/sh -c "ls /proc/1/root/mnt/wsl 2>&1; cat /proc/1/cmdline | tr '\0' ' '; echo"
+          "== does a new session of the agent user see anything mounted again"
+          wsl.exe -d $a -u agent --exec /bin/sh -c "cat /proc/mounts"
+          "== 60 s later (a timer of WSL?), and after the runner instance has started a WSLg-using session"
+          Start-Sleep 60; wsl.exe -d $a -u root --exec /bin/sh -c $look
+          wsl.exe -d $r -u runner --exec /bin/rm -f /mnt/wsl/airlock-ci-marker
+          "== a GPU-only global setting? .wslconfig [wsl2] gpuSupport=false, then a cold start"
+          $cfg = "$env:USERPROFILE\.wslconfig"
+          if (Test-Path $cfg) { "a .wslconfig exists already; not touched"; Get-Content $cfg } else {
+            "[wsl2]`ngpuSupport=false`n" | Set-Content -Encoding ascii $cfg
+            wsl.exe --shutdown
+            wsl.exe -d $r -u root --exec /bin/sh -c "mountpoint /usr/lib/wsl/drivers; mountpoint /usr/lib/wsl/lib; mountpoint /mnt/wslg; ls /dev/dxg 2>&1"
+            "exit $LASTEXITCODE"
+            Remove-Item $cfg; wsl.exe --shutdown
+            "== the same without the setting, for comparison"
+            wsl.exe -d $r -u root --exec /bin/sh -c "mountpoint /usr/lib/wsl/drivers; mountpoint /usr/lib/wsl/lib; mountpoint /mnt/wslg; ls /dev/dxg 2>&1"
+          }
+      - name: Doctor after a cold start with the agent instance first
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe --shutdown
+          wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/true
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+      - name: Self-test after a cold start with the agent instance first
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe --shutdown
+          wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/true
+          uv run python .github/runner_ci.py expect - -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest --image (uv run python .github/runner_ci.py image-id id)
       - name: The output area across a stop of the runner instance (finding 11; information)
         if: always()
         continue-on-error: true
