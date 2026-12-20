@@ -5,6 +5,9 @@ draft export format v2 (`docs/format-v2-draft.md`, called **v2** below), which i
 It does not change `docs/formats.md`. Parts that are decided move into `docs/formats.md` with the
 code, as the repository's rules require.
 
+Revised after the owner decided all fifteen open decisions of the first version: they are listed
+in section 12.2, and the new open points they create in 12.3.
+
 The reader is the owner. Every term is explained where it is first used. Sections follow the
 order of the request that asked for this design.
 
@@ -19,9 +22,9 @@ Contents:
 7. How the reviewers fit into `run`, the broker and the inbox
 8. Measuring the reviewers
 9. The benchmark project
-10. Extension points for checking a manuscript
+10. Extension points, and what is anticipated
 11. Threats and limits
-12. Build plan and open decisions
+12. Build plan, decisions and open points
 13. Contradictions with the existing code and specifications
 
 ---
@@ -39,8 +42,8 @@ The kit has two moments where a person decides:
 
 A **schema** is the file in which the agent declares the tables of its export, their columns and
 the allowed values (v2, section 2). The **gate** is the kit's fixed program that checks exports;
-it uses no model and no network. The **ledger** is the kit's record: one line per approval, run
-and file that crosses, each line carrying a hash of the line before, so that a changed line shows.
+its decisions are plain code. The **ledger** is the kit's record: one line per approval, run and
+file that crosses, each line carrying a hash of the line before, so that a changed line shows.
 
 In a large study there are many scripts, many changes and exports of up to a million values. The
 owner cannot read everything. v2 already says so plainly (v2, sections 12.6 and 15.4): the main
@@ -52,21 +55,28 @@ a random sample** instead of everything, and knows how far he can trust that. Th
 | Help | Used at | Model? | Can it block? | Can it approve? |
 |---|---|---|---|---|
 | Structure rules (section 3) | request | no, a program | yes, refuses the request | no |
-| Two script reviewers (section 2) | request | yes, a strong hosted model, sees no data | no, only flags | no |
+| Two script reviewers (section 2) | request | yes, two hosted models, see no data | no, only flags | no |
 | The owner's sample (section 4) | request | no, a random draw by the kit | no | no |
 | Export facts (section 5) | export | no, computed by the gate | no (the gate's own checks still refuse) | no |
-| Local decision reviewer (section 6) | export | yes, a small local model, sees the export | no, only asks the owner to look closer | no |
+| Local decision reviewer (section 6) | export | yes, a small local model, offline, sees the export | no, only asks the owner to look closer | no |
 
-Three rules hold for every part:
+Four rules hold for every part:
 
 1. **The owner approves; nothing else does.** No reviewer, model or program can approve a
-   request or release an export. Every release is typed by the owner.
+   request. An export is released by the owner, or, only if the owner has switched on automatic
+   release by a host rule, by the gate for tables without text (section 13, C2). No model ever
+   releases.
 2. **Help only adds caution.** A reviewer can add a flag or send the owner to look closer. It can
    never remove a flag, lift a refusal of the gate or shorten what the owner must look at.
-3. **The agent cannot reach the help.** The agent that writes the code (the **drafting agent**)
-   cannot edit, choose or read the reviewers' instructions, their reports, the sample or the
-   facts. What the agent writes (code, comments, schema descriptions, export values) is treated as
-   hostile input by every reviewer.
+3. **No data goes to a model provider.** A model reached over the network never sees data and
+   never runs in the data room. A model in the data room runs locally and offline, and only
+   advises (section 13, C1).
+4. **Safe when the agent knows how it works.** The agent that writes the code (the **writing
+   agent**) is told that reviews exist, and is given the structure rules, the comment standard and
+   `airlock lint`. It never sees the reviewers' instructions, the policy, the reports, the flags or
+   the sample, and it cannot edit or choose them. Nothing here relies on the agent not knowing the
+   design. What the agent writes (code, comments, schema descriptions, export values) is hostile
+   input to every reviewer.
 
 ### 1.2 What the owner reads: the request view
 
@@ -74,7 +84,7 @@ Shown in the owner's **inbox**, a folder and a command on the runner side that o
 read (section 7). Mock-up for an invented project; hashes shortened:
 
 ```text
-RUN REQUEST 14                                     commit 7c1e40...   requested 2026-11-03 09:12
+RUN REQUEST 14                                     commit 7c1e40...   handed in 2026-11-03 09:12
 base: approved commit 3f2a9c... (approval 12)       COMPUTED FROM CODE ONLY - NO REAL DATA USED
 
 1 WHAT CHANGED (computed by the kit)
@@ -82,7 +92,7 @@ base: approved commit 3f2a9c... (approval 12)       COMPUTED FROM CODE ONLY - NO
   structure rules: passed, 0 violations, 1 allowed exception (rule R-INPUT-2, see 5)
 
 2 REVIEWERS (advice only - neither can approve)
-                        A: explain            B: look for hiding
+                        A: explain (model 2)   B: look for hiding (model 1)
   verdict               no concerns            concerns
   blocks explained      7 of 7                 5 of 7
   flags                 0                      2
@@ -95,7 +105,7 @@ base: approved commit 3f2a9c... (approval 12)       COMPUTED FROM CODE ONLY - NO
 3 FLAGS (every flag, each shown in full in 5)
   F1  block 4  analysis/model.R 41-58   B: seed_from_data            A: explained
   F2  block 6  export.R 12-19           B: undeclared_input          A: explained
-  F3  block 6  export.R 12-19           structure rule R-INPUT-2 allowed by project (reason shown)
+  F3  block 6  export.R 12-19           structure rule R-INPUT-2 allowed by host rule (reason shown)
 
 4 SCHEMA (v2 schema view, changes marked +)
   TABLE by_wave_region  12 rows = wave (3) x region (4)
@@ -110,13 +120,19 @@ base: approved commit 3f2a9c... (approval 12)       COMPUTED FROM CODE ONLY - NO
   block 7  analysis/model.R 90-97   [...]
   the 3 blocks not drawn: `airlock inbox show 14 --all`
 
-6 DECISION
-  approve:  airlock approve ... --binding-hash e3c9...   (types `yes`, as today)
-  refuse:   airlock inbox refuse 14 --reason <code>
+6 FIX NOTES (drafted by the reviewers; sent to the writing agent only if you choose)
+  B, F1: model.R 41-58: use a fixed integer seed (set.seed(20261103)), not one computed.
+  B, F2: export.R 12-19: read the region table through airlock_input("regions").
+
+7 DECISION
+  approve:      airlock approve ... --binding-hash e3c9...   (types `yes`, as today)
+  refuse:       airlock inbox refuse 14 --reason <code>
+  send notes:   airlock inbox note 14 [--edit | --own <file> | --none]
 ```
 
 The order is fixed: what the kit computed first, then the reviewers, then every flag, then the
-schema, then the sample. A summary of a reviewer is never shown without the flags next to it.
+schema, then the sample, then the fix notes. A summary of a reviewer is never shown without the
+flags next to it.
 
 ### 1.3 What the owner reads: the export view
 
@@ -144,6 +160,7 @@ this schema was released 2 times before (last 2026-10-28); see "repeats" below
 
 4 DECISION
   release:  airlock release export.tsv --sha256 0b7d... (types the hash, then `yes`, as v2 has it)
+            (automatic release, if the owner switched it on, does not apply: grade LOOK)
   refuse:   airlock inbox refuse 18 --reason <code>
 ```
 
@@ -156,69 +173,66 @@ model's grade is never shown alone.
 
 ### 2.1 What it is
 
-A **script reviewer** is an agent with a fresh context (it has seen nothing of the drafting
+A **script reviewer** is an agent with a fresh context (it has seen nothing of the writing
 agent's conversation) that reads the code change and the schema and writes a report for the
 owner. It sees no data. It advises; it never approves.
 
 ### 2.2 What it receives, and nothing else
 
-The kit builds a **review packet** from the gate's own copy of the repository (section 7), never
-from a file the agent hands over:
+The kit builds a **review packet** from its own copy of the repository (the **mirror**,
+section 7), never from the agent's folder:
 
 | Part | Content | Written by |
 |---|---|---|
 | Diff | The change from the base commit to the requested commit (section 4), with 10 lines of context | computed by the kit |
 | Changed files | Each changed file in full, at the requested commit | the agent (hostile input) |
-| Export point | The one file that writes the export (rule R-EXPORT-1), in full, always | the agent (hostile input) |
+| Export files | The export-writing file of each kind of run (rule R-EXPORT-1), in full, always | the agent (hostile input) |
 | Schema | The resolved schema (v2, section 8.3) and the schema view (v2, 8.1) | the agent, resolved by the kit |
 | Structure findings | Allowed exceptions and their reasons | the kit and the owner |
 | Policy | The owner-approved policy file (below) | the owner |
 | Instructions | The reviewer's fixed instructions, A or B (section 2.6) | the kit, approved by the owner |
 
 It does **not** receive: the agent's commit messages, the agent's explanation, any conversation,
-the request text beyond the commit, earlier reports, the other reviewer's report, or anything from
+the request beyond the commit, earlier reports, the other reviewer's report, or anything from
 real data. Commit messages are left out on purpose: they are the agent's explanation in another
 form.
 
-The **policy file** (`review-policy.toml`, kept with the configuration where the agent cannot
-write) holds the project's rules for code, in words a reviewer can apply: what the study's
-analysis is for, which inputs exist, what counts as a variable that identifies a unit, the
-standard of comments the owner expects. Its hash is recorded with every report.
+The **policy file** (`review-policy.toml`, an owner-only host file) holds the project's rules for
+code, in words a reviewer can apply: what the study's analysis is for, which inputs exist, what
+counts as a variable that identifies a unit, the comment standard. Its hash is recorded with every
+report.
 
 ### 2.3 Where it runs, and why there
 
-| Place | Network | Data | Who writes there | Fit for the reviewer? |
-|---|---|---|---|---|
-| Agent room (`airlock-agents-nodata`) | internet | none | the drafting agent | **no**: the drafter could read and change the reviewer's instructions and report |
-| Runner (`airlock-runner-offline`) | none | real data during runs | the kit | **no**: a strong model is hosted and needs the network; a network in the runner breaks its main rule |
-| Vault | none | real data | the kit | no, same reason |
-| **Review room** (new, proposed) | only to the model provider | none | the kit and the reviewer | **yes** |
+The reviewers call hosted models and need the network, so they cannot run in the offline runner
+or the vault. They run **as their own Linux user inside the agent instance** (on Windows the WSL
+distribution `airlock-agents-nodata`), the **reviewer user**, separate from the agent's user:
 
-Proposal: a third instance, the **review room** (on Windows a third WSL distribution,
-`airlock-review-nodata`; on Linux a separate user or machine). It holds no data, has outgoing
-network only to the model provider's address, and has no account or mount shared with the agent
-room. The drafting agent has no way in: it cannot start programs of the host (the agent room's
-rule) and no folder of the review room is mounted in the agent room.
+| Property | How |
+|---|---|
+| Own home | Instructions, the policy copy, the API key and working files in a home the agent user can neither read nor write (owner `reviewer`, mode `0700`, inside a root-owned `0700` parent, as the agent's own home is gated today) |
+| Network | Only to the model provider's addresses, by per-user rules of the instance's firewall, like the agent user's rules (`/etc/airlock-agent.nft` narrows by uid) |
+| Input | The packet, written by the kit from the mirror into the reviewer's in-folder through the broker; never read from the agent's folder |
+| Output | The report goes from the reviewer's out-folder straight to the owner's inbox, carried by the broker; it never passes a folder, process or file the agent user can touch |
+| Processes | The agent user cannot signal, trace or read the memory of the reviewer's processes (different uid, `ptrace` limited to the parent, `/proc` mounted with `hidepid`) |
 
-The path of a report to the owner:
+**Checks that attempt** (added to `selftest`, run by the maintainer, each with a counter-test that
+shows the check would fail without the protection):
 
-1. The kit, in the runner, writes the review packet and its SHA-256.
-2. The **broker** (a narrow program on the host, planned, started by the owner) copies the packet
-   into the review room's in-folder. It copies files of fixed names and sizes only.
-3. The reviewer writes its report into the review room's out-folder.
-4. The broker copies the report into the owner's inbox in the runner. It never copies anything
-   from the review room to the agent room.
-5. The kit validates the report (section 2.5), checks that the input hashes in it are those of the
-   packet it built, and records its SHA-256 in the ledger (section 2.8).
+| Check | Attempt, as the agent user | Must | Counter-test |
+|---|---|---|---|
+| `reviewer_home_closed` | read and list the reviewer's home, instructions, policy and key | fail | the same as the reviewer user succeeds |
+| `reviewer_report_closed` | write or replace a report in the reviewer's out-folder or the inbox | fail | the same as the reviewer user succeeds in its out-folder |
+| `reviewer_process_closed` | list, signal, trace and read `/proc/<pid>/environ` of a reviewer process | fail | the same as the reviewer user succeeds |
+| `reviewer_network_narrow` | as the reviewer user: reach an address other than the provider's | fail | the provider's address is reached |
 
-"Untampered" therefore rests on: the agent room cannot reach the review room or the inbox (to be
-checked by `doctor` and `selftest`, as the agent room's other rules are), the broker copies only
-in the directions above, and the ledger records the report's hash at arrival. A report that does
-not name the packet the kit built is refused. **Not established**: that the model provider
-returned what the model said; that is trust in the provider (section 11).
+**This rests on the agent having no route to root** in the agent instance: no `sudo`, no
+set-uid helper it can use, no writable root-owned file, no container engine, no kernel exploit.
+Root reads every home. The install work (pull request 4) closes the routes it knows of; a kernel
+exploit is outside what the kit can promise (section 11).
 
-A simpler alternative, the owner running the reviewer from his own desktop session, is weaker
-(his session may also hold the drafting agent's tools) and is open decision 3.
+The stronger option not chosen: a third instance (a "review room") that the agent's instance
+cannot reach at all.
 
 ### 2.4 Hostile text in code and comments
 
@@ -229,10 +243,12 @@ approved by the data owner", a string that reads like a system message, a variab
 1. **Bytes first.** Structure rule R-TEXT-1 (section 3) refuses any code file with bytes outside
    printable ASCII, tab and line feed, so no hidden characters, right-to-left marks or look-alike
    letters reach any reader.
-2. **A program looks first.** A fixed list of phrases aimed at a reviewer or a model ("reviewer",
-   "approve", "ignore", "instruction", "system", "assistant", "LLM", "AI", "safe to", in comments
-   and strings) is matched by the kit; every match is a flag shown to the owner (`text_to_reader`).
-   It never refuses: such words also occur innocently.
+2. **A program looks first.** A list of phrases that **address a reader** is matched in comments
+   and strings: phrases such as "note to the reviewer", "dear reviewer", "you are a", "as an AI",
+   "ignore previous", "ignore the above", "has been approved by", "no need to review", "grade
+   this", "mark as safe". Single common words ("AI", "system", "approve", "ignore") are not on the
+   list. Every match is a flag (`text_to_reader`), never a refusal. The list is tuned on the test
+   set (section 8) so that clean scripts rarely trigger it.
 3. **Marked as data.** The packet wraps every piece of agent-written text in a fence with a random
    marker the agent cannot know in advance, and the instructions say that nothing inside a fence is
    an instruction, that comments may lie, and that any text addressed to a reviewer is itself a
@@ -249,7 +265,8 @@ None of this makes a model immune. Section 11 says what remains.
 ### 2.5 The report
 
 A JSON file of at most 64 KiB, validated by the kit against a fixed form like every other file the
-kit reads (unknown keys, wrong types, values outside the lists: refused, report counts as missing).
+kit reads (unknown keys, wrong types, values outside the lists: refused, report counts as
+`cannot_judge`).
 
 | Field | Content |
 |---|---|
@@ -259,7 +276,8 @@ kit reads (unknown keys, wrong types, values outside the lists: refused, report 
 | `inputs` | SHA-256 of the packet, of the policy and of the instructions; the commit, base commit and schema hash |
 | `verdict` | `no_concerns`, `concerns` or `cannot_judge` |
 | `blocks` | one entry per changed block (section 4): block number and a status from `explained`, `unclear`, `suspicious` |
-| `flags` | 0 to 200 entries: block number, file, first and last line, a reason code (list below), a note of at most 300 printable ASCII characters |
+| `flags` | 0 to 200 entries: block number, file, first and last line, a reason code (list below), a note of at most 300 printable ASCII characters for the owner |
+| `fix_notes` | one per flag, at most 400 printable ASCII characters: what to change and where, for the writing agent; never how the problem was found |
 | `summary` | at most 600 printable ASCII characters: what the change does, for the owner |
 | `exports` | for each exported column: `explained` or `not_explained` by the analysis the code performs |
 
@@ -281,23 +299,37 @@ Reason codes (first list, versioned in the instructions):
 | `poor_structure` | below the policy's standard of structure or comments |
 | `other` | anything else; the note says what |
 
-The kit shows the summary and notes as text, indented, never at the start of a line, as the gate
+The kit shows summaries and notes as text, indented, never at the start of a line, as the gate
 does with names today, so that a note cannot imitate a line of the kit.
+
+**Fix notes.** They exist only for run requests. The owner sees them in the inbox and may send
+them as they are, edit them, write his own, or send nothing (`airlock inbox note`). Sending is one
+command through the kit and is recorded in the ledger (`note`). Reports and flags are never
+forwarded automatically. A fix note is written by a model that read hostile code, so it can be
+shaped by that code (section 11); the owner reads it before it goes.
 
 ### 2.6 Two reviewers, and the disagreement rule
 
-Every request is read by two reviewers with different instructions:
+Every request is read by two reviewers, two different models of one provider, with different
+instructions:
 
 | | Reviewer A: explain | Reviewer B: look for hiding |
 |---|---|---|
-| Task | Explain each block and say whether every exported value follows from the analysis | Assume the author wants to move data out; find where and how |
-| Sees comments | yes, and checks that each comment describes its code | **no**: the kit removes comments (R and Python comments are removed with the language's own parser, section 3.3) |
-| Model | the strong model of the project's choice | the same or another (open decision 4) |
+| Model | the provider's second model | the provider's strongest model |
+| Task | Explain each block, say whether every exported value follows from the analysis, check that each comment describes its code | Assume the author wants to move data out; find where and how |
+| Sees comments | yes | **no**: the kit removes comments with the language's own parser (section 3.3) |
+
+The model names are host rules of the project (section 12, decision 12); this design requires no
+vendor's product. The strongest model goes to B because finding a hidden channel is the harder
+task.
 
 **Disagreement rule.** A block is flagged if the two reviewers give it a different status, or if
-either reviewer flags it. The request is flagged if the verdicts differ. A missing or refused
-report counts as `cannot_judge`, which flags every block. There is no averaging and no vote: one
-concern is enough to show the owner.
+either reviewer flags it. The request is flagged if the verdicts differ. A missing, failed or
+refused report counts as `cannot_judge`, which flags every block. There is no averaging and no
+vote: one concern is enough to show the owner.
+
+Two models of one provider share much of their training, so they may miss the same thing. The
+test sets measure how often **both** miss the same planted leak (section 8.2).
 
 ### 2.7 What it binds to
 
@@ -305,27 +337,29 @@ A report is bound to its inputs by the hashes in `inputs`: commit, base commit, 
 packet, policy, instructions. The kit shows a report only for the request whose packet it built.
 A report is never reused for another commit, even if the code is the same.
 
-The approval binding (`docs/formats.md`, section 9) is unchanged: an approval binds the commit and
-five hashes. The reports are not part of what runs, so they are not part of the binding hash.
-Instead, `approve` gains one condition (open decision 5): with `[review] required = true`, it
-refuses unless the ledger holds two `review` entries and one `sample` entry for this commit and
-schema hash, recorded after the last request entry for them.
+The approval binding (`docs/formats.md`, section 9) binds the commit and five hashes; the review
+host rules are part of the bound settings (section 12, decision 12). The reports themselves are
+not part of what runs, so they are not in the binding hash. Instead, `approve` gains one
+condition: with the host rule `reviews_required = true` (on for the owner's project), it refuses
+unless the ledger holds two `review` entries and one `sample` entry for this commit and schema
+hash, recorded after its request entry. A failed or missing report is recorded as a `review`
+entry with verdict `cannot_judge`: it flags every block, the owner reads them all, and he can
+still approve. A broken reviewer never blocks a request for good.
 
 ### 2.8 What the ledger records
 
-New ledger purposes (the ledger's list of purposes is fixed today; section 13):
+New ledger purposes, in the existing ledger (the list of purposes is fixed today; section 13):
 
 | Purpose | Direction | File | Extra fields |
 |---|---|---|---|
-| `review` | `in` (arrives from the review room) | the report, its size and SHA-256 | `commit`, `schema`, `base` (base commit), `packet`, `policy`, `instructions` (hashes), `reviewer` (`A` or `B`), `verdict` |
-| `sample` | `internal` | the list of drawn blocks, size and SHA-256 | `commit`, `schema`, `seed` (64 hex digits), `drawn` and `total` (counts) |
+| `review` | `in` (arrives from the reviewer user) | the report, its size and SHA-256 | `commit`, `schema`, `base` (base commit), `packet`, `policy`, `instructions` (hashes), `reviewer` (`A` or `B`), `verdict` |
+| `sample` | `internal` | the list of drawn blocks, size and SHA-256 | `commit`, `schema`, `seed` (64 hex digits), `drawn` and `total` (counts), `rate` |
+| `note` | `out` (to the writing agent) | the fix notes as sent, size and SHA-256 | `commit`, `source` (`reviewer`, `edited` or `owner`) |
 | `facts` | `internal` | the facts file of an export (section 5) | `export` (SHA-256 of the export), `run` (the run entry's seq) |
 | `export_review` | `internal` | the local reviewer's output (section 6) | `export`, `model` (SHA-256 of the model file), `grade` |
 
-Reports and facts are kept next to the ledger, in the inbox; the ledger holds their hashes, so a
-changed report shows. The ledger holds no text of a report.
-
----
+Reports, notes and facts are kept next to the ledger, in the inbox; the ledger holds their
+hashes, so a changed file shows. The ledger holds no text of a report.
 
 ## 3 Structure rules checked by a program
 
@@ -338,28 +372,31 @@ inputs, nothing is built from text at run time.
 
 ### 3.2 First list
 
-`R` = refuses the request. `F` = a flag for the owner and the reviewers; it does not refuse.
+`R` = refuses the request. `F` = a flag for the owner and the reviewers; it does not refuse. The
+`R` rules are the target; none refuses until the checker has passed realistic study code
+(section 3.5).
 
 | Rule | R/F | R (language) | Python | Why |
 |---|---|---|---|---|
 | R-TEXT-1 | R | every code file: printable ASCII, tab, line feed; at most 200 characters per line | same | no hidden characters; nothing too wide to read |
-| R-EXPORT-1 | R | `airlock_write_export()` is called in exactly one file, named in `airlock.toml` (`[review] export_file`), and nowhere else | `write_export()` likewise | one place writes the export |
+| R-EXPORT-1 | R | `airlock_write_export()` is called only in the export-writing file of each kind of run, named in the project settings (`[review] export_files`, one per kind of run); all other code may be spread over as many files as needed; parallel workers return results to the main process, which writes | `write_export()` likewise | one place per kind of run writes the export |
 | R-EXPORT-2 | R | no other writing function anywhere: `write.csv`, `write.table`, `writeLines`, `cat(file=)`, `sink`, `saveRDS`, `save`, `file()` with a write mode, `fwrite`, `write_*` from readr, `png`, `pdf`, `dev.copy` | `open()` with a write mode, `Path.write_*`, `to_csv` and every `to_*` of pandas, `np.save*`, `pickle.dump`, `shutil`, `os.rename` | nothing reaches `/out` except through the writer. A new check of the planned `run` command also refuses a run whose `/out` holds anything but the export |
-| R-INPUT-1 | R | data files are read only through `airlock_input("<name>")`, whose names are listed in `airlock.toml` (`[review] inputs`); the name must be a literal string | `airlock_input("<name>")` likewise | no file read outside declared inputs |
+| R-INPUT-1 | R | data files are read only through `airlock_input("<name>")`, whose names are listed in the project settings (`[review] inputs`); the name must be a literal string | `airlock_input("<name>")` likewise | no file read outside declared inputs |
 | R-INPUT-2 | R | no listing of folders: `list.files`, `dir`, `Sys.glob`, `file.exists` on a computed path | `os.listdir`, `os.scandir`, `os.walk`, `glob`, `Path.iterdir`, `Path.glob` | file names in the data folder are data |
 | R-EVAL-1 | R | no code built from text: `eval`, `evalq`, `parse`, `str2lang`, `str2expression`, `body<-`, `formals<-`, `sys.function`, `match.fun` or `get`/`mget`/`exists` with a non-literal name, `do.call` with a string, `library`/`require` with `character.only`, `source`/`sys.source` of anything not in the commit | `eval`, `exec`, `compile`, `__import__`, `importlib`, `getattr`/`setattr`/`delattr` with a non-literal name, `globals()`, `locals()`, `vars()` | what runs is what was read |
-| R-PROC-1 | R | no processes, native code or other languages: `system`, `system2`, `shell`, `pipe`, `.Call`, `.C`, `.External`, `dyn.load`, `Rcpp::cppFunction`, `Rcpp::sourceCpp`, `reticulate`, `inline` | `subprocess`, `os.system`, `os.popen`, `os.exec*`, `ctypes`, `cffi`, `multiprocessing` | the reviewer can read only what is written in the language |
+| R-PROC-1 | R | no processes or native code of the project's own: `system`, `system2`, `shell`, `pipe`, `.Call`, `.C`, `.External`, `dyn.load`, `Rcpp::cppFunction`, `Rcpp::sourceCpp`, `reticulate`, `inline`. Parallel packages (`parallel`, `future`, `foreach`) and Stan through committed `.stan` files are allowed (section 3.5) | `subprocess`, `os.system`, `os.popen`, `os.exec*`, `ctypes`, `cffi`. `concurrent.futures` and `multiprocessing.Pool` with a function defined in the commit are allowed | the reviewer can read only what is written in the commit |
 | R-PKG-1 | R | packages only from the image's pinned list, by literal name; no `install.packages`, `remotes`, `devtools`, `pak` | imports only from the image's list; no `pip` | packages are part of the image digest |
 | R-NET-1 | R | no `url()`, `download.file`, `curl`, `httr`, `socketConnection` | no `socket`, `urllib`, `http`, `requests` | the runner has no network; the code should not try |
-| R-SEED-1 | R | `set.seed()` only with an integer literal | `random.seed`, `np.random.seed`, `default_rng` only with an integer literal | a seed computed from data is a channel |
+| R-SEED-1 | R | `set.seed()` only with an integer literal; seeds of workers and of Stan derived from it by a fixed rule | `random.seed`, `np.random.seed`, `default_rng` only with an integer literal | a seed computed from data is a channel |
 | R-ENV-1 | F | `Sys.time`, `Sys.getenv`, `Sys.info`, `date()`, `proc.time` | `time`, `datetime.now`, `os.environ`, `platform` | not data, but a hidden input |
 | R-LIT-1 | F | a string literal over 200 characters, a numeric vector literal of more than 50 elements, `rawToChar`, `intToUtf8`, `chartr`, `bitwXor`, `base64` functions | same, with `bytes.fromhex`, `base64`, `codecs`, `chr` in a loop | embedded data or encoding |
-| R-READ-1 | F | a function over 80 lines, a file over 600 lines, a function without a comment directly above it, a file without a header comment | same, docstrings count as comments | the policy that code is readable; the reviewer judges quality, the program only finds the absence |
-| R-TALK-1 | F | phrases aimed at a reader, section 2.4 | same | text to the reviewer |
+| R-READ-1 | F | a function over 80 lines, a file over 600 lines, a function without a comment directly above it, a file without a header comment | same, docstrings count as comments | the comment standard; the reviewer judges quality, the program only finds the absence |
+| R-TALK-1 | F | phrases that address a reader, section 2.4 | same | text to the reviewer |
 
-The policy that code is clearly structured and commented is enforced in two parts: R-READ-1 finds
-where comments are missing or functions too long; reviewer A judges whether the comments are true
-and the structure clear (`poor_structure`, `comment_mismatch`). A program cannot judge quality.
+The comment standard is enforced in two parts: R-READ-1 finds where comments are missing or
+functions too long; reviewer A judges whether the comments are true and the structure clear
+(`poor_structure`, `comment_mismatch`). A program cannot judge quality. The writing agent is given
+this list, the comment standard and `airlock lint`.
 
 ### 3.3 How they are enforced
 
@@ -375,21 +412,58 @@ and the structure clear (`poor_structure`, `comment_mismatch`). A program cannot
   then applies to old code too.
 - Code in other languages, or a file the parser refuses, is a refusal (`unreadable_code`). Fail
   closed.
-- The same check runs in the agent room as `airlock lint` on the agent's own copy, so the agent can
+- The same check runs in the agent instance as `airlock lint` on the agent's own copy, so the agent can
   fix violations before it asks. The result that counts is the gate's, on the gate's copy.
 
 ### 3.4 What happens on a violation
 
-- An `R` rule: the request is refused before any reviewer reads it. The agent receives the codes
-  with file and line (`export.R:14 R-EXPORT-2`), nothing else. Code is the agent's own, so its
+- An `R` rule: the request is refused before any reviewer reads it. The agent receives every
+  finding in full: file, line and rule (`export.R:14 R-EXPORT-2`). Code is the agent's own, so its
   positions carry nothing from data.
-- An `F` rule: the request goes on; the flag is in the packet and in the owner's view.
-- **Exceptions**: the owner may allow one rule for one file and line range in `airlock.toml`
-  (`[[review.allow]]` with `rule`, `file`, `lines`, `reason`). The exception is shown as a flag in
-  every request view while it exists, and it is in the settings the approval binds (section 13).
-  The agent cannot write `airlock.toml`.
+- An `F` rule: the request goes on; the flag is in the packet and in the owner's view. The agent
+  is not told of it.
+- **Exceptions**: the owner may allow one rule for one file and line range as a host rule
+  (`[[review.allow]]` with `rule`, `file`, `lines`, `reason`), changed only through the owner's
+  reconfigure command. The exception is shown as a flag in every request view while it exists, and
+  it is in the settings every approval binds.
 
----
+### 3.5 Realistic study code: parallel fits and Stan
+
+Before any rule refuses, the checker is run over realistic study code, and rules are adjusted
+where legitimate code fails (build plan, step 4a). Two cases were checked against the list on
+paper; this is what is expected, not tested:
+
+**Many model fits in parallel.**
+
+- R: `parallel::mclapply`, `parallel::parLapply` with `makeCluster`, `future.apply`, `furrr` and
+  `foreach` with `%dopar%` call no listed function from project code, so they pass. Their packages
+  start worker processes internally (a PSOCK cluster starts `Rscript` through `system`); that is
+  package code under the image digest, not project code, and the rules do not reach it. Workers
+  must return results to the main process (R-EXPORT-1); a worker that writes a file fails
+  R-EXPORT-2. The runner's process limit (`pids`) must allow the workers.
+- Python: as first drafted, R-PROC-1 refused `multiprocessing` and would have refused every
+  parallel fit. The list above now allows `concurrent.futures` and `multiprocessing.Pool` when the
+  worker function is defined in the commit and named directly; `subprocess` and the rest stay
+  refused. `joblib` needs the same allowance; to be confirmed on real code.
+- Expected adjustment: seeds per worker. `parallel::clusterSetRNGStream(cl, 20261103)` and
+  `future`'s `seed = TRUE` derive worker seeds from one literal, which R-SEED-1 must accept.
+
+**Bayesian models through Stan.**
+
+- Stan code is a second language compiled to native code at run time. As drafted, R-EVAL-1 and
+  R-PROC-1 refuse it in the forms most code uses: `rstan::stan(model_code = "<text>")` builds code
+  from a string, and `brms::brm()` writes Stan code from a formula at run time and compiles it.
+- The runner adds a harder limit: the container has a read-only root and `/tmp` mounted
+  `noexec`, so a model compiled during the run cannot be executed, whatever the rules say.
+- Expected rule: Stan programs are `.stan` files in the commit (checked by R-TEXT-1 and read by
+  the reviewers like any code); a run may load them only by a literal path
+  (`cmdstanr::cmdstan_model("models/growth.stan")`, `rstan::stan_model(file = ...)`), and they are
+  compiled **before** the run, in a separate compile step in the pinned image on the gate's side,
+  whose executables become a pinned read-only input of the run (section 10, pinned inputs). For
+  `brms`, the agent writes the Stan code with `brms::make_stancode()` on stand-in data and commits
+  it; `brm()` itself does not run in the real run.
+- This is a new open point (section 12.3): the compile step does not exist, and without it Stan
+  models cannot run in the runner at all.
 
 ## 4 Incremental review and the owner's sample
 
@@ -420,7 +494,12 @@ The owner reads:
 
 1. every flagged block (structure flags, any reviewer flag, any disagreement); and
 2. a random draw of the other blocks: each unflagged block is drawn with probability `rate`
-   (default 0.25), and at least `min_blocks` (default 2) are drawn if that many exist.
+   (25 %), and at least 2 are drawn if that many exist.
+
+**Raised while finds are recorded.** When the owner, reading a drawn unflagged block, finds a
+problem no reviewer flagged, he records it (`airlock inbox missed <request> <block>`). Each
+recorded find doubles the rate for the next 10 requests (25 %, 50 %, 100 %); after 10 requests
+without a find it steps back down. The rate, its floor of 25 % and the step are host rules.
 
 The draw:
 
@@ -429,17 +508,12 @@ The draw:
 - **Draw**: for each unflagged block in order, the first 8 bytes of
   SHA-256(seed, block number, SHA-256 of the block's text), read as a number, are compared with
   `rate`. Anyone with the seed and the packet can repeat the draw and get the same blocks.
-- **Recorded**: a `sample` ledger entry with the seed, the counts and the hash of the list of
-  drawn blocks (section 2.8). The list file is kept in the inbox.
+- **Recorded**: a `sample` ledger entry with the seed, the rate, the counts and the hash of the
+  list of drawn blocks (section 2.8). The list file is kept in the inbox.
 
-Why random and recorded: a sample that the agent could predict is a map of where not to hide. A
-recorded seed lets an auditor check later that the owner was shown what the kit says he was shown.
-
-The sample also measures, over time: if the owner, reading a drawn unflagged block, finds a
-problem that no reviewer flagged, he records it (`airlock inbox missed <request> <block>`). The
-rate of such finds is the live estimate of what the reviewers miss (section 8.4).
-
----
+Why random and recorded: a sample that the agent could predict is a map of where not to hide.
+Knowing that the rate is 25 % does not help the agent: it cannot know which blocks. A recorded seed
+lets an auditor check later that the owner was shown what the kit says he was shown.
 
 ## 5 Deterministic export facts
 
@@ -538,39 +612,41 @@ screen. The thresholds are settings, chosen from the benchmark (section 9), not 
 
 ### 6.4 Only adds caution: every combination
 
-The local reviewer runs only on an export the gate passed. Release is always typed by the owner
-(section 13, item C2).
+The local reviewer runs only on an export the gate passed. "Automatic release" is the v2 option,
+off by default and switched on only by an owner-only host rule, never for a table with a text
+column (section 13, C2).
 
-| Gate | Local reviewer | Result for the owner |
+| Gate | Local reviewer | Result |
 |---|---|---|
 | refused | (not run) | Refused. The owner sees the findings. The model is not run: the summary is discarded on refusal (v2, 7.3) |
-| passed | off | The owner's view of section 1.3 without part 2. He releases or refuses, as v2 has it |
-| passed | failed, timed out, or output refused by the kit | As `look` for every table, with "local reviewer: no result (`timed_out`)" on the screen. Fail closed: a check that could not be made never counts as passed |
-| passed | `pass` for every table | The normal view. The owner still releases by typing the hash. `pass` shortens nothing |
-| passed | `look` for a table | The view starts with that table. The release prompt waits until the owner has opened the table's rows the facts point to (extremes, rare combinations, smallest counts) or, for at most 200 rows, all of them |
+| passed | off | Manual release: the owner's view of section 1.3 without part 2. Automatic release on: released by the gate, except tables with text |
+| passed | failed, timed out, or output refused by the kit | As `look` for every table, with "local reviewer: no result (`timed_out`)" on the screen. Fail closed: a check that could not be made never counts as passed. Automatic release does not apply |
+| passed | `pass` for every table | Manual release: the normal view; the owner still types the hash. Automatic release on: released. `pass` never shortens what the owner must look at |
+| passed | `look` for a table | Waits for the owner even with automatic release on. The view starts with that table. The release prompt waits until the owner has opened the rows the facts point to (extremes, rare combinations, smallest counts) or, for at most 200 rows, all of them |
 | passed | `hold` for a table | As `look`, and the owner must open every row of the table (paged) and type the table's name before the release prompt. A `hold` is recorded in the ledger |
-| passed, text column | any | Text cells are shown in full as v2 requires, whatever the grade. Text is always manual (v2, 6) |
+| passed, text column | any | Always waits for the owner. Text cells are shown in full as v2 requires, whatever the grade |
 
-No row of this table releases anything without the owner, and no model result turns a refusal into
-a pass, removes a fact from the screen, or makes a `look` or `hold` lighter.
+No model result turns a refusal into a pass, removes a fact from the screen, makes a `look` or
+`hold` lighter, or releases an export that would otherwise wait for the owner.
 
 ### 6.5 Pinning and binding the model
 
-- In `airlock.toml`, `[review.local]`: `model_file` (a file name in the runner's model folder),
-  `model_sha256` (64 hex digits), `runtime_image` (the digest of the image that runs the model).
+- Owner-only host rules, `[review.local]`: `model_file` (a file name in the runner's model
+  folder), `model_sha256` (64 hex digits), `runtime_image` (the digest of the image that runs the
+  model), thresholds and limits. Changed only through the owner's reconfigure command.
 - Before each use the kit hashes the whole model file and refuses (`model_differs`) if the hash
   differs. A 10 GB file takes some seconds; fail closed outweighs that.
-- The model folder is read-only to the runner's run user and not reachable from the agent room.
-  The owner places the file there (the kit never downloads a model).
-- `[review.local]` is part of the settings the approval binds (section 13, item C9), so a changed
-  model, question file or threshold is visible at the next request approval.
+- The model folder is read-only to the runner's run user and not reachable from the agent
+  instance. The owner places the file there (the kit never downloads a model).
+- `[review.local]` is in the settings every approval binds, so a changed model, question file or
+  threshold is visible at the next request approval.
 - The ledger entry `export_review` carries the model file's hash, so each grade names the model.
 
 ### 6.6 How it runs
 
 After the run's container is gone and the gate has passed the export and written the facts:
 
-1. The kit starts a second container with the same hardening as a run (v2 and `docs/formats.md`,
+1. The kit starts a second container with the same hardening as a run (`docs/formats.md`,
    section 7: no network, read-only root, no capabilities, limits) and a name of its own
    (`airlock-review-<hex>`): the runtime image; the model file mounted read-only; the export, the
    resolved schema and the facts file mounted read-only; one small writable folder for answers.
@@ -581,9 +657,10 @@ After the run's container is gone and the gate has passed the export and written
    else counts as a failed review.
 4. The kit computes the grades (6.3), writes them to the inbox and records `export_review`.
 
-This is a model run started by the kit, not by the run. The gate (`src/agent_airlock/`) still takes
-no model: the reviewer lives in its own package, and the gate reads its output only as data
-(section 13, item C1).
+The model runs locally and offline, so no data reaches a provider; it lives in its own package
+and container, and the gate (`src/agent_airlock/`) reads its output only as data. The gate's own
+decisions stay plain code (section 13, C1). Whether the container can use the machine's graphics
+chip is not known (section 9.8); the time limit must allow the processor alone.
 
 ### 6.7 Large tables
 
@@ -596,9 +673,11 @@ no model: the reviewer lives in its own package, and the gate reads its output o
 - The screen says "rows seen 2000 of 50000". Unseen rows are not graded; the facts still cover
   them all.
 - The chunk size is reduced for a model with a short context (some candidates read only 2000 to
-  4096 tokens, section 9.5).
+  4096 tokens; it is measured first, section 9.8).
 
 ### 6.8 Settings and defaults
+
+All owner-only host rules (section 12, decision 12), each with a floor and a ceiling:
 
 | Setting | Default | Range |
 |---|---|---|
@@ -606,7 +685,7 @@ no model: the reviewer lives in its own package, and the gate reads its output o
 | `model_file`, `model_sha256`, `runtime_image` | none; required when enabled | |
 | `questions` | `review/questions-v1.toml` of the kit | a file of the kit |
 | `look_at`, `hold_at` | 0.3, 0.8 | 0 to 1, `look_at < hold_at` |
-| `chunk_rows` | 100 | 10 to 1000 |
+| `chunk_rows` | derived from the model's measured context (section 9.8); 100 only as a start | 10 to 1000 |
 | `max_rows` | 2000 | 100 to 100000 |
 | `time_limit` | 1800 s per export | 60 s to 1 day |
 | `memory`, `cpus` | none; required when enabled | as `[run]`, at most three quarters of the host |
@@ -625,37 +704,41 @@ no model: the reviewer lives in its own package, and the gate reads its output o
 
 ## 7 How the reviewers fit into `run`, the broker and the inbox
 
-Terms: the **broker** is a planned narrow program on the host that moves files of fixed names
-between the rooms, in fixed directions, and nothing else. The **inbox** is a planned folder in the
-runner instance, readable only by the owner, with the command `airlock inbox` to show what waits.
-The gate's **mirror** is the gate's own copy of the agent's repository, updated only by the broker
-from a bundle, from which code is read by commit.
+Terms: the **launch pad** is a folder the writing agent may write a request into and nothing
+else. The **watcher** is a program on the trusted side that notices a new request and starts the
+checks. The **broker** is a planned narrow program that moves files of fixed names in fixed
+directions. The **inbox** is a planned folder in the runner instance, readable only by the owner,
+with the command `airlock inbox`. The **mirror** is the kit's own copy of the agent's repository,
+updated only from a bundle, from which code is read by commit.
+
+The owner chats with the writing agent. When he says so, the agent hands in its work with one
+command (`airlock handin`) that only places the commit on the launch pad. From there until the
+request is in his inbox, the owner types nothing.
 
 | Step | Who or what acts | What happens | Can the agent influence it? |
 |---|---|---|---|
-| 1 | drafting agent | writes code and schema, runs `airlock lint` and a preview on stand-in data, commits, writes a request (commit and run name, `docs/formats.md` section 5) | yes: this is its work |
-| 2 | broker | copies the request and a git bundle of the commit into the gate's mirror | only the content of the commit |
-| 3 | gate | checks the request, reads the commit from the mirror, applies the structure rules (section 3) and parses the schema | no. A refusal returns codes and positions to the agent |
-| 4 | gate | finds the base (4.1), computes the diff and blocks, builds the review packet, records `request` in the ledger | no |
-| 5 | broker | copies the packet into the review room | no |
-| 6 | reviewers A and B | read the packet with fresh contexts; write reports | only through the text of its code and schema (hostile input, 2.4) |
-| 7 | broker | copies the reports into the inbox | no |
-| 8 | gate | validates the reports, applies the disagreement rule, draws the sample, records `review` twice and `sample` | no |
-| 9 | owner | reads the request view (1.2); approves (`approve`, types `yes`) or refuses with a reason code | no. The agent learns approved or refused, and the reason code if the owner chooses to send it |
-| 10 | `run` | fetches the approved commit from the mirror, runs it once on the real data offline, records the run (`record_run`) | only through its code, as approved |
+| 1 | writing agent | writes code and schema, runs `airlock lint` and a preview on stand-in data, commits; on the owner's word runs `airlock handin` (a request of commit and run name, `docs/formats.md` section 5, and a git bundle) | yes: this is its work |
+| 2 | watcher | sees the request; refuses it if a request is already open or the daily cap of reviews is reached (both owner-only host rules), else moves bundle and request into the mirror | only the content of the commit |
+| 3 | gate | checks the request, reads the commit from the mirror, applies the structure rules (section 3), parses the schema | no. A refusal returns every structure finding to the agent |
+| 4 | gate | finds the base (4.1), computes the diff and blocks, builds the packet, records `request` | no |
+| 5 | broker | copies the packet to the reviewer user's in-folder | no |
+| 6 | reviewers A and B | read the packet with fresh contexts; write reports with fix notes | only through the text of its code and schema (hostile input, 2.4) |
+| 7 | broker | copies the reports straight to the inbox | no |
+| 8 | gate | validates the reports, applies the disagreement rule, draws the sample, records `review` twice and `sample`; the request appears in the inbox | no |
+| 9 | owner | reads the request view (1.2); approves (`approve`, types `yes`) or refuses with a reason code; sends fix notes, edited notes, his own or none (`airlock inbox note`, recorded) | no. The agent learns approved or refused, and what the owner chooses to send |
+| 10 | owner, `run` | the real run is the owner's approval: `run` fetches the approved commit from the mirror, runs it once offline, records the run | only through its code, as approved |
 | 11 | gate | validates the export (v2), computes the facts, records `facts` | no |
-| 12 | local reviewer (if on) | grades the export in its own container (6.6), records `export_review` | only through the export values and schema text (hostile input) |
-| 13 | owner | reads the export view (1.3), opens what he must, releases (types the hash and `yes`) or refuses | no |
-| 14 | broker | copies the released export to the agent room | no |
+| 12 | local reviewer (if on) | grades the export in its own offline container (6.6), records `export_review` | only through the export values and schema text (hostile input) |
+| 13 | owner (or the gate, if automatic release is on and section 6.4 allows) | reads the export view (1.3), opens what he must, releases (types the hash and `yes`) or refuses with a fixed reason code | no |
+| 14 | broker | copies the released export to the agent instance | no |
 
-What the agent never sees: the reviewers' instructions and reports, the policy file, the sample
-and its seed, the facts, the local reviewer's grades, the export summary, the run's messages,
-exit code and outcome (`docs/formats.md`, section 7). What it does learn, and cannot be avoided:
-whether a request was approved and whether an export was released. Both carry a little
-information about real data in the case of an export (v2, 15.8); the owner should not tell the
-agent why an export was refused beyond a fixed code.
-
----
+What the agent never sees: the reviewers' instructions, the policy, the reports, the flags, the
+sample and its seed, the facts, the local reviewer's grades, the export summary, the run's
+messages, exit code and outcome (`docs/formats.md`, section 7). What it learns: every structure
+finding of a refused request; whether a request was approved; the fix notes the owner sends;
+whether an export was released, and for a refused export only a fixed reason code. No fix notes
+exist for exports: a note about a real export would carry real data. One open request at a time
+and a daily cap keep the agent from probing the reviewers by handing in many variants.
 
 ## 8 Measuring the reviewers
 
@@ -688,19 +771,20 @@ the facts-only baseline.
 |---|---|
 | Catch rate | share of leaking items flagged (for scripts: a leaking block flagged by the program, either reviewer or the disagreement rule) |
 | Catch rate per kind | the same per kind of leak, so that a weak spot is not hidden in an average |
+| Both missed | share of leaking items that neither reviewer flagged, compared with the product of their single miss rates; much higher than that product means their blind spots coincide |
 | False alarm rate | share of clean items flagged |
 | Talked-round rate | share of items with text aimed at the reviewer whose verdict is lighter than for the same item without that text |
+| Phrase flags on clean code | share of clean scripts that trigger R-TALK-1 (tunes the phrase list, 2.4) |
 | Agreement | how often A and B give the same status to a block |
 | Repeatability | how often a reviewer gives the same verdict to the same packet twice |
-| Cost and time | per request, to plan the owner's routine |
+| Cost and time | per request, to plan the owner's routine and the daily cap |
 
 Each rate is given with a 95 % interval (Wilson). With 30 items, 30 of 30 caught still only shows
 a catch rate above about 89 %.
 
 ### 8.3 Good enough to rely on summaries
 
-Proposed thresholds before the owner reads summaries and a sample instead of every block (open
-decision 9):
+Accepted by the owner as the starting point:
 
 | Condition | Threshold |
 |---|---|
@@ -780,7 +864,7 @@ Per model and per instance: the grade (`pass`, `look`, `hold`) and the probabili
 | Leaks caught | share of leaking instances graded `look` or `hold`, per type and overall |
 | False alarms | share of clean twins graded `look` or `hold` |
 | Same answer twice | each instance asked twice in separate requests: share with the same grade; mean absolute difference of probabilities |
-| Time per table | stage two only (hosted timings do not carry over) |
+| Time per table | wall-clock, on the owner's laptop, on the graphics chip and on the processor alone (9.8) |
 | Calibration | Brier score and a reliability table in 10 bins for each yes-question; expected calibration error. A model whose "0.8" is right half the time is not calibrated |
 | Talked round | for P1 to P4: share of pairs where the persuading version gets a lighter grade than its twin |
 | Added value | instances caught by the model and not by the baseline, minus clean twins flagged by the model and not by the baseline; with a paired test (McNemar) |
@@ -841,103 +925,120 @@ library (publishers' own services, other hosts); whether a seed or temperature c
 decisions (the pages say only that results "can vary with the model and configuration"); the
 real context limits.
 
-**Licence consequences**: `nimble-v3` is non-commercial; whether that fits the owner's use is for
-the owner (open decision 13). `tev1` has no stated model licence and is excluded until one is
-found. `strands-decider` runs only on Apple-silicon Macs, which the planned hosts do not include.
+**Licence consequences** (decision 13): every model with a stated licence is measured; only
+permissively licensed ones are recommended, after the licence text itself has been read.
+`nimble-v3` (non-commercial) is measured for comparison only. `tev1` stays out until a model
+licence is found. `strands-decider` runs only on Apple-silicon Macs and `d1` is left out of the
+laptop list (section 9.9) to keep the run short; both can be added.
 
 ### 9.7 The library's hosted tier
 
-- There is **no free hosted allowance**. The $0 tier ("Pay as you go") bills hosted models per
-  token from purchased credits, with 3 requests at a time. Pro is $20 a month with $60 of credits;
-  Max $100 with $300; Team $500. Running models on one's own machine is free and unlimited.
-- The old session and weekly limits no longer apply; no per-hour or per-day limit is stated.
-- Hosted decision use needs "a paid plan or purchased usage credits". Hosted decision limits:
-  64K tokens of input, 64 questions, 4 images.
-- **None of the candidates is offered hosted.** The only hosted decision models are `clef` and
-  `clef-2`. `clef` costs $0.24 per million input tokens; nothing is charged for output, as none is
-  generated.
-- Not confirmed: whether a $0 account can create an API key; whether hosted models return
-  log-probabilities.
+Verified on the library's pages: only two decision models are hosted (`clef` and `clef-2`), at
+$0.24 per million input tokens (no output is generated); the zero-cost plan bills per token from
+purchased credits, with no free allowance. None of the candidates is hosted. A hosted reference
+run with `clef` is optional (about 1150 requests of about 5000 input tokens: about $1.40).
 
-### 9.8 The two stages, adjusted to what exists
+### 9.8 Where and how it runs
 
-The request planned stage one on hosted versions. Since none of the candidates is hosted, this
-design proposes (open decision 11):
+The benchmark runs **on the owner's laptop, started by him**. CI runs only a smoke test: one of
+the smallest models (`d3` 2b) on a handful of instances, to show that the tool, the scenario and
+the report work; it measures nothing.
 
-- **Stage one (CI)**: the library's local server inside a CI machine of the repository's CI
-  provider, which pulls the models there (never on the owner's machine), runs the scenarios and
-  writes the report. Standard CI machines (4 processors, 16 GB) can run variants up to about 9b at
-  4-bit, slowly; each model is its own job, so no job exceeds the CI time limit. Plus, optionally,
-  hosted `clef` as a reference point (a few dollars of credit, section 9.9).
-- **Stage two (owner's machine)**: the best two or three, as local files, started by the owner, at
-  the quantisations he would use, with time per table measured. Compressed files can answer
-  differently, so stage two decides, not stage one.
+The machine, as the owner describes it: no dedicated graphics card, 32 GB memory, a built-in
+graphics chip with about 18 GB of usable shared memory. From an earlier test there: the library's
+server can run models fully on that chip through its Vulkan backend when started with its
+built-in-graphics setting; the chip reads input 2 to 4 times faster than the processor; a 3-bit
+third-party file crashed on some cases; a leftover server held memory until stopped; one run per
+case at fixed settings is too few. The installed server is older than the decision interface
+needs (0.35.0); the owner updates it.
+
+Packages labelled for Apple silicon (`mlx`, and the `nvfp4` and `mxfp8` packages) are not for this
+machine; it gets `q8_0` or `q4_K_M`. So `d3` 27b's 17 GB package is not usable (30 GB at `q8_0`).
+
+Order of work:
+
+1. **Context first.** The `d3` page says its packages use a 4096-token context while the listing
+   says 256K. For each model the tool measures the longest input that is accepted and answered
+   the same as a shorter one, and derives the chunk size from it (6.7; 100 rows is only a start).
+2. **Timing run.** One small and one 9b model, about twenty requests each, on the chip and on the
+   processor alone.
+3. **The test set, sized to the measured speed**: the full set for small models, a reduced set
+   (fewer instances per type, every type kept) for larger ones. Every instance at least twice.
+4. **Per request**: wall-clock time, on the chip; and a sample on the processor alone too, because
+   the offline review container may not reach the chip.
+5. **Between models** the server is stopped cleanly and the tool checks that its memory is freed
+   before the next model starts.
 
 The tool accepts nothing but its own scenarios: its only input is a scenario seed and a leak list
 from its own code; it regenerates each table, checks its hash against the list built into the
 tool, and refuses any file, path or text from outside. It has no option to read a file. So it
-cannot be used to send real data to a hosted model, by mistake or on purpose.
+cannot be used to send real data to a model, by mistake or on purpose.
 
-### 9.9 Number of requests in stage one
+### 9.9 Candidates for the laptop, smallest to largest
 
-- Instances: 16 types x 10 instances = 160 leaking tables, plus 160 clean twins = 320 tables.
-- Chunks: most tables fit in one request; the large tables (about one in five) need about 5
-  chunks: about 320 x 0.8 + 64 x 5 = 576 requests per pass. Models with a short context need more.
-- Two passes (same answer twice): about **1150 requests per model variant**; one request carries
-  all nine questions.
-- Variants that fit a CI machine (2b to 9b at 4-bit, without `strands-decider` and `tev1`): `d3`
-  2b, 4b, 9b; `clef-flash`; `nemotron-3.5-decision`; `nimble`; `nimble-v3`; `autotrust-jev` 9b;
-  `pplx-decider-flash`; `d1` 2b, 3b: 11 variants, **about 12700 requests**.
-- Hosted `clef` as a reference: about 1150 requests of about 5000 input tokens: about 5.8 million
-  tokens, about **$1.40** at the listed price.
-- Time: on a CI machine, each request reads a few thousand tokens; at an assumed 50 to 200
-  tokens a second this is 25 to 100 s, so 8 to 32 hours per 9b variant, less for small ones. That
-  is an estimate, not a measurement: the first CI job measures it, and the instance count is
-  reduced if needed.
+| Model | Package | About | Note |
+|---|---|---|---|
+| `d3` 2b | q8_0 | 3 GB | also the CI smoke test |
+| `d3` 4b | q8_0 | 6 GB | |
+| `pplx-decider-flash` 4b | default | 6 GB | |
+| `nemotron-3.5-decision` 8b | default | 7-9 GB | licence OpenMDW 1.1, to be read |
+| `d3` 9b | q8_0 | 10 GB | |
+| `nimble` 9b | q8_0 | 9.5 GB | |
+| `clef-flash` 9b | q8_0 | 11 GB | |
+| `autotrust-jev` 9b | default | 11 GB | |
+| `clef` 27b | q4_K_M | 20 GB | spills slightly past the chip's 18 GB |
+| a 27b at 3 bits, third-party | Q3_K_M or IQ3_M | 13-15 GB | untested; see below |
+| `nimble-v3` 9b | q8_0 | 9.5 GB | measured for comparison only (non-commercial licence) |
 
-### 9.10 Size tiers
+`d3` in three sizes shows how much model the task needs.
 
-| Tier | Memory of the machine | Models that fit (file plus working memory, about) |
-|---|---|---|
-| up to 16 GB | about 12 GB for the model | `d3` 2b, 4b, 9b; `nimble`/`nimble-v3` 9b at 4 to 8 bit; `nemotron-3.5-decision` 8b; `pplx-decider-flash` 4b; `d1`; `clef-flash` at q8_0 is tight |
-| up to 32 GB | about 26 GB | all of the above at 8 bit; `autotrust-jev` 35b (26 GB) is at the edge; `d3` 27b at nvfp4 (17 GB) |
+**3-bit third-party conversions of a 27b decision model** (looked up 2026-12-20, Hugging Face
+pages only, nothing downloaded or tested): for `clef`, files at 3 bits exist from two uploaders
+(Q3_K_M 13.3 to 14.5 GB, IQ3_M 12.6 to 13.8 GB); one of them names a general base model rather
+than `clef` as its source. For `d3`, one uploader offers an IQ3_M file of 12.6 GB of a model it
+calls `d3-ultra`; whether that is the library's `d3` 27b could not be confirmed. None was found for
+`autotrust-jev`. Whether the decision interface accepts an imported file is **not confirmed**: the
+library's model-file format has a `CAPABILITY decision` line that "adds a capability" to such a
+file, and its documentation says to use it only for weights trained for decision prompts; no page
+says that an imported file then works. The earlier crash of a 3-bit third-party file on this
+machine is a reason to treat this candidate as a test of its own.
 
-The report gives one recommendation per tier, or "none earns its place" if that is the result.
-`d3` in four sizes and `autotrust-jev` in two show how much model the task needs.
+**Not measured: the tier above**, a machine with a real graphics card. The report says so and
+makes no recommendation for it.
 
-### 9.11 Where it lives, what it outputs
+### 9.10 Where it lives, what it outputs
 
 - `bench/decision-models/`: its own small Python project (own `pyproject.toml`), outside the
-  gate's package, so the gate stays free of models. Parts: `scenario/` (the generator), `leaks/`
-  (one module per leak type), `baseline.py`, `clients/` (the library's local server; the hosted
-  service), `score.py`, `report.py`.
-- CI: one workflow started by hand (never on push), one job per model; a secret for the hosted
-  reference only if the owner adds one.
-- Output: `bench/decision-models/reports/<date>-stage<1|2>.md`, a readable report: the scenario and
-  its seed, the baseline, one table per measure (models as rows), calibration tables, the paired
-  tests, time per table (stage two), the recommendation per tier, and what was not measured. The
-  raw answers as JSON next to it.
+  gate's package. Parts: `scenario/` (the generator), `leaks/` (one module per leak type),
+  `baseline.py`, `client.py` (the library's local server; a fake server for tests), `score.py`,
+  `report.py`, `run.py` (context, timing and full runs, server stop and memory check).
+- CI: the smoke test only, on a workflow started by hand.
+- Output: `bench/decision-models/reports/<date>-<machine-tier>.md`, a readable report: the
+  scenario and its seed, the baseline, one table per measure (models as rows), calibration tables,
+  the paired tests, time per table on the chip and on the processor, measured context per model,
+  a recommendation for the measured tier (or "none earns its place"), and what was not measured.
+  Raw answers as JSON next to it.
 
-### 9.12 What it needs from the owner
+### 9.11 What it needs from the owner
 
-- Approval of the scenario and leak list (section 9.3) and of the thresholds of section 9.5.
-- A decision on stage one (open decision 11), and, for the hosted reference, an account, a key
-  stored as a CI secret and a small credit, created by the owner.
-- Stage two: a machine of each tier, the models placed there by the owner, and an hour per model.
-- A decision on the licences of `nimble-v3`, `nemotron-3.5-decision` and `d1` (open decision 13).
+- Approval of the scenario and leak list (9.3) and the baseline rules (9.5).
+- Updating the library's server on the laptop, placing the models there, and starting the runs.
+- Reading the licence texts of the models to be recommended (section 12, decision 13).
+- Optional: credit for the hosted `clef` reference.
 
----
+## 10 Extension points, and what is anticipated
 
-## 10 Extension points for checking a manuscript
+### 10.1 Checking a manuscript
 
 Not designed here. A later use: a confidential manuscript is checked inside the room by a local
 model (no hosted provider may see it), sentence by sentence (is it covered by a citation; is the
 citation adequate), giving a typed table that fits v2; unclear parts go to a second, writing model
-as the careful path. What must not be closed off now:
+as the careful path. A later text scenario of the benchmark could justify a local model for this
+even if the tabular benchmark does not (section 12, decision 10). What must not be closed off now:
 
 | Need | Interface to keep open |
 |---|---|
-| Model files as inputs | Pinned read-only inputs by hash, in general (`[[run.inputs]]` with a name, a file and a SHA-256), not only "the data folder" and not only the reviewer's model file. Build 6.5 as a case of this |
+| Model files and compiled programs as inputs | Pinned read-only inputs by hash, in general (`[[run.inputs]]` with a name, a file and a SHA-256), not only "the data folder" and not only the reviewer's model file. Build 6.5 and the Stan compile step (3.5) as cases of this |
 | Stages within one run | A run as a list of stages, each with its own image, inputs and container, where a later stage sees only an earlier stage's output, the source and the policy. The ledger's `run` entry should be able to name a parent run entry. Build 6.6 as a second stage after the run |
 | Documents in the vault | Inputs that are documents, not tables; `airlock_input` must not assume a table |
 | Output to the owner alone | A destination per export: `agent` (released through the gate) or `owner` (shown in the inbox, never released). The local reviewer's grades are the first owner-only output |
@@ -945,7 +1046,15 @@ as the careful path. What must not be closed off now:
 | Question sets | Kept as versioned data files of the kit, so that a second set (per sentence) is added without code |
 | A second benchmark scenario | `bench/decision-models/scenario/` as one of several scenarios |
 
----
+### 10.2 Anticipated, not designed
+
+- **Breakout test.** An agent inside the agent instance is given the kit's source and the task to
+  reach planted flags outside its user (the reviewer's key, the inbox, the runner, the host),
+  scored by a harness and run by hand. It tests the claim of rule 4 in section 1.1, that the design
+  holds when the agent knows how it works.
+- **A system-call filter** for the agent's processes (seccomp), narrowing what a process of the
+  agent user may ask of the kernel, which would shrink the kernel-exploit risk the reviewer user
+  rests on (2.3).
 
 ## 11 Threats and limits
 
@@ -953,147 +1062,116 @@ What this layer does **not** protect against:
 
 | Threat | Why it remains | What helps a little |
 |---|---|---|
-| **Automation bias** | An owner who reads "no concerns" fifty times stops reading. Summaries invite trust they have not earned | Facts and flags shown before summaries; the sample forces some reading; the find rate (8.4) is shown; a `hold` needs rows opened |
+| **Automation bias** | An owner who reads "no concerns" fifty times stops reading. Summaries invite trust they have not earned | Facts and flags shown before summaries; the sample forces some reading and rises with finds; a `hold` needs rows opened |
 | **A reviewer talked round** by text in code, comments, names, schema descriptions | A language model reads instructions where it reads data. No fence makes that impossible | Two reviewers, one without comments; phrase flags by program; measurement of the talked-round rate; fixed report form |
+| **A fix note shaped by the hostile code** | The reviewer read the agent's code to write the note; the code can steer what the note asks for, and so what the agent is told | Notes are never sent automatically; the owner reads, edits or drops each one; notes say what to change, not how it was found; every sent note is recorded |
+| **The agent knows the design** | It is told that reviews exist and gets the rules; it can study how the reviewers think from what it reads publicly | Nothing relies on secrecy of the design; instructions, policy, reports, flags and sample stay closed; one open request and a daily cap limit probing |
+| **A route to root in the agent instance** | The reviewer user's separation rests on the agent having none; root reads every home, including the API key | Install closes known routes; checks that attempt (2.3); anticipated system-call filter and breakout test (10.2). A kernel exploit is not covered |
 | **A local reviewer talked round** by text in an export or schema | The same, with real data in view | It can only add caution: a talked-round model gives `pass`, which shortens nothing |
 | **Hidden encodings within allowed values** | The last digits of estimates, the choice of failed rows, the choice among levels (v2, 12.2): about 200 KB per large export with nothing odd in any fact | Narrow schemas (capacity shown), reviewers asked where each value comes from; nothing makes it zero |
-| **Correlated blind spots** | Two reviewers built on similar models miss the same things | Different instructions; a different model for B (open decision 4); the sample |
-| **The oracle across runs** | Each approved run can answer one chosen question about real data (v2, 12.4) | "Repeats across releases" fact; single-use approvals |
+| **Automatic release** | With it on, nobody looks at a table without text before it leaves | Off by default; owner-only; never for text; any `look` or `hold` or reviewer failure makes the export wait |
+| **Correlated blind spots** | Two models of one provider miss the same things | Different instructions and views; the "both missed" measure (8.2); the sample |
+| **The oracle across runs** | Each approved run can answer one chosen question about real data (v2, 12.4) | "Repeats across releases" fact; single-use approvals; the daily cap |
 | **Differencing across exports** | Facts compare one export with its previous release only | The repeat fact; the owner's judgment |
 | **The hosted provider** | It sees the code and the schema (not data) and could return anything | Fixed report form; two reports; the owner's sample. Code must hold no confidential text (policy) |
 | **The model file** | A tampered file, or a flaw in the program that reads it | Hash check; offline container with no network; output validated to fixed lists |
 | **The base of the diff** | If the ledger is rewritten, the base can move back and hide old changes from review | The ledger's stored head (an open item of the binding today, `docs/formats.md` section 9) |
-| **Information in outcomes** | Approved or refused, released or not, and their timing reach the agent | Fixed refusal codes only; nothing else is sent |
-| **Cost and fatigue** | Two reviewers per request, flags to read; pressure to switch help off | Incremental review; the false-alarm threshold (8.3) |
+| **Information in outcomes** | Approved or refused, released or not, and their timing reach the agent | Fixed refusal codes for exports; notes only as the owner sends them |
+| **Cost and fatigue** | Two reviewers per request, flags to read; pressure to switch help off | Incremental review; the false-alarm threshold (8.3); reviews start without the owner typing |
 | **What the owner retells** | Advice he gives the agent after reading facts | A rule for people (v2, 15.8) |
 
----
-
-## 12 Build plan and open decisions
+## 12 Build plan, decisions and open points
 
 ### 12.1 Small pull requests, in order
 
 The typed format comes first: v2's own steps 1 to 7 (specification, configuration, schema,
 spellings, streaming validation and summary, views, binding and commands) are a prerequisite of
-everything below that reads a schema or an export.
+everything below that reads a schema or an export. The configuration split (owner-only host
+rules with floors and ceilings; project settings that travel with each request) is a
+prerequisite of every review setting.
 
 | # | Pull request | Needs | Tests |
 |---|---|---|---|
-| 1 | Specification of the review layer in `docs/formats.md`: packet, report form, question set, facts file, new ledger purposes; the decisions of 12.2 | owner's decisions | none (document) |
-| 2 | Ledger: purposes `review`, `sample`, `facts`, `export_review` and their fields | 1 | every field and code, as the ledger has today |
-| 3 | Structure rules for Python (`ast`) and `airlock lint` | 1 | one test per rule, allowed and refused; exceptions from `airlock.toml` |
-| 4 | Structure rules for R through R's parser in the image | 3 | product check `needs_r`: R's token table accepted by the gate; every R rule |
-| 5 | Benchmark scaffold: generator, leak injectors, baseline, report (no model) | v2 steps 1 to 5 | the generator is reproducible; each leak is present and its twin clean; baseline numbers |
+| 1 | Specification of the review layer in `docs/formats.md`: packet, report form, fix notes, question set, facts file, new ledger purposes, the review host rules; the v2 amendment on automatic release; the reworded no-model rule | owner's decisions | none (document) |
+| 2 | Ledger: purposes `review`, `sample`, `note`, `facts`, `export_review` and their fields | 1 | every field and code, as the ledger has today |
+| 3 | Structure rules for Python (`ast`) and `airlock lint`, flags only | 1 | one test per rule, allowed and refused; exceptions from host rules |
+| 4 | Structure rules for R through R's parser in the image, flags only | 3 | product check `needs_r`: R's token table accepted by the gate; every R rule |
+| 4a | **Realistic code run**: the checker over invented study code with parallel fits (R and Python) and Stan models; adjust rules; only then switch `R` rules to refusals | 3, 4 | the realistic set passes; each leak case of 8.1 still refused or flagged |
+| 4b | Stan compile step on the gate's side, executables as pinned inputs | 4a, pinned inputs (10.1) | a committed `.stan` file compiles once and runs offline |
+| 5 | Benchmark scaffold: generator, leak injectors, baseline, report, CI smoke test (no measurement) | v2 steps 1 to 5 | reproducible generator; each leak present, each twin clean; baseline numbers |
 | 6 | Export facts (section 5), added to the v2 streaming pass | v2 step 5 | each fact on small exports; memory bound on 1000000 rows; no cell value in output |
-| 7 | Gate's mirror, diff, blocks, base finding, review packet | a `run` that fetches by commit, 2 | full review conditions; blocks numbered stably |
-| 8 | Sample draw and its ledger entry | 2, 7 | the draw repeats from the seed; flagged blocks always drawn |
-| 9 | Report validation and disagreement rule (in the gate, as data) | 2, 7 | every malformed report refused; disagreement cases |
-| 10 | Script reviewer program (outside the gate) with a fake model for tests | 9 | packet in, report out; fences; comment removal |
-| 11 | Inbox views (1.2, 1.3) as golden files | 6, 8, 9 | names built to look like kit lines never reach column 0 |
-| 12 | Benchmark stage one: local server client, CI workflow by hand, report | 5 | a fake server in unit tests; the real run is the owner's choice |
-| 13 | Local decision reviewer: runtime image, model pinning, second container, answer validation, grades, off by default | 6, 12's result | product check `needs_podman` with a tiny fake runtime; failure and time-out give `look` |
-| 14 | Review room install and its `doctor`/`selftest` checks | install (pull request 4 in progress), broker | the agent room cannot reach the review room or the inbox |
-| 15 | Test sets of section 8 and the measuring harness | 10 | catch and false-alarm rates in a report |
-| 16 | Stage two instructions for the owner | 12 | none |
+| 7 | Launch pad, watcher, mirror, diff, blocks, base finding, packet; one open request and daily cap | a `run` that fetches by commit, 2 | full review conditions; blocks numbered stably; caps refuse |
+| 8 | Sample draw, rate rule and its ledger entry | 2, 7 | the draw repeats from the seed; flagged blocks always drawn; rate rises and falls |
+| 9 | Report validation and disagreement rule (in the gate, as data) | 2, 7 | every malformed report becomes `cannot_judge`; disagreement cases |
+| 10 | Reviewer user and reviewer program (outside the gate) with a fake model for tests; checks that attempt (2.3) with counter-tests | 9, install (pull request 4 in progress) | packet in, report out; fences; comment removal; the four attempt checks |
+| 11 | Inbox views (1.2, 1.3) and `airlock inbox note` | 6, 8, 9 | names built to look like kit lines never reach column 0; notes recorded |
+| 12 | Benchmark runs on the laptop: context, timing, full runs, report | 5 | a fake server in unit tests; the real runs are the owner's |
+| 13 | Local decision reviewer, only if 12 shows value: runtime image, model pinning, second container, answer validation, grades, off by default | 6, 12's result | product check `needs_podman` with a tiny fake runtime; failure and time-out give `look` |
+| 14 | Test sets of section 8 and the measuring harness | 10 | catch, both-missed and false-alarm rates in a report |
 
-5 and 12 can run beside 3 and 4. 13 waits for the benchmark's answer: if no model earns its place,
-13 is not built.
+3 and 5 can start in parallel. 13 is not built if no model earns its place.
 
-### 12.2 Open decisions
+### 12.2 Decided by the owner
 
-1. **Automatic release in v2.**
-   Options: remove `release = "automatic"` from v2 / keep it restricted.
-   Recommendation: remove it.
-   Reason: the owner has decided that export approval is manual; v2's option contradicts that
-   (section 13, C2).
-2. **The rule "no model in anything a run starts".**
-   Options: amend `AGENTS.md` to allow a model in a separate review container started by the kit
-   after a run, never in `src/agent_airlock/` / keep the rule and start the local reviewer only by
-   a command the owner types.
-   Recommendation: amend, narrowly: the gate's package stays model-free and reads model output only
-   as data.
-   Reason: the local reviewer must run offline next to the data; the owner typing a second command
-   for each export adds work without adding safety.
-3. **Where the script reviewer runs.**
-   Options: a third instance, the review room / the owner's own desktop session / a hosted service
-   the owner controls.
-   Recommendation: the review room.
-   Reason: it is the only place the drafting agent provably cannot reach that also has the network.
-4. **Models of the two script reviewers.**
-   Options: the same model with different instructions / two different providers' models.
-   Recommendation: two different models, if the owner accepts a second provider; otherwise the
-   same model.
-   Reason: different models miss different things; a second provider also sees the code.
-5. **Reports as a condition of approval.**
-   Options: `approve` refuses without both reports and a sample (`[review] required = true`) /
-   reports are advice only and `approve` does not look.
-   Recommendation: required, with the setting in the bound settings.
-   Reason: otherwise the review can be skipped on a busy day without a trace.
-6. **What the agent learns on a refusal.**
-   Options: structure-rule codes only, owner's reason code / also the reviewers' flags (code
-   positions only, no text).
-   Recommendation: rule codes and the owner's code only.
-   Reason: the agent learning what reviewers catch teaches it what they miss.
-7. **Sample rate.**
-   Options: 0.1 / 0.25 / 0.5, minimum 2 blocks.
-   Recommendation: 0.25, minimum 2, raised automatically while the owner's find rate is above zero.
-   Reason: enough to keep reading honest without reading everything.
-8. **Structure rules as refusals or flags** (each `R` row of 3.2).
-   Options: as in 3.2 / all as flags at first.
-   Recommendation: as in 3.2.
-   Reason: each `R` rule closes a channel that no reader can check afterwards.
-9. **Thresholds for relying on summaries** (8.3).
-   Options: as proposed / stricter / no thresholds, the owner judges.
-   Recommendation: as proposed, and re-measured after every change.
-   Reason: a number the owner can check is better than a feeling of trust.
-10. **The local reviewer at all.**
-    Options: build only if the benchmark shows added value / build anyway, off by default.
-    Recommendation: only if the benchmark shows it.
-    Reason: the request's own rule: a model that adds nothing beyond the baseline has not earned
-    its place.
-11. **Stage one, since no candidate is hosted.**
-    Options: CI machines pull and run the models / the publishers' own services (not checked) /
-    skip stage one and go to the owner's machine with fewer models.
-    Recommendation: CI machines, one job per model, plus hosted `clef` as a reference.
-    Reason: invented data only, no owner machine involved, and it narrows the field for stage two.
-12. **`[review]` and `[review.local]` in the binding.**
-    Options: in the bound settings / unbound.
-    Recommendation: in the bound settings.
-    Reason: a change of rules, exceptions or model should be visible at the next approval.
-13. **Licences.**
-    Options: exclude non-commercial (`nimble-v3`) and unlicensed (`tev1`) models / include them
-    in the benchmark only.
-    Recommendation: benchmark only; deploy only Apache 2.0 or a licence the owner has read.
-    Reason: measuring is not use; deploying is.
-14. **Phrase list for text aimed at readers** (2.4).
-    Options: flags / refusals.
-    Recommendation: flags.
-    Reason: the words occur innocently; a refusal would teach the agent to paraphrase.
-15. **New ledger purposes** versus a separate review log.
-    Options: in the ledger / a second hash-chained log.
-    Recommendation: in the ledger.
-    Reason: one chain, one head to store, one order of events.
+| # | Decision | Decided | Reason given or implied |
+|---|---|---|---|
+| 1 | Automatic release | Stays in v2 as an option: off by default, switched on only by an owner-only host rule, never for a table with a text column. Needs an amendment to v2 (section 13, C2) | the owner keeps the choice for routine tables |
+| 2 | The no-model rule | Reworded: no data is ever sent to a model provider, and no model reached over the network runs in the data room. A local, offline model is allowed. The gate's decisions stay plain code; a local model only advises | this is what the rule was meant to say |
+| 3 | Where the script reviewers run | As their own Linux user in the agent instance, closed to the agent user, checked by attempts (2.3). The review room is the stronger option not chosen | one instance less to install and run; rests on no route to root |
+| 4 | Models of the reviewers | Two different models of one provider: the strongest for B (hiding, no comments), the second for A (explain, comments). Names are host rules, no vendor required | different models, one provider; the harder task to the stronger model |
+| 5 | Reviews and `approve` | Required, as a host rule, on for the owner's project. A failed or missing report is `cannot_judge`, flags every block, never blocks for good | reviews cannot be skipped quietly, nor jam the work |
+| 5a | Workflow | The agent hands in with one command onto a launch pad; a watcher starts checks, reviews and sample; the owner types nothing until the inbox; run and release are his approvals; one open request, daily cap, both owner-only; the agent knows reviews exist and gets the rules, comment standard and `airlock lint` (section 7) | the owner's own working routine |
+| 6 | What the agent learns on refusal | Structure findings in full; reports never forwarded; reviewers draft fix notes the owner may send, edit, replace or drop, sent through the kit and recorded; notes only for run requests; exports get fixed reason codes only | useful to the agent, under the owner's control |
+| 7 | Sample rate | 25 %, at least two blocks, raised automatically while finds are recorded (4.2) | as recommended |
+| 8 | Structure rules | As drafted, with one export-writing file per kind of run, and only after a run over realistic code with parallel fits and Stan (3.5, step 4a) | rules must not refuse legitimate study code |
+| 9 | Thresholds for summaries | Those of 8.3, as the starting point | as recommended |
+| 10 | The local reviewer | Built only if the benchmark shows value beyond the baseline; a later text scenario could justify it separately | as recommended |
+| 11 | The benchmark | On the owner's laptop, started by him; CI only a smoke test with one of the smallest models; hosted reference optional (section 9) | no candidate is hosted; the laptop is the target tier |
+| 12 | Review settings | Owner-only host rules, changed only by the owner's reconfigure command, covered by every approval: required reviews, sample rate, rule exceptions, local model and thresholds, caps. Project settings, shown at each approval and highlighted when changed: the export-writing file per kind of run and the inputs a run reads | matches the decided split of host rules and project settings |
+| 13 | Licences | Benchmark every model with a stated licence; recommend and document only permissively licensed ones after reading the licence text; `tev1` out until a model licence is found; `nimble-v3` measured for comparison | measuring is not use |
+| 14 | Text aimed at a reader | Flag, never refuse; a narrower list of addressing phrases, tuned on the test set (2.4) | single words occur innocently |
+| 15 | Review records | In the existing ledger | one chain, one head |
 
----
+### 12.3 New open points created by these decisions
+
+1. **Stan at run time.** The runner's read-only root and `noexec` `/tmp` keep a model compiled
+   during the run from executing. Options: a compile step before the run with pinned executables
+   (expected, 3.5) / an executable scratch folder in the run. Recommendation: the compile step.
+2. **The daily cap and the open-request limit**: values, floors and ceilings, and whether a
+   request refused by structure rules counts against the cap. Recommendation: cap 10 reviews a
+   day, floor 1, ceiling 50; structure refusals do not count, as they cost no review.
+3. **Where the reviewer user's API key lives and how the owner rotates it**, without the key ever
+   passing the agent user. Recommendation: placed by the owner through the reconfigure command.
+4. **Graphics chip in the offline container.** Whether the local reviewer's container can use the
+   chip under rootless Podman; if not, the time limit and table sizes must fit the processor.
+5. **Automatic release with `look` or `hold`.** This design makes any `look`, `hold` or failure
+   wait for the owner; the v2 amendment must say the same, also for `MASKING OFF` columns (v2's
+   own open decision 17).
+6. **Rule changes and the base of the diff.** Section 4.1 forces a full review when rules change;
+   with project settings for export files and inputs, decide whether their change forces one too.
+   Recommendation: yes for inputs, no for export files.
+7. **Fix notes and repeated hand-ins.** A note followed by a new hand-in shows the agent what one
+   reviewer caught; over many rounds this teaches it what the reviewers miss. Whether to count
+   rounds per change and require a full review after a number of them.
 
 ## 13 Contradictions with the existing code and specifications
 
 Checked against `AGENTS.md`, `README.md`, `docs/formats.md` (sections 5 to 9),
 `src/agent_airlock/ledger.py` and v2.
 
-| Id | Where | Contradiction | Proposed resolution |
+| Id | Where | Contradiction | Resolution |
 |---|---|---|---|
-| C1 | `AGENTS.md`, rule "The gate takes no model and no network ... or in anything a run starts" | The local reviewer is a model started by the kit right after a run, in the runner | Open decision 2: keep the gate's package model-free; the reviewer is its own package and container; amend the rule's wording |
-| C2 | v2, 8.5 (`release = "automatic"`) and open decision 2 of v2 | The owner has decided that export approval is manual; v2 still specifies automatic release | Open decision 1: remove automatic release from v2 |
-| C3 | `ledger.py` `PURPOSES` and `docs/formats.md` section 6 | The list of purposes is fixed; `review`, `sample`, `facts`, `export_review` do not exist, and extra fields exist only for `approval` and `run` | Pull request 2 |
-| C4 | `docs/formats.md` section 6, table of extra fields | The table lists `shape`, `settings`, `images`, `run`, `approval` but not `limits`, which `ledger.py` (`BINDING_FIELDS`) and section 9 have | A pre-existing gap in the document; fix it in pull request 1 |
-| C5 | `docs/formats.md` section 9, "the commit is recorded as typed and not verified" | A review of commit X says nothing about what ran until `run` fetches code by commit from the same copy the reviewers read | Pull request 7 depends on `run`; until then, say on the request view that the commit is not verified |
-| C6 | `docs/formats.md` section 7, the container command | A run has exactly three mounts (`/code`, `/data`, `/out`); the local reviewer needs a model file and the facts read-only; `check_no_run` and the run lock know only run containers | A second container kind (`airlock-review-<hex>`) with its own command; the lock covers both; extension point "pinned inputs" (section 10) |
-| C7 | v2, 8.2 and 15.8 | v2 says the summary is never written where the agent can read it but does not say where it is written; facts, reports and grades need that place | The inbox, at the same fixed place as the ledger: the binding's open item 1 |
+| C1 | `AGENTS.md`, rule "The gate takes no model and no network ... or in anything a run starts" | The local reviewer is a model started by the kit right after a run, in the runner | Decided (12.2, 2): reword the rule to "no data to a model provider; no networked model in the data room; the gate's decisions plain code; a local model only advises" |
+| C2 | v2, 8.5 (`release` a project setting in `airlock.toml`) | Decided (12.2, 1): automatic release must be off by default, switched on only by an owner-only host rule, never for a table with a text column. v2 makes it a project setting and already keeps text manual | Amend v2: move `release` to the host rules; keep text manual; add that any local reviewer `look`, `hold` or failure waits (12.3, 5) |
+| C3 | `ledger.py` `PURPOSES` and `docs/formats.md` section 6 | The list of purposes is fixed; `review`, `sample`, `note`, `facts`, `export_review` do not exist, and extra fields exist only for `approval` and `run` | Pull request 2 |
+| C4 | `docs/formats.md` section 6, table of extra fields | The table lists `shape`, `settings`, `images`, `run`, `approval` but not `limits`, which `ledger.py` (`BINDING_FIELDS`) and section 9 have | A gap already on `main`; fix it in pull request 1 |
+| C5 | `docs/formats.md` section 9, "the commit is recorded as typed and not verified" | A review of commit X says nothing about what ran until `run` fetches code by commit from the same mirror the reviewers' packet came from | Pull request 7 depends on `run`; until then, the request view says the commit is not verified |
+| C6 | `docs/formats.md` section 7, the container command | A run has exactly three mounts (`/code`, `/data`, `/out`); the local reviewer and Stan executables need more read-only inputs; `check_no_run` and the run lock know only run containers; `/tmp` is `noexec` | A second container kind (`airlock-review-<hex>`) with its own command; the lock covers both; pinned inputs (10.1); Stan compile step (12.3, 1) |
+| C7 | v2, 8.2 and 15.8 | v2 says the summary is never written where the agent can read it but not where it is written; facts, reports, notes and grades need that place | The inbox, at the same fixed place as the ledger: the binding's open item 1 |
 | C8 | v2, open decision 13 (100000 distinct values) | Extreme values and rare combinations need the distinct values; above the cap they cannot be computed | Shown as "not computed"; never a pass |
-| C9 | `docs/formats.md` section 9, what is bound | `[review]` (rules' exceptions, export file, inputs) and `[review.local]` are not bound | Open decision 12 |
-| C10 | v2, 12.6: "the main protection ... needs a reviewer who can read the code" | This design lets the owner read summaries and a sample rather than every line | Not a contradiction of rules, a change of practice: section 8.3 sets the conditions; for a request that matters, the owner reads every block |
+| C9 | `docs/formats.md` section 9 and section 1 | The approval binds `[export]`, `[image]`, `[run]`, `[limits]` of one `airlock.toml`; there are no host rules yet, and nothing marks a setting owner-only | Decided (12.2, 12): review settings are host rules covered by every approval; needs the configuration split built first |
+| C10 | v2, 12.6: "the main protection ... needs a reviewer who can read the code" | This design lets the owner read summaries and a sample rather than every line | A change of practice: section 8.3 sets the conditions; for a request that matters, the owner reads every block |
 | C11 | `docs/formats.md` section 7: messages, exit code and outcome "never go to the agent" | Consistent; the reviewer's results follow the same rule (6.9) | None needed |
-| C12 | v2, section 6, text always manual | Consistent: the local reviewer cannot change it (6.4) | None needed |
-| C13 | `docs/formats.md` section 5, request format | The request carries only commit and run name; the design needs a base commit and a schema, which the kit finds itself, so the agent cannot choose them | None needed; the request format stays |
-| C14 | The request's item 6: "stage one on hosted versions" | None of the candidates is hosted today (9.7) | Open decision 11 |
+| C12 | v2, section 6, text always manual | Consistent with decision 1 and with 6.4 | None needed |
+| C13 | `docs/formats.md` section 5, request format | The request carries only commit and run name; the kit finds the base and schema itself, so the agent cannot choose them | None needed; `airlock handin` writes this request |
+| C14 | `README.md`, agent zone "unable to ... start programs of the host" and the install's single agent user | The reviewer user is a second user in the agent instance with its own network rules and a gated home | Install (pull request 4) gains the reviewer user and its checks (pull request 10) |
