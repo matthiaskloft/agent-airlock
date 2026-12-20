@@ -37,6 +37,7 @@ class ServerSettings:
     ubatch: int
     seed: int = 42
     gpu_layers: int | None = None  # None: the build's default
+    threads: int | None = None  # None: the build's default
     cache_prompt: bool = True
     reasoning_off: bool = False
     # The server's cross-request prompt cache in MiB. This build keeps it off for decision
@@ -82,6 +83,8 @@ def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endp
     ]
     if settings.gpu_layers is not None:
         argv += ["-ngl", str(settings.gpu_layers)]
+    if settings.threads is not None:
+        argv += ["-t", str(settings.threads)]
     if not settings.cache_prompt:
         argv.append("--no-cache-prompt")
     if settings.cache_ram_mib is not None:

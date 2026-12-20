@@ -27,6 +27,7 @@ def test_argv_fixes_every_setting(tmp_path: Path) -> None:
         settings(
             tmp_path / "m.gguf",
             gpu_layers=0,
+            threads=2,
             cache_prompt=False,
             reasoning_off=True,
             extra_flags=("--flash-attn", "on"),
@@ -45,6 +46,7 @@ def test_argv_fixes_every_setting(tmp_path: Path) -> None:
         "--metrics",
         "--host 127.0.0.1 --port 4321",
         "-ngl 0",
+        "-t 2",
         "--no-cache-prompt",
         "--reasoning off",
         "--flash-attn on",

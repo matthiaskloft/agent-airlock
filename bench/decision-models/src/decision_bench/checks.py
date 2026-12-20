@@ -162,6 +162,7 @@ class Settings:
     model: Path
     out_dir: Path
     gpu_layers: int | None = None
+    threads: int | None = None
     seed: int = 42
     label: str = ""
     use_socket: bool | None = None
@@ -178,6 +179,7 @@ def server_settings(s: Settings, *, cache_prompt: bool) -> ServerSettings:
         ubatch=spec.ubatch,
         seed=s.seed,
         gpu_layers=s.gpu_layers,
+        threads=s.threads,
         cache_prompt=cache_prompt,
         reasoning_off=s.sheet.kind == "ordinary",
         cache_ram_mib=CACHE_RAM_MIB if cache_prompt and s.sheet.kind == "native" else None,
@@ -544,6 +546,14 @@ def check_repeat(
     extra: dict[str, Any],
 ) -> CheckResult:
     worst = max_difference(first, second)
+    per_case = {
+        case: {
+            "max_difference": max(abs(v - second[case][k]) for k, v in probs.items()),
+            "top_first": max(probs, key=lambda k: probs[k]),
+            "top_second": max(second[case], key=lambda k: second[case][k]),
+        }
+        for case, probs in first.items()
+    }
     status = graded(worst, tol["pass_at_most"], tol["look_at_most"], higher=False)
     meaning = {
         "pass": f"Repeatable within the tolerance (largest difference {worst:.3g}).",
@@ -557,7 +567,7 @@ def check_repeat(
         status,
         what,
         meaning,
-        {"max_difference": worst, "tolerance": tol, **extra},
+        {"max_difference": worst, "tolerance": tol, **extra, "per_case": per_case},
     )
 
 
@@ -606,6 +616,7 @@ def run_checks(s: Settings) -> RunResult:
             if s.gpu_layers is None
             else f"{s.gpu_layers} layers on the graphics chip"
         ),
+        "threads": "build default" if s.threads is None else s.threads,
         "seed": s.seed,
         "tolerances": TOLERANCES,
         "cases": [c.id for c in s.cases],

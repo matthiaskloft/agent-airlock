@@ -34,8 +34,9 @@ def _missing(message: str) -> None:
     pytest.skip(message)
 
 
+@pytest.mark.parametrize("threads", [None, 1], ids=["threads-default", "threads-1"])
 @pytest.mark.parametrize("name", sorted(TINY))
-def test_live_checks_on_a_tiny_model(name: str, tmp_path: Path) -> None:
+def test_live_checks_on_a_tiny_model(name: str, threads: int | None, tmp_path: Path) -> None:
     server = os.environ.get("DECISION_BENCH_SERVER", "")
     models = os.environ.get("DECISION_BENCH_MODELS", "")
     if not server or not Path(server).is_file():
@@ -45,6 +46,7 @@ def test_live_checks_on_a_tiny_model(name: str, tmp_path: Path) -> None:
     if not models or not model.is_file():
         _missing(f"model file {sheet.file} not found in DECISION_BENCH_MODELS")
     out = Path(os.environ.get("DECISION_BENCH_REPORTS") or tmp_path)
+    run = "threads-default" if threads is None else f"threads-{threads}"
 
     result = run_checks(
         Settings(
@@ -52,12 +54,13 @@ def test_live_checks_on_a_tiny_model(name: str, tmp_path: Path) -> None:
             sheet=sheet,
             runtime=load_runtime(PROJECT / "runtime.toml"),
             model=model,
-            out_dir=out / name,
-            label="ci",
+            out_dir=out / f"{name}-{run}",
+            label=f"ci-{run}",
+            threads=threads,
         )
     )
     data = result.to_json()
-    report.write(out, f"{name}-ci", report.render_check(data), data)
+    report.write(out, f"{name}-ci-{run}", report.render_check(data), data)
 
     status = {c.id: c.status for c in result.checks}
     assert sheet.kind == TINY[name]

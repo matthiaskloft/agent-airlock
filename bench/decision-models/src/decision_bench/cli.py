@@ -108,6 +108,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         model=args.file,
         out_dir=args.out,
         gpu_layers=args.gpu_layers,
+        threads=args.threads,
         label=args.label,
         use_socket=False if args.tcp else None,
     )
@@ -183,6 +184,9 @@ def parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="layers on the graphics chip (0: processor only)",
+    )
+    c.add_argument(
+        "--threads", type=int, default=None, help="processor threads (default: the build's choice)"
     )
     c.add_argument("--label", default="", help="a short word for the report's name")
     c.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
