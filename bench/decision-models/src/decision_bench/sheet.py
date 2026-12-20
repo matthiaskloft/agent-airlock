@@ -28,45 +28,40 @@ _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.gguf")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(?:zip|tar\.gz)")
-_FLAG = re.compile(r"[A-Za-z0-9._=-]+")
+# The only server flags a sheet may add, each with the values it may take (None: no value).
+# An allowlist: anything else (other files, addresses, network options, or a flag the tool sets
+# itself, such as the model, host, context or seed) is refused.
+_CACHE_TYPES = frozenset({"f16", "bf16", "q8_0"})
+ALLOWED_FLAGS: dict[str, frozenset[str] | None] = {
+    "-fa": frozenset({"on", "off", "auto"}),
+    "--flash-attn": frozenset({"on", "off", "auto"}),
+    "-ctk": _CACHE_TYPES,
+    "--cache-type-k": _CACHE_TYPES,
+    "-ctv": _CACHE_TYPES,
+    "--cache-type-v": _CACHE_TYPES,
+    "--no-mmap": None,
+    "--mlock": None,
+    "--swa-full": None,
+}
 
-# Flags the tool sets itself; a sheet may not set or override them.
-RESERVED_FLAGS = frozenset(
-    {
-        "-m",
-        "--model",
-        "--host",
-        "--port",
-        "-c",
-        "--ctx-size",
-        "-b",
-        "--batch-size",
-        "-ub",
-        "--ubatch-size",
-        "-np",
-        "--parallel",
-        "-s",
-        "--seed",
-        "--offline",
-        "--no-webui",
-        "--webui",
-        "--ui",
-        "--no-ui",
-        "-ngl",
-        "--gpu-layers",
-        "--n-gpu-layers",
-        "--cache-prompt",
-        "--no-cache-prompt",
-        "-hf",
-        "--hf-repo",
-        "-hff",
-        "--hf-file",
-        "--api-key",
-        "--props",
-        "-rea",
-        "--reasoning",
-    }
-)
+
+def check_flags(flags: object, where: str) -> tuple[str, ...]:
+    """Return the flags if every one is allowed with an allowed value; refuse otherwise."""
+    if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+        raise SheetError(f"{where}: flags must be a list of words")
+    items = list(flags)
+    i = 0
+    while i < len(items):
+        flag = items[i]
+        if flag not in ALLOWED_FLAGS:
+            raise SheetError(f"{where}: flag {flag!r} is not allowed in a sheet")
+        values = ALLOWED_FLAGS[flag]
+        if values is not None:
+            if i + 1 >= len(items) or items[i + 1] not in values:
+                raise SheetError(f"{where}: flag {flag} needs one of {sorted(values)}")
+            i += 1
+        i += 1
+    return tuple(items)
 
 
 class SheetError(Exception):
@@ -257,20 +252,13 @@ def parse_sheet(data: Mapping[str, Any], where: str = "sheet") -> ModelSheet:
 
     server = _table(data, "server", where)
     _take(server, f"{where} [server]", {"context", "context_measured", "batch", "ubatch", "flags"})
-    flags = server.get("flags")
-    if not isinstance(flags, list) or not all(
-        isinstance(f, str) and _FLAG.fullmatch(f) for f in flags
-    ):
-        raise SheetError(f"{where} [server]: flags must be a list of plain words")
-    for flag in flags:
-        if flag in RESERVED_FLAGS:
-            raise SheetError(f"{where} [server]: flag {flag} is set by the tool, not a sheet")
+    flags = check_flags(server.get("flags"), f"{where} [server]")
     spec = ServerSpec(
         context=_int(server, "context", f"{where} [server]", 256, 1_048_576),
         context_measured=_bool(server, "context_measured", f"{where} [server]"),
         batch=_int(server, "batch", f"{where} [server]", 32, 1_048_576),
         ubatch=_int(server, "ubatch", f"{where} [server]", 32, 1_048_576),
-        flags=tuple(flags),
+        flags=flags,
     )
     if spec.ubatch > spec.batch:
         raise SheetError(f"{where} [server]: ubatch may not be larger than batch")

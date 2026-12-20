@@ -1,0 +1,184 @@
+# Decision models: live test
+
+This folder holds a small tool, `decision-bench`, that checks whether a local decision model
+gives answers the review tool can read correctly, under one pinned build of `llama-server`
+(the llama.cpp project, MIT licence). It follows the design in `docs/review-layer-design.md`
+(sections 6.10, 6.11 and 9.7; draft pull request 7).
+
+The tool never downloads anything. You download the program and the model files yourself, from
+the addresses this guide gives, and check their hashes. Then one command starts the server for one
+model file, runs the checks, stops the server and writes a report.
+
+## What a run shows, and what it does not
+
+**It shows** whether this one model file, under this one build and on this one backend (graphics
+chip or processor), works with the tool: the file is the one its sheet names; the server is the
+pinned build; the right adapter is used; for ordinary instruct models, the probabilities are read
+the way the design assumes (before any grammar or sampler, every answer letter one token, thinking
+off, most of the probability on the answer letters); a handful of invented questions with an
+obvious answer come out right; and the same question asked twice gives the same probabilities.
+Two comparison commands show how far a quantised file is from its unquantised (BF16) original,
+and how far the graphics chip is from the processor.
+
+**It does not show** how good a model is at reviewing tables (that is the benchmark of design
+section 9, not built yet), how fast it is, or how it behaves with another build, another machine
+or a real graphics card. The invented questions are easy; getting them right shows that the setup
+works, not that the model is a good reviewer. The longest input a model handles (the "context"
+check of 9.7) is not measured yet.
+
+## On the Windows laptop: step by step
+
+You need `uv` (as for the rest of the kit) and about 6 GB of free disk space for the first three
+models. Nothing is installed: you unpack two zip files into a folder of your choice.
+
+### 1. Download the pinned llama.cpp build
+
+Two archives of release **b13559** (commit `6a72ead8115d17ffe8d37bd32d49cd1135548f96`), from
+<https://github.com/ggml-org/llama.cpp/releases/tag/b13559>:
+
+| For | File | Size (bytes) | SHA-256 |
+|---|---|---|---|
+| graphics chip (Vulkan) | `llama-b13559-bin-win-vulkan-x64.zip` | 31118973 | `4d21c498e36e6ae685ad5a42deffb3b1824957e4fce7b522069fa341ee137031` |
+| processor only (the reference) | `llama-b13559-bin-win-cpu-x64.zip` | 27737702 | `12006875947be52fd210d0b764162e86838ad7624d6e837f9978f5da8a8c8344` |
+
+The tool prints the same list, with the full download addresses:
+
+```powershell
+uv run decision-bench fetch --dry-run --runtime-assets
+```
+
+Check each archive before unpacking it (the tool compares size and SHA-256 with the list):
+
+```powershell
+uv run decision-bench verify-runtime --archive "$HOME\Downloads\llama-b13559-bin-win-vulkan-x64.zip"
+```
+
+```powershell
+uv run decision-bench verify-runtime --archive "$HOME\Downloads\llama-b13559-bin-win-cpu-x64.zip"
+```
+
+Unpack them into two separate folders, for example `llama-vulkan` and `llama-cpu`. Each holds a
+`llama-server.exe`.
+
+### 2. Download the first models
+
+Start with the smallest ones (design section 9.6). Each has a sheet in `sheets/` with the
+repository, commit, file name, size, SHA-256, quantisation and licence:
+
+| Sheet | Model | Kind | Size | Licence |
+|---|---|---|---|---|
+| `vllm-d3-edge-Q8_0` | vllm-d3 edge, 8-bit | native decision model (adapter a) | 0.8 GB | Apache-2.0 |
+| `vllm-d3-edge-BF16` | the same, unquantised | native decision model | 1.5 GB | Apache-2.0 |
+| `qwen3-0.6b-Q8_0` | Qwen3 0.6B, 8-bit | ordinary instruct model (adapter b) | 0.8 GB | Apache-2.0 |
+| `qwen3-0.6b-BF16` | the same, unquantised (optional) | ordinary instruct model | 1.5 GB | Apache-2.0 |
+
+The licences were read from the licence texts of the source models (`vllm-sr/d3-edge` and
+`Qwen/Qwen3-0.6B`, both the Apache License 2.0) and from the cards of the GGUF repositories.
+
+Print the commit-pinned address, the size and the hash of one model:
+
+```powershell
+uv run decision-bench fetch --dry-run --sheet sheets\vllm-d3-edge-Q8_0.toml
+```
+
+Open the printed address in the browser to download the file, put it in a folder for models (for
+example `models`), then check it:
+
+```powershell
+uv run decision-bench verify-file --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf
+```
+
+`OK` means the file is exactly the one the sheet names. `REFUSED` names the reason (for example
+`hash_differs`); do not use that file.
+
+### 3. Run the checks
+
+Run all commands in this folder (`bench\decision-models`). One run per model and backend; each
+takes a few minutes for these small models.
+
+On the graphics chip (all layers on the chip):
+
+```powershell
+uv run decision-bench check --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf --gpu-layers 99 --label vulkan
+```
+
+On the processor alone:
+
+```powershell
+uv run decision-bench check --server llama-cpu\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf --gpu-layers 0 --label cpu
+```
+
+Then the same two commands for `vllm-d3-edge-BF16` and `qwen3-0.6b-Q8_0` (change the sheet and
+the file). If Windows asks whether `llama-server.exe` may use the network, refuse: it listens on
+this computer only (127.0.0.1) and is started with `--offline`.
+
+### 4. Compare
+
+Quantised against unquantised, on the same backend (first the quantised run, then the BF16 run):
+
+```powershell
+uv run decision-bench compare --mode quant reports\<date>-vllm-d3-edge-Q8_0-cpu.json reports\<date>-vllm-d3-edge-BF16-cpu.json
+```
+
+Graphics chip against processor, same file (first the chip, then the processor):
+
+```powershell
+uv run decision-bench compare --mode backend reports\<date>-vllm-d3-edge-Q8_0-vulkan.json reports\<date>-vllm-d3-edge-Q8_0-cpu.json
+```
+
+## How to read a report
+
+Each run writes two files into `reports\`: a Markdown file to read and a JSON file with the same
+facts (the comparison command reads the JSON). The report starts with one line:
+
+- **PASS**: every check that applies passed.
+- **LOOK**: nothing failed, but some numbers need your look; the report says which and why.
+- **FAIL**: at least one check failed. Do not use this file with this build and backend until the
+  cause is known.
+
+Then come the model file (repository, commit, size, hash, licence), the build the server reported,
+the backend, and a table with one row per check: the result, the measured numbers and what they
+mean. **NOT APPLICABLE** means the check does not apply to this model, with the reason (for
+example, the adapter b checks on a native model). A check that could not run is reported as
+**FAIL**, never as passed. Below the table each check is explained: how it was made, the numbers,
+and the tolerance it was judged by. The tolerances are fixed in the tool and printed in every
+report.
+
+When every check of a real model passes, the report ends with two lines to copy into the model's
+sheet (`[verified_with]`): the build and the date.
+
+## The checks, in short
+
+| Check | Applies to | What it asks |
+|---|---|---|
+| Model file matches its sheet | all | size and SHA-256 as in the sheet; the protocol stored in the file is one the build implements |
+| Server started with the pinned build | all | the build the server reports is b13559 |
+| Server sees the model as the sheet says | all | native decision model or ordinary model, as the sheet says |
+| Every answer code is exactly one token | ordinary | the letters A, B, C, ... are one token each (alone; after a space is reported too) |
+| Thinking is off | ordinary | no thinking block is open when the answer letter is read |
+| Probabilities before grammar and sampler | ordinary | the same prompt with and without a grammar, and with other sampler settings, gives the same reported probabilities |
+| Probability on the allowed codes | ordinary | how much of the model's probability fell on the answer letters |
+| Known answers | all real models | ten invented questions with an obvious answer |
+| Same request twice, caching on / off | all | the largest difference between two identical requests |
+
+## For developers
+
+```powershell
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy
+uv run pytest -q -m "not needs_llama"
+```
+
+The unit tests use a fake server (`tests/fake_llama_server.py`) on every platform. The product
+check (`tests/product/test_live.py`, marker `needs_llama`) runs the real build on the tiny test
+models of llama.cpp's own server tests; CI downloads them on a disposable machine and uploads the
+reports as the artifact `decision-model-reports`. The tiny models are random: their sheets say
+`test_only = true`, which makes the known-answer and validity checks "not applicable" for them and
+only for them.
+
+Parts: `sheet.py` (sheets, runtime, file check), `gguf.py` (reads a model file's metadata),
+`server.py` (starts and stops `llama-server`), `interface.py` (the request shape and `ask`),
+`adapter_native.py` (a), `adapter_ordinary.py` (b), `cases.py` (invented known-answer cases),
+`checks.py` (design 9.7), `compare.py`, `report.py`, `cli.py`.

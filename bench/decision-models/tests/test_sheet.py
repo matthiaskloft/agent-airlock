@@ -66,9 +66,13 @@ def test_runtime_lists_the_three_archives(runtime: Runtime) -> None:
         (lambda d: d.update(kind="hosted"), "kind"),
         (lambda d: d.update(size=0), "size"),
         (lambda d: d.update(file="../model.gguf"), "file"),
-        (lambda d: d["server"].update(flags=["-m", "other.gguf"]), "set by the tool"),
-        (lambda d: d["server"].update(flags=["--reasoning"]), "set by the tool"),
-        (lambda d: d["server"].update(flags=["a b"]), "plain words"),
+        (lambda d: d["server"].update(flags=["-m", "other.gguf"]), "not allowed"),
+        (lambda d: d["server"].update(flags=["--model=other.gguf"]), "not allowed"),
+        (lambda d: d["server"].update(flags=["--lora", "x.gguf"]), "not allowed"),
+        (lambda d: d["server"].update(flags=["--flash-attn"]), "needs one of"),
+        (lambda d: d["server"].update(flags=["-ctk", "../x"]), "needs one of"),
+        (lambda d: d["server"].update(flags=["--reasoning", "on"]), "not allowed"),
+        (lambda d: d["server"].update(flags=[1]), "list of words"),
         (lambda d: d["server"].update(ubatch=1024, batch=512), "ubatch"),
         (lambda d: d.pop("protocol"), "protocol"),
         (lambda d: d.pop("verified_with"), "verified_with"),
@@ -81,6 +85,12 @@ def test_malformed_sheets_are_refused(
     change(data)
     with pytest.raises(SheetError, match=message):
         parse_sheet(data)
+
+
+def test_allowed_flags_pass(native_model: ModelFixture) -> None:
+    data = copy.deepcopy(native_model.data)
+    data["server"]["flags"] = ["--flash-attn", "off", "--no-mmap", "-ctk", "f16"]
+    assert parse_sheet(data).server.flags == ("--flash-attn", "off", "--no-mmap", "-ctk", "f16")
 
 
 def test_an_ordinary_sheet_has_no_protocol(ordinary_model: ModelFixture) -> None:
