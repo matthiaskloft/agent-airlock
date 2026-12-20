@@ -6,8 +6,8 @@ It does not change `docs/formats.md`. Parts that are decided move into `docs/for
 code, as the repository's rules require.
 
 Revised after the owner decided all fifteen open decisions of the first version (section 12.2),
-the seven points those decisions opened (section 12.3) and the last three (section 12.4). The
-changes v2 needs are in 13.1.
+the seven points those decisions opened (section 12.3), the last three (section 12.4) and the
+runtime of the local model (section 12.5). Still open: 12.6. The changes v2 needs are in 13.1.
 
 The reader is the owner. Every term is explained where it is first used. Sections follow the
 order of the request that asked for this design.
@@ -152,7 +152,7 @@ this schema was released 2 times before (last 2026-10-28); see "repeats" below
                   at range edge: 0    last digit 0-9: 1 1 0 2 1 1 1 2 0 1  (too few to test)
   capacity: 2.0 kbit at most (schema)      cells changed since last release: 4 of 36
 
-2 LOCAL REVIEWER (advice only; model d3:4b-q8_0, sha256 41f0..., off by default)
+2 LOCAL REVIEWER (advice only; model vllm-d3 mini Q8_0, sha256 41f0..., off by default)
   TABLE by_wave_region   grade LOOK   reasons: small_group (p 0.71), rare_combination (p 0.38)
   rows seen 12 of 12
 
@@ -603,11 +603,11 @@ a yes/no probability or a rating, without writing free text. The **local decisio
 one such model, as a file on the runner machine, offline, after the gate has passed an export. It
 grades the export table by table. It is **off by default**. It can only add caution.
 
-The model library this design looked at (section 9) offers such models with one interface: a
-**state** (the material to judge, as text or JSON) and a set of **typed questions**: `choice`
-(one of 2 to 26 options, with a probability per option), `noul` (yes/no, with a probability of
-yes) and `score` (an ordered rating). The model generates no text. This is exactly the form the
-request asks for.
+It runs on **llama.cpp alone** (section 6.10): one pinned `llama-server` program and a model file
+from Hugging Face. Every model, of any kind and quantisation, is asked in the same request shape:
+a **state** (the material to judge, as text or JSON) and a set of **typed questions**: `choice`
+(one of several options, with a probability per option), `noul` (yes/no, with the probability of
+yes) and `score` (an ordered rating with probabilities). Never free text.
 
 ### 6.2 The fixed question set
 
@@ -670,15 +670,16 @@ a check made to crash, hang, or write nothing or garbage is never read as passed
 
 ### 6.5 Pinning and binding the model
 
-- Owner-only host rules, `[review.local]`: `model_file` (a file name in the runner's model
-  folder), `model_sha256` (64 hex digits), `runtime_image` (the digest of the image that runs the
-  model), thresholds and limits. Changed only through the owner's reconfigure command.
-- Before each use the kit hashes the whole model file and refuses (`model_differs`) if the hash
-  differs. A 10 GB file takes some seconds; fail closed outweighs that.
+- Owner-only host rules, `[review.local]`: the **model sheet** (6.11) of the chosen model,
+  `runtime_image` (the digest of the image that holds the pinned `llama-server` build),
+  thresholds and limits. Changed only through the owner's reconfigure command.
+- Before each use the kit hashes the whole model file and refuses (`model_differs`) if the hash is
+  not the sheet's. A 10 GB file takes some seconds; fail closed outweighs that.
 - The model folder is read-only to the runner's run user and not reachable from the agent
-  instance. The owner places the file there (the kit never downloads a model).
-- `[review.local]` is in the settings every approval binds, so a changed model, question file or
-  threshold is visible at the next request approval.
+  instance. The owner downloads the file himself, by the commit-pinned address of the sheet (the
+  kit never downloads a model).
+- `[review.local]` is in the settings every approval binds, so a changed model, build, question
+  file or threshold is visible at the next request approval.
 - The ledger entry `export_review` carries the model file's hash, so each grade names the model.
 
 ### 6.6 How it runs
@@ -689,8 +690,9 @@ After the run's container is gone and the gate has passed the export and written
    section 7: no network, read-only root, no capabilities, limits) and a name of its own
    (`airlock-review-<hex>`): the runtime image; the model file mounted read-only; the export, the
    resolved schema and the facts file mounted read-only; one small writable folder for answers.
-2. Inside, a fixed program of the runtime image (not the agent's code) builds one request per
-   chunk (below) and writes the answers as JSON.
+2. Inside, a fixed program of the runtime image (not the agent's code) starts `llama-server` as a
+   child process with the settings of 6.10, asks one request per chunk (below) through the common
+   interface, writes the answers as JSON, and stops the server.
 3. The kit reads at most 1 MiB of answers, validates them against the question set (every
    question answered, every probability a number from 0 to 1, choices from the list); anything
    else counts as a failed review.
@@ -698,9 +700,10 @@ After the run's container is gone and the gate has passed the export and written
 
 The model runs locally and offline, so no data reaches a provider; it lives in its own package
 and container, and the gate (`src/agent_airlock/`) reads its output only as data. The gate's own
-decisions stay plain code (section 13, C1). The container uses the processor only. Passing the
-machine's graphics chip in is an owner-only host rule (`chip`), off by default and untested under
-rootless Podman in WSL; time limits and table sizes must fit the processor.
+decisions stay plain code (section 13, C1). The container uses the processor only, with the Linux
+processor build. Passing the machine's graphics chip in is an owner-only host rule (`chip`), off by
+default and untested under rootless Podman in WSL; time limits and table sizes must fit the
+processor.
 
 ### 6.7 Large tables
 
@@ -713,7 +716,7 @@ rootless Podman in WSL; time limits and table sizes must fit the processor.
 - The screen says "rows seen 2000 of 50000". Unseen rows are not graded; the facts still cover
   them all.
 - The chunk size is reduced for a model with a short context (some candidates read only 2000 to
-  4096 tokens; it is measured first, section 9.8).
+  4096 tokens; it is measured first, section 9.7).
 
 ### 6.8 Settings and defaults
 
@@ -725,7 +728,7 @@ All owner-only host rules (section 12, decision 12), each with a floor and a cei
 | `model_file`, `model_sha256`, `runtime_image` | none; required when enabled | |
 | `questions` | `review/questions-v1.toml` of the kit | a file of the kit |
 | `look_at`, `hold_at` | 0.3, 0.8 | 0 to 1, `look_at < hold_at` |
-| `chunk_rows` | derived from the model's measured context (section 9.8); 100 only as a start | 10 to 1000 |
+| `chunk_rows` | derived from the model's measured context (section 9.7); 100 only as a start | 10 to 1000 |
 | `max_rows` | 2000 | 100 to 100000 |
 | `time_limit` | 1800 s per export | 60 s to 1 day |
 | `memory`, `cpus` | none; required when enabled | as `[run]`, at most three quarters of the host |
@@ -741,6 +744,69 @@ All owner-only host rules (section 12, decision 12), each with a floor and a cei
   release on. The owner can release it after looking.
 - **Never to the agent**: the grade, the reasons, the fact that the reviewer ran or failed, and
   its timing. A grade computed from real data is itself information about real data.
+
+### 6.10 The runtime: llama.cpp alone
+
+Decided by the owner (12.5): few dependencies, any model and quantisation straight from Hugging
+Face, one interface for all models. The benchmark (section 9) uses the same runtime.
+
+**The program.** One pinned prebuilt `llama-server` build from the llama.cpp project (MIT
+licence), started as a child process by the tool and stopped after the job. No other model
+server, no Python binding, no background service, no account. Builds: on the owner's Windows
+laptop the Vulkan build, with the processor build as the reference; in the data room the Linux
+processor build. The releases page offers a Windows Vulkan archive and a Linux x64 archive; that
+the Linux archive is the processor build is read from its name (to be confirmed by the first
+test).
+
+**Settings in the data room**, all from the server's documentation (`tools/server/README.md`):
+
+| Setting | Flag | Why |
+|---|---|---|
+| Model by local path | `-m <file>` | the pinned read-only input |
+| Offline | `--offline` | the documentation says it blocks network access |
+| Web interface off | `--no-webui` | on by default |
+| One slot | `-np 1` | one request at a time, no mixing |
+| Fixed context | `-c <n>` | from the model sheet |
+| Fixed batch sizes | `-b <n>`, `-ub <n>` | some decision models need the whole prompt in one physical batch (`-ub`); the documentation names `vllm-d3` and `clef` among them |
+| Fixed seed | `-s <n>` | the default is random |
+| Unix socket | `--host <path>.sock` | documented; preferred over a port in the container. Not checked on Windows; there it listens on localhost |
+
+**One interface, two adapters.** The kit asks every model in the decision request shape of 6.1.
+Behind it:
+
+- **(a) Native decision models**: `llama-server`'s own `POST /v1/systemone`. The documentation
+  describes it: a `state` and named `questions` of type `choice`, `score` (2 to 10 levels) or
+  `noul`; answers with the choice, a probability per option and a "confidence" (`choice`,
+  `score`) or P(true) (`noul`); error 501 for a model that is not a decision model. A model
+  counts as native when the server reports it as a decision model.
+- **(b) Ordinary instruct models**: the kit's own adapter over `POST /completion`. One question
+  per request; a fully rendered prompt; the options as single-token letter codes; `n_predict = 1`;
+  `n_probs` large enough to cover every code; probabilities taken before any grammar or sampler
+  (the documentation says that with temperature below zero `n_probs` is a plain softmax of the
+  logits; to be confirmed by the first test), renormalised over the allowed codes; the share of
+  probability on allowed codes reported as a **validity** value; thinking off; the shared start of
+  the prompt cached. References: a closed, unmerged pull request in llama.cpp (number 29832, a
+  model-agnostic decision interface that puts sentinel characters around the code) and the
+  scoring of the Nimble models (its card does not describe a recipe; its code was not read; to be
+  confirmed). **The adapter is the kit's to maintain**: upstream did not merge one.
+
+### 6.11 The model sheet
+
+One file per model, owner-only, the common frame for the benchmark and the reviewer:
+
+| Field | Content |
+|---|---|
+| `repository`, `commit` | the Hugging Face repository and the commit the file is taken from |
+| `file`, `size`, `sha256` | the file name, its size, its SHA-256 (the Hub's stored hash of the file) |
+| `quantisation` | for example `Q8_0` |
+| `licence` | as read from the licence text itself (decision 13) |
+| `kind` | `native` (adapter a) or `ordinary` (adapter b) |
+| `context` | the measured working context (9.7), not the advertised one |
+| `flags` | server flags the model needs, such as the whole prompt in one physical batch |
+| `verified_with` | the `llama-server` build and the date its checks (9.7) passed |
+
+The file is downloaded by the owner from the commit-pinned address and its hash is checked before
+any use. A sheet without `verified_with` for the pinned build is refused.
 
 ## 7 How the reviewers fit into `run`, the broker and the inbox
 
@@ -930,154 +996,113 @@ digit test below p = 0.001, a text column, a unit-count column declared `none` w
 computed first and reported in the same tables. A model must beat it on added value with a lower
 interval bound above zero, at no more than 10 % more false alarms.
 
-### 9.6 Candidate models (looked up 2026-12-19)
+### 9.6 Candidate models (looked up 2026-12-20)
 
-Sources: the library's decision category (https://ollama.com/search?c=decision), each model's page
-`https://ollama.com/library/<name>` and its `/tags` page, the decision interface
-(https://docs.ollama.com/capabilities/decision) and pricing (https://ollama.com/pricing). These
-facts were read from the library's pages only; **the upstream model cards and licence texts were
-not opened**. Treat every cell as "as stated by the library page on that day".
+From the model cards on Hugging Face (the `ggml-org` decision-models collection, and the
+publishers' own repositories). Licences as stated on the cards; **the licence texts themselves
+are read before any recommendation** (decision 13). Sizes are of the `Q8_0` file.
 
-The category lists 17 models today: nemotron-3.5-decision, clef-2, d3, autotrust-jev, tev1, d1,
-clef, d1-omni, pplx-decider-flash, strands-decider, nimble, clef-flash, pplx-decider, kev, laya,
-nimble-v3, d3.1-nano. All candidates of the request exist under the names given.
-
-| Model | Variants and download size | Publisher (per page) | Licence (per page) | Input | Hosted? |
+| Model | Repository of the GGUF file | Licence (card) | Q8_0 | Kind | Note |
 |---|---|---|---|---|---|
-| `d3` | 2b 3.1-3.2 GB; 4b 5.6-5.8 GB; 9b 10 GB; 27b 29-30 GB; smaller nvfp4 tags (4b 4.0 GB, 27b 17 GB) | vLLM Semantic Router | Apache 2.0 | text, image, structured state | no cloud tag |
-| `clef-flash` | 9b 11-12 GB (q8_0 11 GB; mlx-bf16 19 GB) | Cloudflare (from Qwen3.5-9B) | Apache 2.0 | text, image | no cloud tag; its larger sibling `clef` (27b) is offered in the cloud |
-| `nemotron-3.5-decision` | 8b 7.2-8.9 GB; bf16 17 GB | NVIDIA | OpenMDW License Agreement 1.1 | text | no cloud tag |
-| `nimble-v3` | 9b: q4_K_M 5.6 GB, q8_0 9.5 GB, bf16 17.9 GB | Bespoke Labs | **CC BY-NC 4.0, non-commercial only** | text | no cloud tag |
-| `nimble` | 9b: q4_K_M 5.6 GB, q8_0 9.5 GB, bf16 18 GB | Bespoke Labs | Apache 2.0 | text | no cloud tag |
-| `autotrust-jev` | 9b 11 GB (nvfp4 8.0 GB); 27b-vl 21 GB; 35b 26 GB; up to 39 GB at bf16 | AutoTrust | Apache 2.0 | text (9b); image (27b-vl) | no cloud tag |
-| `pplx-decider-flash` | 4b 5.6 GB (nvfp4 4.6 GB) | Perplexity (from Qwen3.5-4B) | Apache 2.0 | text, image | no cloud tag; the page mentions Perplexity's own API (not checked) |
-| `tev1` | 0.8b 0.8-1.5 GB; 4b 4.4-4.6 GB (q4_K_M 2.8 GB) | Together AI | **not stated** for the model; only scripts MIT | text | no cloud tag; evaluations were run on the publisher's service (not checked) |
-| `strands-decider` | 2b 2.0 GB (nvfp4 1.3 GB) | Strands Agents | Apache 2.0 | text; **needs an Apple-silicon Mac (MLX)** | no cloud tag |
-| `d1` | 2b 3.9 GB (mxfp8 2.4 GB); 3b 3.7 GB | Liquid AI | LFM Open License 1.0 | text, image | no cloud tag |
+| vllm-d3 edge | `ggml-org/vllm-d3-edge-GGUF` | Apache-2.0 | 0.8 GB | native | also the CI smoke test |
+| vllm-d3 lite | `ggml-org/vllm-d3-lite-GGUF` | Apache-2.0 | 1.1 GB | native | |
+| vllm-d3 nano | `ggml-org/vllm-d3-nano-GGUF` | Apache-2.0 | 2.6 GB | native | |
+| vllm-d3 mini | `ggml-org/vllm-d3-mini-GGUF` | Apache-2.0 | 5.2 GB | native | |
+| vllm-d3 flash | `ggml-org/vllm-d3-flash-GGUF` | Apache-2.0 | 9.5 GB | native | |
+| Kev 4B | `ggml-org/Kev-4B-GGUF` | Apache-2.0 | 4.5 GB | native | |
+| Kev 0.8B, Kev 9B | none found | Apache-2.0 (publisher's cards) | | native | no official GGUF file (12.6) |
+| h2o-lightning 4B | `h2oai/h2o-lightning-4b-gguf` | Apache-2.0 | 4.5 GB | native | its card: built from an earlier release, needs build b11773 or later |
+| Nemotron-3.5-Decision 8B | `ggml-org/NVIDIA-Nemotron-3.5-Decision-8B-GGUF` | Apache-2.0 | 9.0 GB | native | |
+| Clef-Flash 9B | `ggml-org/Clef-Flash-GGUF` | Apache-2.0 | 9.7 GB | native | |
+| Bespoke-Nimble-9B-v3 | `ggml-org/Bespoke-Nimble-9B-v3-GGUF` | CC BY-NC 4.0 | 9.5 GB | native | comparison only (non-commercial) |
+| LiquidAI d1 3B | `LiquidAI/d1-3B-GGUF` | "lfm1.0" | 2.9 GB | native | only if its licence text is checked |
+| ordinary instruct models | the usual converters | per model | | ordinary | adapter b, smallest first |
 
-How they take input and return decisions, for all of them: the library's decision interface
-(`POST /v1/systemone`, library version 0.35.0 or later) takes `model`, a `state` (text or JSON)
-and 1 to 64 named `questions`, each of type `choice` (returns the chosen option, a probability per
-option and a "confidence"), `noul` (returns the probability of yes) or `score` (returns a
-probability-weighted rating, probabilities and confidence). The library writes the prompt; the
-caller does not. No text is generated. The pages say that confidence "does not guarantee the
-answer is correct" and is not the chance of being right. **Whether the probabilities are
-calibrated is exactly what the benchmark must measure**; several pages claim it, none shows it for
-this task. The decision interface does not return token log-probabilities; the library's general
-generation interface does.
+The five `vllm-d3` sizes show how much model the task needs.
 
-Context lengths conflict on several pages (a tags page says 256K, the text says 2000 to 8192
-tokens for `tev1`, `d3`, `nimble`). The benchmark must find each model's working length, and the
-chunk size follows from it (6.7).
+**Out**: pplx-decider-flash v1.2 (its card says default causal inference does not reproduce the
+checkpoint and that serving needs non-causal attention and a reading per marker, which the stock
+server does not offer as far as its documentation shows); the 27B models (from 19.4 GB, above the
+laptop's usable memory); `tev1` (no model licence found).
 
-**What could not be confirmed**: the licence texts themselves and the upstream model cards; the
-`tev1` licence; which quantisation stands behind the default tags of `nemotron-3.5-decision`,
-`clef-flash`, `autotrust-jev`, `pplx-decider-flash` and `d1`; any hosted version outside this
-library (publishers' own services, other hosts); whether a seed or temperature can be set for
-decisions (the pages say only that results "can vary with the model and configuration"); the
-real context limits.
+**Probabilities are not comparable across models** without measuring: each model stores its own
+temperature, and at least one card says its confidence is not a calibrated probability. The
+benchmark reports calibration per model (9.4).
 
-**Licence consequences** (decision 13): every model with a stated licence is measured; only
-permissively licensed ones are recommended, after the licence text itself has been read.
-`nimble-v3` (non-commercial) is measured for comparison only. `tev1` stays out until a model
-licence is found. `strands-decider` runs only on Apple-silicon Macs and `d1` is left out of the
-laptop list (section 9.9) to keep the run short; both can be added.
+**Could not be confirmed** (looked up 2026-12-20): the licence texts (only the cards were read);
+an official GGUF file of Kev 0.8B and 9B; that the Linux archive is the processor build; when the
+decision interface was added (it existed by early October 2026, when a fault in it was reported);
+whether `n_probs` without post-sampling is taken before the grammar; a written scoring recipe for
+Nimble.
 
-### 9.7 The library's hosted tier
+### 9.7 Verification before any scoring (first stage)
 
-Verified on the library's pages: only two decision models are hosted (`clef` and `clef-2`), at
-$0.24 per million input tokens (no output is generated); the zero-cost plan bills per token from
-purchased credits, with no free allowance. None of the candidates is hosted. A hosted reference
-run with `clef` is optional (about 1150 requests of about 5000 input tokens: about $1.40).
+Before a model is scored, the benchmark checks that the runtime gives it sensible answers. A model
+that fails a check is left out or limited, and the report says why.
+
+| Check | How | A failure means |
+|---|---|---|
+| Quantised against unquantised | the `Q8_0` file against the BF16 file where both fit, on the same cases; start with `Q8_0`. A quantised decision part can make probabilities collapse: a reported fault in llama.cpp (issue 30064, `Clef` at `Q8_0`) was fixed in October 2026 by keeping those parts at BF16 | the quantised file is unusable |
+| Graphics chip against processor | every model, the same cases on both | beyond a stated tolerance: the model runs on the processor only. A reported fault (issue 31560) gave wrong, changing results under Vulkan on one Intel graphics card, with a model of another kind; its reporter suspected the hardware. It shows that backends can differ |
+| Known answers | a handful of cases per model whose answer is not in doubt | a wrong template or wrong flags |
+| Context | the longest input that is accepted and answered the same as a shorter one | sets `context` and the chunk size (6.7) |
+| Adapter b only | probabilities the same with and without a grammar; every letter code exactly one token | the adapter does not work for this model |
+
+Every check is repeated when the pinned build changes: probabilities are re-checked on every
+upgrade.
 
 ### 9.8 Where and how it runs
 
-The benchmark runs **on the owner's laptop, started by him**. CI runs only a smoke test: one of
-the smallest models (`d3` 2b) on a handful of instances, to show that the tool, the scenario and
-the report work; it measures nothing.
+The benchmark runs **on the owner's laptop, started by him**, through the runtime of 6.10. CI runs
+only a smoke test: `vllm-d3 edge` on a handful of instances, to show that the tool, the scenario
+and the report work; it measures nothing. No hosted model is used.
 
 The machine, as the owner describes it: no dedicated graphics card, 32 GB memory, a built-in
-graphics chip with about 18 GB of usable shared memory. From an earlier test there: the library's
-server can run models fully on that chip through its Vulkan backend when started with its
-built-in-graphics setting; the chip reads input 2 to 4 times faster than the processor; a 3-bit
-third-party file crashed on some cases; a leftover server held memory until stopped; one run per
-case at fixed settings is too few. The installed server is older than the decision interface
-needs (0.35.0); the owner updates it.
-
-Packages labelled for Apple silicon (`mlx`, and the `nvfp4` and `mxfp8` packages) are not for this
-machine; it gets `q8_0` or `q4_K_M`. So `d3` 27b's 17 GB package is not usable (30 GB at `q8_0`).
+graphics chip with about 17 GB usable. From an earlier test there with another server: a model
+ran fully on the chip through Vulkan; the chip read input 2 to 4 times faster than the processor;
+a 3-bit third-party file crashed on some cases; a leftover server held memory until stopped; one
+run per case at fixed settings was too few.
 
 Order of work:
 
-1. **Context first.** The `d3` page says its packages use a 4096-token context while the listing
-   says 256K. For each model the tool measures the longest input that is accepted and answered
-   the same as a shorter one, and derives the chunk size from it (6.7; 100 rows is only a start).
-2. **Timing run.** One small and one 9b model, about twenty requests each, on Windows with
+1. **Verification** (9.7), per model.
+2. **Timing run.** One small and one 9B model, about twenty requests each, on Windows with
    invented data, on the chip and on the processor alone. The processor figures are the ones the
    offline review container will see by default (6.6).
 3. **The test set, sized to the measured speed**: the full set for small models, a reduced set
    (fewer instances per type, every type kept) for larger ones. Every instance at least twice.
-4. **Per request**: wall-clock time, on the chip; and a sample on the processor alone too, because
-   the offline review container may not reach the chip.
-5. **Between models** the server is stopped cleanly and the tool checks that its memory is freed
-   before the next model starts.
+4. **Per request**: wall-clock time on the chip, and a sample on the processor alone.
+5. **Between models** the tool stops `llama-server` and checks that its memory is freed before
+   the next model starts.
 
 The tool accepts nothing but its own scenarios: its only input is a scenario seed and a leak list
 from its own code; it regenerates each table, checks its hash against the list built into the
 tool, and refuses any file, path or text from outside. It has no option to read a file. So it
 cannot be used to send real data to a model, by mistake or on purpose.
 
-### 9.9 Candidates for the laptop, smallest to largest
-
-| Model | Package | About | Note |
-|---|---|---|---|
-| `d3` 2b | q8_0 | 3 GB | also the CI smoke test |
-| `d3` 4b | q8_0 | 6 GB | |
-| `pplx-decider-flash` 4b | default | 6 GB | |
-| `nemotron-3.5-decision` 8b | default | 7-9 GB | licence OpenMDW 1.1, to be read |
-| `d3` 9b | q8_0 | 10 GB | |
-| `nimble` 9b | q8_0 | 9.5 GB | |
-| `clef-flash` 9b | q8_0 | 11 GB | |
-| `autotrust-jev` 9b | default | 11 GB | |
-| `clef` 27b | q4_K_M | 20 GB | spills slightly past the chip's 18 GB |
-| a 27b at 3 bits, third-party | Q3_K_M or IQ3_M | 13-15 GB | untested; see below |
-| `nimble-v3` 9b | q8_0 | 9.5 GB | measured for comparison only (non-commercial licence) |
-
-`d3` in three sizes shows how much model the task needs.
-
-**3-bit third-party conversions of a 27b decision model** (looked up 2026-12-20, Hugging Face
-pages only, nothing downloaded or tested): for `clef`, files at 3 bits exist from two uploaders
-(Q3_K_M 13.3 to 14.5 GB, IQ3_M 12.6 to 13.8 GB); one of them names a general base model rather
-than `clef` as its source. For `d3`, one uploader offers an IQ3_M file of 12.6 GB of a model it
-calls `d3-ultra`; whether that is the library's `d3` 27b could not be confirmed. None was found for
-`autotrust-jev`. Whether the decision interface accepts an imported file is **not confirmed**: the
-library's model-file format has a `CAPABILITY decision` line that "adds a capability" to such a
-file, and its documentation says to use it only for weights trained for decision prompts; no page
-says that an imported file then works. The earlier crash of a 3-bit third-party file on this
-machine is a reason to treat this candidate as a test of its own.
-
 **Not measured: the tier above**, a machine with a real graphics card. The report says so and
 makes no recommendation for it.
 
-### 9.10 Where it lives, what it outputs
+### 9.9 Where it lives, what it outputs
 
 - `bench/decision-models/`: its own small Python project (own `pyproject.toml`), outside the
   gate's package. Parts: `scenario/` (the generator), `leaks/` (one module per leak type),
-  `baseline.py`, `client.py` (the library's local server; a fake server for tests), `score.py`,
-  `report.py`, `run.py` (context, timing and full runs, server stop and memory check).
+  `baseline.py`, `runtime.py` (starts and stops the pinned `llama-server`), `adapters/` (a: native,
+  b: ordinary), `sheets/` (the model sheets of 6.11), `verify.py` (9.7), `score.py`, `report.py`;
+  a fake server for unit tests.
 - CI: the smoke test only, on a workflow started by hand.
 - Output: `bench/decision-models/reports/<date>-<machine-tier>.md`, a readable report: the
-  scenario and its seed, the baseline, one table per measure (models as rows), calibration tables,
-  the paired tests, time per table on the chip and on the processor, measured context per model,
-  a recommendation for the measured tier (or "none earns its place"), and what was not measured.
-  Raw answers as JSON next to it.
+  scenario and its seed, the build and each model sheet, the verification results, the baseline,
+  one table per measure (models as rows), calibration per model, the paired tests, time per table
+  on the chip and on the processor, a recommendation for the measured tier (or "none earns its
+  place"), and what was not measured. Raw answers as JSON next to it.
 
-### 9.11 What it needs from the owner
+### 9.10 What it needs from the owner
 
 - Approval of the scenario and leak list (9.3) and the baseline rules (9.5).
-- Updating the library's server on the laptop, placing the models there, and starting the runs.
-- Reading the licence texts of the models to be recommended (section 12, decision 13).
-- Optional: credit for the hosted `clef` reference.
+- Downloading the pinned `llama-server` builds and the model files himself, by the addresses in
+  the sheets, and starting the runs.
+- Reading the licence texts of the models to be recommended (decision 13).
 
 ## 10 Extension points, and what is anticipated
 
@@ -1086,7 +1111,9 @@ makes no recommendation for it.
 Not designed here. A later use: a confidential manuscript is checked inside the room by a local
 model (no hosted provider may see it), sentence by sentence (is it covered by a citation; is the
 citation adequate), giving a typed table that fits v2; unclear parts go to a second, writing model
-as the careful path. A later text scenario of the benchmark could justify a local model for this
+as the careful path. Both would run on the same pinned `llama-server` (6.10): the judging model
+through the common decision interface, the writing model through the server's ordinary
+completion, in its own stage. A later text scenario of the benchmark could justify a local model for this
 even if the tabular benchmark does not (section 12, decision 10). What must not be closed off now:
 
 | Need | Interface to keep open |
@@ -1097,6 +1124,7 @@ even if the tabular benchmark does not (section 12, decision 10). What must not 
 | Output to the owner alone | A destination per export: `agent` (released through the gate) or `owner` (shown in the inbox, never released). The local reviewer's grades are the first owner-only output |
 | Lookups of public data | Identifiers exported through the gate (a v2 schema with an identifier column), results brought back as a hashed input of a later run (ledger direction `in`) |
 | Question sets | Kept as versioned data files of the kit, so that a second set (per sentence) is added without code |
+| One runtime, one interface | The decision request shape of 6.1 and the model sheet of 6.11 as the only way the kit asks a model, so that a new model or a writing model needs a sheet, not code |
 | A second benchmark scenario | `bench/decision-models/scenario/` as one of several scenarios |
 
 ### 10.2 Anticipated, not designed
@@ -1129,7 +1157,9 @@ What this layer does **not** protect against:
 | **The hosted provider** | It sees the code and the schema (not data) and could return anything | Fixed report form; two reports; the owner's sample. Code must hold no confidential text (policy) |
 | **Stan compiled during the run** (fallback only) | An executable folder serves any code in the run; the package list is a checked rule, not a wall. Native code could run next to the data on the shared kernel | Off by default; owner-only; reviewed pre-generated code; fingerprint check holds the export |
 | **The reviewer's key** | It sits in the agent instance; root there or a kernel exploit reads it | Own key, separate from the agent's, so a stolen key gives no data and is rotated by the owner |
-| **The model file** | A tampered file, or a flaw in the program that reads it | Hash check; offline container with no network; output validated to fixed lists |
+| **The model file** | A tampered file, or a flaw in the program that reads it | Hash check against the model sheet; offline container with no network; output validated to fixed lists |
+| **A young runtime** | llama.cpp's decision interface is new (it existed by early October 2026); no table says which backends support it; a new model kind works only once llama.cpp supports it (about five weeks for one model, as reported to the owner); a quantised file or a graphics backend can give wrong probabilities (9.7) | One pinned build; the verification stage (9.7) for every model and on every upgrade; processor as the reference; `Q8_0` first |
+| **The kit's own adapter** (b) | Upstream did not merge one; the kit maintains it alone, and a model whose codes are not single tokens or whose probabilities change with a grammar gives wrong answers | Live checks in 9.7; only models that pass use it |
 | **The base of the diff** | If the ledger is rewritten, the base can move back and hide old changes from review | The ledger's stored head (an open item of the binding today, `docs/formats.md` section 9) |
 | **Information in outcomes** | Approved or refused, released or not, and their timing reach the agent | Fixed refusal codes for exports; notes only as the owner sends them |
 | **Cost and fatigue** | Two reviewers per request, flags to read; pressure to switch help off | Incremental review; the false-alarm threshold (8.3); reviews start without the owner typing |
@@ -1154,6 +1184,7 @@ prerequisite of every review setting.
 | 4a | **Realistic code run**: the checker over invented study code with parallel fits (R and Python) and Stan models; adjust rules; only then switch `R` rules to refusals | 3, 4 | the realistic set passes; each leak case of 8.1 still refused or flagged |
 | 4b | Stan trial on stand-in data: one model compiled in one container (pinned image, no data), fitted in a second; then the compile step with the compiled program as a pinned input; the fallback only if the trial calls for it | 4a, pinned inputs (10.1) | a compiled model loads in another container; generated code compared for stand-in and other invented data |
 | 5 | Benchmark scaffold: generator, leak injectors, baseline, report, CI smoke test (no measurement) | v2 steps 1 to 5 | reproducible generator; each leak present, each twin clean; baseline numbers |
+| 5a | Runtime and adapters: start and stop of the pinned `llama-server`, model sheets, adapter a (native), adapter b (ordinary), verification stage (9.7) | 5 | a fake server in unit tests; sheets refused without a matching hash or `verified_with`; adapter b's renormalisation and validity value |
 | 6 | Export facts (section 5), added to the v2 streaming pass | v2 step 5 | each fact on small exports; memory bound on 1000000 rows; no cell value in output |
 | 7 | Launch pad, watcher, mirror, diff, blocks, base finding, packet; one open request and daily cap | a `run` that fetches by commit, 2 | full review conditions; blocks numbered stably; caps refuse |
 | 8 | Sample draw, rate rule and its ledger entry | 2, 7 | the draw repeats from the seed; flagged blocks always drawn; rate rises and falls |
@@ -1161,8 +1192,8 @@ prerequisite of every review setting.
 | 9a | Automatic release under the v2 amendment (13.1) | 6, v2 step 7 | a check made to crash, hang, write nothing or garbage is never read as passed; any change since approval, `look`, `hold`, text or `MASKING OFF` waits |
 | 10 | Reviewer user and reviewer program (outside the gate) with a fake model for tests; checks that attempt (2.3) with counter-tests | 9, install (pull request 4 in progress) | packet in, report out; fences; comment removal; the four attempt checks |
 | 11 | Inbox views (1.2, 1.3) and `airlock inbox note` | 6, 8, 9 | names built to look like kit lines never reach column 0; notes recorded |
-| 12 | Benchmark runs on the laptop: context, timing, full runs, report | 5 | a fake server in unit tests; the real runs are the owner's |
-| 13 | Local decision reviewer, only if 12 shows value: runtime image, model pinning, second container, answer validation, grades, off by default | 6, 12's result | product check `needs_podman` with a tiny fake runtime; failure and time-out give `look` |
+| 12 | Benchmark runs on the laptop: verification, timing, full runs, report | 5a | the real runs are the owner's |
+| 13 | Local decision reviewer, only if 12 shows value: runtime image with the pinned Linux processor build of `llama-server`, model sheet and pinning, second container, answer validation, grades, off by default | 6, 12's result | product check `needs_podman` with a tiny fake runtime; failure and time-out give `look` |
 | 14 | Test sets of section 8 and the measuring harness | 10 | catch, both-missed and false-alarm rates in a report |
 
 3 and 5 can start in parallel. 13 is not built if no model earns its place.
@@ -1182,7 +1213,7 @@ prerequisite of every review setting.
 | 8 | Structure rules | As drafted, with one export-writing file per kind of run, and only after a run over realistic code with parallel fits and Stan (3.5, step 4a) | rules must not refuse legitimate study code |
 | 9 | Thresholds for summaries | Those of 8.3, as the starting point | as recommended |
 | 10 | The local reviewer | Built only if the benchmark shows value beyond the baseline; a later text scenario could justify it separately | as recommended |
-| 11 | The benchmark | On the owner's laptop, started by him; CI only a smoke test with one of the smallest models; hosted reference optional (section 9) | no candidate is hosted; the laptop is the target tier |
+| 11 | The benchmark | On the owner's laptop, started by him; CI only a smoke test with one of the smallest models (section 9). Since revised: no hosted model at all, llama.cpp only (12.5) | the laptop is the target tier |
 | 12 | Review settings | Owner-only host rules, changed only by the owner's reconfigure command, covered by every approval: required reviews, sample rate, rule exceptions, local model and thresholds, caps. Project settings, shown at each approval and highlighted when changed: the export-writing file per kind of run and the inputs a run reads | matches the decided split of host rules and project settings |
 | 13 | Licences | Benchmark every model with a stated licence; recommend and document only permissively licensed ones after reading the licence text; `tev1` out until a model licence is found; `nimble-v3` measured for comparison | measuring is not use |
 | 14 | Text aimed at a reader | Flag, never refuse; a narrower list of addressing phrases, tuned on the test set (2.4) | single words occur innocently |
@@ -1211,6 +1242,31 @@ prerequisite of every review setting.
 No point of this design is open now. Open items that belong to other parts of the kit (the fixed
 place of the ledger and configuration, the `run` command, the configuration split) are named
 where they matter, in section 13.
+
+### 12.5 Decided: the runtime of the local model and the benchmark
+
+| Point | Decided |
+|---|---|
+| Runtime | llama.cpp alone: one pinned prebuilt `llama-server` build (MIT), started as a child process and stopped after the job; no other model server, no Python binding, no background service, no account. Windows laptop: the Vulkan build, the processor build as reference. Data room: the Linux processor build (6.10) |
+| Interface | One request shape for all models (state plus typed questions, probabilities, never free text), served natively by `llama-server` for decision models (adapter a) and by the kit's own adapter over the ordinary completion for instruct models (adapter b), which the kit maintains (6.10) |
+| Model sheet | One per model: repository, commit, file, size, hash, quantisation, licence, kind, context, flags, verified build; download by commit-pinned address, hash checked before use, all downloads by the owner (6.11) |
+| Candidates | Those of 9.6; pplx-decider-flash and the 27B models out; ordinary instruct models through adapter b, smallest first; licence rule of decision 13 unchanged |
+| Verification first | Quantised against BF16, chip against processor, known answers, context, and adapter b's live checks, before any scoring and on every upgrade (9.7) |
+| Hosted models | None; the hosted reference of the earlier version is dropped |
+| Reasons | Few dependencies; any model and quantisation straight from Hugging Face; one interface for all models |
+
+All of this comes from documentation, model cards and code reading. Nothing has been run.
+
+### 12.6 New open points
+
+1. **Kev 0.8B and 9B have no official GGUF file** (only Kev 4B has, under `ggml-org`). Options:
+   leave them out until one appears / the owner converts them with llama.cpp's own conversion
+   script and records the result in a sheet. Recommendation: leave them out; Kev 4B and the five
+   `vllm-d3` sizes already show the effect of size.
+2. **The reference for adapter b's scoring.** The Nimble card describes no recipe and its code was
+   not read; whether the documented `n_probs` (a plain softmax with temperature below zero) is
+   taken before the grammar is not stated. Recommendation: settle both with the live checks of 9.7
+   on the smallest ordinary model before writing more of the adapter.
 
 ## 13 Contradictions with the existing code and specifications
 
