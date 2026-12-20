@@ -159,7 +159,7 @@ sheet (`[verified_with]`): the build and the date.
 | Probabilities before grammar and sampler | ordinary | the same prompt with and without a grammar, and with other sampler settings, gives the same reported probabilities |
 | Probability on the allowed codes | ordinary | how much of the model's probability fell on the answer letters |
 | Known answers | all real models | ten invented questions with an obvious answer |
-| Same request twice, caching on / off | all | the largest difference between two identical requests |
+| Same request twice, caching on / off | all | the largest difference between two identical requests, and how many prompt tokens the server took from its cache (its own counters). For a native model that reuses nothing even with the cache switched on, "caching on" is not applicable |
 
 ## For developers
 

@@ -287,7 +287,8 @@ def test_caching_that_reuses_nothing_is_not_a_pass(
     model = make_model(tmp_path, "no-reuse", native=native)
     result = run(fake_command, model, runtime, tmp_path)
     cached = next(c for c in result.checks if c.id == "repeat_with_cache")
-    assert cached.status == "look"
+    # native: there is no caching to test (reported as such); ordinary: caching was asked for
+    assert cached.status == ("not_applicable" if native else "look")
     assert cached.measured["prompt_tokens_from_cache"] == 0
 
 

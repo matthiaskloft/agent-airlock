@@ -65,6 +65,14 @@ def test_live_checks_on_a_tiny_model(name: str, tmp_path: Path) -> None:
     expected_na = {"known_answers"} | (
         {"codes", "thinking", "grammar", "validity"} if sheet.kind == "native" else {"validity"}
     )
+    measured = {c.id: c.measured for c in result.checks}
+    if (
+        sheet.kind == "native"
+        and measured["repeat_with_cache"].get("prompt_tokens_from_cache") == 0
+    ):
+        # this build reused no cache for the native model even with --cache-ram: the report
+        # says so and marks the check not applicable; the measured counter must be zero
+        expected_na.add("repeat_with_cache")
     for check_id, value in status.items():
         if check_id in expected_na:
             assert value == "not_applicable", (check_id, value)

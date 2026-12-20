@@ -742,6 +742,17 @@ def run_checks(s: Settings) -> RunResult:
                         "prompt_tokens_from_cache": reused,
                     },
                 )
+                if reused <= 0 and s.sheet.kind == "native":
+                    return not_applicable(
+                        "repeat_with_cache",
+                        what_cached,
+                        f"Could not be tested on this model: the server took no prompt token "
+                        f"from its cache although `--cache-ram {CACHE_RAM_MIB}` was given, so "
+                        "caching does not touch its answers here. (Whether another order of "
+                        f"requests would use the cache is not tested.) Repeats agreed within "
+                        f"{result.measured['max_difference']:.3g}.",
+                        result.measured,
+                    )
                 if reused <= 0 and result.status == "pass":
                     result.status = "look"
                     result.meaning = (
