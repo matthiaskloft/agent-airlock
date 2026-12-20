@@ -1009,8 +1009,9 @@ are read before any recommendation** (decision 13). Sizes are of the `Q8_0` file
 | vllm-d3 nano | `ggml-org/vllm-d3-nano-GGUF` | Apache-2.0 | 2.6 GB | native | |
 | vllm-d3 mini | `ggml-org/vllm-d3-mini-GGUF` | Apache-2.0 | 5.2 GB | native | |
 | vllm-d3 flash | `ggml-org/vllm-d3-flash-GGUF` | Apache-2.0 | 9.5 GB | native | |
+| Kev 0.8B | `ggml-org/Kev-0.8B-GGUF` | Apache-2.0 | 0.8 GB | native | |
 | Kev 4B | `ggml-org/Kev-4B-GGUF` | Apache-2.0 | 4.5 GB | native | |
-| Kev 0.8B, Kev 9B | none found | Apache-2.0 (publisher's cards) | | native | no official GGUF file (12.6) |
+| Kev 9B | `ggml-org/Kev-9B-GGUF` | Apache-2.0 | 9.5 GB | native | its BF16 file (17.9 GB) fits only on the processor for the check of 9.7 |
 | h2o-lightning 4B | `h2oai/h2o-lightning-4b-gguf` | Apache-2.0 | 4.5 GB | native | its card: built from an earlier release, needs build b11773 or later |
 | Nemotron-3.5-Decision 8B | `ggml-org/NVIDIA-Nemotron-3.5-Decision-8B-GGUF` | Apache-2.0 | 9.0 GB | native | |
 | Clef-Flash 9B | `ggml-org/Clef-Flash-GGUF` | Apache-2.0 | 9.7 GB | native | |
@@ -1018,7 +1019,8 @@ are read before any recommendation** (decision 13). Sizes are of the `Q8_0` file
 | LiquidAI d1 3B | `LiquidAI/d1-3B-GGUF` | "lfm1.0" | 2.9 GB | native | only if its licence text is checked |
 | ordinary instruct models | the usual converters | per model | | ordinary | adapter b, smallest first |
 
-The five `vllm-d3` sizes show how much model the task needs.
+The five `vllm-d3` sizes and the three Kev sizes show how much model the task needs. (The three
+Kev repositories and their files were read from the Hugging Face model API on 2026-12-20.)
 
 **Out**: pplx-decider-flash v1.2 (its card says default causal inference does not reproduce the
 checkpoint and that serving needs non-causal attention and a reading per marker, which the stock
@@ -1030,7 +1032,7 @@ temperature, and at least one card says its confidence is not a calibrated proba
 benchmark reports calibration per model (9.4).
 
 **Could not be confirmed** (looked up 2026-12-20): the licence texts (only the cards were read);
-an official GGUF file of Kev 0.8B and 9B; that the Linux archive is the processor build; when the
+that the Linux archive is the processor build; when the
 decision interface was added (it existed by early October 2026, when a fault in it was reported);
 whether `n_probs` without post-sampling is taken before the grammar; a written scoring recipe for
 Nimble.
@@ -1257,13 +1259,9 @@ where they matter, in section 13.
 
 All of this comes from documentation, model cards and code reading. Nothing has been run.
 
-### 12.6 New open points
+### 12.6 New open point
 
-1. **Kev 0.8B and 9B have no official GGUF file** (only Kev 4B has, under `ggml-org`). Options:
-   leave them out until one appears / the owner converts them with llama.cpp's own conversion
-   script and records the result in a sheet. Recommendation: leave them out; Kev 4B and the five
-   `vllm-d3` sizes already show the effect of size.
-2. **The reference for adapter b's scoring.** The Nimble card describes no recipe and its code was
+1. **The reference for adapter b's scoring.** The Nimble card describes no recipe and its code was
    not read; whether the documented `n_probs` (a plain softmax with temperature below zero) is
    taken before the grammar is not stated. Recommendation: settle both with the live checks of 9.7
    on the smallest ordinary model before writing more of the adapter.
