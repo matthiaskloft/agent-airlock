@@ -803,10 +803,14 @@ One file per model, owner-only, the common frame for the benchmark and the revie
 | `kind` | `native` (adapter a) or `ordinary` (adapter b) |
 | `context` | the measured working context (9.7), not the advertised one |
 | `flags` | server flags the model needs, such as the whole prompt in one physical batch |
+| `protocol` | for a native decision model, the request protocol version stored in the file (where the publisher stores one, for example in the file's metadata) and the version the pinned build implements for that model kind |
 | `verified_with` | the `llama-server` build and the date its checks (9.7) passed |
 
 The file is downloaded by the owner from the commit-pinned address and its hash is checked before
-any use. A sheet without `verified_with` for the pinned build is refused.
+any use. A sheet without `verified_with` for the pinned build is refused. **A native decision model
+whose stored protocol version the pinned build does not implement is refused**: such a file loads
+and returns probabilities, but not the ones it was trained to give. Publishers change protocols,
+so this is a rule for every model, checked again on every upgrade.
 
 ## 7 How the reviewers fit into `run`, the broker and the inbox
 
@@ -1022,10 +1026,17 @@ are read before any recommendation** (decision 13). Sizes are of the `Q8_0` file
 The five `vllm-d3` sizes and the three Kev sizes show how much model the task needs. (The three
 Kev repositories and their files were read from the Hugging Face model API on 2026-12-20.)
 
-**Out**: pplx-decider-flash v1.2 (its card says default causal inference does not reproduce the
-checkpoint and that serving needs non-causal attention and a reading per marker, which the stock
-server does not offer as far as its documentation shows); the 27B models (from 19.4 GB, above the
-laptop's usable memory); `tev1` (no model licence found).
+**Waiting**: pplx-decider-flash (`perplexity-ai/pplx-decider-flash-gguf-v1.2`). The card of its
+GGUF files says that the stock `llama-server` does not implement this checkpoint's protocol
+version 3, and that the server's `/v1/systemone` uses protocol version 1. llama.cpp supports the
+publisher's version-1 models (pull request 30044, merged October 2026; pull request 30575 added
+text-only checkpoints of that format); the owner's search found no work on version 3, and the card
+of the next release (v1.3) declares version 4. The file would load and return probabilities under
+version 1, which are not what the model was trained to give. It waits until llama.cpp supports
+its protocol, and is then added and tested. No extra runtime is built for it.
+
+**Out**: the 27B models (from 19.4 GB, above the laptop's usable memory); `tev1` (no model
+licence found).
 
 **Probabilities are not comparable across models** without measuring: each model stores its own
 temperature, and at least one card says its confidence is not a calibrated probability. The
@@ -1046,7 +1057,8 @@ that fails a check is left out or limited, and the report says why.
 |---|---|---|
 | Quantised against unquantised | the `Q8_0` file against the BF16 file where both fit, on the same cases; start with `Q8_0`. A quantised decision part can make probabilities collapse: a reported fault in llama.cpp (issue 30064, `Clef` at `Q8_0`) was fixed in October 2026 by keeping those parts at BF16 | the quantised file is unusable |
 | Graphics chip against processor | every model, the same cases on both | beyond a stated tolerance: the model runs on the processor only. A reported fault (issue 31560) gave wrong, changing results under Vulkan on one Intel graphics card, with a model of another kind; its reporter suspected the hardware. It shows that backends can differ |
-| Known answers | a handful of cases per model whose answer is not in doubt | a wrong template or wrong flags |
+| Protocol | the protocol version stored in the file against the version the pinned build implements (6.11) | refused before any other check |
+| Known answers | a handful of cases per model whose answer is not in doubt | a wrong template, wrong flags, or a protocol mismatch the file does not declare |
 | Context | the longest input that is accepted and answered the same as a shorter one | sets `context` and the chunk size (6.7) |
 | Adapter b only | probabilities the same with and without a grammar; every letter code exactly one token | the adapter does not work for this model |
 
@@ -1252,7 +1264,7 @@ where they matter, in section 13.
 | Runtime | llama.cpp alone: one pinned prebuilt `llama-server` build (MIT), started as a child process and stopped after the job; no other model server, no Python binding, no background service, no account. Windows laptop: the Vulkan build, the processor build as reference. Data room: the Linux processor build (6.10) |
 | Interface | One request shape for all models (state plus typed questions, probabilities, never free text), served natively by `llama-server` for decision models (adapter a) and by the kit's own adapter over the ordinary completion for instruct models (adapter b), which the kit maintains (6.10) |
 | Model sheet | One per model: repository, commit, file, size, hash, quantisation, licence, kind, context, flags, verified build; download by commit-pinned address, hash checked before use, all downloads by the owner (6.11) |
-| Candidates | Those of 9.6; pplx-decider-flash and the 27B models out; ordinary instruct models through adapter b, smallest first; licence rule of decision 13 unchanged |
+| Candidates | Those of 9.6; pplx-decider-flash waits until llama.cpp supports its protocol, with no extra runtime built for it; the 27B models out; ordinary instruct models through adapter b, smallest first; licence rule of decision 13 unchanged |
 | Verification first | Quantised against BF16, chip against processor, known answers, context, and adapter b's live checks, before any scoring and on every upgrade (9.7) |
 | Hosted models | None; the hosted reference of the earlier version is dropped |
 | Reasons | Few dependencies; any model and quantisation straight from Hugging Face; one interface for all models |
