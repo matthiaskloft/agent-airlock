@@ -972,7 +972,7 @@ def test_every_address_of_the_windows_host_is_attempted() -> None:
     reasons.clear()
     statuses = run_windows(room=Room(reached=()), reasons=reasons)
     assert statuses["agent_no_windows_host"] == "ok"
-    assert "on 203.0.113.7 root is refused too" in reasons["agent_no_windows_host"]
+    assert "on 203.0.113.7 root is not let through either" in reasons["agent_no_windows_host"]
 
 
 def test_a_set_uid_program_raises_nothing_in_the_agents_session() -> None:

@@ -444,8 +444,9 @@ def windows_host_check(
     )
     if walled:
         text += (
-            f". NOTE: on {', '.join(walled)} root is refused too: there the Windows firewall did"
-            " the blocking, and the kit's own rule was not shown"
+            f". NOTE: on {', '.join(walled)} root is not let through either (the Windows firewall,"
+            " or Windows does not accept packets for that address from WSL's network): the kit's"
+            " own rule was shown on the others, not there"
         )
     return ok(check, text)
 

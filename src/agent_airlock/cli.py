@@ -284,7 +284,12 @@ def cmd_agent(config: Config, args: argparse.Namespace) -> int:
         return EXIT_USAGE
     given = list(args.agent_command)
     command = given[1:] if given[:1] == ["--"] else given
-    return windows.start_agent(config.windows, windows.real_runner, _session, print, command)
+    # The kit's own lines go to stderr: stdout is the session's alone.
+    return windows.start_agent(config.windows, windows.real_runner, _session, _to_stderr, command)
+
+
+def _to_stderr(line: str) -> None:
+    print(line, file=sys.stderr)
 
 
 def runner_user(config: Config, caller: str) -> str:

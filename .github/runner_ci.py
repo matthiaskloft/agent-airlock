@@ -184,10 +184,17 @@ def expect(open_names: set[str], names: tuple[str, ...], command: list[str]) -> 
             seen[match.group(2)] = match.group(1)
             order.append(match.group(2))
     bad = [n for n, s in seen.items() if s != "ok" and n not in open_names]
-    # CI's firewall rule lets root reach the Windows host: the full proof must run here, not the
-    # firewall-only ok an owner's machine usually gives.
-    if windows_selftest.FIREWALL_NOTE in text or "the kit's own rule was not shown" in text:
+    # CI's firewall rule lets root reach the Windows host: the kit's own rule must be shown here
+    # (root reaches at least one address, the gateway among them), not the firewall-only ok an
+    # owner's machine usually gives. An address Windows does not accept from WSL's network (a
+    # second Hyper-V adapter, observed) is named in the result and tolerated.
+    if windows_selftest.FIREWALL_NOTE in text:
         bad.append("agent_no_windows_host (firewall only; the kit's rule was not shown)")
+    for line in text.splitlines():
+        if line.startswith("ok      agent_no_windows_host") and " NOTE: " in line:
+            gateway = line.split("(", 1)[1].split(",")[0].split(")")[0]
+            if f"reaches {gateway}" not in line:
+                bad.append("agent_no_windows_host (root did not reach the gateway)")
     unseen = [n for n in open_names if n not in seen]
     closed = [n for n in open_names if seen.get(n) == "ok"]
     # The exit code an owner sees: 0 when every check is ok, 1 when a named one is open.

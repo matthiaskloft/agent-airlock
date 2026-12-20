@@ -57,6 +57,23 @@ def test_a_named_open_check_must_be_open_and_the_exit_code_1() -> None:
     assert ci.expect({"gamma_shared"}, NAMES, printing(lines, 0)) == 1
 
 
+def windows_host_line(reached: str) -> str:
+    return (
+        "ok      agent_no_windows_host: the agent user is refused at once on the Windows host"
+        f" (172.21.240.1, 172.25.64.1, 10.1.0.15); root in the agent instance reaches {reached}."
+        " NOTE: on 172.25.64.1 root is not let through either"
+    )
+
+
+def test_a_partly_walled_windows_host_passes_only_if_root_reached_the_gateway() -> None:
+    ci = runner_ci()
+    names = ("agent_no_windows_host",)
+    good = printing([windows_host_line("172.21.240.1, 10.1.0.15")], 0)
+    assert ci.expect(set(), names, good) == 0
+    bad = printing([windows_host_line("10.1.0.15")], 0)
+    assert ci.expect(set(), names, bad) == 1
+
+
 def test_the_expected_sets_are_the_kits_own() -> None:
     ci = runner_ci()
     from agent_airlock import selftest

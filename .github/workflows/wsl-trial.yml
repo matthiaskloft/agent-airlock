@@ -177,7 +177,7 @@ jobs:
           wsl.exe -d $r -u root --exec /bin/ping -c 2 -W 2 127.0.0.1; "ping 127.0.0.1 in the runner instance: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
           wsl.exe -d airlock-agents-nodata -u root --exec /bin/ping -c 2 -W 2 127.0.0.1; "ping 127.0.0.1 as root in the agent instance: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
           $ip = (wsl.exe -d $r -u root --exec /bin/hostname -I).Trim().Split(" ")[0]
-          ping.exe -n 2 -w 2000 $ip; "ping from Windows to $ip: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
+          ping.exe -n 2 -w 2000 $ip; "ping from Windows to ${ip}: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
           exit $fail
       - name: Cold start of the WSL VM with the agent instance first (round 7; information)
         # Settles: does WSL mount its shares again after the boot script's unmount; can root in
