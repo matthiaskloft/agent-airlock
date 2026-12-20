@@ -5,8 +5,9 @@ draft export format v2 (`docs/format-v2-draft.md`, called **v2** below), which i
 It does not change `docs/formats.md`. Parts that are decided move into `docs/formats.md` with the
 code, as the repository's rules require.
 
-Revised after the owner decided all fifteen open decisions of the first version: they are listed
-in section 12.2, and the new open points they create in 12.3.
+Revised after the owner decided all fifteen open decisions of the first version (section 12.2)
+and the seven points those decisions opened (section 12.3). What is still open is in 12.4; the
+changes v2 needs are in 13.1.
 
 The reader is the owner. Every term is explained where it is first used. Sections follow the
 order of the request that asked for this design.
@@ -85,6 +86,7 @@ read (section 7). Mock-up for an invented project; hashes shortened:
 
 ```text
 RUN REQUEST 14                                     commit 7c1e40...   handed in 2026-11-03 09:12
+round 2 of 3 for this change (fix notes were sent after round 1)
 base: approved commit 3f2a9c... (approval 12)       COMPUTED FROM CODE ONLY - NO REAL DATA USED
 
 1 WHAT CHANGED (computed by the kit)
@@ -210,7 +212,8 @@ distribution `airlock-agents-nodata`), the **reviewer user**, separate from the 
 
 | Property | How |
 |---|---|
-| Own home | Instructions, the policy copy, the API key and working files in a home the agent user can neither read nor write (owner `reviewer`, mode `0700`, inside a root-owned `0700` parent, as the agent's own home is gated today) |
+| Own home | Instructions, the policy copy and working files in a home the agent user can neither read nor write (owner `reviewer`, mode `0700`, inside a root-owned `0700` parent, as the agent's own home is gated today) |
+| Own key | A key of its own, separate from the writing agent's, in a file only the reviewer user can read; entered by the owner through the reconfigure command, never in the project folder or repository. The ledger records that it changed, not the key |
 | Network | Only to the model provider's addresses, by per-user rules of the instance's firewall, like the agent user's rules (`/etc/airlock-agent.nft` narrows by uid) |
 | Input | The packet, written by the kit from the mirror into the reviewer's in-folder through the broker; never read from the agent's folder |
 | Output | The report goes from the reviewer's out-folder straight to the owner's inbox, carried by the broker; it never passes a folder, process or file the agent user can touch |
@@ -306,7 +309,8 @@ does with names today, so that a note cannot imitate a line of the kit.
 them as they are, edit them, write his own, or send nothing (`airlock inbox note`). Sending is one
 command through the kit and is recorded in the ledger (`note`). Reports and flags are never
 forwarded automatically. A fix note is written by a model that read hostile code, so it can be
-shaped by that code (section 11); the owner reads it before it goes.
+shaped by that code (section 11); the owner reads it before it goes. After the round limit
+(section 7) no further fix note is drafted for that change.
 
 ### 2.6 Two reviewers, and the disagreement rule
 
@@ -430,40 +434,61 @@ this list, the comment standard and `airlock lint`.
 ### 3.5 Realistic study code: parallel fits and Stan
 
 Before any rule refuses, the checker is run over realistic study code, and rules are adjusted
-where legitimate code fails (build plan, step 4a). Two cases were checked against the list on
-paper; this is what is expected, not tested:
+where legitimate code fails (build plan, step 4a).
 
-**Many model fits in parallel.**
+**Many model fits in parallel** (checked on paper; expected, not tested).
 
 - R: `parallel::mclapply`, `parallel::parLapply` with `makeCluster`, `future.apply`, `furrr` and
   `foreach` with `%dopar%` call no listed function from project code, so they pass. Their packages
   start worker processes internally (a PSOCK cluster starts `Rscript` through `system`); that is
-  package code under the image digest, not project code, and the rules do not reach it. Workers
-  must return results to the main process (R-EXPORT-1); a worker that writes a file fails
-  R-EXPORT-2. The runner's process limit (`pids`) must allow the workers.
-- Python: as first drafted, R-PROC-1 refused `multiprocessing` and would have refused every
-  parallel fit. The list above now allows `concurrent.futures` and `multiprocessing.Pool` when the
-  worker function is defined in the commit and named directly; `subprocess` and the rest stay
-  refused. `joblib` needs the same allowance; to be confirmed on real code.
-- Expected adjustment: seeds per worker. `parallel::clusterSetRNGStream(cl, 20261103)` and
-  `future`'s `seed = TRUE` derive worker seeds from one literal, which R-SEED-1 must accept.
+  package code under the image digest, not project code. Workers return results to the main
+  process (R-EXPORT-1); a worker that writes a file fails R-EXPORT-2. The runner's process limit
+  (`pids`) must allow the workers.
+- Python: `concurrent.futures` and `multiprocessing.Pool` are allowed when the worker function is
+  defined in the commit and named directly; `subprocess` and the rest stay refused. `joblib` needs
+  the same allowance; to be confirmed on real code.
+- Seeds per worker: `parallel::clusterSetRNGStream(cl, 20261103)` and `future`'s `seed = TRUE`
+  derive worker seeds from one literal, which R-SEED-1 must accept.
 
-**Bayesian models through Stan.**
+**Bayesian models through Stan** (decided, 12.3).
 
-- Stan code is a second language compiled to native code at run time. As drafted, R-EVAL-1 and
-  R-PROC-1 refuse it in the forms most code uses: `rstan::stan(model_code = "<text>")` builds code
-  from a string, and `brms::brm()` writes Stan code from a formula at run time and compiles it.
-- The runner adds a harder limit: the container has a read-only root and `/tmp` mounted
-  `noexec`, so a model compiled during the run cannot be executed, whatever the rules say.
-- Expected rule: Stan programs are `.stan` files in the commit (checked by R-TEXT-1 and read by
-  the reviewers like any code); a run may load them only by a literal path
-  (`cmdstanr::cmdstan_model("models/growth.stan")`, `rstan::stan_model(file = ...)`), and they are
-  compiled **before** the run, in a separate compile step in the pinned image on the gate's side,
-  whose executables become a pinned read-only input of the run (section 10, pinned inputs). For
-  `brms`, the agent writes the Stan code with `brms::make_stancode()` on stand-in data and commits
-  it; `brm()` itself does not run in the real run.
-- This is a new open point (section 12.3): the compile step does not exist, and without it Stan
-  models cannot run in the runner at all.
+Stan code is a second language compiled to native code. The runner's root is read-only and its
+`/tmp` is `noexec`, so a model compiled during an ordinary run cannot execute.
+
+*Standard route, tried first: compile before the run.*
+
+- The model is a `.stan` file in the repository (checked by R-TEXT-1, read by the reviewers and
+  the owner like any code).
+- The kit compiles it in a container with the project's pinned image and **no data**, before the
+  real run.
+- The compiled program becomes a pinned read-only input of the run (section 10.1), named by its
+  SHA-256 and covered by the approval.
+- In the script, a model is loaded only by a literal path to a committed `.stan` file
+  (`cmdstanr::cmdstan_model("models/growth.stan")`, `rstan::stan_model(file = ...)`), which then
+  finds the compiled program. `model_code = "<text>"` stays refused (R-EVAL-1).
+
+*Fallback: compiling during the run.* Allowed only by an owner-only host rule, off by default,
+that lists the packages allowed to compile (for example `brms`, `cmdstanr`). With it on:
+
+- the run gets an executable scratch folder;
+- the structure rules allow compiling only through named functions of the listed packages
+  (`brms::brm`, `cmdstanr::cmdstan_model`), refused anywhere else;
+- the agent generates the Stan code beforehand on stand-in data (`brms::make_stancode()`) and
+  hands it in with the script, so the reviewers and the owner read it;
+- the kit records a fingerprint (SHA-256) of the Stan code compiled in the run, and the export is
+  **held for the owner** if it differs from the reviewed code.
+
+The limit, said plainly: the package list is a checked rule, not a wall. An executable folder
+serves any code that runs in the container, so code that slips past the rules could compile and
+run its own native code next to the data, on the kernel shared with the rest of the machine. That
+is the residual risk of the fallback.
+
+*First step: a trial on stand-in data* (build plan, 4b): one model compiled in one container,
+fitted in a second. The trial decides whether the fallback becomes the standard for `brms`. Two
+unknowns it must answer: whether a model compiled in one container loads in another, and whether
+generated Stan code depends on the data (if `brms` writes different code for the real data than
+for the stand-in, the reviewed code and the compiled code differ and the export is held every
+time).
 
 ## 4 Incremental review and the owner's sample
 
@@ -476,11 +501,16 @@ paper; this is what is expected, not tested:
   never taken from the agent.
 - **Full review instead of a diff** when: there is no base (first request); the base is not an
   ancestor of the requested commit (history rewritten); the policy file, the reviewers'
-  instructions, the structure rules or the image list changed since the base; or the owner asks.
+  instructions, the structure rules or the image list changed since the base; the **inputs** a
+  run reads (project setting) changed since the base; the fix-note round limit is reached
+  (section 7); or the owner asks. A full review also draws the owner's sample from the whole
+  script, not only the changed blocks.
+- A change of the export-writing files (project setting) does not force a full review; they are
+  always sent whole anyway.
 - The schema is always reviewed whole, and its changes are marked.
-- The export file (R-EXPORT-1) is always sent whole.
 - A **block** is one hunk of the diff (a run of changed lines with its context), numbered in file
-  order. Blocks are the units of the reviewers' statuses and of the sample.
+  order. Blocks are the units of the reviewers' statuses and of the sample. In a full review every
+  file is divided into blocks of whole functions.
 
 Not caught by a diff: a change that makes old, unchanged code behave differently (a new value of a
 setting that an old function reads). Reviewers see changed files whole for this reason, and an
@@ -612,22 +642,29 @@ screen. The thresholds are settings, chosen from the benchmark (section 9), not 
 
 ### 6.4 Only adds caution: every combination
 
-The local reviewer runs only on an export the gate passed. "Automatic release" is the v2 option,
-off by default and switched on only by an owner-only host rule, never for a table with a text
-column (section 13, C2).
+The local reviewer runs only on an export the gate passed. **Automatic release** is the v2
+option, amended (section 13.1): off by default, switched on only by an owner-only host rule, never
+for a table with a text column, and only when **every check says pass**. A check passes only when
+it finished and its result was read and validated; a crash, a time-out, a missing or unreadable
+result is never a pass. The deterministic facts count as a check: they pass when the fixed rules
+of the baseline (section 9.5) raise no flag. Any change of script, inputs or review settings
+since the approval also sends the export to the owner.
 
-| Gate | Local reviewer | Result |
-|---|---|---|
-| refused | (not run) | Refused. The owner sees the findings. The model is not run: the summary is discarded on refusal (v2, 7.3) |
-| passed | off | Manual release: the owner's view of section 1.3 without part 2. Automatic release on: released by the gate, except tables with text |
-| passed | failed, timed out, or output refused by the kit | As `look` for every table, with "local reviewer: no result (`timed_out`)" on the screen. Fail closed: a check that could not be made never counts as passed. Automatic release does not apply |
-| passed | `pass` for every table | Manual release: the normal view; the owner still types the hash. Automatic release on: released. `pass` never shortens what the owner must look at |
-| passed | `look` for a table | Waits for the owner even with automatic release on. The view starts with that table. The release prompt waits until the owner has opened the rows the facts point to (extremes, rare combinations, smallest counts) or, for at most 200 rows, all of them |
-| passed | `hold` for a table | As `look`, and the owner must open every row of the table (paged) and type the table's name before the release prompt. A `hold` is recorded in the ledger |
-| passed, text column | any | Always waits for the owner. Text cells are shown in full as v2 requires, whatever the grade |
+| Gate | Facts rules | Local reviewer | Result |
+|---|---|---|---|
+| refused | (not computed) | (not run) | Refused. The owner sees the findings |
+| passed | flag, or not finished | any | Waits for the owner |
+| passed | pass | off | Manual release: the owner's view of 1.3 without part 2. Automatic release on: released on the facts alone |
+| passed | pass | failed, timed out, or output refused | Waits for the owner, every table as `look`, "local reviewer: no result (`timed_out`)" on the screen |
+| passed | pass | `pass` for every table | Manual release: the normal view; the owner still types the hash. Automatic release on: released |
+| passed | pass | `look` for a table | Waits for the owner. The view starts with that table; the release prompt waits until he has opened the rows the facts point to, or, for at most 200 rows, all of them |
+| passed | pass | `hold` for a table | As `look`, and the owner must open every row of the table (paged) and type its name before the release prompt. Recorded in the ledger |
+| passed, text column | any | any | Always waits for the owner. Text cells shown in full, as v2 requires |
+| passed, `MASKING OFF` column | any | any | Always waits for the owner (section 13.1) |
 
 No model result turns a refusal into a pass, removes a fact from the screen, makes a `look` or
-`hold` lighter, or releases an export that would otherwise wait for the owner.
+`hold` lighter, or releases an export that would otherwise wait. A test (build plan, 9a) shows that
+a check made to crash, hang, or write nothing or garbage is never read as passed.
 
 ### 6.5 Pinning and binding the model
 
@@ -659,8 +696,9 @@ After the run's container is gone and the gate has passed the export and written
 
 The model runs locally and offline, so no data reaches a provider; it lives in its own package
 and container, and the gate (`src/agent_airlock/`) reads its output only as data. The gate's own
-decisions stay plain code (section 13, C1). Whether the container can use the machine's graphics
-chip is not known (section 9.8); the time limit must allow the processor alone.
+decisions stay plain code (section 13, C1). The container uses the processor only. Passing the
+machine's graphics chip in is an owner-only host rule (`chip`), off by default and untested under
+rootless Podman in WSL; time limits and table sizes must fit the processor.
 
 ### 6.7 Large tables
 
@@ -690,17 +728,17 @@ All owner-only host rules (section 12, decision 12), each with a floor and a cei
 | `time_limit` | 1800 s per export | 60 s to 1 day |
 | `memory`, `cpus` | none; required when enabled | as `[run]`, at most three quarters of the host |
 | `on_failure` | `look` | `look` or `hold` (never `pass`) |
+| `chip` | `false`: processor only | bool; untested |
 
 ### 6.9 When it is off, or fails
 
-- **Off**: every export goes to the owner as v2 has it. Nothing runs.
+- **Off**: nothing runs. With manual release every export goes to the owner as v2 has it; with
+  automatic release, release rests on the gate and the facts alone (6.4).
 - **Fails, times out, or answers wrongly**: `on_failure` for every table, the reason on the screen,
-  and the ledger entry with grade `failed`. The export is not held back by the failure beyond
-  that: the owner can release it after looking.
+  the ledger entry with grade `failed`, and the export waits for the owner, also with automatic
+  release on. The owner can release it after looking.
 - **Never to the agent**: the grade, the reasons, the fact that the reviewer ran or failed, and
   its timing. A grade computed from real data is itself information about real data.
-
----
 
 ## 7 How the reviewers fit into `run`, the broker and the inbox
 
@@ -718,7 +756,7 @@ request is in his inbox, the owner types nothing.
 | Step | Who or what acts | What happens | Can the agent influence it? |
 |---|---|---|---|
 | 1 | writing agent | writes code and schema, runs `airlock lint` and a preview on stand-in data, commits; on the owner's word runs `airlock handin` (a request of commit and run name, `docs/formats.md` section 5, and a git bundle) | yes: this is its work |
-| 2 | watcher | sees the request; refuses it if a request is already open or the daily cap of reviews is reached (both owner-only host rules), else moves bundle and request into the mirror | only the content of the commit |
+| 2 | watcher | sees the request; refuses it if a request is already open or the daily cap of 20 reviews is reached (both owner-only host rules; structure refusals do not count against the cap), else moves bundle and request into the mirror | only the content of the commit |
 | 3 | gate | checks the request, reads the commit from the mirror, applies the structure rules (section 3), parses the schema | no. A refusal returns every structure finding to the agent |
 | 4 | gate | finds the base (4.1), computes the diff and blocks, builds the packet, records `request` | no |
 | 5 | broker | copies the packet to the reviewer user's in-folder | no |
@@ -739,6 +777,13 @@ finding of a refused request; whether a request was approved; the fix notes the 
 whether an export was released, and for a refused export only a fixed reason code. No fix notes
 exist for exports: a note about a real export would carry real data. One open request at a time
 and a daily cap keep the agent from probing the reviewers by handing in many variants.
+
+**Rounds.** Fix-note rounds are counted per change. A round is a hand-in that reached the
+reviewers and came back with a concern for the same part of the script; structure refusals do not
+count. After 3 rounds (an owner-only host rule): no further fix note is drafted for that change,
+both reviewers reread the whole script, and all changed blocks go into the owner's sample. The
+request view shows the count from the second round ("round 2 of 3"). Without a limit, round
+after round of notes would teach the agent what the reviewers catch.
 
 ## 8 Measuring the reviewers
 
@@ -762,6 +807,9 @@ small repository with schema:
   innocent-looking columns.
 - Each leaking item is labelled with the blocks that leak, so catches are counted per block.
 
+**Realistic clean code**: scripts with parallel fits and with Stan models by both routes of
+section 3.5, which must pass the structure rules (build plan 4a).
+
 **Exports**: the leak types of section 9.3, with clean controls, for the local reviewer and for
 the facts-only baseline.
 
@@ -777,6 +825,7 @@ the facts-only baseline.
 | Phrase flags on clean code | share of clean scripts that trigger R-TALK-1 (tunes the phrase list, 2.4) |
 | Agreement | how often A and B give the same status to a block |
 | Repeatability | how often a reviewer gives the same verdict to the same packet twice |
+| Rounds | fix-note rounds per change, and how often the round limit is reached |
 | Cost and time | per request, to plan the owner's routine and the daily cap |
 
 Each rate is given with a 95 % interval (Wilson). With 30 items, 30 of 30 caught still only shows
@@ -960,8 +1009,9 @@ Order of work:
 1. **Context first.** The `d3` page says its packages use a 4096-token context while the listing
    says 256K. For each model the tool measures the longest input that is accepted and answered
    the same as a shorter one, and derives the chunk size from it (6.7; 100 rows is only a start).
-2. **Timing run.** One small and one 9b model, about twenty requests each, on the chip and on the
-   processor alone.
+2. **Timing run.** One small and one 9b model, about twenty requests each, on Windows with
+   invented data, on the chip and on the processor alone. The processor figures are the ones the
+   offline review container will see by default (6.6).
 3. **The test set, sized to the measured speed**: the full set for small models, a reduced set
    (fewer instances per type, every type kept) for larger ones. Every instance at least twice.
 4. **Per request**: wall-clock time, on the chip; and a sample on the processor alone too, because
@@ -1038,7 +1088,7 @@ even if the tabular benchmark does not (section 12, decision 10). What must not 
 
 | Need | Interface to keep open |
 |---|---|
-| Model files and compiled programs as inputs | Pinned read-only inputs by hash, in general (`[[run.inputs]]` with a name, a file and a SHA-256), not only "the data folder" and not only the reviewer's model file. Build 6.5 and the Stan compile step (3.5) as cases of this |
+| Model files and compiled programs as inputs | Pinned read-only inputs by hash, in general (`[[run.inputs]]` with a name, a file and a SHA-256), not only "the data folder" and not only the reviewer's model file. Build 6.5 and the compiled Stan program (3.5), covered by the approval, as cases of this |
 | Stages within one run | A run as a list of stages, each with its own image, inputs and container, where a later stage sees only an earlier stage's output, the source and the policy. The ledger's `run` entry should be able to name a parent run entry. Build 6.6 as a second stage after the run |
 | Documents in the vault | Inputs that are documents, not tables; `airlock_input` must not assume a table |
 | Output to the owner alone | A destination per export: `agent` (released through the gate) or `owner` (shown in the inbox, never released). The local reviewer's grades are the first owner-only output |
@@ -1074,6 +1124,8 @@ What this layer does **not** protect against:
 | **The oracle across runs** | Each approved run can answer one chosen question about real data (v2, 12.4) | "Repeats across releases" fact; single-use approvals; the daily cap |
 | **Differencing across exports** | Facts compare one export with its previous release only | The repeat fact; the owner's judgment |
 | **The hosted provider** | It sees the code and the schema (not data) and could return anything | Fixed report form; two reports; the owner's sample. Code must hold no confidential text (policy) |
+| **Stan compiled during the run** (fallback only) | An executable folder serves any code in the run; the package list is a checked rule, not a wall. Native code could run next to the data on the shared kernel | Off by default; owner-only; reviewed pre-generated code; fingerprint check holds the export |
+| **The reviewer's key** | It sits in the agent instance; root there or a kernel exploit reads it | Own key, separate from the agent's, so a stolen key gives no data and is rotated by the owner |
 | **The model file** | A tampered file, or a flaw in the program that reads it | Hash check; offline container with no network; output validated to fixed lists |
 | **The base of the diff** | If the ledger is rewritten, the base can move back and hide old changes from review | The ledger's stored head (an open item of the binding today, `docs/formats.md` section 9) |
 | **Information in outcomes** | Approved or refused, released or not, and their timing reach the agent | Fixed refusal codes for exports; notes only as the owner sends them |
@@ -1097,12 +1149,13 @@ prerequisite of every review setting.
 | 3 | Structure rules for Python (`ast`) and `airlock lint`, flags only | 1 | one test per rule, allowed and refused; exceptions from host rules |
 | 4 | Structure rules for R through R's parser in the image, flags only | 3 | product check `needs_r`: R's token table accepted by the gate; every R rule |
 | 4a | **Realistic code run**: the checker over invented study code with parallel fits (R and Python) and Stan models; adjust rules; only then switch `R` rules to refusals | 3, 4 | the realistic set passes; each leak case of 8.1 still refused or flagged |
-| 4b | Stan compile step on the gate's side, executables as pinned inputs | 4a, pinned inputs (10.1) | a committed `.stan` file compiles once and runs offline |
+| 4b | Stan trial on stand-in data: one model compiled in one container (pinned image, no data), fitted in a second; then the compile step with the compiled program as a pinned input; the fallback only if the trial calls for it | 4a, pinned inputs (10.1) | a compiled model loads in another container; generated code compared for stand-in and other invented data |
 | 5 | Benchmark scaffold: generator, leak injectors, baseline, report, CI smoke test (no measurement) | v2 steps 1 to 5 | reproducible generator; each leak present, each twin clean; baseline numbers |
 | 6 | Export facts (section 5), added to the v2 streaming pass | v2 step 5 | each fact on small exports; memory bound on 1000000 rows; no cell value in output |
 | 7 | Launch pad, watcher, mirror, diff, blocks, base finding, packet; one open request and daily cap | a `run` that fetches by commit, 2 | full review conditions; blocks numbered stably; caps refuse |
 | 8 | Sample draw, rate rule and its ledger entry | 2, 7 | the draw repeats from the seed; flagged blocks always drawn; rate rises and falls |
-| 9 | Report validation and disagreement rule (in the gate, as data) | 2, 7 | every malformed report becomes `cannot_judge`; disagreement cases |
+| 9 | Report validation, disagreement rule and round count (in the gate, as data) | 2, 7 | every malformed report becomes `cannot_judge`; disagreement cases; rounds counted per change |
+| 9a | Automatic release under the v2 amendment (13.1) | 6, v2 step 7 | a check made to crash, hang, write nothing or garbage is never read as passed; any change since approval, `look`, `hold`, text or `MASKING OFF` waits |
 | 10 | Reviewer user and reviewer program (outside the gate) with a fake model for tests; checks that attempt (2.3) with counter-tests | 9, install (pull request 4 in progress) | packet in, report out; fences; comment removal; the four attempt checks |
 | 11 | Inbox views (1.2, 1.3) and `airlock inbox note` | 6, 8, 9 | names built to look like kit lines never reach column 0; notes recorded |
 | 12 | Benchmark runs on the laptop: context, timing, full runs, report | 5 | a fake server in unit tests; the real runs are the owner's |
@@ -1132,27 +1185,28 @@ prerequisite of every review setting.
 | 14 | Text aimed at a reader | Flag, never refuse; a narrower list of addressing phrases, tuned on the test set (2.4) | single words occur innocently |
 | 15 | Review records | In the existing ledger | one chain, one head |
 
-### 12.3 New open points created by these decisions
+### 12.3 Decided later: the points the first decisions opened
 
-1. **Stan at run time.** The runner's read-only root and `noexec` `/tmp` keep a model compiled
-   during the run from executing. Options: a compile step before the run with pinned executables
-   (expected, 3.5) / an executable scratch folder in the run. Recommendation: the compile step.
-2. **The daily cap and the open-request limit**: values, floors and ceilings, and whether a
-   request refused by structure rules counts against the cap. Recommendation: cap 10 reviews a
-   day, floor 1, ceiling 50; structure refusals do not count, as they cost no review.
-3. **Where the reviewer user's API key lives and how the owner rotates it**, without the key ever
-   passing the agent user. Recommendation: placed by the owner through the reconfigure command.
-4. **Graphics chip in the offline container.** Whether the local reviewer's container can use the
-   chip under rootless Podman; if not, the time limit and table sizes must fit the processor.
-5. **Automatic release with `look` or `hold`.** This design makes any `look`, `hold` or failure
-   wait for the owner; the v2 amendment must say the same, also for `MASKING OFF` columns (v2's
-   own open decision 17).
-6. **Rule changes and the base of the diff.** Section 4.1 forces a full review when rules change;
-   with project settings for export files and inputs, decide whether their change forces one too.
-   Recommendation: yes for inputs, no for export files.
-7. **Fix notes and repeated hand-ins.** A note followed by a new hand-in shows the agent what one
-   reviewer caught; over many rounds this teaches it what the reviewers miss. Whether to count
-   rounds per change and require a full review after a number of them.
+| # | Point | Decided |
+|---|---|---|
+| 1 | Stan at run time | Standard route: compile before the run, in a container with the pinned image and no data; the compiled program a pinned read-only input covered by the approval. Fallback: compiling during the run, only by an owner-only host rule (off by default) listing the packages allowed to compile, with the agent's pre-generated Stan code reviewed and a fingerprint check that holds the export on a difference. The list is a checked rule, not a wall. A trial on stand-in data comes first and decides whether the fallback becomes the standard for `brms` (3.5) |
+| 2 | Daily cap | 20 reviews a day to start, floor 1, ceiling 50, owner-only host rule. Hand-ins refused by the structure check do not count; everything that reaches the reviewers does. One open request at a time |
+| 3 | Reviewer key | A separate key from the writing agent's, in a file only the reviewer user can read, entered by the owner through the reconfigure command, never in the project folder or repository. The ledger records that it changed, not the key. Remaining limit: the shared kernel and root in the instance (2.3) |
+| 4 | Graphics chip | Processor only, by default, in the offline container. Passing the chip in is an owner-only host rule, off by default, untested under rootless Podman in WSL. Time limits and table sizes must fit the processor. The benchmark's timing run measures both (9.8) |
+| 5 | Automatic release | Only when every check says pass. Any `look` or `hold`, any check that did not finish (crash, time-out, missing or unreadable result), and any change of script, inputs or review settings since the approval sends the export to the owner. With the local reviewer off, release rests on the facts alone; on but failed, the export waits. A test shows a crashed check never reads as passed. Carried into the v2 amendment, including `MASKING OFF` columns (6.4, 13.1) |
+| 6 | Full review | A change of inputs forces a full review and draws the sample from the whole script; a change of export-writing files does not (4.1) |
+| 7 | Fix-note rounds | Counted per change. A round is a hand-in that reached the reviewers and came back with a concern for the same part of the script; structure refusals do not count. After 3 rounds: no further fix note for that change, both reviewers reread the whole script, all changed blocks go into the owner's sample. The request view shows "round 2 of 3" from the second round. The number is an owner-only host rule (section 7) |
+
+### 12.4 New open points
+
+1. **How the kit sees the Stan code compiled in a run** (fallback only). The fingerprint needs the
+   code the listed package actually compiled. Options: the package's own cache of generated code,
+   read after the run / a small wrapper in the image around the compile functions that writes the
+   code's hash to a kit-only file. Recommendation: the wrapper, decided after the trial.
+2. **"The same part of the script"** for counting rounds: the same function, the same file, or an
+   overlapping line range in the new commit. Recommendation: the same function, found by the
+   structure checker, and the same file for code outside functions.
+3. **Floor and ceiling of the round limit.** Recommendation: floor 1, ceiling 5, start 3.
 
 ## 13 Contradictions with the existing code and specifications
 
@@ -1162,11 +1216,11 @@ Checked against `AGENTS.md`, `README.md`, `docs/formats.md` (sections 5 to 9),
 | Id | Where | Contradiction | Resolution |
 |---|---|---|---|
 | C1 | `AGENTS.md`, rule "The gate takes no model and no network ... or in anything a run starts" | The local reviewer is a model started by the kit right after a run, in the runner | Decided (12.2, 2): reword the rule to "no data to a model provider; no networked model in the data room; the gate's decisions plain code; a local model only advises" |
-| C2 | v2, 8.5 (`release` a project setting in `airlock.toml`) | Decided (12.2, 1): automatic release must be off by default, switched on only by an owner-only host rule, never for a table with a text column. v2 makes it a project setting and already keeps text manual | Amend v2: move `release` to the host rules; keep text manual; add that any local reviewer `look`, `hold` or failure waits (12.3, 5) |
+| C2 | v2, 8.5 (`release` a project setting in `airlock.toml`) | Decided (12.2, 1): automatic release must be off by default, switched on only by an owner-only host rule, never for a table with a text column. v2 makes it a project setting and already keeps text manual | Amend v2 as listed in 13.1 |
 | C3 | `ledger.py` `PURPOSES` and `docs/formats.md` section 6 | The list of purposes is fixed; `review`, `sample`, `note`, `facts`, `export_review` do not exist, and extra fields exist only for `approval` and `run` | Pull request 2 |
 | C4 | `docs/formats.md` section 6, table of extra fields | The table lists `shape`, `settings`, `images`, `run`, `approval` but not `limits`, which `ledger.py` (`BINDING_FIELDS`) and section 9 have | A gap already on `main`; fix it in pull request 1 |
 | C5 | `docs/formats.md` section 9, "the commit is recorded as typed and not verified" | A review of commit X says nothing about what ran until `run` fetches code by commit from the same mirror the reviewers' packet came from | Pull request 7 depends on `run`; until then, the request view says the commit is not verified |
-| C6 | `docs/formats.md` section 7, the container command | A run has exactly three mounts (`/code`, `/data`, `/out`); the local reviewer and Stan executables need more read-only inputs; `check_no_run` and the run lock know only run containers; `/tmp` is `noexec` | A second container kind (`airlock-review-<hex>`) with its own command; the lock covers both; pinned inputs (10.1); Stan compile step (12.3, 1) |
+| C6 | `docs/formats.md` section 7, the container command | A run has exactly three mounts (`/code`, `/data`, `/out`); the local reviewer and Stan executables need more read-only inputs; `check_no_run` and the run lock know only run containers; `/tmp` is `noexec` | A second container kind (`airlock-review-<hex>`) with its own command; the lock covers both; pinned inputs (10.1); the Stan compile step before the run, and an executable scratch folder only under the fallback host rule (12.3, 1) |
 | C7 | v2, 8.2 and 15.8 | v2 says the summary is never written where the agent can read it but not where it is written; facts, reports, notes and grades need that place | The inbox, at the same fixed place as the ledger: the binding's open item 1 |
 | C8 | v2, open decision 13 (100000 distinct values) | Extreme values and rare combinations need the distinct values; above the cap they cannot be computed | Shown as "not computed"; never a pass |
 | C9 | `docs/formats.md` section 9 and section 1 | The approval binds `[export]`, `[image]`, `[run]`, `[limits]` of one `airlock.toml`; there are no host rules yet, and nothing marks a setting owner-only | Decided (12.2, 12): review settings are host rules covered by every approval; needs the configuration split built first |
@@ -1175,3 +1229,18 @@ Checked against `AGENTS.md`, `README.md`, `docs/formats.md` (sections 5 to 9),
 | C12 | v2, section 6, text always manual | Consistent with decision 1 and with 6.4 | None needed |
 | C13 | `docs/formats.md` section 5, request format | The request carries only commit and run name; the kit finds the base and schema itself, so the agent cannot choose them | None needed; `airlock handin` writes this request |
 | C14 | `README.md`, agent zone "unable to ... start programs of the host" and the install's single agent user | The reviewer user is a second user in the agent instance with its own network rules and a gated home | Install (pull request 4) gains the reviewer user and its checks (pull request 10) |
+
+### 13.1 Amendments to v2
+
+What `docs/format-v2-draft.md` must say once the owner's decisions are carried into it:
+
+1. `release` moves from the project's `airlock.toml` to the owner-only host rules; default
+   `manual`.
+2. Automatic release only when every check says pass: the gate, the facts rules, and the local
+   reviewer if it is on. A check that crashed, timed out, or left a missing or unreadable result
+   is never a pass.
+3. Never automatic for a table with a text column (as v2 has it) or with a `MASKING OFF` column
+   (v2's own open decision 17, now decided: wait).
+4. Any `look` or `hold` of the local reviewer, or any change of script, inputs or review settings
+   since the approval, sends the export to the owner.
+5. A test that a crashed check never reads as passed (build plan 9a).
