@@ -5,8 +5,8 @@ draft export format v2 (`docs/format-v2-draft.md`, called **v2** below), which i
 It does not change `docs/formats.md`. Parts that are decided move into `docs/formats.md` with the
 code, as the repository's rules require.
 
-Revised after the owner decided all fifteen open decisions of the first version (section 12.2)
-and the seven points those decisions opened (section 12.3). What is still open is in 12.4; the
+Revised after the owner decided all fifteen open decisions of the first version (section 12.2),
+the seven points those decisions opened (section 12.3) and the last three (section 12.4). The
 changes v2 needs are in 13.1.
 
 The reader is the owner. Every term is explained where it is first used. Sections follow the
@@ -25,7 +25,7 @@ Contents:
 9. The benchmark project
 10. Extension points, and what is anticipated
 11. Threats and limits
-12. Build plan, decisions and open points
+12. Build plan and decisions
 13. Contradictions with the existing code and specifications
 
 ---
@@ -476,7 +476,9 @@ that lists the packages allowed to compile (for example `brms`, `cmdstanr`). Wit
 - the agent generates the Stan code beforehand on stand-in data (`brms::make_stancode()`) and
   hands it in with the script, so the reviewers and the owner read it;
 - the kit records a fingerprint (SHA-256) of the Stan code compiled in the run, and the export is
-  **held for the owner** if it differs from the reviewed code.
+  **held for the owner** if it differs from the reviewed code. The fingerprint is written by a
+  small wrapper in the pinned image around the listed packages' compile functions, to a file only
+  the kit reads (12.4).
 
 The limit, said plainly: the package list is a checked rule, not a wall. An executable folder
 serves any code that runs in the container, so code that slips past the rules could compile and
@@ -779,8 +781,9 @@ exist for exports: a note about a real export would carry real data. One open re
 and a daily cap keep the agent from probing the reviewers by handing in many variants.
 
 **Rounds.** Fix-note rounds are counted per change. A round is a hand-in that reached the
-reviewers and came back with a concern for the same part of the script; structure refusals do not
-count. After 3 rounds (an owner-only host rule): no further fix note is drafted for that change,
+reviewers and came back with a concern for the same part of the script, meaning the same function
+(found by the structure checker), or the same file for code outside functions; structure refusals
+do not count. After 3 rounds (an owner-only host rule, from 1 to 5): no further fix note is drafted for that change,
 both reviewers reread the whole script, and all changed blocks go into the owner's sample. The
 request view shows the count from the second round ("round 2 of 3"). Without a limit, round
 after round of notes would teach the agent what the reviewers catch.
@@ -1132,7 +1135,7 @@ What this layer does **not** protect against:
 | **Cost and fatigue** | Two reviewers per request, flags to read; pressure to switch help off | Incremental review; the false-alarm threshold (8.3); reviews start without the owner typing |
 | **What the owner retells** | Advice he gives the agent after reading facts | A rule for people (v2, 15.8) |
 
-## 12 Build plan, decisions and open points
+## 12 Build plan and decisions
 
 ### 12.1 Small pull requests, in order
 
@@ -1197,16 +1200,17 @@ prerequisite of every review setting.
 | 6 | Full review | A change of inputs forces a full review and draws the sample from the whole script; a change of export-writing files does not (4.1) |
 | 7 | Fix-note rounds | Counted per change. A round is a hand-in that reached the reviewers and came back with a concern for the same part of the script; structure refusals do not count. After 3 rounds: no further fix note for that change, both reviewers reread the whole script, all changed blocks go into the owner's sample. The request view shows "round 2 of 3" from the second round. The number is an owner-only host rule (section 7) |
 
-### 12.4 New open points
+### 12.4 Decided last
 
-1. **How the kit sees the Stan code compiled in a run** (fallback only). The fingerprint needs the
-   code the listed package actually compiled. Options: the package's own cache of generated code,
-   read after the run / a small wrapper in the image around the compile functions that writes the
-   code's hash to a kit-only file. Recommendation: the wrapper, decided after the trial.
-2. **"The same part of the script"** for counting rounds: the same function, the same file, or an
-   overlapping line range in the new commit. Recommendation: the same function, found by the
-   structure checker, and the same file for code outside functions.
-3. **Floor and ceiling of the round limit.** Recommendation: floor 1, ceiling 5, start 3.
+| # | Point | Decided |
+|---|---|---|
+| 1 | How the kit sees the Stan code compiled in a run (fallback only) | A small wrapper in the pinned image, around the listed packages' compile functions, writes the SHA-256 of the code it compiles to a file only the kit reads (3.5) |
+| 2 | "The same part of the script" for counting rounds | The same function, found by the structure checker; for code outside functions, the same file (section 7) |
+| 3 | Round limit | Owner-only host rule: floor 1, ceiling 5, starting value 3 (section 7) |
+
+No point of this design is open now. Open items that belong to other parts of the kit (the fixed
+place of the ledger and configuration, the `run` command, the configuration split) are named
+where they matter, in section 13.
 
 ## 13 Contradictions with the existing code and specifications
 
