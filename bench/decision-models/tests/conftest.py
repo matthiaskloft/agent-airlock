@@ -103,4 +103,7 @@ def fake_command(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     for name in list(os.environ):
         if name.startswith("FAKE_"):
             monkeypatch.delenv(name)
-    yield [sys.executable, str(FAKE)]
+    # On Windows a virtual environment's python.exe is a launcher that starts the real
+    # interpreter as a child; stopping the launcher would leave the fake running. The fake
+    # needs only the standard library and src, so the base interpreter runs it directly.
+    yield [getattr(sys, "_base_executable", sys.executable), str(FAKE)]

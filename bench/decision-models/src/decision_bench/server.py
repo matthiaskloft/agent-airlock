@@ -39,6 +39,9 @@ class ServerSettings:
     gpu_layers: int | None = None  # None: the build's default
     cache_prompt: bool = True
     reasoning_off: bool = False
+    # The server's cross-request prompt cache in MiB. This build keeps it off for decision
+    # models unless it is given (its log: "prompt cache disabled by default").
+    cache_ram_mib: int | None = None
     extra_flags: tuple[str, ...] = ()
 
 
@@ -75,11 +78,14 @@ def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endp
         str(settings.seed),
         "--offline",
         "--no-webui",
+        "--metrics",
     ]
     if settings.gpu_layers is not None:
         argv += ["-ngl", str(settings.gpu_layers)]
     if not settings.cache_prompt:
         argv.append("--no-cache-prompt")
+    if settings.cache_ram_mib is not None:
+        argv += ["--cache-ram", str(settings.cache_ram_mib)]
     if settings.reasoning_off:
         argv += ["--reasoning", "off"]
     argv += list(settings.extra_flags)
@@ -143,6 +149,37 @@ class Client:
             return status, json.loads(raw.decode("utf-8")) if raw else None
         except (UnicodeDecodeError, json.JSONDecodeError) as err:
             raise ServerError(f"{method} {path}: the answer is not JSON", status) from err
+
+    def prompt_tokens(self) -> tuple[int, int]:
+        """(prompt tokens processed, prompt tokens taken from the cache) since the start.
+
+        Read from the server's own counters (`/metrics`, Prometheus text: one "name value"
+        line per counter), not from its log.
+        """
+        conn = self._connection(30.0)
+        try:
+            conn.request("GET", "/metrics")
+            response = conn.getresponse()
+            text = response.read().decode("utf-8", errors="replace")
+            status = response.status
+        except (OSError, http.client.HTTPException) as err:
+            raise ServerError(f"GET /metrics: no answer ({type(err).__name__})") from err
+        finally:
+            conn.close()
+        if status != 200:
+            raise ServerError(f"GET /metrics: status {status}", status)
+        values: dict[str, float] = {}
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].startswith("llamacpp:"):
+                try:
+                    values[parts[0]] = float(parts[1])
+                except ValueError:
+                    continue
+        names = ("llamacpp:prompt_tokens_total", "llamacpp:prompt_tokens_cached_total")
+        if not all(name in values for name in names):
+            raise ServerError("GET /metrics: the prompt token counters are missing")
+        return int(values[names[0]]), int(values[names[1]])
 
     def post(self, path: str, body: Any) -> Any:
         status, data = self.call("POST", path, body)

@@ -57,7 +57,7 @@ def test_ordinary_model_passes_every_check(
     assert result.overall == "pass"
     grammar = next(c for c in result.checks if c.id == "grammar")
     assert grammar.measured["max_difference_with_grammar"] == 0.0
-    assert grammar.measured["grammar_in_force_written_token_is_a_code"] is True
+    assert grammar.measured["written_under_grammar_always_a_code"] is True
     assert set(result.answers) == {c.id for c in FIRST}
     assert all(0 < v <= 1 for v in result.validity.values())
     assert result.facts["build_reported"] == "b13559-6a72ead8"
@@ -142,7 +142,8 @@ def test_a_code_of_two_tokens_fails(
     result = run(fake_command, ordinary_model, runtime, tmp_path)
     status = by_id(result)
     assert status["codes"] == "fail"
-    assert "pass" not in {status["grammar"], status["known_answers"]}
+    assert status["known_answers"] != "pass"
+    assert result.overall == "fail"
 
 
 def test_a_spaced_code_of_two_tokens_still_passes(
@@ -272,3 +273,29 @@ def test_more_options_than_codes_is_refused() -> None:
     many = Question("m", "choice", "?", tuple(f"o{i}" for i in range(27)))
     with pytest.raises(ProtocolError):
         option_lines(many)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_caching_that_reuses_nothing_is_not_a_pass(
+    fake_command: list[str],
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    monkeypatch.setenv("FAKE_NO_REUSE", "1")
+    model = make_model(tmp_path, "no-reuse", native=native)
+    result = run(fake_command, model, runtime, tmp_path)
+    cached = next(c for c in result.checks if c.id == "repeat_with_cache")
+    assert cached.status == "look"
+    assert cached.measured["prompt_tokens_from_cache"] == 0
+
+
+def test_cache_counters_are_reported(
+    fake_command: list[str], native_model: ModelFixture, runtime: Runtime, tmp_path: Path
+) -> None:
+    result = run(fake_command, native_model, runtime, tmp_path)
+    by = {c.id: c for c in result.checks}
+    assert by["repeat_with_cache"].measured["prompt_tokens_from_cache"] > 0
+    assert by["repeat_without_cache"].measured["prompt_tokens_from_cache"] == 0
+    assert "--cache-ram" in result.facts["server_argv"]

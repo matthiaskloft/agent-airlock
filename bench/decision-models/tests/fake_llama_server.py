@@ -15,6 +15,7 @@ deterministic numbers. Environment switches simulate faults:
   FAKE_MULTI_CODE=C     the letter C is two tokens
   FAKE_THINK=1          the template leaves a <think> block open even with thinking off
   FAKE_ARGV_LOG=path    write the command line to this file (JSON)
+  FAKE_NO_REUSE=1       the cache is never reused (counted in /metrics)
   FAKE_FIRST_GOOD=1     the model favours the first option (default; 0 favours the last)
 """
 
@@ -106,6 +107,20 @@ def grammar_codes(grammar: str) -> list[str]:
 
 class Handler(BaseHTTPRequestHandler):
     model: Model
+    caching = True  # the server's own switch
+    native_cache = False  # --cache-ram given
+    last_prompt = ""
+    processed = 0
+    cached = 0
+
+    def count(self, prompt: str, cache_request: bool) -> None:
+        cls = type(self)
+        allowed = cls.caching and cache_request and (cls.native_cache or not self.model.native)
+        if allowed and prompt == cls.last_prompt and env("FAKE_NO_REUSE") != "1":
+            cls.cached += len(prompt)
+        else:
+            cls.processed += len(prompt)
+        cls.last_prompt = prompt
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -129,6 +144,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, {"status": "ok"})
         elif self.path == "/props":
             self.reply(200, {"build_info": env("FAKE_BUILD", "b13559-6a72ead8"), "total_slots": 1})
+        elif self.path == "/metrics":
+            text = (
+                f"llamacpp:prompt_tokens_total {type(self).processed}\n"
+                f"llamacpp:prompt_tokens_cached_total {type(self).cached}\n"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text)
         elif self.path == "/v1/models":
             modalities = ["decisions"] if self.model.native else ["text"]
             self.reply(
@@ -173,6 +198,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.model.native:
             self.reply(501, {"error": {"message": "decision model"}})
             return
+        self.count(body["prompt"], bool(body.get("cache_prompt", True)))
         logits = dict(enumerate(self.model.logits(body["prompt"])))
         allowed: set[int] | None = None
         if body.get("grammar"):
@@ -224,6 +250,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.model.native:
             self.reply(501, {"error": {"message": "not a decision model"}})
             return
+        self.count(json.dumps(body, sort_keys=True), True)
         answers = {}
         for qid, q in body["questions"].items():
             jitter = 0.0
@@ -270,6 +297,8 @@ def main(argv: list[str]) -> int:
         return 3
     model_path = Path(argv[argv.index("-m") + 1])
     Handler.model = Model(model_path)
+    Handler.caching = "--no-cache-prompt" not in argv
+    Handler.native_cache = "--cache-ram" in argv
     host = argv[argv.index("--host") + 1]
     server: socketserver.BaseServer
     if host.endswith(".sock"):

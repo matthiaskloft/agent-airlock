@@ -33,6 +33,9 @@ TOLERANCES: dict[str, dict[str, float]] = {
     "known_answers": {"pass_at_least": 1.0, "look_at_least": 0.75},
 }
 
+# The prompt cache given to a native model's server (it is off by default for them).
+CACHE_RAM_MIB = 512
+
 THINK_TAGS: tuple[tuple[str, str], ...] = (
     ("<think>", "</think>"),
     ("<thinking>", "</thinking>"),
@@ -177,6 +180,7 @@ def server_settings(s: Settings, *, cache_prompt: bool) -> ServerSettings:
         gpu_layers=s.gpu_layers,
         cache_prompt=cache_prompt,
         reasoning_off=s.sheet.kind == "ordinary",
+        cache_ram_mib=CACHE_RAM_MIB if cache_prompt and s.sheet.kind == "native" else None,
         extra_flags=spec.flags,
     )
 
@@ -349,15 +353,17 @@ def check_grammar(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> Check
         "For every case, sent the same rendered prompt with caching off: plain (greedy), "
         "with a grammar that allows only the letter codes, and with sampler settings "
         "(temperature 1, top-k 40, top-p 0.9, min-p 0.05). Compared every reported token "
-        "probability (`n_probs`, all reported tokens, not only the codes). Then, to show "
-        "the grammar was in force, read what the model wrote under the grammar and the "
-        "probabilities after sampling (`post_sampling_probs`) under the grammar."
+        "probability (`n_probs`, all reported tokens, not only the codes). To show the "
+        "grammar was in force, compared what the model wrote with and without it. For "
+        "information only, also read the probabilities after sampling "
+        "(`post_sampling_probs`) under the grammar."
     )
     tol = TOLERANCES["grammar_and_sampler"]
     worst_grammar = 0.0
     worst_sampler = 0.0
     same_tokens = True
     written_codes = True
+    changed_by_grammar = 0
     post_mass_min = 1.0
     compared = 0
     per_case = {}
@@ -390,11 +396,13 @@ def check_grammar(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> Check
         post_mass_min = min(post_mass_min, mass_post)
         wrote_code = gram.content in codes
         written_codes = written_codes and wrote_code
+        changed_by_grammar += plain.content not in codes and wrote_code
         compared += len(plain.probs)
         per_case[case.id] = {
             "n_probs": plain.n_probs,
             "max_diff_grammar": d_gram,
             "max_diff_sampler": d_samp,
+            "written_without_grammar": plain.content,
             "written_under_grammar": gram.content,
             "post_sampling_mass_on_codes": mass_post,
         }
@@ -404,27 +412,38 @@ def check_grammar(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> Check
         "max_difference_with_sampler_settings": worst_sampler,
         "token_probabilities_compared": compared,
         "same_token_list": same_tokens,
-        "grammar_in_force_written_token_is_a_code": written_codes,
-        "grammar_in_force_min_post_sampling_mass_on_codes": post_mass_min,
+        "written_under_grammar_always_a_code": written_codes,
+        "cases_where_the_grammar_changed_the_written_token": changed_by_grammar,
+        "information_min_post_sampling_mass_on_codes": post_mass_min,
         "tolerance": tol,
         "per_case": per_case,
     }
     status = graded(worst, tol["pass_at_most"], tol["look_at_most"], higher=False)
     if not same_tokens:
         status = "fail"
-    in_force = written_codes and post_mass_min >= 0.999
-    if status == "pass" and not in_force:
-        status = "look"
+    if status == "pass" and not written_codes:
+        status = "look"  # the grammar was not obeyed: the comparison may show nothing
     if status == "pass":
         meaning = (
-            f"Settled: the reported probabilities are the same with and without the "
-            f"grammar and the sampler settings (largest difference {worst:.3g}), while "
-            "the grammar was in force. They are taken before grammar and sampler."
+            f"The reported probabilities are the same with and without the grammar and the "
+            f"sampler settings (largest difference {worst:.3g}): they are taken before "
+            "grammar and sampler. "
         )
+        if changed_by_grammar:
+            meaning += (
+                f"The grammar was in force: it changed what the model wrote in "
+                f"{changed_by_grammar} of {len(cases)} cases, and the probabilities stayed "
+                "the same."
+            )
+        else:
+            meaning += (
+                "The model wrote a letter even without the grammar, so this run cannot show "
+                "the grammar changing anything; the equality is still measured."
+            )
     elif status == "look":
         meaning = (
-            "Small differences, or the grammar could not be shown to be in force; "
-            "look at the numbers before relying on adapter b."
+            "Small differences, or the model wrote something the grammar forbids; look at "
+            "the numbers before relying on adapter b."
         )
     else:
         meaning = (
@@ -699,22 +718,37 @@ def run_checks(s: Settings) -> RunResult:
                 results.append(not_applicable("validity", "Not run.", ordinary_only))
 
             what_cached = (
-                "Asked every case twice in a row on a server with prompt caching "
-                "on (for adapter b, with `cache_prompt` on in each request), so the "
-                "second answer reuses the first one's cache."
+                "Asked every case twice in a row on a server with prompt caching on (for a "
+                f"native model `--cache-ram {CACHE_RAM_MIB}`, which this build needs for them; "
+                "for adapter b `cache_prompt` in each request), so the second answer can reuse "
+                "the first one's cache. Read the server's own counters (`/metrics`) of prompt "
+                "tokens processed and taken from the cache."
             )
 
             def cached() -> CheckResult:
                 cached_adapter = make_adapter(s, server, Scoring(cache_prompt=True))
+                before = server.client.prompt_tokens()
                 first, second = ask_twice(cached_adapter, s.cases)
-                return check_repeat(
+                after = server.client.prompt_tokens()
+                reused = after[1] - before[1]
+                result = check_repeat(
                     "repeat_with_cache",
                     what_cached,
                     first,
                     second,
                     TOLERANCES["repeat_with_cache"],
-                    {},
+                    {
+                        "prompt_tokens_processed": after[0] - before[0],
+                        "prompt_tokens_from_cache": reused,
+                    },
                 )
+                if reused <= 0 and result.status == "pass":
+                    result.status = "look"
+                    result.meaning = (
+                        "Repeatable, but the server took no prompt token from its cache, so "
+                        "this run did not test caching."
+                    )
+                return result
 
             _attempt(results, "repeat_with_cache", what_cached, cached)
     except ServerError as err:
@@ -736,11 +770,17 @@ def run_checks(s: Settings) -> RunResult:
         ) as server:
 
             def uncached() -> CheckResult:
+                before = server.client.prompt_tokens()
                 first, second = ask_twice(make_adapter(s, server), s.cases)
-                extra = {}
+                after = server.client.prompt_tokens()
+                reused = after[1] - before[1]
+                extra: dict[str, Any] = {
+                    "prompt_tokens_processed": after[0] - before[0],
+                    "prompt_tokens_from_cache": reused,
+                }
                 if answers.keys() == first.keys():
                     extra["max_difference_to_first_server"] = max_difference(answers, first)
-                return check_repeat(
+                result = check_repeat(
                     "repeat_without_cache",
                     what_uncached,
                     first,
@@ -748,6 +788,13 @@ def run_checks(s: Settings) -> RunResult:
                     TOLERANCES["repeat_without_cache"],
                     extra,
                 )
+                if reused > 0 and result.status == "pass":
+                    result.status = "look"
+                    result.meaning = (
+                        "Repeatable, but the server took prompt tokens from a cache although "
+                        "caching was switched off."
+                    )
+                return result
 
             _attempt(results, "repeat_without_cache", what_uncached, uncached)
     except ServerError as err:

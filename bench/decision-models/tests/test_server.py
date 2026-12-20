@@ -42,6 +42,7 @@ def test_argv_fixes_every_setting(tmp_path: Path) -> None:
         "-s 42",
         "--offline",
         "--no-webui",
+        "--metrics",
         "--host 127.0.0.1 --port 4321",
         "-ngl 0",
         "--no-cache-prompt",
