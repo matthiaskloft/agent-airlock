@@ -1,0 +1,288 @@
+"""A stand-in for llama-server, for unit tests on every platform. Not a model.
+
+Started like the real program (`-m FILE --host ... --port ...` and the other flags). It reads
+the model file's GGUF metadata to decide whether it is a native decision model. It answers
+/health, /props, /v1/models, /tokenize, /apply-template, /completion and /v1/systemone with
+deterministic numbers. Environment switches simulate faults:
+
+  FAKE_CRASH=1          exit with status 3 before listening
+  FAKE_HANG=1           listen, but /health never says ok
+  FAKE_BUILD=text       the build reported by /props (default: the pinned build)
+  FAKE_GRAMMAR_SHIFT=1  n_probs values are taken after the grammar (renormalised over codes)
+  FAKE_SAMPLER_SHIFT=1  n_probs values depend on the temperature
+  FAKE_NOISE=x          add random noise of size x to the logits of every request
+  FAKE_SPACE_SPLIT=1    a letter after a space is two tokens
+  FAKE_MULTI_CODE=C     the letter C is two tokens
+  FAKE_THINK=1          the template leaves a <think> block open even with thinking off
+  FAKE_ARGV_LOG=path    write the command line to this file (JSON)
+  FAKE_FIRST_GOOD=1     the model favours the first option (default; 0 favours the last)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import socketserver
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from decision_bench import gguf
+
+N_VOCAB = 512
+SPACE_BASE = 300  # " X" is token SPACE_BASE + ord(X) when one token
+
+
+def env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default)
+
+
+class Model:
+    def __init__(self, path: Path) -> None:
+        meta = gguf.read_metadata(path)
+        arch = str(meta.get("general.architecture", ""))
+        self.native = isinstance(meta.get(f"{arch}.decision.type"), str)
+        self.noise = float(env("FAKE_NOISE", "0") or 0)
+
+    # --- tokens ---
+
+    def tokenize(self, text: str) -> list[int]:
+        out: list[int] = []
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if (
+                ch == " "
+                and i + 1 < len(text)
+                and text[i + 1].isupper()
+                and env("FAKE_SPACE_SPLIT") != "1"
+            ):
+                out.append(SPACE_BASE + ord(text[i + 1]))
+                i += 2
+                continue
+            if ch == env("FAKE_MULTI_CODE"):
+                out += [ord(ch), ord(ch)]
+            else:
+                out.append(ord(ch) % 256)
+            i += 1
+        return out
+
+    def piece(self, token: int) -> str:
+        if token >= SPACE_BASE:
+            return " " + chr(token - SPACE_BASE)
+        return chr(token)
+
+    # --- logits ---
+
+    def logits(self, prompt: str) -> list[float]:
+        seed = int.from_bytes(hashlib.sha256(prompt.encode()).digest()[:8], "little")
+        rng = random.Random(seed)
+        values = [rng.uniform(-4.0, -1.0) for _ in range(N_VOCAB)]
+        first_good = env("FAKE_FIRST_GOOD", "1") == "1"
+        for i in range(26):
+            boost = 9.0 - 3.0 * i if first_good else 9.0 - 3.0 * (25 - i)
+            values[ord("A") + i] = boost
+            values[SPACE_BASE + ord("A") + i] = boost - 2.0
+        if self.noise:
+            noise = random.Random()
+            values = [v + noise.uniform(-self.noise, self.noise) for v in values]
+        return values
+
+
+def softmax(values: dict[int, float]) -> dict[int, float]:
+    top = max(values.values())
+    exps = {k: math.exp(v - top) for k, v in values.items()}
+    total = sum(exps.values())
+    return {k: v / total for k, v in exps.items()}
+
+
+def grammar_codes(grammar: str) -> list[str]:
+    return [part.strip().strip('"') for part in grammar.split("::=", 1)[1].split("|")]
+
+
+class Handler(BaseHTTPRequestHandler):
+    model: Model
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def address_string(self) -> str:
+        return "local"
+
+    def reply(self, status: int, body: Any) -> None:
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            if env("FAKE_HANG") == "1":
+                self.reply(503, {"error": {"message": "Loading model"}})
+            else:
+                self.reply(200, {"status": "ok"})
+        elif self.path == "/props":
+            self.reply(200, {"build_info": env("FAKE_BUILD", "b13559-6a72ead8"), "total_slots": 1})
+        elif self.path == "/v1/models":
+            modalities = ["decisions"] if self.model.native else ["text"]
+            self.reply(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "fake",
+                            "architecture": {
+                                "input_modalities": ["text"],
+                                "output_modalities": modalities,
+                            },
+                            "meta": {"n_vocab": N_VOCAB},
+                        }
+                    ],
+                },
+            )
+        else:
+            self.reply(404, {"error": {"message": "not found"}})
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/tokenize":
+            self.reply(200, {"tokens": self.model.tokenize(body["content"])})
+        elif self.path == "/apply-template":
+            content = body["messages"][-1]["content"]
+            thinking = body.get("chat_template_kwargs", {}).get("enable_thinking", True)
+            prompt = f"<user>{content}<assistant>"
+            if thinking or env("FAKE_THINK") == "1":
+                prompt += "<think>\n"
+            self.reply(200, {"prompt": prompt})
+        elif self.path == "/completion":
+            self.completion(body)
+        elif self.path == "/v1/systemone":
+            self.systemone(body)
+        else:
+            self.reply(404, {"error": {"message": "not found"}})
+
+    def completion(self, body: dict[str, Any]) -> None:
+        if self.model.native:
+            self.reply(501, {"error": {"message": "decision model"}})
+            return
+        logits = dict(enumerate(self.model.logits(body["prompt"])))
+        allowed: set[int] | None = None
+        if body.get("grammar"):
+            allowed = {ord(c) for c in grammar_codes(body["grammar"])}
+        temperature = float(body.get("temperature", 0.8))
+        if env("FAKE_SAMPLER_SHIFT") == "1" and temperature > 0:
+            logits = {k: v / temperature / 1.5 for k, v in logits.items()}
+        probs = softmax(logits)
+        if allowed is not None and env("FAKE_GRAMMAR_SHIFT") == "1":
+            probs = softmax({k: v for k, v in logits.items() if k in allowed})
+        n_probs = int(body.get("n_probs", 0))
+        if allowed is not None:
+            chosen = max(allowed, key=lambda k: logits[k])
+        else:
+            chosen = max(logits, key=lambda k: logits[k])
+        ranked = sorted(probs, key=lambda k: -probs[k])[:n_probs]
+        if body.get("post_sampling_probs"):
+            pool = {k: logits[k] for k in (allowed or set(logits))}
+            post = softmax(pool)
+            ranked_post = sorted(post, key=lambda k: -post[k])[:n_probs]
+            entry: dict[str, Any] = {
+                "id": chosen,
+                "token": self.model.piece(chosen),
+                "prob": post[chosen],
+                "top_probs": [
+                    {"id": k, "token": self.model.piece(k), "prob": post[k]} for k in ranked_post
+                ],
+            }
+        else:
+            entry = {
+                "id": chosen,
+                "token": self.model.piece(chosen),
+                "logprob": math.log(probs[chosen]),
+                "top_logprobs": [
+                    {"id": k, "token": self.model.piece(k), "logprob": math.log(probs[k])}
+                    for k in ranked
+                ],
+            }
+        self.reply(
+            200,
+            {
+                "content": self.model.piece(chosen),
+                "completion_probabilities": [entry],
+                "stop": True,
+            },
+        )
+
+    def systemone(self, body: dict[str, Any]) -> None:
+        if not self.model.native:
+            self.reply(501, {"error": {"message": "not a decision model"}})
+            return
+        answers = {}
+        for qid, q in body["questions"].items():
+            jitter = 0.0
+            if self.model.noise:
+                jitter = random.uniform(-self.model.noise, self.model.noise)
+            first_good = env("FAKE_FIRST_GOOD", "1") == "1"
+            if q["type"] == "noul":
+                answers[qid] = {"type": "noul", "noul": 0.8 + jitter if first_good else 0.2}
+                continue
+            options = (
+                list(q["criteria"])
+                if q["type"] == "choice"
+                else [str(i) for i in range(len(q["criteria"]))]
+            )
+            order = range(len(options)) if first_good else range(len(options) - 1, -1, -1)
+            weights = {
+                opt: math.exp(-1.5 * rank + jitter)
+                for opt, rank in zip(options, order, strict=True)
+            }
+            total = sum(weights.values())
+            probs = {k: v / total for k, v in weights.items()}
+            top = max(probs, key=lambda k: probs[k])
+            answers[qid] = {
+                "type": q["type"],
+                "probabilities": probs,
+                "confidence": 0.5,
+                q["type"]: top,
+            }
+        self.reply(
+            200,
+            {
+                "model": "fake",
+                "answers": answers,
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        )
+
+
+def main(argv: list[str]) -> int:
+    if env("FAKE_ARGV_LOG"):
+        Path(env("FAKE_ARGV_LOG")).write_text(json.dumps(argv), encoding="utf-8")
+    if env("FAKE_CRASH") == "1":
+        print("fake: crashing as asked", flush=True)
+        return 3
+    model_path = Path(argv[argv.index("-m") + 1])
+    Handler.model = Model(model_path)
+    host = argv[argv.index("--host") + 1]
+    server: socketserver.BaseServer
+    if host.endswith(".sock"):
+        # absent on Windows, where the tool never uses a socket
+        unix_server: Any = getattr(socketserver, "ThreadingUnixStreamServer")  # noqa: B009
+        server = unix_server(host, Handler)
+    else:
+        port = int(argv[argv.index("--port") + 1])
+        server = ThreadingHTTPServer((host, port), Handler)
+    print("fake: listening", flush=True)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

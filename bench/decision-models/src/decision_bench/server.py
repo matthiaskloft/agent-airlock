@@ -1,0 +1,280 @@
+"""Start one llama-server for one model file as a child process, talk to it, always stop it.
+
+The server listens on localhost only: on a Unix socket where the platform has them (Linux,
+macOS), otherwise on 127.0.0.1 at a free port. Its settings are fixed: context, batch sizes,
+one slot, seed, offline, web interface off. Its own output goes to a log file.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import time
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+class ServerError(Exception):
+    """The server could not be started, did not answer, or answered with an error."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class ServerSettings:
+    model: Path
+    context: int
+    batch: int
+    ubatch: int
+    seed: int = 42
+    gpu_layers: int | None = None  # None: the build's default
+    cache_prompt: bool = True
+    reasoning_off: bool = False
+    extra_flags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    socket_path: str | None = None
+    port: int | None = None
+
+    def host_args(self) -> list[str]:
+        if self.socket_path is not None:
+            return ["--host", self.socket_path]
+        assert self.port is not None
+        return ["--host", "127.0.0.1", "--port", str(self.port)]
+
+    def describe(self) -> str:
+        return "Unix socket" if self.socket_path is not None else "127.0.0.1 (TCP)"
+
+
+def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endpoint) -> list[str]:
+    argv = [
+        *command,
+        "-m",
+        str(settings.model),
+        *endpoint.host_args(),
+        "-c",
+        str(settings.context),
+        "-b",
+        str(settings.batch),
+        "-ub",
+        str(settings.ubatch),
+        "-np",
+        "1",
+        "-s",
+        str(settings.seed),
+        "--offline",
+        "--no-webui",
+    ]
+    if settings.gpu_layers is not None:
+        argv += ["-ngl", str(settings.gpu_layers)]
+    if not settings.cache_prompt:
+        argv.append("--no-cache-prompt")
+    if settings.reasoning_off:
+        argv += ["--reasoning", "off"]
+    argv += list(settings.extra_flags)
+    return argv
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+        return port
+
+
+def unix_sockets_available() -> bool:
+    return hasattr(socket, "AF_UNIX") and os.name == "posix"
+
+
+class _UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        family = getattr(socket, "AF_UNIX")  # noqa: B009 - absent on Windows, never used there
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._path)
+        self.sock = sock
+
+
+@dataclass
+class Client:
+    endpoint: Endpoint
+    timeout: float = 300.0
+    requests: int = field(default=0)
+
+    def _connection(self, timeout: float) -> http.client.HTTPConnection:
+        if self.endpoint.socket_path is not None:
+            return _UnixConnection(self.endpoint.socket_path, timeout)
+        assert self.endpoint.port is not None
+        return http.client.HTTPConnection("127.0.0.1", self.endpoint.port, timeout=timeout)
+
+    def call(
+        self, method: str, path: str, body: Any = None, timeout: float | None = None
+    ) -> tuple[int, Any]:
+        """Return (status, parsed JSON). A body that is not JSON is an error."""
+        conn = self._connection(self.timeout if timeout is None else timeout)
+        try:
+            payload = None if body is None else json.dumps(body).encode("utf-8")
+            headers = {"Content-Type": "application/json"} if payload is not None else {}
+            conn.request(method, path, body=payload, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status = response.status
+        except (OSError, http.client.HTTPException) as err:
+            raise ServerError(f"{method} {path}: no answer ({type(err).__name__})") from err
+        finally:
+            conn.close()
+        self.requests += 1
+        try:
+            return status, json.loads(raw.decode("utf-8")) if raw else None
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise ServerError(f"{method} {path}: the answer is not JSON", status) from err
+
+    def post(self, path: str, body: Any) -> Any:
+        status, data = self.call("POST", path, body)
+        if status != 200:
+            raise ServerError(f"POST {path}: status {status}: {_error_text(data)}", status)
+        return data
+
+    def get(self, path: str) -> Any:
+        status, data = self.call("GET", path)
+        if status != 200:
+            raise ServerError(f"GET {path}: status {status}: {_error_text(data)}", status)
+        return data
+
+
+def _error_text(data: Any) -> str:
+    if isinstance(data, dict) and isinstance(data.get("error"), dict):
+        message = data["error"].get("message")
+        if isinstance(message, str):
+            return message[:300]
+    return "(no message)"
+
+
+@dataclass(frozen=True)
+class RunningServer:
+    client: Client
+    argv: tuple[str, ...]
+    endpoint: Endpoint
+    build_info: str
+    model_info: dict[str, Any]
+    log_path: Path
+
+    @property
+    def output_modalities(self) -> list[str]:
+        arch = self.model_info.get("architecture")
+        if isinstance(arch, dict):
+            values = arch.get("output_modalities")
+            if isinstance(values, list):
+                return [str(v) for v in values]
+        return []
+
+    @property
+    def n_vocab(self) -> int:
+        meta = self.model_info.get("meta")
+        if isinstance(meta, dict) and isinstance(meta.get("n_vocab"), int):
+            value: int = meta["n_vocab"]
+            return value
+        raise ServerError("the server does not report the size of the vocabulary")
+
+
+def _log_tail(path: Path, lines: int = 15) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "(no log)"
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def _stop(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=15)
+
+
+@contextlib.contextmanager
+def running_server(
+    command: Sequence[str],
+    settings: ServerSettings,
+    log_path: Path,
+    *,
+    start_timeout: float = 300.0,
+    use_socket: bool | None = None,
+) -> Iterator[RunningServer]:
+    """Start the server, wait until it is healthy, yield it, and stop it on every way out."""
+    if use_socket is None:
+        use_socket = unix_sockets_available()
+    with contextlib.ExitStack() as stack:
+        if use_socket:
+            # A short folder of its own: socket paths are limited to about 100 bytes.
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="dbench-"))
+            endpoint = Endpoint(socket_path=os.path.join(folder, "server.sock"))
+        else:
+            endpoint = Endpoint(port=free_port())
+        argv = server_argv(command, settings, endpoint)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log = stack.enter_context(log_path.open("wb"))
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
+            )
+        except OSError as err:
+            raise ServerError(f"the server program could not be started ({err.strerror})") from err
+        stack.callback(_stop, process)
+
+        client = Client(endpoint)
+        deadline = time.monotonic() + start_timeout
+        while True:
+            if process.poll() is not None:
+                raise ServerError(
+                    f"the server stopped while starting (exit code "
+                    f"{process.returncode}); last lines of its log:\n"
+                    f"{_log_tail(log_path)}"
+                )
+            try:
+                status, _ = client.call("GET", "/health", timeout=5)
+                if status == 200:
+                    break
+            except ServerError:
+                pass
+            if time.monotonic() > deadline:
+                raise ServerError(
+                    f"the server was not healthy after {start_timeout:.0f} s; "
+                    f"last lines of its log:\n{_log_tail(log_path)}"
+                )
+            time.sleep(0.25)
+
+        props = client.get("/props")
+        build = props.get("build_info") if isinstance(props, dict) else None
+        if not isinstance(build, str) or not build:
+            raise ServerError("the server does not report its build (/props build_info)")
+        models = client.get("/v1/models")
+        model_info = _first_model(models)
+        yield RunningServer(client, tuple(argv), endpoint, build, model_info, log_path)
+
+
+def _first_model(models: Any) -> dict[str, Any]:
+    if isinstance(models, dict) and isinstance(models.get("data"), list) and models["data"]:
+        first = models["data"][0]
+        if isinstance(first, dict):
+            return first
+    raise ServerError("the server does not describe its model (/v1/models)")

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -72,3 +73,76 @@ jobs:
       - run: uv run pytest -q -m needs_podman
         env:
           AIRLOCK_REQUIRE: "1"
+
+  bench-decision-models:
+    name: bench, decision models (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: bench/decision-models
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest -q -m "not needs_llama"
+
+  product-llama:
+    # The real llama-server of the pinned build on the tiny test models of llama.cpp's own
+    # server tests. Downloads happen here, on a disposable machine, never in the tool.
+    name: product, llama-server decision models (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: bench/decision-models
+    env:
+      LLAMA_ARCHIVE: llama-b13559-bin-ubuntu-x64.tar.gz
+      LLAMA_URL: https://github.com/ggml-org/llama.cpp/releases/download/b13559/llama-b13559-bin-ubuntu-x64.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: download the pinned llama.cpp build and check its hash
+        run: |
+          mkdir -p "$RUNNER_TEMP/llama"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama/$LLAMA_ARCHIVE" "$LLAMA_URL"
+          uv run decision-bench verify-runtime --archive "$RUNNER_TEMP/llama/$LLAMA_ARCHIVE"
+          tar -xzf "$RUNNER_TEMP/llama/$LLAMA_ARCHIVE" -C "$RUNNER_TEMP/llama"
+          server=$(find "$RUNNER_TEMP/llama" -type f -name llama-server | head -n 1)
+          test -n "$server"
+          "$server" --version || true
+          echo "DECISION_BENCH_SERVER=$server" >> "$GITHUB_ENV"
+      - name: download the tiny test models by their sheets and check their hashes
+        run: |
+          mkdir -p "$RUNNER_TEMP/models"
+          for name in tiny-d3-nano-Q4_0 tinygemma3-Q8_0; do
+            sheet="sheets/$name.toml"
+            url=$(uv run decision-bench fetch --dry-run --sheet "$sheet" | sed -n 's/^address: //p')
+            file=$(basename "$url")
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/models/$file" "$url"
+            uv run decision-bench verify-file --sheet "$sheet" --file "$RUNNER_TEMP/models/$file"
+          done
+          echo "DECISION_BENCH_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
+      - run: uv run pytest -q -m needs_llama
+        env:
+          AIRLOCK_REQUIRE: "1"
+          DECISION_BENCH_REPORTS: ${{ runner.temp }}/reports
+      - name: upload the reports and server logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: decision-model-reports
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: error

@@ -1,0 +1,756 @@
+"""The verification checks of design section 9.7, run against the real server.
+
+Every check ends in one of: pass, look (a person should look at the numbers), fail, or not
+applicable (the check does not apply to this model, for a stated reason). A check that could
+not run is a fail, never a pass. Every result carries the measured numbers.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import platform
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from decision_bench import __version__
+from decision_bench.adapter_native import NativeAdapter
+from decision_bench.adapter_ordinary import CODES, OrdinaryAdapter, Scoring, option_lines
+from decision_bench.cases import CASES, KnownCase
+from decision_bench.interface import Adapter, Answer, ask
+from decision_bench.server import RunningServer, ServerError, ServerSettings, running_server
+from decision_bench.sheet import ModelSheet, Runtime, VerifyError, verify_model_file
+
+Status = Literal["pass", "look", "fail", "not_applicable"]
+
+# Tolerances, stated in every report. Differences are absolute differences of probabilities.
+TOLERANCES: dict[str, dict[str, float]] = {
+    "grammar_and_sampler": {"pass_at_most": 1e-6, "look_at_most": 1e-3},
+    "repeat_without_cache": {"pass_at_most": 1e-6, "look_at_most": 1e-3},
+    "repeat_with_cache": {"pass_at_most": 1e-3, "look_at_most": 2e-2},
+    "validity": {"pass_at_least": 0.9, "look_at_least": 0.5},
+    "known_answers": {"pass_at_least": 1.0, "look_at_least": 0.75},
+}
+
+THINK_TAGS: tuple[tuple[str, str], ...] = (
+    ("<think>", "</think>"),
+    ("<thinking>", "</thinking>"),
+    ("<|think|>", "<|/think|>"),
+    ("<|begin_of_thought|>", "<|end_of_thought|>"),
+)
+
+CHECK_IDS = (
+    "file",
+    "server",
+    "kind",
+    "codes",
+    "thinking",
+    "grammar",
+    "validity",
+    "known_answers",
+    "repeat_with_cache",
+    "repeat_without_cache",
+)
+
+
+@dataclass
+class CheckResult:
+    id: str
+    title: str
+    status: Status
+    what: str  # what was tested, in ordinary words
+    meaning: str  # what the result means, in ordinary words
+    measured: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class RunResult:
+    facts: dict[str, Any]
+    checks: list[CheckResult]
+    answers: dict[str, dict[str, float]]  # case id -> probabilities (first pass)
+    validity: dict[str, float]  # case id -> validity (adapter b)
+
+    @property
+    def overall(self) -> Status:
+        statuses = {c.status for c in self.checks}
+        if "fail" in statuses:
+            return "fail"
+        if "look" in statuses:
+            return "look"
+        return "pass"
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "kind": "decision-bench check",
+            "overall": self.overall,
+            "facts": self.facts,
+            "checks": [asdict(c) for c in self.checks],
+            "answers": self.answers,
+            "validity": self.validity,
+        }
+
+
+TITLES = {
+    "file": "Model file matches its sheet",
+    "server": "Server started with the pinned build",
+    "kind": "Server sees the model as the sheet says",
+    "codes": "Every answer code is exactly one token",
+    "thinking": "Thinking is off",
+    "grammar": "Probabilities are taken before grammar and sampler (open point)",
+    "validity": "Probability on the allowed codes",
+    "known_answers": "Known answers",
+    "repeat_with_cache": "Same request twice, prompt caching on",
+    "repeat_without_cache": "Same request twice, prompt caching off",
+}
+
+
+def graded(value: float, pass_at: float, look_at: float, *, higher: bool) -> Status:
+    if higher:
+        return "pass" if value >= pass_at else "look" if value >= look_at else "fail"
+    return "pass" if value <= pass_at else "look" if value <= look_at else "fail"
+
+
+def max_difference(a: dict[str, dict[str, float]], b: dict[str, dict[str, float]]) -> float:
+    """Largest absolute difference over all cases and keys; the key sets must be equal."""
+    if a.keys() != b.keys():
+        raise ValueError("different cases")
+    worst = 0.0
+    for case, probs in a.items():
+        if probs.keys() != b[case].keys():
+            raise ValueError(f"different answer keys in {case}")
+        for key, value in probs.items():
+            worst = max(worst, abs(value - b[case][key]))
+    return worst
+
+
+def failed(check_id: str, what: str, err: BaseException) -> CheckResult:
+    return CheckResult(
+        check_id,
+        TITLES[check_id],
+        "fail",
+        what,
+        "The check could not run, so it is not passed.",
+        {"error": f"{type(err).__name__}: {err}"},
+    )
+
+
+def not_run(check_id: str, reason: str) -> CheckResult:
+    return CheckResult(
+        check_id,
+        TITLES[check_id],
+        "fail",
+        "Not run.",
+        f"Not run because {reason}. A check that did not run is not passed.",
+    )
+
+
+def not_applicable(
+    check_id: str, what: str, reason: str, measured: dict[str, Any] | None = None
+) -> CheckResult:
+    return CheckResult(check_id, TITLES[check_id], "not_applicable", what, reason, measured or {})
+
+
+@dataclass
+class Settings:
+    command: Sequence[str]  # the llama-server program (and, in tests, its interpreter)
+    sheet: ModelSheet
+    runtime: Runtime
+    model: Path
+    out_dir: Path
+    gpu_layers: int | None = None
+    seed: int = 42
+    label: str = ""
+    use_socket: bool | None = None
+    start_timeout: float = 300.0
+    cases: tuple[KnownCase, ...] = CASES
+
+
+def server_settings(s: Settings, *, cache_prompt: bool) -> ServerSettings:
+    spec = s.sheet.server
+    return ServerSettings(
+        model=s.model,
+        context=spec.context,
+        batch=spec.batch,
+        ubatch=spec.ubatch,
+        seed=s.seed,
+        gpu_layers=s.gpu_layers,
+        cache_prompt=cache_prompt,
+        reasoning_off=s.sheet.kind == "ordinary",
+        extra_flags=spec.flags,
+    )
+
+
+def make_adapter(s: Settings, server: RunningServer, scoring: Scoring | None = None) -> Adapter:
+    if s.sheet.kind == "native":
+        return NativeAdapter(server.client)
+    return OrdinaryAdapter(server.client, server.n_vocab, s.seed, scoring)
+
+
+def probabilities(answers: dict[str, Answer]) -> dict[str, float]:
+    (answer,) = answers.values()
+    return dict(answer.probabilities)
+
+
+# --- the checks ------------------------------------------------------------------------------
+
+
+def check_server(s: Settings, server: RunningServer) -> CheckResult:
+    what = (
+        "Started llama-server for this one file, on localhost only, with fixed context, "
+        "batch sizes, one slot, a fixed seed, offline and without its web interface, and "
+        "read the build it reports."
+    )
+    build = server.build_info
+    expected = f"{s.runtime.tag}-{s.runtime.commit[:7]}"
+    tag, _, commit = build.partition("-")
+    ok = tag == s.runtime.tag and len(commit) >= 7 and s.runtime.commit.startswith(commit)
+    measured = {
+        "build_reported": build,
+        "build_pinned": expected,
+        "listening_on": server.endpoint.describe(),
+    }
+    if ok:
+        return CheckResult(
+            "server", TITLES["server"], "pass", what, "The program is the pinned build.", measured
+        )
+    return CheckResult(
+        "server",
+        TITLES["server"],
+        "fail",
+        what,
+        "The program is not the pinned build; nothing it answers counts.",
+        measured,
+    )
+
+
+def check_kind(s: Settings, server: RunningServer) -> CheckResult:
+    what = (
+        "Asked the server whether it serves the model as a native decision model "
+        "(output kind `decisions`)."
+    )
+    native = "decisions" in server.output_modalities
+    measured = {"output_modalities": server.output_modalities, "sheet_kind": s.sheet.kind}
+    if native == (s.sheet.kind == "native"):
+        return CheckResult(
+            "kind",
+            TITLES["kind"],
+            "pass",
+            what,
+            "The server and the sheet agree on the kind of model.",
+            measured,
+        )
+    return CheckResult(
+        "kind",
+        TITLES["kind"],
+        "fail",
+        what,
+        "The server and the sheet disagree; the wrong adapter would be used.",
+        measured,
+    )
+
+
+def needed_codes(cases: Sequence[KnownCase]) -> list[str]:
+    most = max(len(option_lines(c.question)) for c in cases)
+    return list(CODES[:most])
+
+
+def check_codes(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> CheckResult:
+    what = (
+        "Asked the server's tokenizer (`/tokenize`) how it splits each letter code the "
+        "cases use, alone and after a space."
+    )
+    rows = {}
+    bad = []
+    for code in needed_codes(cases):
+        tokens = adapter.code_tokens(code)
+        rows[code] = {
+            "alone": list(tokens.bare),
+            "after_space": list(tokens.spaced),
+            "counted_ids": list(tokens.ids),
+        }
+        if not tokens.single:
+            bad.append(code)
+    spaced_multi = [c for c, r in rows.items() if len(r["after_space"]) != 1]
+    measured: dict[str, Any] = {
+        "codes": rows,
+        "not_one_token": bad,
+        "after_space_not_one_token": spaced_multi,
+    }
+    if bad:
+        return CheckResult(
+            "codes",
+            TITLES["codes"],
+            "fail",
+            what,
+            f"Codes {', '.join(bad)} are more than one token; adapter b does "
+            "not work for this model.",
+            measured,
+        )
+    note = "Each code is one token alone. " + (
+        f"After a space, {', '.join(spaced_multi)} split into more tokens, so only the code "
+        "alone is counted for those."
+        if spaced_multi
+        else "After a space each is one token too; both forms are counted for the same answer."
+    )
+    return CheckResult("codes", TITLES["codes"], "pass", what, note, measured)
+
+
+def open_think_tag(prompt: str) -> str | None:
+    """The thinking tag the prompt leaves open at its end, if any."""
+    for opener, closer in THINK_TAGS:
+        at = prompt.rfind(opener)
+        if at >= 0 and prompt.find(closer, at) < 0:
+            return opener
+    return None
+
+
+def check_thinking(adapter: OrdinaryAdapter, case: KnownCase) -> CheckResult:
+    what = (
+        "Rendered one prompt with the model's chat template, thinking switched off, and "
+        "once with it switched on; looked for an open thinking tag at the end and at "
+        "the first token the model would write."
+    )
+    off = adapter.render(case.state, case.question, thinking=False)
+    on = adapter.render(case.state, case.question, thinking=True)
+    tokens = [adapter.code_tokens(c) for c in needed_codes([case])]
+    result = adapter.token_probs(
+        off, [t for item in tokens for t in item.ids], Scoring(), [item.code for item in tokens]
+    )
+    first = result.content
+    opener = open_think_tag(off)
+    starts_thinking = any(first.strip().startswith(o) for o, _c in THINK_TAGS)
+    measured = {
+        "template_reacts_to_switch": on != off,
+        "open_tag_at_end": opener,
+        "first_token": first,
+        "server_flag": "--reasoning off",
+    }
+    if opener is None and not starts_thinking:
+        meaning = (
+            "No thinking block is open and the model does not start one: the answer "
+            "token is read at the first position."
+        )
+        if on == off:
+            meaning += " The template has no thinking switch."
+        return CheckResult("thinking", TITLES["thinking"], "pass", what, meaning, measured)
+    return CheckResult(
+        "thinking",
+        TITLES["thinking"],
+        "fail",
+        what,
+        "The model would think before answering; the letter would not be the first token.",
+        measured,
+    )
+
+
+def check_grammar(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> CheckResult:
+    what = (
+        "For every case, sent the same rendered prompt with caching off: plain (greedy), "
+        "with a grammar that allows only the letter codes, and with sampler settings "
+        "(temperature 1, top-k 40, top-p 0.9, min-p 0.05). Compared every reported token "
+        "probability (`n_probs`, all reported tokens, not only the codes). Then, to show "
+        "the grammar was in force, read what the model wrote under the grammar and the "
+        "probabilities after sampling (`post_sampling_probs`) under the grammar."
+    )
+    tol = TOLERANCES["grammar_and_sampler"]
+    worst_grammar = 0.0
+    worst_sampler = 0.0
+    same_tokens = True
+    written_codes = True
+    post_mass_min = 1.0
+    compared = 0
+    per_case = {}
+    for case in cases:
+        lines = option_lines(case.question)
+        codes = [code for code, _k, _l in lines]
+        tokens = [adapter.code_tokens(c) for c in codes]
+        needed = [t for item in tokens for t in item.ids]
+        prompt = adapter.render(case.state, case.question)
+        plain = adapter.token_probs(prompt, needed, Scoring(), codes)
+        gram = adapter.token_probs(prompt, needed, Scoring(grammar=True), codes, plain.n_probs)
+        samp = adapter.token_probs(
+            prompt, needed, Scoring(sampler="sampling"), codes, plain.n_probs
+        )
+        post = adapter.token_probs(
+            prompt,
+            needed,
+            Scoring(grammar=True, sampler="sampling", post_sampling=True),
+            codes,
+            len(codes),
+        )
+        if set(plain.probs) != set(gram.probs) or set(plain.probs) != set(samp.probs):
+            same_tokens = False
+        d_gram = max((abs(p - gram.probs.get(t, 0.0)) for t, p in plain.probs.items()), default=0.0)
+        d_samp = max((abs(p - samp.probs.get(t, 0.0)) for t, p in plain.probs.items()), default=0.0)
+        worst_grammar = max(worst_grammar, d_gram)
+        worst_sampler = max(worst_sampler, d_samp)
+        code_ids = set(needed)
+        mass_post = sum(p for t, p in post.probs.items() if t in code_ids)
+        post_mass_min = min(post_mass_min, mass_post)
+        wrote_code = gram.content in codes
+        written_codes = written_codes and wrote_code
+        compared += len(plain.probs)
+        per_case[case.id] = {
+            "n_probs": plain.n_probs,
+            "max_diff_grammar": d_gram,
+            "max_diff_sampler": d_samp,
+            "written_under_grammar": gram.content,
+            "post_sampling_mass_on_codes": mass_post,
+        }
+    worst = max(worst_grammar, worst_sampler)
+    measured: dict[str, Any] = {
+        "max_difference_with_grammar": worst_grammar,
+        "max_difference_with_sampler_settings": worst_sampler,
+        "token_probabilities_compared": compared,
+        "same_token_list": same_tokens,
+        "grammar_in_force_written_token_is_a_code": written_codes,
+        "grammar_in_force_min_post_sampling_mass_on_codes": post_mass_min,
+        "tolerance": tol,
+        "per_case": per_case,
+    }
+    status = graded(worst, tol["pass_at_most"], tol["look_at_most"], higher=False)
+    if not same_tokens:
+        status = "fail"
+    in_force = written_codes and post_mass_min >= 0.999
+    if status == "pass" and not in_force:
+        status = "look"
+    if status == "pass":
+        meaning = (
+            f"Settled: the reported probabilities are the same with and without the "
+            f"grammar and the sampler settings (largest difference {worst:.3g}), while "
+            "the grammar was in force. They are taken before grammar and sampler."
+        )
+    elif status == "look":
+        meaning = (
+            "Small differences, or the grammar could not be shown to be in force; "
+            "look at the numbers before relying on adapter b."
+        )
+    else:
+        meaning = (
+            "The probabilities change with the grammar or the sampler settings; "
+            "adapter b cannot rely on them for this model and build."
+        )
+    return CheckResult("grammar", TITLES["grammar"], status, what, meaning, measured)
+
+
+def check_validity(s: Settings, validity: dict[str, float]) -> CheckResult:
+    what = (
+        "For every case, the share of the model's probability for its first token that "
+        "fell on the allowed letter codes, before renormalising."
+    )
+    tol = TOLERANCES["validity"]
+    low = min(validity.values())
+    measured = {
+        "lowest": low,
+        "mean": sum(validity.values()) / len(validity),
+        "per_case": validity,
+        "tolerance": tol,
+    }
+    if s.sheet.test_only:
+        return not_applicable(
+            "validity",
+            what,
+            "This is a random test model (sheet: "
+            "test_only); it is not expected to answer with a letter. The "
+            "numbers are recorded; the threshold applies to real models.",
+            measured,
+        )
+    status = graded(low, tol["pass_at_least"], tol["look_at_least"], higher=True)
+    meaning = {
+        "pass": "The model answers with one of the letters; the renormalised probabilities "
+        "rest on most of its probability.",
+        "look": "A large share of the probability went elsewhere; the prompt or template may "
+        "not suit this model.",
+        "fail": "Most of the probability went elsewhere; the answers mean little.",
+    }[status]
+    return CheckResult("validity", TITLES["validity"], status, what, meaning, measured)
+
+
+def check_known(s: Settings, answers: dict[str, dict[str, float]]) -> CheckResult:
+    what = (
+        f"Asked {len(s.cases)} invented questions whose answer is not in doubt "
+        "(choice, yes/no and rating) and compared the most probable answer with the "
+        "expected one."
+    )
+    rows = {}
+    right = 0
+    for case in s.cases:
+        probs = answers[case.id]
+        top = max(probs, key=lambda k: probs[k])
+        rows[case.id] = {
+            "expected": case.expected,
+            "top": top,
+            "probability_of_expected": probs[case.expected],
+        }
+        right += top == case.expected
+    share = right / len(s.cases)
+    tol = TOLERANCES["known_answers"]
+    measured = {"right": right, "asked": len(s.cases), "per_case": rows, "tolerance": tol}
+    if s.sheet.test_only:
+        return not_applicable(
+            "known_answers",
+            what,
+            "This is a random test model (sheet: "
+            "test_only); it cannot know answers. The answers are recorded. "
+            "On a real model (every sheet without test_only) this check "
+            "applies.",
+            measured,
+        )
+    status = graded(share, tol["pass_at_least"], tol["look_at_least"], higher=True)
+    meaning = {
+        "pass": "Every known answer is right: template, flags and protocol work together.",
+        "look": "Some known answers are wrong; look at which before using the model.",
+        "fail": "Many known answers are wrong: likely a wrong template, flags or protocol.",
+    }[status]
+    return CheckResult("known_answers", TITLES["known_answers"], status, what, meaning, measured)
+
+
+def ask_twice(
+    adapter: Adapter, cases: Sequence[KnownCase]
+) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
+    first, second = {}, {}
+    for case in cases:
+        first[case.id] = probabilities(ask(adapter, case.request))
+        second[case.id] = probabilities(ask(adapter, case.request))
+    return first, second
+
+
+def check_repeat(
+    check_id: str,
+    what: str,
+    first: dict[str, dict[str, float]],
+    second: dict[str, dict[str, float]],
+    tol: dict[str, float],
+    extra: dict[str, Any],
+) -> CheckResult:
+    worst = max_difference(first, second)
+    status = graded(worst, tol["pass_at_most"], tol["look_at_most"], higher=False)
+    meaning = {
+        "pass": f"Repeatable within the tolerance (largest difference {worst:.3g}).",
+        "look": f"Small differences between repeats (largest {worst:.3g}); look before "
+        "comparing models on differences of this size.",
+        "fail": f"The same request gives different probabilities (largest difference {worst:.3g}).",
+    }[status]
+    return CheckResult(
+        check_id,
+        TITLES[check_id],
+        status,
+        what,
+        meaning,
+        {"max_difference": worst, "tolerance": tol, **extra},
+    )
+
+
+# --- the run ---------------------------------------------------------------------------------
+
+
+def _attempt(
+    results: list[CheckResult], check_id: str, what: str, body: Callable[[], CheckResult]
+) -> CheckResult | None:
+    try:
+        result = body()
+    except Exception as err:  # a check that cannot run is a fail, with the reason
+        results.append(failed(check_id, what, err))
+        return None
+    results.append(result)
+    return result
+
+
+def run_checks(s: Settings) -> RunResult:
+    started = dt.datetime.now(dt.UTC)
+    sheet = s.sheet
+    facts: dict[str, Any] = {
+        "tool_version": __version__,
+        "label": s.label,
+        "started": started.isoformat(timespec="seconds"),
+        "machine": f"{platform.system()} {platform.machine()}",
+        "sheet": {
+            "name": sheet.name,
+            "repository": sheet.repository,
+            "commit": sheet.commit,
+            "file": sheet.file,
+            "size": sheet.size,
+            "sha256": sheet.sha256,
+            "quantisation": sheet.quantisation,
+            "licence": sheet.licence,
+            "licence_source": sheet.licence_source,
+            "kind": sheet.kind,
+            "test_only": sheet.test_only,
+            "protocol": asdict(sheet.protocol) if sheet.protocol else None,
+            "server": asdict(sheet.server),
+            "verified_with": {"build": sheet.verified_build, "date": sheet.verified_date},
+        },
+        "pinned_build": {"tag": s.runtime.tag, "commit": s.runtime.commit},
+        "backend": (
+            "build default"
+            if s.gpu_layers is None
+            else f"{s.gpu_layers} layers on the graphics chip"
+        ),
+        "seed": s.seed,
+        "tolerances": TOLERANCES,
+        "cases": [c.id for c in s.cases],
+    }
+    results: list[CheckResult] = []
+    answers: dict[str, dict[str, float]] = {}
+    validity: dict[str, float] = {}
+
+    def finish() -> RunResult:
+        done = {r.id for r in results}
+        for check_id in CHECK_IDS:
+            if check_id not in done:
+                results.append(not_run(check_id, "an earlier step failed"))
+        results.sort(key=lambda r: CHECK_IDS.index(r.id))
+        facts["finished"] = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        return RunResult(facts, results, answers, validity)
+
+    # 1. the file, before any server sees it
+    what_file = (
+        "Compared the local file's size and SHA-256 with the sheet, read the file's "
+        "own metadata, and checked that the pinned build implements its protocol."
+    )
+    try:
+        file_check = verify_model_file(sheet, s.model, s.runtime)
+    except VerifyError as err:
+        results.append(
+            CheckResult(
+                "file",
+                TITLES["file"],
+                "fail",
+                what_file,
+                "Refused: the file may not be used.",
+                {"refusal": err.code, "reason": str(err)},
+            )
+        )
+        return finish()
+    results.append(
+        CheckResult(
+            "file",
+            TITLES["file"],
+            "pass",
+            what_file,
+            "The file is exactly the one the sheet names, and its protocol is supported.",
+            {
+                "size": file_check.size,
+                "sha256": file_check.sha256,
+                "architecture": file_check.architecture,
+                "decision_type": file_check.decision_type or "(none: ordinary model)",
+                "version_keys_in_file": file_check.version_keys,
+            },
+        )
+    )
+
+    log_dir = s.out_dir / "logs"
+    ordinary_only = "This check is for adapter b (ordinary models) only."
+    try:
+        with running_server(
+            s.command,
+            server_settings(s, cache_prompt=True),
+            log_dir / "server-cache-on.log",
+            use_socket=s.use_socket,
+            start_timeout=s.start_timeout,
+        ) as server:
+            facts["build_reported"] = server.build_info
+            facts["server_argv"] = [
+                Path(a).name if i == 0 else a for i, a in enumerate(server.argv)
+            ]
+            results.append(check_server(s, server))
+            results.append(check_kind(s, server))
+            adapter = make_adapter(s, server)
+
+            if isinstance(adapter, OrdinaryAdapter):
+                ordinary = adapter
+                _attempt(
+                    results,
+                    "codes",
+                    "Tokenizer check of the letter codes.",
+                    lambda: check_codes(ordinary, s.cases),
+                )
+                _attempt(
+                    results,
+                    "thinking",
+                    "Thinking check.",
+                    lambda: check_thinking(ordinary, s.cases[0]),
+                )
+                _attempt(
+                    results,
+                    "grammar",
+                    "Grammar and sampler check.",
+                    lambda: check_grammar(ordinary, s.cases),
+                )
+            else:
+                for check_id in ("codes", "thinking", "grammar"):
+                    results.append(not_applicable(check_id, "Not run.", ordinary_only))
+
+            def known() -> CheckResult:
+                for case in s.cases:
+                    got = ask(adapter, case.request)
+                    answers[case.id] = probabilities(got)
+                    (one,) = got.values()
+                    if one.validity is not None:
+                        validity[case.id] = one.validity
+                return check_known(s, answers)
+
+            _attempt(results, "known_answers", "Known-answer cases.", known)
+            if isinstance(adapter, OrdinaryAdapter):
+                if validity:
+                    _attempt(results, "validity", "Validity.", lambda: check_validity(s, validity))
+            else:
+                results.append(not_applicable("validity", "Not run.", ordinary_only))
+
+            what_cached = (
+                "Asked every case twice in a row on a server with prompt caching "
+                "on (for adapter b, with `cache_prompt` on in each request), so the "
+                "second answer reuses the first one's cache."
+            )
+
+            def cached() -> CheckResult:
+                cached_adapter = make_adapter(s, server, Scoring(cache_prompt=True))
+                first, second = ask_twice(cached_adapter, s.cases)
+                return check_repeat(
+                    "repeat_with_cache",
+                    what_cached,
+                    first,
+                    second,
+                    TOLERANCES["repeat_with_cache"],
+                    {},
+                )
+
+            _attempt(results, "repeat_with_cache", what_cached, cached)
+    except ServerError as err:
+        facts["server_error"] = str(err)
+        return finish()
+
+    what_uncached = (
+        "Started a second server with prompt caching off (`--no-cache-prompt`) "
+        "and asked every case twice in a row. Also compared its answers with "
+        "those of the first server."
+    )
+    try:
+        with running_server(
+            s.command,
+            server_settings(s, cache_prompt=False),
+            log_dir / "server-cache-off.log",
+            use_socket=s.use_socket,
+            start_timeout=s.start_timeout,
+        ) as server:
+
+            def uncached() -> CheckResult:
+                first, second = ask_twice(make_adapter(s, server), s.cases)
+                extra = {}
+                if answers.keys() == first.keys():
+                    extra["max_difference_to_first_server"] = max_difference(answers, first)
+                return check_repeat(
+                    "repeat_without_cache",
+                    what_uncached,
+                    first,
+                    second,
+                    TOLERANCES["repeat_without_cache"],
+                    extra,
+                )
+
+            _attempt(results, "repeat_without_cache", what_uncached, uncached)
+    except ServerError as err:
+        facts["server_error_second"] = str(err)
+        results.append(failed("repeat_without_cache", what_uncached, err))
+    return finish()

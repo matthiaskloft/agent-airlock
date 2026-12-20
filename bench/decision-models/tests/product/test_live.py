@@ -1,0 +1,73 @@
+"""Product check: the real llama-server of the pinned build, on the real tiny test models.
+
+Needs:
+  DECISION_BENCH_SERVER   path of the llama-server program of the pinned build
+  DECISION_BENCH_MODELS   folder holding the model files named by the tiny sheets
+  DECISION_BENCH_REPORTS  folder for the reports (CI uploads it)
+
+With AIRLOCK_REQUIRE=1 (CI) a missing program or file is a failure, not a skip.
+The tiny models are random: the known-answer and validity checks must come out "not
+applicable" here, and every other check must pass. The grammar check is the measurement of the
+design's open point.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+from conftest import PROJECT
+
+from decision_bench import report
+from decision_bench.checks import Settings, run_checks
+from decision_bench.sheet import load_runtime, load_sheet
+
+pytestmark = pytest.mark.needs_llama
+
+TINY = {"tiny-d3-nano-Q4_0": "native", "tinygemma3-Q8_0": "ordinary"}
+
+
+def _missing(message: str) -> None:
+    if os.environ.get("AIRLOCK_REQUIRE") == "1":
+        pytest.fail(message + " (AIRLOCK_REQUIRE=1)", pytrace=False)
+    pytest.skip(message)
+
+
+@pytest.mark.parametrize("name", sorted(TINY))
+def test_live_checks_on_a_tiny_model(name: str, tmp_path: Path) -> None:
+    server = os.environ.get("DECISION_BENCH_SERVER", "")
+    models = os.environ.get("DECISION_BENCH_MODELS", "")
+    if not server or not Path(server).is_file():
+        _missing("DECISION_BENCH_SERVER does not name the llama-server program")
+    sheet = load_sheet(PROJECT / "sheets" / f"{name}.toml")
+    model = Path(models) / sheet.file
+    if not models or not model.is_file():
+        _missing(f"model file {sheet.file} not found in DECISION_BENCH_MODELS")
+    out = Path(os.environ.get("DECISION_BENCH_REPORTS") or tmp_path)
+
+    result = run_checks(
+        Settings(
+            command=[server],
+            sheet=sheet,
+            runtime=load_runtime(PROJECT / "runtime.toml"),
+            model=model,
+            out_dir=out / name,
+            label="ci",
+        )
+    )
+    data = result.to_json()
+    report.write(out, f"{name}-ci", report.render_check(data), data)
+
+    status = {c.id: c.status for c in result.checks}
+    assert sheet.kind == TINY[name]
+    assert status["known_answers"] == "not_applicable"
+    expected_na = {"known_answers"} | (
+        {"codes", "thinking", "grammar", "validity"} if sheet.kind == "native" else {"validity"}
+    )
+    for check_id, value in status.items():
+        if check_id in expected_na:
+            assert value == "not_applicable", (check_id, value)
+        else:
+            assert value == "pass", (check_id, value, data["checks"])
+    assert result.facts["build_reported"].startswith("b13559-")

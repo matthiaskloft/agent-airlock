@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import PROJECT, ModelFixture, make_model
+
+from decision_bench import gguf
+from decision_bench.sheet import (
+    Runtime,
+    SheetError,
+    VerifyError,
+    load_sheet,
+    parse_runtime,
+    parse_sheet,
+    verify_model_file,
+)
+
+SHEETS = sorted((PROJECT / "sheets").glob("*.toml"))
+
+
+def test_every_shipped_sheet_is_valid() -> None:
+    assert len(SHEETS) >= 4
+    for path in SHEETS:
+        sheet = load_sheet(path)
+        assert sheet.name == path.stem
+        assert sheet.download_url.startswith("https://huggingface.co/")
+        assert f"/resolve/{sheet.commit}/" in sheet.download_url
+
+
+def test_only_the_tiny_ci_models_are_test_only() -> None:
+    """The laptop sheets must apply the known-answer and validity checks."""
+    by_name = {p.stem: load_sheet(p) for p in SHEETS}
+    test_only = {name for name, s in by_name.items() if s.test_only}
+    assert test_only == {"tiny-d3-nano-Q4_0", "tinygemma3-Q8_0"}
+    real = [s for s in by_name.values() if not s.test_only]
+    assert {s.kind for s in real} == {"native", "ordinary"}
+    assert {"BF16", "Q8_0"} <= {s.quantisation for s in real}
+
+
+def test_shipped_native_sheets_use_a_type_the_pinned_build_implements(runtime: Runtime) -> None:
+    for path in SHEETS:
+        sheet = load_sheet(path)
+        if sheet.protocol is not None:
+            assert sheet.protocol.decision_type in runtime.decision_types
+
+
+def test_runtime_lists_the_three_archives(runtime: Runtime) -> None:
+    names = {a.name for a in runtime.assets}
+    assert any("ubuntu-x64" in n for n in names)
+    assert any("win-vulkan-x64" in n for n in names)
+    assert any("win-cpu-x64" in n for n in names)
+    for asset in runtime.assets:
+        assert runtime.asset_url(asset).endswith(f"/releases/download/{runtime.tag}/{asset.name}")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda d: d.update(colour="blue"), "unknown field"),
+        (lambda d: d.update(sha256="ABC"), "sha256"),
+        (lambda d: d.update(commit="main"), "commit"),
+        (lambda d: d.update(kind="hosted"), "kind"),
+        (lambda d: d.update(size=0), "size"),
+        (lambda d: d.update(file="../model.gguf"), "file"),
+        (lambda d: d["server"].update(flags=["-m", "other.gguf"]), "set by the tool"),
+        (lambda d: d["server"].update(flags=["--reasoning"]), "set by the tool"),
+        (lambda d: d["server"].update(flags=["a b"]), "plain words"),
+        (lambda d: d["server"].update(ubatch=1024, batch=512), "ubatch"),
+        (lambda d: d.pop("protocol"), "protocol"),
+        (lambda d: d.pop("verified_with"), "verified_with"),
+    ],
+)
+def test_malformed_sheets_are_refused(
+    native_model: ModelFixture, change: Any, message: str
+) -> None:
+    data = copy.deepcopy(native_model.data)
+    change(data)
+    with pytest.raises(SheetError, match=message):
+        parse_sheet(data)
+
+
+def test_an_ordinary_sheet_has_no_protocol(ordinary_model: ModelFixture) -> None:
+    data = copy.deepcopy(ordinary_model.data)
+    data["protocol"] = {"decision_type": "x", "stored_version": "", "implemented_version": ""}
+    with pytest.raises(SheetError, match="no \\[protocol\\]"):
+        parse_sheet(data)
+
+
+def test_runtime_refuses_unknown_fields() -> None:
+    with pytest.raises(SheetError, match="unknown"):
+        parse_runtime({"schema": 1, "extra": 1})
+
+
+# --- verify_model_file ---
+
+
+def test_a_matching_file_passes(native_model: ModelFixture, runtime: Runtime) -> None:
+    result = verify_model_file(native_model.sheet, native_model.path, runtime)
+    assert result.decision_type == "vllm-d3"
+    assert result.architecture == "qwen35"
+
+
+def test_a_file_of_another_size_is_refused(native_model: ModelFixture, runtime: Runtime) -> None:
+    with native_model.path.open("ab") as handle:
+        handle.write(b"x")
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(native_model.sheet, native_model.path, runtime)
+    assert err.value.code == "size_differs"
+
+
+def test_a_file_with_another_hash_is_refused(native_model: ModelFixture, runtime: Runtime) -> None:
+    data = bytearray(native_model.path.read_bytes())
+    data[-1] ^= 0xFF
+    native_model.path.write_bytes(bytes(data))
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(native_model.sheet, native_model.path, runtime)
+    assert err.value.code == "hash_differs"
+
+
+def test_a_missing_file_is_refused(native_model: ModelFixture, runtime: Runtime) -> None:
+    native_model.path.unlink()
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(native_model.sheet, native_model.path, runtime)
+    assert err.value.code == "file_missing"
+
+
+def test_a_renamed_file_is_refused(
+    native_model: ModelFixture, runtime: Runtime, tmp_path: Path
+) -> None:
+    other = tmp_path / "other.gguf"
+    other.write_bytes(native_model.path.read_bytes())
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(native_model.sheet, other, runtime)
+    assert err.value.code == "name_differs"
+
+
+def _with(fixture: ModelFixture, **protocol: str) -> ModelFixture:
+    data = copy.deepcopy(fixture.data)
+    data["protocol"].update(protocol)
+    return ModelFixture(fixture.path, parse_sheet(data), data)
+
+
+def test_another_decision_type_than_the_sheet_is_refused(
+    native_model: ModelFixture, runtime: Runtime
+) -> None:
+    fixture = _with(native_model, decision_type="kev")
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(fixture.sheet, fixture.path, runtime)
+    assert err.value.code == "protocol_differs"
+
+
+def test_a_decision_type_the_build_does_not_implement_is_refused(
+    tmp_path: Path, runtime: Runtime
+) -> None:
+    fixture = make_model(
+        tmp_path, "future", native=True, extra={"qwen35.decision.type": "example-future-type"}
+    )
+    fixture = _with(fixture, decision_type="example-future-type")
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(fixture.sheet, fixture.path, runtime)
+    assert err.value.code == "protocol_unsupported"
+
+
+def test_a_stored_protocol_version_the_build_does_not_implement_is_refused(
+    native_model: ModelFixture, runtime: Runtime
+) -> None:
+    """The known case of the design: a file stores version 3, the build implements 1."""
+    fixture = _with(native_model, stored_version="3", implemented_version="1")
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(fixture.sheet, fixture.path, runtime)
+    assert err.value.code == "protocol_unsupported"
+
+
+def test_a_version_key_in_the_file_must_match_the_sheet(tmp_path: Path, runtime: Runtime) -> None:
+    fixture = make_model(
+        tmp_path, "versioned", native=True, extra={"qwen35.decision.protocol_version": 3}
+    )
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(fixture.sheet, fixture.path, runtime)
+    assert err.value.code == "protocol_differs"
+    matching = _with(fixture, stored_version="3", implemented_version="3")
+    assert verify_model_file(matching.sheet, matching.path, runtime).version_keys == {
+        "qwen35.decision.protocol_version": "3"
+    }
+
+
+def test_a_native_file_under_an_ordinary_sheet_is_refused(tmp_path: Path, runtime: Runtime) -> None:
+    native = make_model(tmp_path, "mixed", native=True)
+    data = copy.deepcopy(native.data)
+    data["kind"] = "ordinary"
+    data.pop("protocol")
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(parse_sheet(data), native.path, runtime)
+    assert err.value.code == "kind_differs"
+
+
+def test_an_ordinary_file_under_a_native_sheet_is_refused(tmp_path: Path, runtime: Runtime) -> None:
+    ordinary = make_model(tmp_path, "plain", native=False)
+    data = copy.deepcopy(ordinary.data)
+    data["kind"] = "native"
+    data["protocol"] = {"decision_type": "vllm-d3", "stored_version": "", "implemented_version": ""}
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(parse_sheet(data), ordinary.path, runtime)
+    assert err.value.code == "kind_differs"
+
+
+def test_a_file_that_is_not_gguf_is_refused(tmp_path: Path, runtime: Runtime) -> None:
+    path = tmp_path / "junk.gguf"
+    path.write_bytes(b"not a model")
+    gguf_fixture = make_model(tmp_path, "junk-ref", native=False)
+    data = copy.deepcopy(gguf_fixture.data)
+    data.update(
+        file="junk.gguf",
+        size=path.stat().st_size,
+        sha256=hashlib.sha256(b"not a model").hexdigest(),
+    )
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(parse_sheet(data), path, runtime)
+    assert err.value.code == "not_gguf"
+    assert gguf.MAGIC == b"GGUF"

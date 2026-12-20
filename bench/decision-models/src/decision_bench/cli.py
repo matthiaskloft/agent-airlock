@@ -1,0 +1,213 @@
+"""Command line: `decision-bench <command>`.
+
+Exit status: 0 passed, 3 passed with something to look at, 1 failed or refused, 2 the command
+was used wrongly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from decision_bench import report
+from decision_bench.checks import Settings, run_checks
+from decision_bench.compare import CompareError, compare_runs
+from decision_bench.sheet import (
+    SheetError,
+    VerifyError,
+    check_size_and_hash,
+    load_runtime,
+    load_sheet,
+    verify_model_file,
+)
+
+PROJECT = Path(__file__).resolve().parents[2]
+DEFAULT_RUNTIME = PROJECT / "runtime.toml"
+EXIT = {"pass": 0, "look": 3, "fail": 1}
+
+
+def _say(text: str) -> None:
+    print(text)
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        print(
+            "decision-bench never downloads anything. Use --dry-run to print the address, "
+            "size and hash, then download the file yourself.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.runtime_assets:
+        runtime = load_runtime(args.runtime)
+        _say(f"llama.cpp build {runtime.tag} (commit {runtime.commit})")
+        for asset in runtime.assets:
+            _say("")
+            _say(f"  for:     {asset.use}")
+            _say(f"  address: {runtime.asset_url(asset)}")
+            _say(f"  size:    {asset.size} bytes")
+            _say(f"  sha256:  {asset.sha256}")
+        return 0
+    if args.sheet is None:
+        print("give --sheet or --runtime", file=sys.stderr)
+        return 2
+    sheet = load_sheet(args.sheet)
+    _say(f"model:   {sheet.name} ({sheet.kind}, {sheet.quantisation}, licence {sheet.licence})")
+    _say(f"address: {sheet.download_url}")
+    _say(f"size:    {sheet.size} bytes")
+    _say(f"sha256:  {sheet.sha256}")
+    return 0
+
+
+def cmd_verify_file(args: argparse.Namespace) -> int:
+    sheet = load_sheet(args.sheet)
+    runtime = load_runtime(args.runtime)
+    try:
+        result = verify_model_file(sheet, args.file, runtime)
+    except VerifyError as err:
+        _say(f"REFUSED ({err.code}): {err}")
+        return 1
+    _say(
+        f"OK: {args.file.name} is the file of sheet {sheet.name} "
+        f"(size {result.size}, sha256 {result.sha256}, architecture {result.architecture}"
+        + (f", decision type {result.decision_type}" if result.decision_type else "")
+        + ")"
+    )
+    return 0
+
+
+def cmd_verify_runtime(args: argparse.Namespace) -> int:
+    runtime = load_runtime(args.runtime)
+    try:
+        asset = runtime.asset_named(args.archive.name)
+        check_size_and_hash(args.archive, asset.size, asset.sha256)
+    except VerifyError as err:
+        _say(f"REFUSED ({err.code}): {err}")
+        return 1
+    _say(f"OK: {asset.name} is the pinned build {runtime.tag} ({asset.use})")
+    return 0
+
+
+def _stem(name: str, label: str) -> str:
+    text = f"{dt.date.today().isoformat()}-{name}" + (f"-{label}" if label else "")
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text)
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    sheet = load_sheet(args.sheet)
+    runtime = load_runtime(args.runtime)
+    settings = Settings(
+        command=[str(args.server)],
+        sheet=sheet,
+        runtime=runtime,
+        model=args.file,
+        out_dir=args.out,
+        gpu_layers=args.gpu_layers,
+        label=args.label,
+        use_socket=False if args.tcp else None,
+    )
+    _say(f"Checking {sheet.name}; this starts llama-server twice and stops it each time.")
+    result = run_checks(settings)
+    data = result.to_json()
+    md, js = report.write(args.out, _stem(sheet.name, args.label), report.render_check(data), data)
+    _say(f"Result: {report.WORD[result.overall]}")
+    _say(f"Report: {md}")
+    _say(f"Data:   {js}")
+    return EXIT[result.overall]
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    try:
+        a = json.loads(args.first.read_text(encoding="utf-8"))
+        b = json.loads(args.second.read_text(encoding="utf-8"))
+        cmp = compare_runs(args.mode, a, b)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as err:
+        _say(f"REFUSED: the files cannot be read as check results ({type(err).__name__})")
+        return 1
+    except CompareError as err:
+        _say(f"REFUSED: {err}")
+        return 1
+    stem = re.sub(
+        r"[^A-Za-z0-9._-]+",
+        "-",
+        f"{dt.date.today().isoformat()}-compare-{args.mode}-{args.first.stem}",
+    )
+    md, js = report.write(args.out, stem, report.render_compare(cmp), cmp)
+    _say(f"Result: {report.WORD[cmp['status']]}")
+    _say(f"Report: {md}")
+    _say(f"Data:   {js}")
+    return EXIT[cmp["status"]]
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="decision-bench", description=__doc__)
+    p.add_argument(
+        "--runtime",
+        type=Path,
+        default=DEFAULT_RUNTIME,
+        help="the pinned build's file (default: runtime.toml of this project)",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    f = sub.add_parser("fetch", help="print where to download a file; never downloads")
+    f.add_argument("--dry-run", action="store_true", help="print only (the only mode)")
+    f.add_argument("--sheet", type=Path, help="a model sheet")
+    f.add_argument(
+        "--runtime-assets",
+        action="store_true",
+        help="print the pinned llama.cpp archives instead of a model",
+    )
+    f.set_defaults(func=cmd_fetch)
+
+    v = sub.add_parser("verify-file", help="check a model file against its sheet")
+    v.add_argument("--sheet", type=Path, required=True)
+    v.add_argument("--file", type=Path, required=True)
+    v.set_defaults(func=cmd_verify_file)
+
+    r = sub.add_parser("verify-runtime", help="check a downloaded llama.cpp archive")
+    r.add_argument("--archive", type=Path, required=True)
+    r.set_defaults(func=cmd_verify_runtime)
+
+    c = sub.add_parser("check", help="run the checks of design 9.7 and write a report")
+    c.add_argument("--server", type=Path, required=True, help="the llama-server program")
+    c.add_argument("--sheet", type=Path, required=True)
+    c.add_argument("--file", type=Path, required=True, help="the model file")
+    c.add_argument("--out", type=Path, default=Path("reports"))
+    c.add_argument(
+        "--gpu-layers",
+        type=int,
+        default=None,
+        help="layers on the graphics chip (0: processor only)",
+    )
+    c.add_argument("--label", default="", help="a short word for the report's name")
+    c.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
+    c.set_defaults(func=cmd_check)
+
+    m = sub.add_parser("compare", help="compare two check results")
+    m.add_argument(
+        "--mode",
+        choices=["quant", "backend"],
+        required=True,
+        help="quant: quantised (first) against BF16 (second); backend: graphics "
+        "chip (first) against processor (second)",
+    )
+    m.add_argument("first", type=Path)
+    m.add_argument("second", type=Path)
+    m.add_argument("--out", type=Path, default=Path("reports"))
+    m.set_defaults(func=cmd_compare)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        code: int = args.func(args)
+    except SheetError as err:
+        print(f"decision-bench: {err}", file=sys.stderr)
+        return 2
+    return code

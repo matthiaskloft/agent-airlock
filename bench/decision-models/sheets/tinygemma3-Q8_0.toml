@@ -1,0 +1,29 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "tinygemma3-Q8_0"
+repository = "ggml-org-dev/tinygemma3-GGUF"
+commit = "c2b2bd4f9472312bc448f29abeeb3af76ec00df5"
+file = "tinygemma3-Q8_0.gguf"
+size = 47227552
+sha256 = "7566ae7219c93ea2ecc692a931ee122d30c55261d0e2c3347acb8b939d2e9abd"
+quantisation = "Q8_0"
+licence = "WTFPL"
+licence_source = "card only (the repository has no licence file)"
+kind = "ordinary"
+test_only = true
+note = "A tiny chat model used by the llama.cpp test suite, not a useful model. CI only."
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 1024
+context_measured = false
+batch = 512
+ubatch = 512
+flags = []
+
+[verified_with]
+# Filled in by the owner after a run in which every check passed on the pinned build.
+build = ""
+date = ""

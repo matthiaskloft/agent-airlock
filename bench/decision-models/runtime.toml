@@ -1,0 +1,36 @@
+# The one pinned llama-server build (llama.cpp, MIT licence).
+# Sizes and SHA-256 hashes are the ones GitHub stores for the release assets (read 2026-12-21).
+# The tool never downloads these files: `decision-bench fetch --dry-run --runtime` prints this.
+
+schema = 1
+project = "ggml-org/llama.cpp"
+tag = "b13559"
+commit = "6a72ead8115d17ffe8d37bd32d49cd1135548f96"
+
+# The decision types this build reads from a model file's `<architecture>.decision.type`
+# (common/common.cpp, COMMON_DECISION_TYPE_NAMES, at the tag above). The build stores no
+# protocol version number of its own: a type name is what it implements.
+decision_types = [
+    "openjev", "lev", "kev", "nimble", "laya", "clef", "pplx-decider", "vllm-decision2",
+    "vllm-d3", "lfm2-d1", "lfm2-d1-omni", "granite-switch", "h2o-lightning",
+    "nvidia-nemotron-decision", "openbmb-minicpm-ocr-jev", "lfm3-d1", "lfm3-d1-omni",
+    "cloudflare-clef-omni",
+]
+
+[[asset]]
+use = "Linux, processor (CI and the data room)"
+name = "llama-b13559-bin-ubuntu-x64.tar.gz"
+size = 24812690
+sha256 = "d631ae492143ce7c059d2625c33a729a91aa22a75b2c14392dee2ccea6b79ecb"
+
+[[asset]]
+use = "Windows, processor (the reference on the laptop)"
+name = "llama-b13559-bin-win-cpu-x64.zip"
+size = 27737702
+sha256 = "12006875947be52fd210d0b764162e86838ad7624d6e837f9978f5da8a8c8344"
+
+[[asset]]
+use = "Windows, graphics chip through Vulkan (the laptop)"
+name = "llama-b13559-bin-win-vulkan-x64.zip"
+size = 31118973
+sha256 = "4d21c498e36e6ae685ad5a42deffb3b1824957e4fce7b522069fa341ee137031"
