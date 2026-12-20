@@ -1089,10 +1089,10 @@ def test_the_home_behind_the_boot_script_is_checked(
 
 def test_the_boot_script_mounts_the_home_last() -> None:
     text = agent_room.BOOT_SCRIPT.decode()
-    stop = text.index(f"python3 -I -c '{agent_room.STOP_AGENT}' || exit 1")
+    stop = text.index(f"python3 -I -c '{agent_room.STOP_AGENT}' || fail ")
     mount = text.index(f"mount --bind {agent_room.DATA_PATH} {agent_room.HOME_PATH}")
     assert text.index("nft list table inet airlock_agent") < stop < mount
-    assert text.index('! mountpoint -q "$m" || exit 1') < stop
+    assert text.index('! mountpoint -q "$m" || fail ') < stop
     assert mount < text.index(f": > {agent_room.READY_PATH}")
     assert "'" not in agent_room.STOP_AGENT
     compile(agent_room.STOP_AGENT, "stop", "exec")
@@ -1247,7 +1247,11 @@ def test_net_script_refuses_this_starts_public_networks_and_keeps_only_safe_reso
 
 def test_the_boot_script_stops_when_a_rule_load_fails_or_the_rules_are_absent() -> None:
     boot = agent_room.BOOT_SCRIPT.decode()
-    assert f"nft -f {agent_room.NFT_PATH} || exit 1\n" in boot
-    assert f"then nft -f {agent_room.NET_PATH} || exit 1; fi" in boot
+    assert f"nft -f {agent_room.NFT_PATH} || fail " in boot
+    assert f"then nft -f {agent_room.NET_PATH} || fail " in boot
     gate = boot[boot.index("nft list table") : boot.index(agent_room.READY_PATH)]
-    assert f"grep -qF 'meta skuid {AGENT_UID} jump agent' || exit 1" in gate
+    assert f"grep -qF 'meta skuid {AGENT_UID} jump agent' || fail " in gate
+    # Every failure names itself in the boot log, then stops before the marker.
+    assert f"exec 2>{agent_room.BOOT_LOG}\n" in boot
+    assert 'fail() { echo "airlock-agent-boot: $1" >&2; exit 1; }' in boot
+    assert "|| exit 1" not in boot.split("exec 2>", 1)[1].replace("raise SystemExit(1)", "")

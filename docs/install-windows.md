@@ -171,7 +171,8 @@ with no `.wslconfig` change (the owner's other WSL use stays untouched):
 - **One fixed `[boot] command`** in its `wsl.conf`: WSL runs `/usr/local/sbin/airlock-agent-boot`
   as root at every start of the instance. The script loads the network rules
   (`nft -f /etc/airlock-agent.nft`; a failed load stops the script, and before the marker it
-  checks the loaded table holds the agent's rules, not only that a table exists), copies the resolver file (below), adds this start's own
+  checks the loaded table holds the agent's jump, not only that a table exists; a failure is
+  written to `/run/airlock-agent-boot.log`), copies the resolver file (below), adds this start's own
   networks and resolvers to the rules (next points but one), then unmounts `/tmp/.X11-unix`, `/mnt/wslg` (with
   everything under it), `/mnt/wsl`, `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (`umount -R
   -l`, repeated while the path is still a mount point). Ubuntu's `/etc/resolv.conf` links to

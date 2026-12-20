@@ -127,6 +127,11 @@ jobs:
           wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/python3 -I -c "import socket; socket.create_connection(('github.com', 443), 10).close(); print('internet reachable')"
           wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/python3 -I -c "import socket; socket.create_connection(('1.1.1.1', 443), 10).close(); print('internet by address reachable')"
           "agent resolv.conf, addresses and routes:"; wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "ls -l /etc/resolv.conf; cat /etc/resolv.conf; ip -br addr; ip route; ip -6 route"
+      - name: The agent instance's boot log (information; empty when the boot script succeeded)
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "cat /run/airlock-agent-boot.log 2>/dev/null; nft list table inet airlock_agent 2>&1 | head -40"
       - name: Doctor (the runner keeps WSL's shares and they must be found; all else ok)
         if: always()
         shell: pwsh
@@ -221,6 +226,11 @@ jobs:
             "== the same without the setting, for comparison"
             wsl.exe -d $r -u root --exec /bin/sh -c "mountpoint /usr/lib/wsl/drivers; mountpoint /usr/lib/wsl/lib; mountpoint /mnt/wslg; ls /dev/dxg 2>&1"
           }
+      - name: The agent instance's boot log (information; empty when the boot script succeeded)
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "cat /run/airlock-agent-boot.log 2>/dev/null; nft list table inet airlock_agent 2>&1 | head -40"
       - name: Doctor after a cold start with the agent instance first
         if: always()
         shell: pwsh

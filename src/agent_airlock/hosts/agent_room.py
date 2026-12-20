@@ -34,6 +34,7 @@ BOOT_PATH = "/usr/local/sbin/airlock-agent-boot"
 SHELL_PATH = "/usr/local/sbin/airlock-agent-shell"
 # Written by the boot script, last, only once the rules are loaded and every closed mount is
 # gone. /run is a tmpfs WSL mounts anew at every start of the instance, root's (0755).
+BOOT_LOG = "/run/airlock-agent-boot.log"
 READY_PATH = "/run/airlock-agent-ready"
 # The boot script's copy of WSL's resolver file (see BOOT_SCRIPT).
 RESOLV_COPY = "/run/airlock-agent-resolv.conf"
@@ -238,7 +239,10 @@ BOOT_SCRIPT = (
     "# Written by agent-airlock install. WSL runs it as root at every start of this instance\n"
     "# ([boot] command in /etc/wsl.conf). Changing it can undo the isolation.\n"
     "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
-    f"nft -f {NFT_PATH} || exit 1\n"
+    f"# What failed: {BOOT_LOG} (root's; /run is new at every start).\n"
+    f"exec 2>{BOOT_LOG}\n"
+    'fail() { echo "airlock-agent-boot: $1" >&2; exit 1; }\n'
+    f"nft -f {NFT_PATH} || fail 'the rules did not load'\n"
     "# /etc/resolv.conf links to /mnt/wsl/resolv.conf, which WSL writes into the shared tmpfs\n"
     "# (observed): keep a copy, and put it back into this instance's own /mnt/wsl afterwards.\n"
     "# Every user of every instance can write there: only a regular file, never a link, at most\n"
@@ -246,8 +250,8 @@ BOOT_SCRIPT = (
     "# Opened once, without following a link or blocking on a pipe, checked on that descriptor.\n"
     f"python3 -I -c '{RESOLV_FILTER}'\n"
     "# DNS only to the resolvers found, and this start's own networks refused (NET_SCRIPT).\n"
-    f"python3 -I -c '{NET_SCRIPT}' > {NET_PATH} || exit 1\n"
-    f"if [ -s {NET_PATH} ]; then nft -f {NET_PATH} || exit 1; fi\n"
+    f"python3 -I -c '{NET_SCRIPT}' > {NET_PATH} || fail 'the networks could not be read'\n"
+    f"if [ -s {NET_PATH} ]; then nft -f {NET_PATH} || fail 'the networks did not load'; fi\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     "  n=0\n"
     '  while mountpoint -q "$m" && [ "$n" -lt 20 ]; do\n'
@@ -262,17 +266,20 @@ BOOT_SCRIPT = (
     "# WSL starts the first session while this script still runs (observed: the first command\n"
     "# after a start saw every share mounted and no rules). The agent user's shell waits for the\n"
     "# marker, written only if everything above holds: a failure leaves sessions refused.\n"
-    f"nft list table inet airlock_agent | grep -qF 'meta skuid {AGENT_UID} jump agent' || exit 1\n"
-    "nft list table inet airlock_agent | grep -qF 'meta nfproto ipv6 reject' || exit 1\n"
+    # nft lists a rule as written, except that it leaves out a match a later statement implies
+    # (observed: the IPv6 refusal is not listed as written), so only the jump is looked for.
+    f"nft list table inet airlock_agent | grep -qF 'meta skuid {AGENT_UID} jump agent'"
+    " || fail 'the rules are not loaded'\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
-    '  ! mountpoint -q "$m" || exit 1\n'
+    '  ! mountpoint -q "$m" || fail "$m is still mounted"\n'
     "done\n"
     "# Only now what the agent works with: every process of the agent user (started during the\n"
     "# gap) is stopped, then its home is mounted. Before this step HOME_PATH is an empty folder\n"
     "# of root's, and the data lies in a folder of root's (0700) the agent user cannot pass.\n"
-    f"python3 -I -c '{STOP_AGENT}' || exit 1\n"
-    f"mountpoint -q {HOME_PATH} || mount --bind {DATA_PATH} {HOME_PATH} || exit 1\n"
-    f"mountpoint -q {HOME_PATH} || exit 1\n"
+    f"python3 -I -c '{STOP_AGENT}' || fail 'the processes of the agent user did not stop'\n"
+    f"mountpoint -q {HOME_PATH} || mount --bind {DATA_PATH} {HOME_PATH}"
+    " || fail 'the home could not be mounted'\n"
+    f"mountpoint -q {HOME_PATH} || fail 'the home is not mounted'\n"
     f": > {READY_PATH}\n"
     "exit 0\n"
 ).encode("ascii")
