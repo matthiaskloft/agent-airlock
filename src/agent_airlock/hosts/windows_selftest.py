@@ -663,11 +663,23 @@ def agent_checks(
     note("the agent instance's boot script: " + ("finished" if ready else "not finished"))
     note(mounts_note(host, name, user))
 
-    def host_addresses() -> list[str]:
+    def host_addresses() -> list[str] | None:
         found = windows.host_interfaces(run, env)
-        addresses = [str(i.ip) for i in found or [] if not i.ip.is_link_local]
-        note("the Windows host's addresses: " + (", ".join(addresses) or "none found"))
+        if found is None:
+            note("the Windows host's addresses: cannot be read (Get-NetIPAddress)")
+            return None
+        addresses = [str(i.ip) for i in found if not i.ip.is_link_local]
+        note("the Windows host's addresses: " + ", ".join(addresses))
         return addresses
+
+    def windows_host() -> Result:
+        addresses = host_addresses()
+        if addresses is None:
+            # Unknown addresses are not an empty list: one not tried could be reachable.
+            return not_run(
+                AGENT_NAMES[10], "the Windows host's addresses cannot be read (Get-NetIPAddress)"
+            )
+        return windows_host_check(host, name, user, note, listen, addresses)
 
     return [
         *gated(AGENT_NAMES[:1], lambda: drives_check(host, name, user, checks, note)),
@@ -688,7 +700,7 @@ def agent_checks(
         ),
         *gated(
             AGENT_NAMES[10:11],
-            lambda: windows_host_check(host, name, user, note, listen, host_addresses()),
+            windows_host,
         ),
         *gated(AGENT_NAMES[11:12], lambda: nnp_check(host, name, user, note)),
     ]

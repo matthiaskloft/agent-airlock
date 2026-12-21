@@ -1019,3 +1019,15 @@ def test_the_off_host_ipv6_attempt_must_be_refused_where_ipv6_is_routed() -> Non
     statuses = run_windows(room=Room(), reasons=reasons)
     assert statuses["agent_no_local_listener"] == "ok"
     assert "no IPv6 route" in reasons["agent_no_local_listener"]
+
+
+def test_unreadable_windows_addresses_make_the_windows_host_check_not_run() -> None:
+    """Codex, round 9: a failed Get-NetIPAddress is not an empty list of addresses."""
+
+    def no_addresses(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return CommandResult(1, b"", b"") if argv == ADDRESSES_ARGV else None
+
+    reasons: dict[str, str] = {}
+    statuses = run_windows(no_addresses, reasons=reasons)
+    assert statuses["agent_no_windows_host"] == "not_run"
+    assert "Get-NetIPAddress" in reasons["agent_no_windows_host"]
