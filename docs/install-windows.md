@@ -446,6 +446,12 @@ restarted; and after the restart. It must say `started` (or `interop_live`) in t
 writing `wsl.conf` (`wsl --terminate`), so the second state arises only from a hand edit.
 The self-test notes the WSL version against the one the probe was last confirmed on (`3.0.5`).
 
+Nobody has to watch for WSL changing under the kit. The Windows job runs weekly on GitHub's
+current WSL, live test included, and `wsl-drift` checks WSL's source weekly. A failure of
+either weekly run opens an issue (or comments on the open one). So does a live test that
+passes on a WSL newer than the recorded one: that is the evidence to record it
+(`windows_probe.CONFIRMED_WSL` and `.github/wsl_source.json`).
+
 Before the checks the self-test prints `info` lines, which are not checks: the agent
 instance's mounts that are not on the allow-list, the drive script's answer, the `/mnt/wsl`
 attempts, each launch's verdict, exit code and duration with the last lines of its standard

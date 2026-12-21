@@ -72,6 +72,10 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      wsl_version: ${{ steps.states.outputs.wsl_version }}
+      newer: ${{ steps.states.outputs.newer }}
+      passed: ${{ steps.states.outputs.passed }}
     env:
       PYTHONUTF8: "1"
       # Pinned: Ubuntu 24.04 WSL root file system of 2024-04-23; hash from Canonical's SHA256SUMS
@@ -171,6 +175,7 @@ jobs:
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
           --image (uv run python .github/runner_ci.py image-id id)
       - name: The launch probe in both states (interop on; switched off but not restarted; restarted)
+        id: states
         if: always()
         shell: pwsh
         # Must say started where interop is on in the running instance and refused only after
@@ -304,3 +309,39 @@ jobs:
           "== airlock clear (forwarded), then the output area"
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" clear; "clear exit $LASTEXITCODE"
           wsl.exe -d $r -u runner --exec /bin/ls -la /srv/airlock/out
+
+  alert:
+    # The weekly run is the check that the kit still works on GitHub's current WSL and Windows.
+    # Nobody watches it, so its outcome becomes an issue: a failure, or the launch probe passing
+    # its live test on a WSL newer than the one it was last confirmed on (to record).
+    name: Open or update an issue for the weekly run
+    needs: windows-install
+    if: >-
+      always() && github.event_name == 'schedule' && (needs.windows-install.result == 'failure'
+      || (needs.windows-install.outputs.passed == 'true' && needs.windows-install.outputs.newer == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RESULT: ${{ needs.windows-install.result }}
+      WSL_VERSION: ${{ needs.windows-install.outputs.wsl_version }}
+    steps:
+      - name: Open or update the issue
+        run: |
+          set -eu
+          if [ "$RESULT" = failure ]; then
+            title="Weekly Windows run failed: the kit on GitHub's current WSL needs a look"
+            body="The weekly run of the Windows half for real failed (WSL $WSL_VERSION): $RUN_URL. If the launch probe's live test (probe_states.py) failed, WSL may have changed how it refuses; re-read src/agent_airlock/hosts/windows_probe.py against .github/wsl_source.json."
+          else
+            title="Launch probe passed on a newer WSL: record it"
+            body="The launch probe's live test passed on WSL $WSL_VERSION, newer than the one recorded: $RUN_URL. If .github/wsl_drift.py also passes, record it: windows_probe.CONFIRMED_WSL and confirmed_wsl_version in .github/wsl_source.json."
+          fi
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

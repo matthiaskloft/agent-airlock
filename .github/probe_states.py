@@ -22,6 +22,7 @@ import sys
 from agent_airlock.hosts import windows_probe as wp
 from agent_airlock.hosts.command import RealHost
 from agent_airlock.hosts.windows import wsl_exec
+from agent_airlock.hosts.windows_install import parse_wsl_version
 
 NAME = "airlock-probe-states"
 USER = "trial"
@@ -46,6 +47,31 @@ def judge(verdicts: dict[str, str], marker: dict[str, bool]) -> list[str]:
     if marker.get("C", True):
         wrong.append("state C did not run in a new start of the instance")
     return wrong
+
+
+def version_lines(found: tuple[int, int, int] | None, passed: bool) -> list[str]:
+    """For the workflow (GITHUB_OUTPUT): the WSL version this ran on, whether it is newer than the
+    one the probe was last confirmed on, and whether the run passed. A pass on a newer version
+    is evidence to record (windows_probe.CONFIRMED_WSL, .github/wsl_source.json)."""
+    here = "unknown" if found is None else "{}.{}.{}".format(*found)
+    newer = found is not None and found > wp.CONFIRMED_WSL
+    return [
+        f"wsl_version={here}",
+        f"newer={'true' if newer else 'false'}",
+        f"passed={'true' if passed else 'false'}",
+    ]
+
+
+def report(passed: bool) -> None:
+    done = run("wsl.exe", "--version")
+    found = parse_wsl_version(done.stdout) if done.returncode == 0 else None
+    lines = version_lines(found, passed)
+    confirmed = "{}.{}.{}".format(*wp.CONFIRMED_WSL)
+    print(f"WSL version {lines[0].partition('=')[2]} (the probe was last confirmed on {confirmed})")
+    target = os.environ.get("GITHUB_OUTPUT")
+    if target:
+        with open(target, "a", encoding="utf-8") as out:
+            out.write("".join(f"{line}\n" for line in lines))
 
 
 def run(*argv: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
@@ -116,6 +142,7 @@ def main(argv: list[str]) -> int:
         print(f"wrong: {line}")
     if not wrong:
         print("the probe refuses only where interop is off in the running instance")
+    report(not wrong)
     return 1 if wrong else 0
 
 
