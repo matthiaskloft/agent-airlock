@@ -54,10 +54,15 @@ class Settings:
 
     output_size: int  # bytes, from [run] output_size
     output_entries: int  # from [run] output_entries
-    wheel: str  # file name of the kit's wheel, pinned in airlock.toml
+    wheel: str  # file name of the kit's wheel, pinned in the owner's pins file
     wheel_sha256: str
     wheel_data: bytes | None  # its bytes, checked against the pin; None: not given (dry run)
     config_text: bytes  # the project's airlock.toml, installed as the runner's fixed config
+    # The bytes of the owner's pins file, as read from its trusted place. On a plain Linux
+    # machine that place is PINS_PATH itself, so nothing is written; in the runner instance of
+    # a Windows host they are installed there, so that doctor and the self-test inside it
+    # compare against the same pins.
+    pins_text: bytes
 
     def expected(self) -> linux.Expected:
         return linux.Expected(self.output_size, self.output_entries, self.wheel, self.wheel_sha256)
@@ -70,7 +75,11 @@ def check_settings(settings: Settings) -> None:
         raise InstallRefusedError("the pinned wheel SHA-256 is not valid")
     data = settings.wheel_data
     if data is not None and hashlib.sha256(data).hexdigest() != settings.wheel_sha256:
-        raise InstallRefusedError("the wheel file does not have the pinned SHA-256")
+        # Both are 64 hex digits (the pin was checked above): nothing of the file is printed.
+        raise InstallRefusedError(
+            f"the wheel file has SHA-256 {hashlib.sha256(data).hexdigest()}, not the pinned"
+            f" {settings.wheel_sha256}"
+        )
     if not 1 <= settings.output_entries <= 10**9:
         raise InstallRefusedError("output_entries is not allowed")
 
@@ -115,6 +124,32 @@ def _own(target: Target, path: str, mode: str, owner: str = "root") -> list[Step
         ),
         Step(
             f"set the mode of {path} to {mode}", target.root("chmod", mode, path), target.instance
+        ),
+    ]
+
+
+def pins_steps(target: Target, data: bytes, title: str) -> list[Step]:
+    """Create the pins file with its folder, root's and writable by root alone. The folder is
+    made only if it is missing, and the file only if nothing is at its place (dd conv=excl).
+
+    While the file is written the folder is closed to everyone but root (mode 0700), so that
+    no other account can open the new file before its owner and mode are set: an open handle
+    would outlive the chmod. dd creates the file under root's umask, which is not relied on.
+    """
+    folder = ("install", "-d", "-m", "0700", "-o", "root", "-g", "root", linux.PINS_DIR)
+    return [
+        Step(
+            "make the folder of the owner's pins file",
+            target.root(*folder),
+            target.instance,
+            unless=target.root("test", "-d", linux.PINS_DIR),
+        ),
+        *_own(target, linux.PINS_DIR, "0700"),
+        *_write(target, title, linux.PINS_PATH, data),
+        Step(
+            f"set the mode of {linux.PINS_DIR} to 0755",
+            target.root("chmod", "0755", linux.PINS_DIR),
+            target.instance,
         ),
     ]
 
@@ -330,7 +365,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
     uid: int | str = "<uid>"
     gid: int | str = "<gid>"
     page = ASSUMED_PAGE
-    unit_missing = config_missing = launcher_missing = True
+    unit_missing = config_missing = launcher_missing = pins_missing = True
     kit_missing = wheel_missing = True
     pin = linux.kit_pin(settings.wheel, settings.wheel_sha256)
     if fresh:
@@ -368,6 +403,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                 )
         kit_missing = _read_state(host, target, linux.KIT_PIN_PATH, pin)
         config_missing = _read_state(host, target, linux.CONFIG_PATH, settings.config_text)
+        pins_missing = _read_state(host, target, linux.PINS_PATH, settings.pins_text)
         launcher_missing = _read_state(host, target, linux.LAUNCHER, linux.launcher())
         wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
         code = host.run(list(root("test", "-e", wheel_path))).returncode
@@ -513,6 +549,10 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                 settings.config_text,
             ),
         ]
+    if pins_missing:
+        plan.steps += pins_steps(target, settings.pins_text, "install a copy of the pins file")
+    else:
+        plan.notes.append(f"{linux.PINS_PATH} is in place; kept")
     if launcher_missing:
         plan.steps += _write(
             target, "install the launcher", linux.LAUNCHER, linux.launcher(), "0755"

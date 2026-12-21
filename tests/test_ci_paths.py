@@ -20,7 +20,7 @@ def test_every_wsl_side_path_is_filtered_and_named_in_agents_md() -> None:
     for name in ("windows*.py", "agent_room.py", "plan.py", "command.py"):
         assert f"src/agent_airlock/hosts/{name}" in paths
         assert f"`hosts/{name}`" in agents
-    for name in ("selftest.py", "cli.py"):
+    for name in ("selftest.py", "cli.py", "pins.py"):
         assert f"src/agent_airlock/{name}" in paths
         assert f"`{name}`" in agents
     assert ".github/workflows/wsl-trial.yml" in paths

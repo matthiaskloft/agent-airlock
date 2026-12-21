@@ -59,24 +59,28 @@ log_size = "1m"                       # [1-9][0-9]{0,5}[kmg], 1k to 1m; bytes ke
 [image]
 digests = ["sha256:<64 hex>"]         # approved images; may be empty
 
+[hosts]
+kit = "kit-0.1.0"                     # optional; names a [kit.<name>] entry of the owner's
+                                      # pins file (section 1.1); install and provision refuse
+                                      # without it
+
 [hosts.windows]
 agent_distribution = "airlock-agents-nodata"
 runner_distribution = "airlock-runner-offline"
 agent_user = "agent"
 runner_user = "runner"
-
-[hosts.windows.image]                 # optional; `install` refuses to create without it
-name = "invented-linux"               # [a-z0-9][a-z0-9._-]{0,63}
-url = "https://images.example.org/invented-linux.tar"  # https, lower-case host, no query
-sha256 = "<64 lower-case hex>"
+image = "invented-linux"              # optional; names an [image.<name>] entry of the pins
+                                      # file; `install` refuses to create without it
 
 [hosts.linux]                         # optional; the runner user of `airlock provision`
 user = "runner"
-
-[hosts.kit]                           # optional; install and provision refuse without it
-wheel = "agent_airlock-0.1.0-py3-none-any.whl"   # agent_airlock-<version>-py3-none-any.whl
-sha256 = "<64 lower-case hex>"
 ```
+
+This file holds no hash and no download address of anything `install` trusts: an agent may edit
+it. `[hosts] kit` and `[hosts.windows] image` are names matching `[a-z0-9][a-z0-9._-]{0,63}`,
+and the pins themselves live in the owner's pins file (section 1.1). A table `[hosts.kit]` or
+`[hosts.windows.image]` (the form before the pins moved) is refused with a message that says
+so; nothing in it is read.
 
 Every key of `[export]` and of `[run]` is required and has no default: each value is the
 project's (the data owner's) decision. `templates/airlock.toml` is a commented starting point with suggested values;
@@ -103,13 +107,9 @@ check, has another one (section 9).
 (section 9), and once it is enforced it is the brake on differencing between exports. `[image]`
 and `[hosts.windows]` are optional (`digests` defaults to empty; with no digest, no run can be
 recorded or pass `check`). The two distribution names must differ also when case is ignored (WSL ignores
-it); neither user may be `root`. `[hosts.windows.image]` is optional inside `[hosts.windows]`;
-if present, all three keys are required: `url` matches
-`https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/+-]{1,1000}`.
-Each of `[hosts.windows]`, `[hosts.linux]` and `[hosts.kit]` is optional; inside each, every key
-is required. `[hosts.linux] user` follows the user pattern and is not `root`. `[hosts.kit]` pins
-the wheel of this kit that is installed in the runner host: `wheel` matches
-`agent_airlock-[0-9][0-9A-Za-z.+]{0,40}-py3-none-any[.]whl` (no path part).
+it); neither user may be `root`. `image` is optional inside `[hosts.windows]`; its four other
+keys are required. Each of `[hosts.windows]` and `[hosts.linux]` is optional.
+`[hosts.linux] user` follows the user pattern and is not `root`.
 Interface, module `agent_airlock.config`:
 
 ```python
@@ -127,27 +127,19 @@ class RunSettings:
     # no defaults: code cannot build settings without stating every limit
 
 @dataclass(frozen=True)
-class WindowsImage:
-    name: str; url: str; sha256: str
-
-@dataclass(frozen=True)
 class WindowsHost:
     agent_distribution: str; runner_distribution: str; agent_user: str; runner_user: str
-    image: WindowsImage | None = None
+    image: str | None = None                    # the name of a pins entry
 
 @dataclass(frozen=True)
 class LinuxHost:
     user: str = "runner"
 
 @dataclass(frozen=True)
-class KitPin:
-    wheel: str; sha256: str
-
-@dataclass(frozen=True)
 class Config:
     name: str; export: ExportRules; runs_per_day: int; run: RunSettings
     image_digests: tuple[str, ...]; windows: WindowsHost
-    linux: LinuxHost = LinuxHost(); kit: KitPin | None = None
+    linux: LinuxHost = LinuxHost(); kit: str | None = None   # the name of a pins entry
 
 def load_config(path: Path) -> Config: ...      # raises ConfigError
 def settings_text(rules: ExportRules) -> str: ...
@@ -166,6 +158,134 @@ policy. The upper bounds make sure that no limit is set so high that it is switc
 effect: 256 GiB of memory, 4096 processes, 64 CPUs, one day, 1 GiB of output and 1 MiB of kept
 messages per stream. The runner also refuses memory or CPUs above what the host has.
 `limit_problem` is the one check used by both the configuration and the runner.
+
+### 1.1 The owner's pins file
+
+The distribution image the instances are made from and the wheel of the kit are pinned by
+their SHA-256 in one file per host, outside every project, that only the administrator may
+write. `install`, `provision`, `doctor` and `selftest` read pins nowhere else.
+
+| Host | The file | May write |
+|---|---|---|
+| Windows | `pins.toml` in the folder `agent-airlock` of the machine's program-data folder (usually `C:\ProgramData\agent-airlock\pins.toml`). The folder is asked from Windows' known-folder table, not from an environment variable | Administrators and SYSTEM |
+| Linux, and inside the runner instance of a Windows host | `/etc/agent-airlock/pins.toml` | root |
+
+```toml
+[image.invented-linux]                # any number of entries; the name: [a-z0-9][a-z0-9._-]{0,63}
+url = "https://images.example.org/invented-linux.tar"   # https, lower-case host, no query
+sha256 = "<64 lower-case hex>"
+checksums = "https://images.example.org/SHA256SUMS"     # the vendor's own list of hashes
+
+[kit."kit-0.1.0"]
+wheel = "agent_airlock-0.1.0-py3-none-any.whl"          # agent_airlock-<version>-py3-none-any.whl
+sha256 = "<64 lower-case hex>"
+```
+
+UTF-8, at most 64 KiB, at most 32 entries of each kind. Only the tables `image` and `kit`; in
+every entry each key is required and no other is allowed. `url` and `checksums` match
+`https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/+-]{1,1000}`,
+`wheel` matches `agent_airlock-[0-9][0-9A-Za-z.+]{0,40}-py3-none-any[.]whl` (no path part).
+`checksums` is never fetched: the dry run of `install` prints it beside the pinned hash, for
+the owner to compare.
+
+**The file is read only if no other account could have written it.** Its place alone proves
+nothing, so the kit looks at who owns it and who may write it:
+
+- Linux: the file is opened once, without following a link; it must be a regular file, root's,
+  not writable by group or others (a POSIX access list that lets a named user write shows in
+  the group bits and is refused with them). Every folder from `/` down to its own must be a
+  folder (not a link), root's, and not writable by group or others. What is judged is the
+  opened file, and its bytes are read through the same descriptor.
+- Windows: the file is opened once (a link is opened itself, not followed) and its owner and
+  access list are read from that handle, as are its bytes. The file and its folder must be
+  owned by Administrators (`S-1-5-32-544`) or SYSTEM (`S-1-5-18`); an owner can always rewrite
+  the access list, whatever it says now. Every allowing entry for any other account may hold
+  only read, list and traverse rights; any other right (write, append, delete, change the
+  access list or the owner, a generic write or all) refuses the file. A missing access list
+  (everyone may do everything) and an entry of a kind other than allow or deny are refused.
+  The program-data folder itself must be owned by SYSTEM, Administrators or TrustedInstaller
+  and give no other account a right to delete or replace what is in it; that every user may
+  create new things beside the pins folder there is how Windows makes it, and changes nothing
+  in the pins folder.
+
+A refusal is one fixed code (`missing`, `owner_is_not_root`, `others_can_write`,
+`folder_others_can_write`, `owner_is_not_administrators`, ... : `pins.REASONS` has each with
+its text). `install` and `provision` then print `refused: pins: <code>: <text> (<path>)` before
+they read anything else of the host, and exit 1.
+
+Not checked: that the pins are right (the owner compares them with the vendor's list); what an
+administrator, root, or a program running as one of them wrote; on Windows, folders above the
+program-data folder, and whether the account that runs an agent is an administrator (then
+nothing here holds it back: run agents under an ordinary account, or inside the agent
+instance, which reaches no Windows file at all).
+
+**Creating it** is the owner's step before `install` or `provision`, as administrator:
+
+```text
+airlock pins --from <draft.toml>            a dry run: shows the place, the content, the hashes
+airlock pins --from <draft.toml> --apply    creates it after the typed confirmation `pins.toml`
+```
+
+On Windows the folder and the file are created with their owner and access list in the same
+call (owner Administrators; full access for Administrators and SYSTEM, read for Users; nothing
+inherited): there is no moment at which either is open to another account. From a window that
+is not elevated Windows refuses, and nothing is written. On Linux the command runs
+`install -d -m 0700 -o root -g root /etc/agent-airlock` (if the folder is missing), `chown
+root:root` and `chmod 0700` on the folder, `dd of=/etc/agent-airlock/pins.toml conv=excl`,
+`chown root:root` and `chmod 0644` on the file, and last `chmod 0755` on the folder, as root or
+through `sudo -n`. The folder is closed to every other account while the file is written, so
+that none can open the file before its owner and mode are set. If a step fails in between, the
+folder stays closed and the pins are refused as unreadable. The command never
+overwrites or repairs: a file with exactly the draft's bytes is kept, any other is refused.
+To change a pin, the administrator edits or replaces the file by hand. On a Windows host the
+Windows half installs a copy of the file inside the runner instance, where the kit's doctor and
+self-test read it under the Linux rules.
+
+**Reported** by `doctor` as `pins_owner_only` (`ok`, `missing`, or `wrong` with a `note` line
+giving the code) and, on Windows, `runner_pins_are_installed` (the copy in the runner instance
+is byte for byte this machine's file). The self-test reports `pins_owner_only` on Windows
+(owner and access list are read; no write is attempted, because the owner's window may be
+elevated) and `runner_pins_owner_only` on the runner host, where the calling user also tries
+to open the file for writing and must be refused.
+
+**Migration** from a configuration that pinned in `airlock.toml`:
+
+1. Move the values into a draft of the pins file: `[hosts.windows.image]` `name`, `url` and
+   `sha256` become `[image.<name>]` with `url`, `sha256` and a new `checksums`;
+   `[hosts.kit]` `wheel` and `sha256` become `[kit.<a name you choose>]`.
+2. In `airlock.toml` replace the two tables by `image = "<name>"` inside `[hosts.windows]` and
+   `kit = "<name>"` inside `[hosts]`.
+3. Run `airlock pins --from <draft> --apply` as administrator, then `install` or `provision`.
+
+An installation made before the pins moved holds the old configuration and an older kit, and
+neither is changed in place: remove it (the install guides, Removal) and install again. Keep
+the ledger folder if it holds entries you need.
+
+Interface, module `agent_airlock.pins`:
+
+```python
+class PinsError(Exception): ...                # the message is a fixed code
+
+@dataclass(frozen=True)
+class ImagePin:
+    name: str; url: str; sha256: str; checksums: str
+
+@dataclass(frozen=True)
+class KitPin:
+    name: str; wheel: str; sha256: str
+
+@dataclass(frozen=True)
+class Pins:
+    images: tuple[ImagePin, ...] = (); kits: tuple[KitPin, ...] = ()
+    def image(self, name: str | None) -> ImagePin | None: ...
+    def kit(self, name: str | None) -> KitPin | None: ...
+
+def parse_pins(data: bytes) -> Pins: ...       # raises PinsError
+def trusted_path() -> str: ...                 # where this host's file lies
+def read_trusted() -> bytes: ...               # only if trusted; raises PinsError
+def posix_problem(folders, file, *, owner=0) -> str | None: ...       # the Linux judgement
+def windows_problem(security: Security, role: str) -> str | None: ... # the Windows judgement
+```
 
 ## 2 Export: `export.tsv`
 
@@ -1049,7 +1169,8 @@ Module `agent_airlock.hosts.windows_install` (the Windows half):
 ```python
 def install(windows: WindowsHost, host: Host, out: Callable[[str], None],
             ask: Callable[[str], str], *, apply: bool, image_file: str | None,
-            instances_dir: str, settings: linux_install.Settings) -> int: ...
+            instances_dir: str, settings: linux_install.Settings,
+            image: pins.ImagePin | None) -> int: ...
             # 0 done or dry run, 1 refused, 2 a step failed
 def wsl_conf(default_user: str, *, systemd: bool = False) -> bytes: ...  # accepted by doctor
 def marker(name: str, role: str) -> bytes: ...     # /etc/agent-airlock-instance
@@ -1064,6 +1185,13 @@ def marker(name: str, role: str) -> bytes: ...     # /etc/agent-airlock-instance
   marker or not intact; a name that differs only in case; an existing instance folder; a missing
   pin; an image file without the pinned SHA-256. It checks the hash before the first change and
   again right before each import.
+- Before either reads anything else, the command line reads the owner's pins file from its one
+  place and refuses if it is missing, not valid, or could have been written by another account
+  (section 1.1). The dry run prints the file's place and SHA-256, the pinned image's address
+  and hash with the vendor's list to compare against, and the SHA-256 of the image file and of
+  the wheel it was given beside the pinned ones. The Linux half writes the bytes of the pins
+  file to `/etc/agent-airlock/pins.toml` of the runner host if they are not there (on a plain
+  Linux machine they are: it was read from there).
 
 Self-test: module `agent_airlock.selftest` and `agent_airlock.hosts.windows_selftest`:
 

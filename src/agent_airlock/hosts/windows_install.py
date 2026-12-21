@@ -22,7 +22,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import PureWindowsPath
 
-from agent_airlock.config import WindowsHost, WindowsImage
+from agent_airlock.config import WindowsHost
 from agent_airlock.hosts import agent_room, linux, linux_install, windows, windows_probe
 from agent_airlock.hosts.command import Host, display
 from agent_airlock.hosts.plan import (
@@ -37,6 +37,7 @@ from agent_airlock.hosts.plan import (
     run_steps,
 )
 from agent_airlock.hosts.windows import ALL_CHECK_NAMES, Check, CommandResult, wsl_exec
+from agent_airlock.pins import ImagePin
 
 __all__ = [
     "EXIT_OK",
@@ -207,7 +208,7 @@ def _instance_steps(
     role: str,
     folder: str,
     image_file: str,
-    image: WindowsImage,
+    image: ImagePin,
     probe: windows_probe.Probe | None = None,
 ) -> list[Step]:
     # The agent user gets the fixed uid its network rules narrow (hosts/agent_room.py), and no
@@ -404,8 +405,12 @@ def make_plan(
     image_file: str | None,
     instances_dir: str,
     environ: Mapping[str, str] | None = None,
+    image: ImagePin | None,
 ) -> Plan:
-    """Read the host and build the plan. Only read commands. Raises InstallRefusedError."""
+    """Read the host and build the plan. Only read commands. Raises InstallRefusedError.
+
+    `image` is the entry of the owner's pins file that the project names, or None if it names
+    none or the file has no such entry."""
     for name in (windows_host.agent_distribution, windows_host.runner_distribution):
         if windows._DISTRIBUTION_RE.fullmatch(name) is None:
             raise InstallRefusedError("an instance name is not allowed")
@@ -474,17 +479,23 @@ def make_plan(
 
     if not to_create:
         return plan
-    image = windows_host.image
     if image is None:
         raise InstallRefusedError(
-            "no image is pinned: [hosts.windows.image] with name, url and sha256 is required"
+            "no image is pinned: [hosts.windows] image must name an [image.<name>] entry of the"
+            " owner's pins file"
         )
     if _HEX64.fullmatch(image.sha256) is None or _IMAGE_NAME.fullmatch(image.name) is None:
         raise InstallRefusedError("the pinned image is not valid")
+    if _SAFE_URL.fullmatch(image.url) is None or _SAFE_URL.fullmatch(image.checksums) is None:
+        raise InstallRefusedError("the pinned image url is not allowed")
+    # What the owner compares before trusting the image: the pin, and the vendor's own list.
+    plan.notes += [
+        f"pinned image {image.name}: {image.url}",
+        f"its pinned SHA-256 is {image.sha256}; compare it with the vendor's own list at"
+        f" {image.checksums}",
+    ]
     if image_file is None:
         shown_file = "<image file>"
-        if _SAFE_URL.fullmatch(image.url) is None:
-            raise InstallRefusedError("the pinned image url is not allowed")
         # Every character of this line means the same in cmd.exe and in PowerShell: the url
         # and the file name hold only letters, digits and . _ ~ / : + -.
         plan.manual += [
@@ -500,9 +511,13 @@ def make_plan(
         digest = host.sha256(image_file)
         if digest is None:
             raise InstallRefusedError("the image file cannot be read")
+        if _HEX64.fullmatch(digest) is None:
+            raise InstallRefusedError("the image file cannot be read")
         if digest != image.sha256:
-            raise InstallRefusedError("the image file does not have the pinned SHA-256")
-        plan.notes.append(f"image file has the pinned SHA-256 {image.sha256}")
+            raise InstallRefusedError(
+                f"the image file has SHA-256 {digest}, not the pinned {image.sha256}"
+            )
+        plan.notes.append(f"image file {image_file} has SHA-256 {digest}, the pinned one")
         shown_file = image_file
     if not host.exists(instances_dir):
         # wsl.exe --import makes the instance's own folder but not a missing parent (observed
@@ -590,11 +605,17 @@ def install(
     instances_dir: str,
     settings: linux_install.Settings,
     environ: Mapping[str, str] | None = None,
+    image: ImagePin | None,
 ) -> int:
     """Dry run (default) or apply. Returns the exit code: 0 ok, 1 refused, 2 could not run."""
     try:
         plan = make_plan(
-            windows_host, host, image_file=image_file, instances_dir=instances_dir, environ=environ
+            windows_host,
+            host,
+            image_file=image_file,
+            instances_dir=instances_dir,
+            environ=environ,
+            image=image,
         )
         base, rest = linux_plans(windows_host, host, plan, settings)
     except InstallRefusedError as err:
@@ -620,7 +641,6 @@ def install(
     if plan.steps and image_file is None:
         out("refused: --apply needs --image-file with the pinned image")
         return EXIT_REFUSED
-    image = windows_host.image
     if image_file is not None and image is not None and host.sha256(image_file) != image.sha256:
         out("refused: the image file changed since it was checked; nothing was changed")
         return EXIT_REFUSED

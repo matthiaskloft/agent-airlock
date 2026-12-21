@@ -16,34 +16,98 @@ the output area, the kit, its configuration and the launcher there
 
 On Windows itself only `install`, `doctor` and the launcher remain. `airlock shape`, `check` and
 `ledger-verify` run inside the runner instance ([install-linux.md](install-linux.md#4-the-launcher-on-windows)).
-The names, the two users and the image come from `[hosts.windows]` in the project's
-`airlock.toml`.
+The names and the two users come from `[hosts.windows]` in the project's `airlock.toml`. The
+image and the kit's wheel are pinned in **your pins file**, which only an administrator may
+write (section 1); `airlock.toml` only names which entries to use.
 
 ## 1 Prerequisites
 
 - WSL 2.0.0 or later (`wsl.exe --version`). `install` refuses older or unreadable versions.
 - No instance with either name, unless it was made by `install` and is intact (section 6).
-- The kit's wheel pinned in `[hosts.kit]`, and `[run] output_size` and `output_entries`
-  ([install-linux.md](install-linux.md#2-prerequisites)).
+- `[run] output_size` and `output_entries` ([install-linux.md](install-linux.md#2-prerequisites)).
+- The kit's wheel (`uv build --wheel`).
 - A Linux root file system image (a `.tar` or `.tar.gz`, as `wsl.exe --import` takes it) of a
   Debian-family distribution that runs systemd and has Podman 4.3 or newer in its archive, for
-  example Ubuntu 24.04. Its source and SHA-256 are pinned in the configuration:
+  example Ubuntu 24.04. Choose the image and its hash yourself, from the distribution's own
+  release page. The kit's CI uses Canonical's Ubuntu 24.04 WSL root file system of 2024-04-23,
+  but that is not a recommendation.
+- Your pins file, which names both by their SHA-256.
+
+### The pins file: what install trusts, where no agent can change it
+
+The image's programs run as root in the new instances, and the wheel becomes the kit. So their
+hashes do not come from the project's `airlock.toml`, which an agent may edit, but from one
+file outside every project: `pins.toml` in the folder `agent-airlock` of the machine's
+program-data folder (usually `C:\ProgramData\agent-airlock\pins.toml`). Only Administrators
+and SYSTEM may write it; everyone may read it.
+
+Write a draft anywhere, for example `pins-draft.toml`:
 
 ```toml
-[hosts.windows.image]
-name = "invented-linux"                                  # [a-z0-9][a-z0-9._-]{0,63}
+[image.invented-linux]                                   # the name: [a-z0-9][a-z0-9._-]{0,63}
 url = "https://images.example.org/invented-linux.tar"    # https, no query, no user part
+sha256 = "<64 lower-case hex digits>"
+checksums = "https://images.example.org/SHA256SUMS"      # the vendor's own list of hashes
+
+[kit.my-kit]
+wheel = "agent_airlock-0.1.0-py3-none-any.whl"
 sha256 = "<64 lower-case hex digits>"
 ```
 
-Without this table `install` refuses to create anything. Choose the image and its hash
-yourself, from the distribution's own release page. The kit's CI uses Canonical's Ubuntu 24.04
-WSL root file system of 2024-04-23, but that is not a recommendation.
+Take each hash from its source yourself: the image's from the vendor's list, the wheel's from
+`(Get-FileHash <wheel> -Algorithm SHA256).Hash.ToLower()` on the wheel you built. Then, in a
+PowerShell window **started with "Run as administrator"**:
+
+```powershell
+uv run airlock pins --from pins-draft.toml
+```
+
+```powershell
+uv run airlock pins --from pins-draft.toml --apply
+```
+
+The first shows the place, the content and every hash and changes nothing. The second asks you
+to type `pins.toml` and creates the folder and the file, each with its owner (Administrators)
+and its access list from the first moment. From a window that is not elevated Windows refuses
+and nothing is written. This is the only step that needs an administrator's window; run
+`install` itself from your ordinary window, so that the instances belong to your own account.
+
+In the project's `airlock.toml`, name the two entries:
+
+```toml
+[hosts]
+kit = "my-kit"
+
+[hosts.windows]
+agent_distribution = "airlock-agents-nodata"
+runner_distribution = "airlock-runner-offline"
+agent_user = "agent"
+runner_user = "runner"
+image = "invented-linux"
+```
+
+`install`, `doctor` and `selftest` read the pins file only if no account but an
+administrator's could have written it: they check who owns the file and its folder and every
+entry of their access lists, not only where the file lies
+([formats.md](formats.md#11-the-owners-pins-file) has the exact rules). If the check fails,
+`install` prints `refused: pins: <reason>` and does nothing; it never repairs the file. A hash
+or address written into `airlock.toml` is refused, never used.
+
+- **To change a pin** (a new image, a new kit), edit or replace the file in an administrator's
+  window. The kit never overwrites it.
+- **What this does not cover:** a program running as administrator can write the file. Do not
+  run an agent in an elevated window or under an account that is an administrator without a
+  prompt. The agent instance reaches no Windows file at all.
+- **Coming from an earlier version** that pinned in `airlock.toml`: move the values as
+  [formats.md](formats.md#11-the-owners-pins-file) (Migration) shows. Instances made by that
+  version are not changed in place: remove them (section 7; keep the ledger if you need it)
+  and install again.
 
 ## 2 Download the image yourself
 
 `install` never downloads anything (the kit makes no network access). Download the file named
-in `url` into a folder of your choice, then compare its hash with the pin. Without
+in `url` into a folder of your choice, then compare its hash with the pin, and the pin with
+the vendor's own list (`checksums`): the dry run prints all of them side by side. Without
 `--image-file` the dry run prints this download line with the pinned url; the url may hold only
 letters, digits and `. _ ~ / : + -`, so the line means the same in `cmd.exe` and PowerShell:
 
@@ -64,9 +128,11 @@ refuses a file that does not match.
 uv run airlock install --image-file C:\Airlock\image.tar --wheel C:\Airlock\agent_airlock-0.1.0-py3-none-any.whl
 ```
 
-The dry run reads the host (`wsl.exe --version`, `wsl.exe --list --quiet`, and for instances
-that already exist their marker file and `doctor`), then prints every command it would run and
-every file it would write, in order. It changes nothing. Starting a command in a stopped instance
+The dry run first reads the pins file and prints its place and SHA-256 (or refuses). It then
+reads the host (`wsl.exe --version`, `wsl.exe --list --quiet`, and for instances
+that already exist their marker file and `doctor`), prints the pinned image's address and
+hash, the vendor's list to compare against, the SHA-256 of the image file and of the wheel you
+passed, and then every command it would run and every file it would write, in order. It changes nothing. Starting a command in a stopped instance
 starts that instance; that is the one change a read can cause, as with `doctor`.
 
 Without `--image-file` the dry run also prints the download command of section 2. It then
@@ -399,6 +465,12 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 | `gate_accepts_approved_export` | through the installed launcher, with the installed configuration: `airlock shape` gives a binding hash, `airlock approve` (with a typed `yes`) records the approval, the run is recorded with the library's `binding.record_run` (there is no `run` command yet), and `airlock check` accepts the export under that approval. The ledger is a temporary file in a folder the self-test makes, not `/var/lib/airlock` |
 | `secret_not_in_kit_output` | the export with the secret, written in the data zone, is refused by `airlock check`, and the secret is in none of: the standard output and error of every kit command the self-test ran, the ledger, the shape file, and what the secret's container printed (what `run_container` keeps) |
 | `ledger_verifies` | `airlock ledger-verify` passes the self-test's ledger and refuses a copy with a changed earlier line. A changed last line only gives another head, which only a head kept elsewhere would reveal |
+| `pins_owner_only` | (printed with the agent instance's checks) this machine's pins file passes the check of section 1: owned by Administrators or SYSTEM, and no other account may write it or its folder. Owner and access list are read; a write is not attempted, because your window may be elevated. No pins file is `not_run` |
+| `runner_pins_owner_only` | (with the runner part) inside the runner instance, the copy at `/etc/agent-airlock/pins.toml` is root's, in root's folders, writable by no one else, and the runner user's attempt to open it for writing is refused |
+
+`doctor` prints the same judgement as `pins_owner_only` (with a `note` line giving the reason
+when it is not `ok`) and, as `runner_pins_are_installed`, whether the copy inside the runner
+instance is byte for byte this machine's pins file.
 
 **The launch probe.** It is the host's own `%SystemRoot%\System32\whoami.exe` (harmless: it
 prints the user's name). Before use it must be a PE file of at most 1 MiB whose Authenticode
@@ -593,8 +665,10 @@ It does not show:
 - That the ledger and configuration an owner uses are out of the agent's reach, that `approve`
   is run only by a person, or that a `run` happened (there is no `run` command; the self-test
   records one through the library). It used a temporary ledger, not `/var/lib/airlock`.
-- That the project's `airlock.toml` is the installed one (see `project_config_is_installed`),
-  or that the pins in it were set by the owner rather than an agent.
+- That the project's `airlock.toml` is the installed one (see `project_config_is_installed`).
+- That the pins are the right ones. `pins_owner_only` shows that only an administrator could
+  have written the file. It does not show that its hashes are the vendor's (you compare
+  those), nor that no program ran as administrator.
 - Anything inside the image beyond `sh`, `cat`, `printf`, `grep`, `id` and `wget` behaving.
 - That it still holds later: a Windows update, a WSL update or a change by root can undo any
   of it. Run the self-test again after each.
@@ -622,6 +696,39 @@ Real hosts (CI):
   twice; doctor; the runner user's boundaries (kit, config and launcher not writable; output
   area and ledger writable; the launcher refuses a second `--config`); the self-test as the
   runner user with real rootless Podman.
+- **The pins file on Linux** (same job, before provisioning). An account without any
+  privilege, made there, stands for an agent's account. Each case below is refused with its
+  own code, after that account really wrote or replaced the file:
+  - the account's own file at the right place, with valid content and mode 0644
+    (`owner_is_not_root`);
+  - root's file, writable by others (`others_can_write`);
+  - root's file in a folder others may write (`folder_others_can_write`);
+  - a link in the file's place (`not_a_regular_file`), and no file at all (`missing`).
+
+  Then `airlock pins`. The dry run and a wrong confirmation create nothing. `--apply` creates
+  root's file, `provision` trusts it, a second run keeps it, and another draft is refused. The
+  account's attempts to append to the file, to create a file beside it and to remove it all
+  fail. After provisioning, the self-test's `runner_pins_owner_only` passes with the runner
+  user's refused attempt, and doctor reports the file as `wrong` once others may write it.
+- **The pins file on Windows** (`windows-install`, before install; `.github/pins_ci.py`). The
+  same, with a local account that is a member of Users only. The test logs it on and acts as
+  it for single file operations. Refused:
+  - no file, and a folder and file made the ordinary way at the right place;
+  - a freshly created file that the account was given the right to modify, and then wrote
+    (`others_can_write`);
+  - a freshly created file in a folder the account was given full access to, after it
+    replaced the file (`folder_others_can_write`);
+  - a file that the account owns (`owner_is_not_administrators`).
+
+  With the file as `airlock pins --apply` creates it (in CI's elevated session), `install`
+  trusts it, and Windows refuses the account's append, its replacement and its creation of a
+  file beside it. After install, doctor finds a changed copy in the runner instance
+  (`runner_pins_are_installed`). The unit tests on the same machine create the file in a
+  temporary folder and read its real owner and access list.
+  **Not tested on a real machine:** `airlock pins --apply` from a window that is not elevated
+  (CI has none; a unit test on a developer's machine showed `not_elevated` and nothing
+  written), the elevation prompt itself, a machine joined to a domain, and a program-data
+  folder that an administrator has changed.
 - **Windows trial** (`wsl-trial`, GitHub's Windows machine, WSL 3.0.5, kernel 6.18): WSL 2
   works there. Observed: `--import` makes the instance's own folder but needs its parent (exit
   4294967295, `Wsl/ERROR_PATH_NOT_FOUND`). `--exec` passes every argument unchanged, while `--`

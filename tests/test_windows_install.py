@@ -26,7 +26,7 @@ from wslprobe import (
     windows_side,
 )
 
-from agent_airlock.config import WindowsHost, WindowsImage
+from agent_airlock.config import WindowsHost
 from agent_airlock.hosts import agent_room, linux
 from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import windows_install as wi
@@ -38,6 +38,7 @@ from agent_airlock.hosts.windows import (
     CommandResult,
     doctor,
 )
+from agent_airlock.pins import ImagePin
 
 ENV = "/usr/bin/env"
 FIXED = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -47,8 +48,13 @@ RUNNER_D = "lab-runner"
 AGENT_U = "alice"
 RUNNER_U = "bob"
 SHA = "ab" * 32
-IMAGE = WindowsImage("invented-linux", "https://images.example.org/invented-linux.tar", SHA)
-HOST = WindowsHost(AGENT_D, RUNNER_D, AGENT_U, RUNNER_U, IMAGE)
+IMAGE = ImagePin(
+    "invented-linux",
+    "https://images.example.org/invented-linux.tar",
+    SHA,
+    "https://images.example.org/SHA256SUMS",
+)
+HOST = WindowsHost(AGENT_D, RUNNER_D, AGENT_U, RUNNER_U, IMAGE.name)
 DIR = "C:\\Airlock\\instances"
 IMAGE_FILE = "C:\\Downloads\\invented-linux.tar"
 CONFIRM = f"{AGENT_D} {RUNNER_D}"
@@ -56,6 +62,7 @@ CONFIRM = f"{AGENT_D} {RUNNER_D}"
 VERSION_OUT = u16("WSL-Version: 2.6.3.0\r\nKernelversion: 6.6.87.2-1\r\n")
 WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
 WHEEL_DATA = b"invented wheel bytes"
+PINS = b"[image.invented-linux]\n"
 SETTINGS = li.Settings(
     64 * 1024 * 1024,
     1000,
@@ -63,6 +70,7 @@ SETTINGS = li.Settings(
     hashlib.sha256(WHEEL_DATA).hexdigest(),
     WHEEL_DATA,
     b'[project]\nname = "lab"\n',
+    PINS,
 )
 
 
@@ -207,6 +215,7 @@ def run_install(
     windows: WindowsHost = HOST,
     instances_dir: str = DIR,
     settings: li.Settings = SETTINGS,
+    image: ImagePin | None = IMAGE,
 ) -> tuple[int, list[str], list[str]]:
     lines: list[str] = []
     asked: list[str] = []
@@ -227,6 +236,7 @@ def run_install(
         instances_dir=instances_dir,
         settings=settings,
         environ=ENVIRON,
+        image=image,
     )
     return code, lines, asked
 
@@ -408,7 +418,7 @@ def test_no_step_runs_without_apply_whatever_the_host() -> None:
 
 def test_unpinned_image_is_refused() -> None:
     host = make(World())
-    code, lines, _ = run_install(host, windows=replace(HOST, image=None))
+    code, lines, _ = run_install(host, image=None)
     assert code == 1
     assert "no image is pinned" in lines[-1]
     assert host.changing_calls() == []
@@ -417,7 +427,9 @@ def test_unpinned_image_is_refused() -> None:
 def test_mismatching_image_is_refused() -> None:
     host = make(World(), hashes={IMAGE_FILE: "cd" * 32})
     code, lines, _ = run_install(host, apply=True)
-    assert code == 1 and "pinned SHA-256" in lines[-1]
+    # Both hashes are shown: the one found and the pinned one.
+    assert code == 1
+    assert lines[-1] == f"refused: the image file has SHA-256 {'cd' * 32}, not the pinned {SHA}"
     assert host.changing_calls() == []
 
 
@@ -784,10 +796,28 @@ def test_download_line_is_safe_in_cmd_and_powershell() -> None:
 
 
 def test_unsafe_url_is_refused_before_printing() -> None:
-    windows = replace(HOST, image=replace(IMAGE, url="https://images.example.org/%USERNAME%/a"))
-    code, lines, _ = run_install(make(World()), image_file=None, windows=windows)
+    image = replace(IMAGE, url="https://images.example.org/%USERNAME%/a")
+    code, lines, _ = run_install(make(World()), image_file=None, image=image)
     assert code == 1
     assert not any("curl.exe" in line for line in lines)
+
+
+def test_unsafe_checksums_address_is_refused_before_printing() -> None:
+    image = replace(IMAGE, checksums="https://images.example.org/%USERNAME%/SHA256SUMS")
+    code, lines, _ = run_install(make(World()), image_file=None, image=image)
+    assert code == 1
+    assert not any("USERNAME" in line for line in lines)
+
+
+def test_dry_run_shows_what_the_owner_compares() -> None:
+    """The address, the pinned hash, the vendor's own list, and the file found with its hash."""
+    _, lines, _ = run_install(make(World()))
+    assert f"checked: pinned image {IMAGE.name}: {IMAGE.url}" in lines
+    assert (
+        f"checked: its pinned SHA-256 is {SHA}; compare it with the vendor's own list at"
+        f" {IMAGE.checksums}" in lines
+    )
+    assert f"checked: image file {IMAGE_FILE} has SHA-256 {SHA}, the pinned one" in lines
 
 
 # --- the counter-test of the launch probe ----------------------------------------------------

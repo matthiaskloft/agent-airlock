@@ -25,7 +25,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from agent_airlock import runner
+from agent_airlock import pins, runner
 from agent_airlock.hosts.windows import (
     FIXED_PATH,
     MISSING,
@@ -46,6 +46,10 @@ CONFIG_DIR = "/etc/airlock"
 CONFIG_PATH = CONFIG_DIR + "/airlock.toml"
 KIT_PIN_PATH = CONFIG_DIR + "/kit.sha256"  # written last: provisioning finished
 LAUNCHER = "/usr/local/bin/airlock"
+# The owner's pins file. On a plain Linux machine the owner creates it (`airlock pins`); in the
+# runner instance of a Windows host the Windows half installs a copy of the Windows one.
+PINS_DIR = pins.LINUX_DIR
+PINS_PATH = pins.LINUX_PATH
 OUTPUT_AREA = "/srv/airlock/out"
 # systemd names a mount unit after its mount point; the path holds no character it escapes.
 OUTPUT_UNIT = "srv-airlock-out.mount"
@@ -220,6 +224,8 @@ def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:
         (f"{WHEEL_DIR}/{wheel}", "f", "0644"),
         (CONFIG_DIR, "d", "0755"),
         (CONFIG_PATH, "f", "0644"),
+        (PINS_DIR, "d", "0755"),
+        (PINS_PATH, "f", "0644"),
         (KIT_PIN_PATH, "f", "0644"),
         (LAUNCHER, "f", "0755"),
         (LEDGER_DIR, "d", "0700"),

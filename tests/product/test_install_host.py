@@ -19,7 +19,7 @@ CHANGING = {"--import", "--terminate", "--unregister", "--shutdown", "useradd", 
 CHANGING |= {"apt-get", "tee", "rm", "dd", "systemctl", "loginctl", "chmod", "install", "venv"}
 # Invented pin: the dry run does not need the wheel itself.
 SETTINGS = linux_install.Settings(
-    64 * 1024 * 1024, 1000, "agent_airlock-0.0.0-py3-none-any.whl", "ab" * 32, None, b""
+    64 * 1024 * 1024, 1000, "agent_airlock-0.0.0-py3-none-any.whl", "ab" * 32, None, b"", b""
 )
 
 
@@ -47,6 +47,7 @@ def test_install_dry_run_reads_the_real_host() -> None:
         image_file=None,
         instances_dir="C:\\airlock-host-test-not-created",
         settings=SETTINGS,
+        image=None,
     )
     # Without a pinned image a host with missing instances is refused (1); otherwise a plan (0).
     assert code in (0, 1), lines

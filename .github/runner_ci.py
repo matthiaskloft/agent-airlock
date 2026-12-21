@@ -6,7 +6,8 @@ fresh in CI, whose ID cannot be in a configuration written before (it is approve
 only).
 
 Usage:
-  runner_ci.py write-config <wheel> <out.toml> [<image url> <image sha256>]
+  runner_ci.py write-config <wheel> <out.toml> <pins draft> [<image url> <sha256> <checksums>]
+                                  the project's file, and the draft of the owner's pins file
   runner_ci.py windows-agent-selftest <config.toml>
   runner_ci.py probe-signature                         (what the probe's check sees)
   runner_ci.py windows-pull-image <config.toml>         (the pinned image, as the owner pulls it)
@@ -29,7 +30,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from agent_airlock import selftest
+from agent_airlock import cli, selftest
 from agent_airlock.config import Config, load_config
 from agent_airlock.hosts import (
     windows,
@@ -63,6 +64,9 @@ output_size = "64m"
 output_entries = 1000
 log_size = "64k"
 
+[hosts]
+kit = "ci-kit"
+
 [hosts.linux]
 user = "airlock"
 
@@ -71,11 +75,7 @@ agent_distribution = "airlock-agents-nodata"
 runner_distribution = "airlock-runner-offline"
 agent_user = "agent"
 runner_user = "runner"
-
-[hosts.kit]
-wheel = "{wheel}"
-sha256 = "{sha}"
-
+{image}
 [image]
 # busybox 1.37.0 for linux/amd64, pinned before install as an owner pins it: the image ID
 # (the digest of its configuration), which `podman image inspect --format {{{{.Id}}}}` shows
@@ -87,11 +87,18 @@ TEST_IMAGE_REF = (
     "aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a"
 )
 TEST_IMAGE_ID = "sha256:6829467b9c16a1c6e24da47133fdfd63f0a297a39d39e3d642c3454b2d03ceb2"
-IMAGE = """
-[hosts.windows.image]
-name = "ubuntu-noble-wsl"
+# The draft of the owner's pins file (docs/formats.md, section 1.1): what `airlock pins`
+# installs where only the administrator may write. The project's file above only names entries.
+PINS_KIT = """\
+[kit.ci-kit]
+wheel = "{wheel}"
+sha256 = "{sha}"
+"""
+PINS_IMAGE = """
+[image.ubuntu-noble-wsl]
 url = "{url}"
 sha256 = "{sha}"
+checksums = "{checksums}"
 """
 
 
@@ -152,7 +159,12 @@ _CHECK_LINE = re.compile(r"(ok|failed|not_run|missing|wrong) +([a-z0-9_]+)(:.*)?
 
 # The exact check names each owner's command must print.
 NAMES = {
-    "windows-doctor": (*windows.ALL_CHECK_NAMES, "project_config_is_installed"),
+    "windows-doctor": (
+        *windows.ALL_CHECK_NAMES,
+        "pins_owner_only",
+        "runner_pins_are_installed",
+        "project_config_is_installed",
+    ),
     "windows-selftest": (
         windows_selftest.WSL_HOST_NAME,
         *windows_selftest.AGENT_NAMES,
@@ -161,6 +173,8 @@ NAMES = {
         *selftest.CONTAINER_NAMES,
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
+        cli.PINS_NAME,  # added by the command line: this machine's pins file
+        cli.RUNNER_PINS_NAME,  # and, in the runner part, the copy inside the runner instance
     ),
     "linux-selftest": (
         "runner_host",
@@ -168,6 +182,7 @@ NAMES = {
         *selftest.CONTAINER_NAMES,
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
+        cli.RUNNER_PINS_NAME,
     ),
 }
 
@@ -224,11 +239,18 @@ def main(argv: list[str]) -> int:
     host = RealHost()
     if command == "write-config":
         wheel = Path(args[0])
-        text = CONFIG.format(wheel=wheel.name, sha=hashlib.sha256(wheel.read_bytes()).hexdigest())
-        if len(args) == 4:
-            text += IMAGE.format(url=args[2], sha=args[3])
+        named = 'image = "ubuntu-noble-wsl"\n' if len(args) == 6 else ""
+        text = CONFIG.format(image=named)
+        draft = PINS_KIT.format(
+            wheel=wheel.name, sha=hashlib.sha256(wheel.read_bytes()).hexdigest()
+        )
+        if len(args) == 6:
+            draft += PINS_IMAGE.format(url=args[3], sha=args[4], checksums=args[5])
         Path(args[1]).write_text(text, encoding="utf-8", newline="\n")
+        Path(args[2]).write_text(draft, encoding="utf-8", newline="\n")
         print(text)
+        print(f"-- the draft of the pins file ({args[2]}):")
+        print(draft)
         return 0
     if command == "probe-signature":
         return probe_signature(host)
