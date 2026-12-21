@@ -490,6 +490,11 @@ def test_a_run_through_both_adapters(
     assert sc["answered"] == len(items) == 5
     assert all(a["ok"] for r in data["records"] for a in r["asks"])
     assert all(r["asks"][0]["reversed"] != r["asks"][1]["reversed"] for r in data["records"])
+    # the shape the live smoke test (tests/product) relies on
+    assert {r["status"] for r in data["records"]} == {"asked"}
+    assert all(
+        set(a["answers"]) == {*YES_IDS, "q_grade"} for r in data["records"] for a in r["asks"]
+    )
     if native:
         # the fake says yes with 0.8 to every question: everything is held, whatever the order
         assert {a["grade"] for r in data["records"] for a in r["asks"]} == {"hold"}

@@ -62,15 +62,21 @@ def test_benchmark_smoke_on_a_tiny_model(name: str, tmp_path: Path) -> None:
     assert not data["facts"]["failure"], data["facts"]["failure"]
     assert data["facts"]["server"]["build_reported"].startswith("b13559-")
     statuses = {r["status"] for r in data["records"]}
-    assert statuses <= {"answered", "too_long"}, [
-        (r["id"], r.get("error")) for r in data["records"] if r["status"] == "error"
-    ]
-    answered = [r for r in data["records"] if r["status"] == "answered"]
-    assert answered, "no table fitted the tiny model's context"
-    for r in answered:
-        assert len(r["answers"]) == 2
-        assert r["grade"] in ("pass", "look", "hold")
-        assert set(r["answers"][0]) == {
+    assert statuses <= {"asked", "too_long"}, statuses
+    asked = [r for r in data["records"] if r["status"] == "asked"]
+    assert asked, "no table fitted the tiny model's context"
+    slots = [a for r in asked for a in r["asks"]]
+    assert all(a is not None for a in slots), "an ask of a fitting table was skipped"
+    # a server-side failure is a broken pipeline; a tiny model may still give an answer the
+    # benchmark refuses (too little probability on the answer letters), which is scored
+    assert not [a["error"] for a in slots if not a["ok"] and a["error_kind"] == "server"]
+    ok = [a for a in slots if a["ok"]]
+    assert ok, [a["error"] for a in slots]
+    for r in asked:
+        assert len(r["asks"]) == 2
+    for a in ok:
+        assert a["grade"] in ("pass", "look", "hold")
+        assert set(a["answers"]) == {
             "q_small_group", "q_identifier", "q_names", "q_rare_combination", "q_outlier",
             "q_unlike_description", "q_digit_pattern", "q_addressed", "q_grade",
         }  # fmt: skip
