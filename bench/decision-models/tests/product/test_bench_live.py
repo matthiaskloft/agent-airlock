@@ -71,7 +71,15 @@ def test_benchmark_smoke_on_a_tiny_model(name: str, tmp_path: Path) -> None:
     # benchmark refuses (too little probability on the answer letters), which is scored
     assert not [a["error"] for a in slots if not a["ok"] and a["error_kind"] == "server"]
     ok = [a for a in slots if a["ok"]]
-    assert ok, [a["error"] for a in slots]
+    refused = [a for a in slots if not a["ok"]]
+    # every refusal is the validity floor, and it is scored against the model
+    assert all("of the probability is on the allowed codes" in a["error"] for a in refused)
+    assert data["scores"]["failed"] == sum(1 for r in asked if not r["asks"][0]["ok"])
+    if sheet.kind == "native":
+        # one probability per question: nothing to refuse, so the tiny model must answer
+        assert not refused, [a["error"] for a in refused]
+    # an ordinary tiny model with random weights (tinygemma3) may put almost nothing on the
+    # answer letters; then every answer is refused, which is the benchmark working
     for r in asked:
         assert len(r["asks"]) == 2
     for a in ok:
