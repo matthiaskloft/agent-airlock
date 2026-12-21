@@ -631,8 +631,8 @@ Real hosts (CI):
   1 as success; the only one that does is `sudo -n true`, and only after a fixed probe has shown
   that `sudo` exists. With interop off in `wsl.conf` (automount off did apply), `binfmt_misc` is
   mounted and the `WSLInterop` handler is still **enabled**.
-- **Windows half** (`windows-install`, same machine; about 15 minutes, so it runs on merge
-  into `main`, weekly and by hand, not on every pull request): exactly the owner's commands:
+- **Windows half** (`windows-install`, same machine; about 15 minutes, so it runs on a pull
+  request only when it changes the WSL side, on merge into `main` and weekly): exactly the owner's commands:
   `airlock install --apply` from a pinned Ubuntu 24.04 image (with the counter-test), the
   pinned test image pulled into the runner user's store by its manifest digest, `airlock
   doctor` and `airlock selftest --image <pin>` (agent part from Windows, runner part forwarded

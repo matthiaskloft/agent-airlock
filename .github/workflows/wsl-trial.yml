@@ -1,10 +1,23 @@
 name: wsl-trial
 
-# Finds out whether GitHub's Windows machines can run WSL 2 at all, and how wsl.exe behaves
-# (see .github/wsl_trial.py). It can never block a pull request: the job continues on error.
+# The Windows side for real: the WSL 2 trial (how wsl.exe behaves, .github/wsl_trial.py; never
+# fails the run) and the real Windows install (windows-install, about 15 minutes; Windows
+# minutes count double). On a pull request only when it changes the WSL side: the same list as
+# in AGENTS.md, plus the scripts this workflow runs. A pull request that changes none of these
+# gets no run of this workflow at all, which is not a pass (AGENTS.md says how to count it).
 
 on:
   pull_request:
+    paths:
+      - "src/agent_airlock/hosts/windows*.py"
+      - "src/agent_airlock/hosts/agent_room.py"
+      - "src/agent_airlock/hosts/plan.py"
+      - "src/agent_airlock/hosts/command.py"
+      - "src/agent_airlock/selftest.py"
+      - "src/agent_airlock/cli.py"
+      - ".github/workflows/wsl-trial.yml"
+      - ".github/wsl_trial.py"
+      - ".github/probe_states.py"
   push:
     branches: [main]
   schedule:
@@ -13,6 +26,11 @@ on:
 
 permissions:
   contents: read
+
+# A newer commit on a pull request cancels the older run (runs on main and weekly are kept).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   wsl-trial:
@@ -66,10 +84,9 @@ jobs:
     # the new agent instance); then doctor, the agent part of the self-test (drive and launch
     # attempts) and the runner part inside the runner instance. Every one must pass: nothing is
     # tolerated. Each check step runs even if an earlier one failed, so one run shows all.
-    # About 15 minutes, so not on every pull request: on merge (push to main), weekly, and by
-    # hand (Actions, "Run workflow" on a branch) when a change needs it before merging.
+    # About 15 minutes: on a pull request that changes the WSL side (the paths above), on merge
+    # (push to main), weekly, and by hand (Actions, "Run workflow").
     name: Windows half for real (windows-latest)
-    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 60
     outputs:

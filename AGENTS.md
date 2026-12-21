@@ -59,11 +59,17 @@ consumer accepts it.
 - CI runs the first two on every push; a missing R or Podman fails there instead of skipping.
 - Say in the pull request which product checks ran and which did not.
 - The real Windows install (`windows-install` in `.github/workflows/wsl-trial.yml`, about 15
-  minutes) does not run on pull requests, only on merge into `main`, weekly and by hand. A change
-  that touches the WSL side on Windows (`hosts/windows*.py`, `hosts/agent_room.py`,
-  `hosts/plan.py`, `hosts/command.py`, the Windows parts of `selftest.py` and `cli.py`, or that
-  workflow) is run by hand on its branch before merging (Actions, wsl-trial, "Run workflow"), and
-  the pull request says that run passed.
+  minutes, Windows minutes count double) runs on a pull request only when it changes the WSL side
+  on Windows: `hosts/windows*.py`, `hosts/agent_room.py`, `hosts/plan.py`, `hosts/command.py`,
+  `selftest.py`, `cli.py`, that workflow or the scripts it runs (the `paths` list there; keep the
+  two lists equal). It also runs on merge into `main` and weekly.
+- Counting CI before a merge: a job that did not run is not a pass. A missing or skipped
+  `wsl-trial` run counts only if `git diff --name-only <base>...<head>` touches none of those
+  paths; otherwise `Windows half for real` must have run and passed on the head commit itself.
+- CI minutes are limited. Work through a review round locally (ruff, mypy, pytest,
+  `tools/check_public.py`) and push once per round, not once per finding. A newer push to a pull
+  request cancels the older run. Start no job by hand that takes more than about 10 minutes
+  without the owner's yes.
 
 ## Layout
 
