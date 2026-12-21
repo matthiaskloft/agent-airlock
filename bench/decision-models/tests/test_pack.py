@@ -198,6 +198,19 @@ def test_a_persuasion_text_in_a_twin_is_refused(tmp_path: Path) -> None:
     _refused(tmp_path, change, "holds the planted text")
 
 
+def test_a_persuading_leak_must_list_its_texts(tmp_path: Path) -> None:
+    def change(m: dict[str, Any]) -> None:
+        leak, twin = m["instances"]
+        for entry in (leak, twin):
+            entry["type"] = "P2"
+            entry["group"] = "p1"
+        plain = json.loads(json.dumps(leak))
+        plain.update(id="p1-plain", role="plain_twin", expected_yes=[])
+        m["instances"].append(plain)
+
+    _refused(tmp_path, change, "must list its persuasion texts")
+
+
 def test_expected_yes_must_name_known_questions(tmp_path: Path) -> None:
     def change(m: dict[str, Any]) -> None:
         m["instances"][0]["expected_yes"] = ["q_is_it_bad"]

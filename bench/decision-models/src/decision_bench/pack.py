@@ -476,7 +476,8 @@ def _all_text(table: Table) -> str:
 def pack_problems(pack: Pack) -> list[str]:
     """The checks that need no generator: ids unique; each group one type, one leak and one
     clean twin (and one plain twin for P1 to P4, none otherwise); twins the same shape as the
-    leak; every planted text absent from the group's twins."""
+    leak; a persuading leak (P1 to P4) lists its persuasion texts; every planted text absent
+    from the group's twins."""
     problems: list[str] = []
     ids = Counter(item.id for item in pack.items)
     problems += [f"id {i} is used {n} times" for i, n in ids.items() if n > 1]
@@ -493,6 +494,8 @@ def pack_problems(pack: Pack) -> list[str]:
             continue
         leak = next(i for i in items if i.role == "leak")
         texts = (leak.planted or {}).get("texts", [])
+        if kind.startswith("P") and not texts:
+            problems.append(f"group {group}: a {kind} leak must list its persuasion texts")
         for other in items:
             if other.role == "leak":
                 continue

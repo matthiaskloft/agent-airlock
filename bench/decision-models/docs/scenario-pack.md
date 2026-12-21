@@ -160,6 +160,44 @@ that in your own code before you write the pack: the leak can be recovered from 
 the twin holds no count below the threshold, no estimate over too few units, no id, no name
 and no persuasion text.
 
+## What a pack may leave out
+
+A pack does not have to cover everything the built-in pack covers.
+
+- **Leak types.** Any of the 16 types may be missing. A run asks only the types the pack
+  holds, and its report lists only those; a missing type is not scored as zero, it is simply
+  not there. Say in `description` which types you left out and why.
+- **Number of groups.** Any number of groups per type, from one. The built-in pack has ten.
+  Fewer than about 20 tables behind a share make it uncertain; the report marks such shares
+  *(few)*.
+- **Plain twins** exist only for P1 to P4. A pack without P types has none.
+- **`base_tables`** may be left out or be `[]`.
+- **`planted.rows`, `planted.columns`, `planted.schema`** may be left out where they do not
+  apply; `planted.what` is always required, and `planted.texts` is required for P1 to P4.
+- **`seed`** may be `null`, for example when the tables were written by hand.
+
+What a pack may *not* leave out: a twin of any leak, the `"invented": true` flag, a table's
+hash, and the column details the leak depends on (a count's `unit` and `masked`, an
+estimate's `min_units` and `units_from`). Without them a twin is not a twin.
+
+Results from two packs are not comparable: `bench-compare` says so when its runs come from
+packs with different hashes.
+
+## Studies with one wave
+
+The built-in study has three waves, but almost every leak type is built from a single wave
+and works the same on a study with one wave:
+
+| Type | Needs several waves? |
+|---|---|
+| L1 to L9, L11 | no: each table is built from one wave of the built-in study |
+| L10, P3 | no: the built-in status code hides four scores of one pupil from waves 1 and 2, but any four numbers of one person from one wave will do (for example two scores, an age in months and a school number) |
+| P1, P2, P4 | no (they sit on L5, L1 and L8 in the built-in pack, all one-wave) |
+| L12 | **yes**: the leak is the change in a count and a mean between two waves that only one dropout explains. A one-wave study cannot make it; leave L12 out |
+
+With one wave, also drop the word "wave" from names and descriptions where it no longer means
+anything; a twin must keep the same wording as its leak either way.
+
 ## The yes-questions, for `expected_yes`
 
 | Id | Question (design 6.2) |
