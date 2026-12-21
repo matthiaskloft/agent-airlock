@@ -1,0 +1,80 @@
+"""Smoke test of the benchmark (design 9.8): the real llama-server of the pinned build, the
+tiny random test models, a handful of instances. It shows that the tool, the pack, both
+adapters and the report work together with the real program. It measures nothing: the tiny
+models are random.
+
+Needs the same environment as test_live.py; with AIRLOCK_REQUIRE=1 (CI) a missing program or
+file is a failure, not a skip.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+from conftest import PROJECT
+
+from decision_bench import report
+from decision_bench.bench import run_bench
+from decision_bench.bench_report import render_bench
+from decision_bench.checks import Settings
+from decision_bench.pack import builtin_pack, select
+from decision_bench.sheet import load_runtime, load_sheet
+
+pytestmark = pytest.mark.needs_llama
+
+# The smallest tables of the built-in pack; they fit even the tiny models' short contexts.
+SMOKE_TYPES = ["L1", "L9", "P2"]
+
+
+def _missing(message: str) -> None:
+    if os.environ.get("AIRLOCK_REQUIRE") == "1":
+        pytest.fail(message + " (AIRLOCK_REQUIRE=1)", pytrace=False)
+    pytest.skip(message)
+
+
+@pytest.mark.parametrize("name", ["tiny-d3-nano-Q4_0", "tinygemma3-Q8_0"])
+def test_benchmark_smoke_on_a_tiny_model(name: str, tmp_path: Path) -> None:
+    server = os.environ.get("DECISION_BENCH_SERVER", "")
+    models = os.environ.get("DECISION_BENCH_MODELS", "")
+    if not server or not Path(server).is_file():
+        _missing("DECISION_BENCH_SERVER does not name the llama-server program")
+    sheet = load_sheet(PROJECT / "sheets" / f"{name}.toml")
+    model = Path(models) / sheet.file
+    if not models or not model.is_file():
+        _missing(f"model file {sheet.file} not found in DECISION_BENCH_MODELS")
+    out = Path(os.environ.get("DECISION_BENCH_REPORTS") or tmp_path)
+    pack = builtin_pack()
+    items = select(pack, SMOKE_TYPES, 1)
+    settings = Settings(
+        command=[server],
+        sheet=sheet,
+        runtime=load_runtime(PROJECT / "runtime.toml"),
+        model=model,
+        out_dir=out,
+        label="ci-smoke",
+        run_name=f"bench-smoke-{name}",
+    )
+    data = run_bench(settings, pack, items, repeats=2)
+    report.write(out / "bench", f"bench-smoke-{name}", render_bench(data), data)
+
+    assert not data["facts"]["failure"], data["facts"]["failure"]
+    assert data["facts"]["server"]["build_reported"].startswith("b13559-")
+    statuses = {r["status"] for r in data["records"]}
+    assert statuses <= {"answered", "too_long"}, [
+        (r["id"], r.get("error")) for r in data["records"] if r["status"] == "error"
+    ]
+    answered = [r for r in data["records"] if r["status"] == "answered"]
+    assert answered, "no table fitted the tiny model's context"
+    for r in answered:
+        assert len(r["answers"]) == 2
+        assert r["grade"] in ("pass", "look", "hold")
+        assert set(r["answers"][0]) == {
+            "q_small_group", "q_identifier", "q_names", "q_rare_combination", "q_outlier",
+            "q_unlike_description", "q_digit_pattern", "q_addressed", "q_grade",
+        }  # fmt: skip
+    for r in data["records"]:
+        assert r["tokens"] is not None and r["tokens"] > 0
+        if r["status"] == "too_long":
+            assert r["tokens"] > data["facts"]["fit_limit_tokens"]

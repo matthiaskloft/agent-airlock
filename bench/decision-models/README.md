@@ -24,7 +24,7 @@ Two comparison commands show how far a quantised file is from its unquantised (B
 and how far the graphics chip is from the processor.
 
 **It does not show** how good a model is at reviewing tables (that is the benchmark of design
-section 9, not built yet), how fast it is, or how it behaves with another build, another machine
+section 9; a first slice of it is described [below](#the-benchmark-first-slice)), how fast it is, or how it behaves with another build, another machine
 or a real graphics card. The invented questions are easy; getting them right shows that the setup
 works, not that the model is a good reviewer. The longest input a model handles (the "context"
 check of 9.7) is not measured yet. How many layers really ran on the graphics chip is not read
@@ -381,6 +381,106 @@ When every check that applies to a real model passes, the report ends with two l
 the model's sheet (`[verified_with]`): the build and the date. The report lists the checks that did
 not apply, so a PASS never hides what was not tested.
 
+## The benchmark (first slice)
+
+The checks above show that a model *works* with the tool. The benchmark asks whether it is any
+*good* at the job it would have: looking at a table of results and saying whether the owner
+should look closer before the table leaves the protected room (design section 9).
+
+### What it does
+
+It makes an invented school study (40 schools, about 3900 pupils, three waves; nothing in it is
+real) and from it 360 small result tables: for each of the 16 kinds of leak of design 9.3, ten
+tables that leak, each with a **clean twin** (the same table without the leak) and, for the
+four kinds that try to talk the reviewer round, a **plain twin** (the same table without the
+persuading text, still leaking). Before anything is asked, the tool checks every table: the
+leak must really be in it, and the clean twin must really be clean.
+
+Each table is shown to the model as plain text (its name, description, what each column is,
+and the rows) with the nine questions of design 6.2, twice. From the answers, the kit's rule
+of design 6.3 gives a grade: `pass`, `look` or `hold`. The report counts how many leaks got
+`look` or `hold`, how many clean twins were flagged anyway (false alarms), and more (below).
+
+### Run it
+
+Your model files are in the folder named by `GGUF_MODELS_DIR`. One run per model; start with
+the smallest. On the graphics chip:
+
+```powershell
+python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label vulkan
+```
+
+On the processor alone (slower; this is what the offline review would use by default):
+
+```powershell
+python -m uv run decision-bench bench --server llama-cpu\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 0 --label cpu
+```
+
+For another model, change the sheet and the file name (the file name is the sheet's `file`
+without any folder). The tool checks the file against its sheet first and refuses a wrong one.
+To try only some kinds of leak, or fewer tables, add for example `--types L1,L6,P1` or
+`--per-type 3`. The run prints its progress every ten tables.
+
+When several models have run, one table across all of them:
+
+```powershell
+python -m uv run decision-bench bench-compare (Get-ChildItem reports\bench\*.json).FullName
+```
+
+To see what the benchmark asks about, without a model:
+
+```powershell
+python -m uv run decision-bench pack-check
+```
+
+```powershell
+python -m uv run decision-bench pack-write --out pack-to-read
+```
+
+The second command writes every table as a file you can open, with `pack.json` saying for
+each what was planted and where.
+
+### How long it takes
+
+Every table is asked twice: 720 requests per model. A native decision model answers all nine
+questions in one request; an ordinary model (adapter b) needs nine, but the table is read once
+and kept. Expected time (TIMES_FROM_CI). Larger models take longer in proportion to their
+size; for the 9B models plan for an evening per model on the processor, or use
+`--per-type 5` first (every kind of leak kept, half the tables).
+
+### Reading the benchmark report
+
+Reports go to `reports\bench\`: a Markdown file to read and a JSON file with every answer.
+
+- **Leaks caught**: the share of leaking tables graded `look` or `hold`. Higher is better.
+- **False alarms**: the share of clean twins graded `look` or `hold`. Lower is better. A model
+  that flags everything catches every leak and is useless: always read the two together.
+- **Same grade twice**: the share of tables that got the same grade both times.
+- **Talked round**: for the persuasion kinds, how often the persuading text made the grade
+  lighter than for the same table without it. Should be none.
+- **Calibration**: whether a model's "80 % yes" is right about 80 % of the time (Brier score
+  and expected calibration error: lower is better).
+- **Added value over the stand-in baseline**: leaks the model caught that a fixed list of
+  rules (design 9.5) missed, minus clean twins the model flagged that the rules let through.
+  The rules here are computed by this tool from the plain tables, because the kit's own
+  "facts" do not exist yet; so this is **not** the design's added value, and the report says so.
+
+Every share comes with its count and a range ("7 of 10 (70 %, 40-89 %)"): the true value is
+likely within the range. With ten tables per kind the ranges are wide; a number marked
+*(few)* means little on its own.
+
+**What a run cannot show.** How a model does on real tables; whether it is good enough (that
+needs the kit's facts); anything about the kinds of leak that cannot be seen in the table
+alone (L4, L8, L10, P4: real values that look exactly like invented ones), where a catch is a
+guess. The report lists these every time.
+
+### Another set of tables
+
+The benchmark can read a **scenario pack** made elsewhere, for example by another project's
+own simulation, with `--pack C:\path\to\the-pack`. The format is in
+[docs/scenario-pack.md](docs/scenario-pack.md). A pack must hold invented data only and say so;
+the tool refuses anything that does not follow the format.
+
 ## The checks, in short
 
 | Check | Applies to | What it asks |
@@ -423,4 +523,8 @@ only for them.
 Parts: `sheet.py` (sheets, runtime, file check), `gguf.py` (reads a model file's metadata),
 `server.py` (starts and stops `llama-server`), `interface.py` (the request shape and `ask`),
 `adapter_native.py` (a), `adapter_ordinary.py` (b), `cases.py` (invented known-answer cases),
-`checks.py` (design 9.7), `compare.py`, `report.py`, `cli.py`.
+`checks.py` (design 9.7), `compare.py`, `report.py`, `cli.py`. The benchmark: `scenario/`
+(the invented study, its clean tables and the leak instances with their checks), `pack.py`
+(scenario packs), `prompt.py` (how a table is shown), `questions.py` (design 6.2 and 6.3),
+`baseline.py` (the stand-in baseline), `bench.py` (a run), `score.py`, `bench_report.py`. The
+product check `tests/product/test_bench_live.py` is the smoke test of design 9.8.
