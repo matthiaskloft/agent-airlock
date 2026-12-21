@@ -127,7 +127,8 @@ class Asset:
     sha256: str
     graphics: bool  # the build can put layers on a graphics chip
     server_file: str  # the llama-server program inside the archive
-    server_sha256: str  # its SHA-256 ("" while not yet pinned)
+    # one SHA-256 over the program and the libraries next to it ("" while not yet pinned)
+    build_fingerprint: str
 
 
 @dataclass(frozen=True)
@@ -147,16 +148,16 @@ class Runtime:
                 return asset
         raise VerifyError("unknown_asset", f"{name} is not an asset of the pinned build")
 
-    def asset_for_server(self, sha256: str) -> Asset | None:
-        """The pinned archive whose llama-server program has this hash, if any."""
+    def asset_for_build(self, fingerprint: str) -> Asset | None:
+        """The pinned archive whose program and libraries have this fingerprint, if any."""
         for asset in self.assets:
-            if asset.server_sha256 and asset.server_sha256 == sha256:
+            if asset.build_fingerprint and asset.build_fingerprint == fingerprint:
                 return asset
         return None
 
     @property
-    def servers_pinned(self) -> bool:
-        return any(asset.server_sha256 for asset in self.assets)
+    def builds_pinned(self) -> bool:
+        return any(asset.build_fingerprint for asset in self.assets)
 
 
 # --- field readers ---------------------------------------------------------------------------
@@ -332,7 +333,7 @@ def parse_runtime(data: Mapping[str, Any], where: str = "runtime") -> Runtime:
         _take(
             item,
             at,
-            {"use", "name", "size", "sha256", "graphics", "server_file", "server_sha256"},
+            {"use", "name", "size", "sha256", "graphics", "server_file", "build_fingerprint"},
         )
         assets.append(
             Asset(
@@ -342,7 +343,7 @@ def parse_runtime(data: Mapping[str, Any], where: str = "runtime") -> Runtime:
                 sha256=_str(item, "sha256", at, _HEX64),
                 graphics=_bool(item, "graphics", at),
                 server_file=_str(item, "server_file", at, _SERVER_FILE),
-                server_sha256=_str(item, "server_sha256", at, _HEX64, empty=True),
+                build_fingerprint=_str(item, "build_fingerprint", at, _HEX64, empty=True),
             )
         )
     return Runtime(
@@ -466,35 +467,70 @@ def verify_model_file(sheet: ModelSheet, path: Path, runtime: Runtime) -> FileCh
     return FileCheck(path.stat().st_size, sheet.sha256, arch, decision_type, version_keys)
 
 
-def server_hash_in_archive(archive: Path, asset: Asset) -> tuple[str, str]:
-    """(member path, SHA-256) of the llama-server program inside a release archive.
+# The files of a build that decide what it runs: the program and the shared libraries next to
+# it. On Windows the program is the same file in the processor and the Vulkan archives; the
+# backend is a library (ggml-vulkan.dll), so the program's hash alone cannot tell them apart.
+_LIBRARY = re.compile(r".+\.(?:dll|dylib|so)(?:\.[0-9]+)*")
 
-    Reads the archive without unpacking anything to disk. Exactly one regular file must be
-    named like the asset's `server_file`.
+
+def build_fingerprint_of(files: Mapping[str, str]) -> str:
+    """One SHA-256 over the names and hashes of a build's program and libraries."""
+    lines = "".join(f"{name} {sha}\n" for name, sha in sorted(files.items()))
+    return hashlib.sha256(lines.encode()).hexdigest()
+
+
+def _is_build_file(name: str, program: str) -> bool:
+    return name == program or _LIBRARY.fullmatch(name) is not None
+
+
+def folder_build_files(program: Path) -> dict[str, str]:
+    """{file name: SHA-256} of the program and the libraries in its folder (links skipped)."""
+    return {
+        item.name: sha256_of(item)
+        for item in sorted(program.parent.iterdir())
+        if item.is_file() and not item.is_symlink() and _is_build_file(item.name, program.name)
+    }
+
+
+def _hash_stream(fh: Any) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_files_in_archive(archive: Path, asset: Asset) -> tuple[str, dict[str, str]]:
+    """(program path, {file name: SHA-256}) of the program and the libraries in its folder,
+    read from a release archive without unpacking anything to disk. Links are skipped, as on
+    disk. Exactly one regular file must be named like the asset's `server_file`.
     """
     wanted = asset.server_file.rsplit("/", 1)[-1]
-    digest = hashlib.sha256()
+    files: dict[str, str] = {}
     if asset.name.endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
-            found = [
-                i
-                for i in zf.infolist()
-                if not i.is_dir() and i.filename.rsplit("/", 1)[-1] == wanted
-            ]
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            found = [i for i in infos if i.filename.rsplit("/", 1)[-1] == wanted]
             if len(found) != 1:
                 raise VerifyError("server_missing", f"{len(found)} files named {wanted}")
-            with zf.open(found[0]) as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    digest.update(chunk)
-            return found[0].filename, digest.hexdigest()
+            folder = found[0].filename.rpartition("/")[0]
+            for info in infos:
+                where, _, name = info.filename.rpartition("/")
+                if where == folder and _is_build_file(name, wanted):
+                    with zf.open(info) as fh:
+                        files[name] = _hash_stream(fh)
+            return found[0].filename, files
     with tarfile.open(archive, "r:gz") as tf:
-        members = [m for m in tf.getmembers() if m.isfile() and m.name.rsplit("/", 1)[-1] == wanted]
-        if len(members) != 1:
-            raise VerifyError("server_missing", f"{len(members)} files named {wanted}")
-        fh2 = tf.extractfile(members[0])
-        if fh2 is None:
-            raise VerifyError("server_missing", f"{wanted} cannot be read")
-        with fh2:
-            for chunk in iter(lambda: fh2.read(1 << 20), b""):
-                digest.update(chunk)
-        return members[0].name, digest.hexdigest()
+        members = [m for m in tf.getmembers() if m.isfile()]
+        named = [m for m in members if m.name.rsplit("/", 1)[-1] == wanted]
+        if len(named) != 1:
+            raise VerifyError("server_missing", f"{len(named)} files named {wanted}")
+        folder = named[0].name.rpartition("/")[0]
+        for member in members:
+            where, _, name = member.name.rpartition("/")
+            if where == folder and _is_build_file(name, wanted):
+                fh2 = tf.extractfile(member)
+                if fh2 is None:
+                    raise VerifyError("server_missing", f"{name} cannot be read")
+                with fh2:
+                    files[name] = _hash_stream(fh2)
+        return named[0].name, files

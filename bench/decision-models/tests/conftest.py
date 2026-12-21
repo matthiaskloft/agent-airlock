@@ -83,7 +83,7 @@ def make_model(
 def with_server_pins(runtime: Runtime, pins: dict[str, str]) -> Runtime:
     """The runtime with these archives' program hashes pinned and every other one cleared."""
     assets = tuple(
-        dataclasses.replace(asset, server_sha256=pins.get(asset.name, ""))
+        dataclasses.replace(asset, build_fingerprint=pins.get(asset.name, ""))
         for asset in runtime.assets
     )
     return dataclasses.replace(runtime, assets=assets)

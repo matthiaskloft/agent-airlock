@@ -1,9 +1,11 @@
 # The one pinned llama-server build (llama.cpp, MIT licence).
 # Sizes and SHA-256 hashes are the ones GitHub stores for the release assets (read 2026-12-21).
 # The tool never downloads these files: `decision-bench fetch --dry-run --runtime-assets` prints
-# them. `graphics` says whether the build can put layers on a graphics chip. `server_sha256` is the
-# SHA-256 of the llama-server program inside the archive (`server_file`), measured on CI by
-# `decision-bench server-hash`; a check run compares the program it starts with these.
+# them. `graphics` says whether the build can put layers on a graphics chip. `build_fingerprint` is the
+# fingerprint of the llama-server program (`server_file`) and the shared libraries in its folder
+# (one SHA-256 over their names and hashes), measured on CI by `decision-bench server-hash`. The
+# program alone is the same file in the two Windows archives: the backend is a library. A check
+# run compares the program folder it starts with these.
 
 schema = 1
 project = "ggml-org/llama.cpp"
@@ -27,7 +29,7 @@ size = 24812690
 sha256 = "d631ae492143ce7c059d2625c33a729a91aa22a75b2c14392dee2ccea6b79ecb"
 graphics = false
 server_file = "llama-server"
-server_sha256 = ""
+build_fingerprint = ""
 
 [[asset]]
 use = "Windows, processor (the reference on the laptop)"
@@ -36,7 +38,7 @@ size = 27737702
 sha256 = "12006875947be52fd210d0b764162e86838ad7624d6e837f9978f5da8a8c8344"
 graphics = false
 server_file = "llama-server.exe"
-server_sha256 = ""
+build_fingerprint = ""
 
 [[asset]]
 use = "Windows, graphics chip through Vulkan (the laptop)"
@@ -45,4 +47,4 @@ size = 31118973
 sha256 = "4d21c498e36e6ae685ad5a42deffb3b1824957e4fce7b522069fa341ee137031"
 graphics = true
 server_file = "llama-server.exe"
-server_sha256 = ""
+build_fingerprint = ""

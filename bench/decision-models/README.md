@@ -77,9 +77,12 @@ uv run decision-bench verify-runtime --archive "$HOME\Downloads\llama-b13559-bin
 ```
 
 Unpack them into two separate folders, for example `llama-vulkan` and `llama-cpu`. Each holds a
-`llama-server.exe`. Every check run hashes the program it starts and names the pinned archive it
-comes from (the hashes are in `runtime.toml`, measured on CI); a program from anywhere else gets
-LOOK, because the version it reports is the same for both builds.
+`llama-server.exe`. Keep the two folders apart and add nothing to them: every check run
+fingerprints the program it starts together with the libraries next to it (`llama-server.exe` is
+the same file in both archives; the graphics-chip part is a library, `ggml-vulkan.dll`) and names
+the pinned archive they come from (the fingerprints are in `runtime.toml`, measured on CI). A
+folder that matches no pinned archive gets LOOK, because the version the program reports is the
+same for both builds.
 
 ### 2. Download the first models
 
@@ -205,7 +208,7 @@ not apply, so a PASS never hides what was not tested.
 | Check | Applies to | What it asks |
 |---|---|---|
 | Model file matches its sheet | all | size and SHA-256 as in the sheet; the protocol stored in the file is one the build implements |
-| Server started with the pinned build | all | the build the server reports is b13559, and the program is byte for byte one of the pinned archives' programs (LOOK if not) |
+| Server started with the pinned build | all | the build the server reports is b13559, and the program with the libraries next to it is byte for byte one of the pinned archives (LOOK if not) |
 | Server sees the model as the sheet says | all | native decision model or ordinary model, as the sheet says |
 | Every answer code is exactly one token | ordinary | the letters A, B, C, ... are one token each (alone; after a space is reported too) |
 | Thinking is off | ordinary | no thinking block is open and the first token is not empty when the answer letter is read (under `--reasoning off`, the setting the answers use) |

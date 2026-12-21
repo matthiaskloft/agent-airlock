@@ -20,7 +20,14 @@ from decision_bench.adapter_ordinary import CODES, OrdinaryAdapter, Scoring, opt
 from decision_bench.cases import CASES, KnownCase
 from decision_bench.interface import Adapter, Answer, ask
 from decision_bench.server import RunningServer, ServerError, ServerSettings, running_server
-from decision_bench.sheet import ModelSheet, Runtime, VerifyError, sha256_of, verify_model_file
+from decision_bench.sheet import (
+    ModelSheet,
+    Runtime,
+    VerifyError,
+    build_fingerprint_of,
+    folder_build_files,
+    verify_model_file,
+)
 
 Status = Literal["pass", "look", "fail", "not_applicable"]
 
@@ -224,16 +231,20 @@ def probabilities(answers: dict[str, Answer]) -> dict[str, float]:
 
 
 def executable_identity(s: Settings) -> dict[str, Any]:
-    """The SHA-256 of the llama-server program and the pinned archive it comes from, if any."""
+    """The program, the libraries next to it, their fingerprint and the pinned archive it
+    matches, if any."""
     program = Path(s.command[-1])
-    sha = sha256_of(program)
-    asset = s.runtime.asset_for_server(sha)
+    files = folder_build_files(program)
+    fingerprint = build_fingerprint_of(files)
+    asset = s.runtime.asset_for_build(fingerprint)
     return {
         "program": program.name,
-        "sha256": sha,
+        "sha256": files.get(program.name, ""),
+        "build_files": files,
+        "build_fingerprint": fingerprint,
         "pinned_archive": asset.name if asset else None,
         "graphics_build": asset.graphics if asset else None,
-        "pinned_values_exist": s.runtime.servers_pinned,
+        "pinned_values_exist": s.runtime.builds_pinned,
     }
 
 
@@ -241,8 +252,9 @@ def check_server(s: Settings, server: RunningServer, identity: dict[str, Any]) -
     what = (
         "Started llama-server for this one file, on localhost only, with fixed context, "
         "batch sizes, one slot, a fixed seed, offline and without its web interface. Read "
-        "the build it reports, and compared the SHA-256 of the program with the programs in "
-        "the pinned release archives (runtime.toml, `server_sha256`)."
+        "the build it reports, and compared one fingerprint of the program and the libraries "
+        "next to it (the backend is a library) with those of the pinned release archives "
+        "(runtime.toml, `build_fingerprint`)."
     )
     build = server.build_info
     expected = f"{s.runtime.tag}-{s.runtime.commit[:7]}"
@@ -252,6 +264,7 @@ def check_server(s: Settings, server: RunningServer, identity: dict[str, Any]) -
         "build_reported": build,
         "build_pinned": expected,
         "program_sha256": identity["sha256"],
+        "build_fingerprint": identity["build_fingerprint"],
         "program_from_pinned_archive": identity["pinned_archive"],
         "listening_on": server.endpoint.describe(),
     }
@@ -261,21 +274,21 @@ def check_server(s: Settings, server: RunningServer, identity: dict[str, Any]) -
     elif identity["pinned_archive"]:
         status = "pass"
         meaning = (
-            f"The program is byte for byte the one in the pinned archive "
-            f"{identity['pinned_archive']}."
+            f"The program and the libraries next to it are byte for byte those of the pinned "
+            f"archive {identity['pinned_archive']}."
         )
     elif identity["pinned_values_exist"]:
         status = "look"
         meaning = (
-            "The program reports the pinned version, but it is none of the programs in the "
-            "pinned archives (built by hand, or from another archive). The version text is "
-            "the same for the processor and the graphics-chip builds, so it does not say "
-            "which build this is."
+            "The program reports the pinned version, but the program and its libraries match "
+            "none of the pinned archives (built by hand, from another archive, or files of "
+            "two archives in one folder). The version text is the same for the processor and "
+            "the graphics-chip builds, so it does not say which build this is."
         )
     else:
         status = "pass"
         meaning = (
-            "The program reports the pinned version. No program hash is pinned, so only the "
+            "The program reports the pinned version. No build fingerprint is pinned, so only the "
             "version text was compared; it does not tell the processor and graphics-chip "
             "builds apart."
         )

@@ -17,11 +17,13 @@ from decision_bench.sheet import (
     Runtime,
     SheetError,
     VerifyError,
+    build_files_in_archive,
+    build_fingerprint_of,
+    folder_build_files,
     load_runtime,
     load_sheet,
     parse_runtime,
     parse_sheet,
-    server_hash_in_archive,
     verify_model_file,
 )
 
@@ -240,11 +242,12 @@ def test_a_file_that_is_not_gguf_is_refused(tmp_path: Path, runtime: Runtime) ->
     assert gguf.MAGIC == b"GGUF"
 
 
-def test_the_server_program_is_hashed_inside_an_archive_without_unpacking(
+def test_the_build_is_fingerprinted_inside_an_archive_without_unpacking(
     tmp_path: Path,
 ) -> None:
     program = b"invented program bytes"
-    want = hashlib.sha256(program).hexdigest()
+    library = b"invented backend library"
+    h = {name: hashlib.sha256(data).hexdigest() for name, data in (("p", program), ("l", library))}
 
     def asset(name: str, server_file: str) -> Asset:
         return Asset("test", name, 1, "0" * 64, False, server_file, "")
@@ -252,22 +255,42 @@ def test_the_server_program_is_hashed_inside_an_archive_without_unpacking(
     zipped = tmp_path / "x.zip"
     with zipfile.ZipFile(zipped, "w") as zf:
         zf.writestr("build/bin/llama-server.exe", program)
-        zf.writestr("build/bin/llama-cli.exe", b"other")
-    assert server_hash_in_archive(zipped, asset("x.zip", "llama-server.exe")) == (
-        "build/bin/llama-server.exe",
-        want,
+        zf.writestr("build/bin/ggml-vulkan.dll", library)
+        zf.writestr("build/bin/llama-cli.exe", b"other program: not part of the server build")
+        zf.writestr("build/other/ggml-cpu.dll", b"another folder")
+    member, files = build_files_in_archive(zipped, asset("x.zip", "llama-server.exe"))
+    assert member == "build/bin/llama-server.exe"
+    assert files == {"llama-server.exe": h["p"], "ggml-vulkan.dll": h["l"]}
+
+    # the same folder on disk gives the same fingerprint
+    folder = tmp_path / "unpacked"
+    folder.mkdir()
+    (folder / "llama-server.exe").write_bytes(program)
+    (folder / "ggml-vulkan.dll").write_bytes(library)
+    (folder / "README.md").write_text("not part of the build", encoding="utf-8")
+    on_disk = folder_build_files(folder / "llama-server.exe")
+    assert build_fingerprint_of(on_disk) == build_fingerprint_of(files)
+    # another backend library: another fingerprint, though the program is the same file
+    (folder / "ggml-vulkan.dll").write_bytes(b"processor library")
+    assert build_fingerprint_of(folder_build_files(folder / "llama-server.exe")) != (
+        build_fingerprint_of(files)
     )
+
     tarred = tmp_path / "x.tar.gz"
     with tarfile.open(tarred, "w:gz") as tf:
-        info = tarfile.TarInfo("llama-b1/llama-server")
-        info.size = len(program)
-        tf.addfile(info, io.BytesIO(program))
-    assert server_hash_in_archive(tarred, asset("x.tar.gz", "llama-server")) == (
-        "llama-b1/llama-server",
-        want,
-    )
+        for name, data in (("llama-b1/llama-server", program), ("llama-b1/libggml.so", library)):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        link = tarfile.TarInfo("llama-b1/libggml.so.0")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "libggml.so"
+        tf.addfile(link)
+    member, files = build_files_in_archive(tarred, asset("x.tar.gz", "llama-server"))
+    assert member == "llama-b1/llama-server"
+    assert files == {"llama-server": h["p"], "libggml.so": h["l"]}  # the link is skipped
     with pytest.raises(VerifyError) as err:
-        server_hash_in_archive(zipped, asset("x.zip", "llama-server"))
+        build_files_in_archive(zipped, asset("x.zip", "llama-server"))
     assert err.value.code == "server_missing"
     assert not (tmp_path / "build").exists()  # nothing was unpacked
 

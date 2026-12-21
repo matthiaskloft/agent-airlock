@@ -95,8 +95,8 @@ def test_live_checks_on_a_tiny_model(
             assert value == "pass", (check_id, value, data["checks"])
     assert result.facts["build_reported"].startswith("b13559-")
     runtime = load_runtime(PROJECT / "runtime.toml")
-    if runtime.servers_pinned:
-        # the program CI unpacked is byte for byte the one of the pinned Linux archive
+    if runtime.builds_pinned:
+        # the program and libraries CI unpacked are those of the pinned Linux archive
         assert measured["server"]["program_from_pinned_archive"] == (
             "llama-b13559-bin-ubuntu-x64.tar.gz"
         )

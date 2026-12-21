@@ -19,7 +19,7 @@ from decision_bench.checks import (
     worse,
 )
 from decision_bench.interface import Question
-from decision_bench.sheet import Runtime, sha256_of
+from decision_bench.sheet import Runtime, build_fingerprint_of, folder_build_files
 
 # Cases whose expected answer is the first option: the fake model favours it.
 FIRST = tuple(KnownCase(c.id, c.state, c.question, c.question.answer_keys[0]) for c in CASES)
@@ -256,7 +256,7 @@ def test_two_servers_that_disagree_fail_even_when_each_repeats_itself(
 def test_the_program_is_matched_against_the_pinned_archives(
     fake_command: list[str], native_model: ModelFixture, runtime: Runtime, tmp_path: Path
 ) -> None:
-    program = sha256_of(Path(fake_command[-1]))
+    program = build_fingerprint_of(folder_build_files(Path(fake_command[-1])))
     vulkan = "llama-b13559-bin-win-vulkan-x64.zip"
     pinned = with_server_pins(runtime, {vulkan: program})
     result = run(fake_command, native_model, pinned, tmp_path)
@@ -270,7 +270,7 @@ def test_the_program_is_matched_against_the_pinned_archives(
     result = run(fake_command, native_model, other, tmp_path)
     server = next(c for c in result.checks if c.id == "server")
     assert server.status == "look"
-    assert "none of the programs" in server.meaning
+    assert "match none of the pinned archives" in server.meaning
 
     result = run(fake_command, native_model, runtime, tmp_path)
     server = next(c for c in result.checks if c.id == "server")

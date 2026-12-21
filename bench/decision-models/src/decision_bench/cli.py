@@ -20,10 +20,11 @@ from decision_bench.compare import CompareError, compare_runs
 from decision_bench.sheet import (
     SheetError,
     VerifyError,
+    build_files_in_archive,
+    build_fingerprint_of,
     check_size_and_hash,
     load_runtime,
     load_sheet,
-    server_hash_in_archive,
     verify_model_file,
 )
 
@@ -99,18 +100,22 @@ def cmd_server_hash(args: argparse.Namespace) -> int:
     try:
         asset = runtime.asset_named(args.archive.name)
         check_size_and_hash(args.archive, asset.size, asset.sha256)
-        member, sha = server_hash_in_archive(args.archive, asset)
+        member, files = build_files_in_archive(args.archive, asset)
     except VerifyError as err:
         _say(f"REFUSED ({err.code}): {err}")
         return 1
-    _say(f"{asset.name}: {member} has sha256 {sha}")
-    if not asset.server_sha256:
-        _say("NOT PINNED: runtime.toml has no server_sha256 for this archive yet.")
+    fingerprint = build_fingerprint_of(files)
+    _say(f"{asset.name}: program {member}")
+    for name, sha in sorted(files.items()):
+        _say(f"  {sha}  {name}")
+    _say(f"build fingerprint {fingerprint}")
+    if not asset.build_fingerprint:
+        _say("NOT PINNED: runtime.toml has no build_fingerprint for this archive yet.")
         return 3
-    if sha != asset.server_sha256:
-        _say(f"REFUSED (server_differs): runtime.toml pins {asset.server_sha256}")
+    if fingerprint != asset.build_fingerprint:
+        _say(f"REFUSED (build_differs): runtime.toml pins {asset.build_fingerprint}")
         return 1
-    _say("OK: the program is the pinned one.")
+    _say("OK: the program and its libraries are the pinned ones.")
     return 0
 
 
@@ -195,7 +200,8 @@ def parser() -> argparse.ArgumentParser:
 
     h = sub.add_parser(
         "server-hash",
-        help="hash the llama-server program inside a downloaded archive, without unpacking",
+        help="fingerprint the llama-server program and its libraries inside a downloaded "
+        "archive, without unpacking",
     )
     h.add_argument("--archive", type=Path, required=True)
     h.set_defaults(func=cmd_server_hash)
