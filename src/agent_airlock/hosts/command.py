@@ -61,7 +61,7 @@ def _drain(
     while chunk := stream.read(1 << 16):
         if size + len(chunk) > MAX_OUTPUT:
             over.set()
-            proc.kill()
+            _kill(proc)  # the whole group: a child must not go on after the run is given up
             continue  # keep reading so the process is not blocked on a full pipe
         keep.append(chunk)
         size += len(chunk)
@@ -75,6 +75,22 @@ def _kill(proc: subprocess.Popen[bytes]) -> None:
             with contextlib.suppress(OSError):
                 killpg(proc.pid, getattr(signal, "SIGKILL", 9))
     proc.kill()
+
+
+def _stop(proc: subprocess.Popen[bytes]) -> None:
+    """End the process when the run is interrupted (Ctrl-C): SIGTERM to its group first, which
+    `sudo` and `timeout` pass on to the command (SIGKILL they cannot), then SIGKILL."""
+    killpg = getattr(os, "killpg", None)
+    if os.name == "posix" and killpg is not None:
+        with contextlib.suppress(OSError):
+            killpg(proc.pid, getattr(signal, "SIGTERM", 15))
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=STOP_GRACE)
+    _kill(proc)
+    proc.wait()
+
+
+STOP_GRACE = 5
 
 
 def _feed(stream: IO[bytes], data: bytes) -> None:
@@ -156,6 +172,11 @@ class RealHost:
             for reader in readers:
                 reader.join(timeout=5)
             return CommandResult(NOT_STARTED, b"", b"")
+        except BaseException:
+            # Ctrl-C: the child is in its own session and gets no SIGINT from the terminal; it
+            # is ended before the interruption goes on, so a retry cannot overlap it.
+            _stop(proc)
+            raise
         for reader in readers:
             reader.join(timeout=5)
         if over.is_set() or any(reader.is_alive() for reader in readers):

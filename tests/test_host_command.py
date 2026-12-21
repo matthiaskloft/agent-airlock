@@ -243,3 +243,51 @@ def test_timeout_exit_of_the_inner_limit_is_not_started(monkeypatch: pytest.Monk
     script = "import sys; sys.exit(124)"
     done = RealHost().run([sys.executable, "-c", script], timeout=30)
     assert done.returncode == NOT_STARTED
+
+
+def test_an_interrupted_run_ends_the_command_before_going_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex, round 9: on Ctrl-C the command (in its own session, so not signalled by the
+    terminal) is ended before KeyboardInterrupt goes on; it never writes its file."""
+    import subprocess
+    import time
+
+    late = tmp_path / "late"
+    s = script(tmp_path, f"import time\ntime.sleep(2)\nopen({str(late)!r}, 'w').close()\n")
+    real_wait = subprocess.Popen.wait
+    calls: list[int] = []
+
+    def wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real_wait(self, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    with pytest.raises(KeyboardInterrupt):
+        RealHost().run([PY, s], timeout=30)
+    time.sleep(3)
+    assert not late.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX only")
+def test_output_above_the_cap_ends_the_commands_children_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex, round 9: past the output cap the whole process group is killed, as on a timeout:
+    a child must not finish its work after the run returned."""
+    import time
+
+    monkeypatch.setattr(command, "MAX_OUTPUT", 1000)
+    late = tmp_path / "late"
+    child = f"import time\ntime.sleep(2)\nopen({str(late)!r}, 'w').close()\n"
+    s = script(
+        tmp_path,
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        "sys.stdout.write('x' * 100000)\nsys.stdout.flush()\ntime.sleep(5)\n",
+    )
+    assert RealHost().run([PY, s]).returncode == NOT_STARTED
+    time.sleep(3)
+    assert not late.exists()
