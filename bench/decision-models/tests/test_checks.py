@@ -302,6 +302,12 @@ def test_an_empty_first_token_fails_the_thinking_check(
     monkeypatch.setenv("FAKE_EMPTY_FIRST", "1")
     result = run(fake_command, ordinary_model, runtime, tmp_path)
     assert by_id(result)["thinking"] == "fail"
+    # on a random test model what it writes means nothing: recorded, not failed
+    tiny = make_model(tmp_path, "tiny-empty", native=False, test_only=True)
+    result = run(fake_command, tiny, runtime, tmp_path)
+    thinking = next(c for c in result.checks if c.id == "thinking")
+    assert thinking.status == "pass"
+    assert "wrote white space first" in thinking.meaning
 
 
 def test_another_build_fails(

@@ -377,7 +377,9 @@ def open_think_tag(prompt: str) -> str | None:
     return None
 
 
-def check_thinking(adapter: OrdinaryAdapter, case: KnownCase) -> CheckResult:
+def check_thinking(
+    adapter: OrdinaryAdapter, case: KnownCase, *, test_only: bool = False
+) -> CheckResult:
     what = (
         "Rendered one prompt with the model's chat template, thinking switched off, and "
         "once with it switched on; looked for an open thinking tag at the end and at "
@@ -402,7 +404,14 @@ def check_thinking(adapter: OrdinaryAdapter, case: KnownCase) -> CheckResult:
         " Measured under the server's `--reasoning off`, the setting the answers use; it "
         "does not show what the model would do without that flag."
     )
-    if not first.strip():
+    empty_note = ""
+    if not first.strip() and test_only:
+        # what a random test model writes means nothing; the template part still applies
+        empty_note = (
+            " The random test model (sheet: test_only) wrote white space first; on a real "
+            "model that fails this check."
+        )
+    elif not first.strip():
         return CheckResult(
             "thinking",
             TITLES["thinking"],
@@ -419,7 +428,9 @@ def check_thinking(adapter: OrdinaryAdapter, case: KnownCase) -> CheckResult:
         )
         if on == off:
             meaning += " The template has no thinking switch."
-        return CheckResult("thinking", TITLES["thinking"], "pass", what, meaning + limit, measured)
+        return CheckResult(
+            "thinking", TITLES["thinking"], "pass", what, meaning + empty_note + limit, measured
+        )
     return CheckResult(
         "thinking",
         TITLES["thinking"],
@@ -844,7 +855,7 @@ def run_checks(s: Settings) -> RunResult:
                     results,
                     "thinking",
                     "Thinking check.",
-                    lambda: check_thinking(ordinary, s.cases[0]),
+                    lambda: check_thinking(ordinary, s.cases[0], test_only=s.sheet.test_only),
                 )
                 _attempt(
                     results,
