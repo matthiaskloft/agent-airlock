@@ -98,7 +98,7 @@ jobs:
           uv build --wheel --out-dir "$RUNNER_TEMP/dist"
           wheel=$(ls "$RUNNER_TEMP"/dist/*.whl)
           echo "WHEEL=$wheel" >> "$GITHUB_ENV"
-          uv run python .github/runner_ci.py write-config "$wheel" "$RUNNER_TEMP/airlock.toml"
+          uv run python .github/runner_ci.py write-config "$wheel" "$RUNNER_TEMP/airlock.toml" "$RUNNER_TEMP/pins-draft.toml"
       - name: How long useradd takes on this machine (for the record)
         # Provisioning's useradd ran into its 60 second timeout in some runs. This times one of
         # a throwaway user and shows, after 20 seconds, what it is waiting for.
@@ -111,6 +111,76 @@ jobs:
           echo "useradd exit $code after $(( $(date +%s) - start )) seconds"
           wait
           sudo -n userdel -r airlock-probe || true
+      - name: Pins file, its refusals and counter-tests (an ordinary account writes it, the kit refuses)
+        # The kit's verdict on the pins file is the first line of a provision dry run. An
+        # account without any privilege, made here, does what an agent's account would do.
+        run: |
+          set -u
+          cfg="$RUNNER_TEMP/airlock.toml"; draft="$RUNNER_TEMP/pins-draft.toml"
+          dir=/etc/agent-airlock; file=$dir/pins.toml
+          air() { "$GITHUB_WORKSPACE/.venv/bin/airlock" "$@"; }
+          ordinary() { sudo -n -H -u airlock-ordinary -- "$@"; }
+          no_counter_test() { echo "== FAILED: the ordinary account could not write (no counter-test)"; exit 1; }
+          verdict() {
+            code=0; out=$(air --config "$cfg" provision) || code=$?
+            first=$(printf '%s\n' "$out" | head -n 1); echo "   | $first (exit $code)"
+            if [ "$1" = trusted ]; then
+              case "$first" in "pins: $file could only have been written by the administrator;"*) return 0 ;; esac
+            elif [ "$code" = 1 ]; then
+              case "$first" in "refused: pins: $1: "*) return 0 ;; esac
+            fi
+            echo "== FAILED: expected $1"; exit 1
+          }
+          sudo -n timeout 300 useradd --shell /bin/sh airlock-ordinary
+          cd /  # the checkout is not readable by the ordinary account
+          echo "== 1. no pins file"
+          verdict missing
+          echo "== 2. the ordinary account's own file: right place, valid content, mode 0644"
+          sudo -n install -d -m 0755 -o root -g root "$dir"
+          sudo -n install -m 0644 -o airlock-ordinary -g airlock-ordinary "$draft" "$file"
+          ordinary sh -c "echo '# written by the ordinary account' >> $file" || no_counter_test
+          stat -c "%U:%G %a %n" "$dir" "$file"
+          verdict owner_is_not_root
+          echo "== 3. root's file, writable by others"
+          sudo -n install -m 0666 -o root -g root "$draft" "$file"
+          ordinary sh -c "echo '# written by the ordinary account' >> $file" || no_counter_test
+          stat -c "%U:%G %a %n" "$dir" "$file"
+          verdict others_can_write
+          echo "== 4. root's file, mode 0644, in a folder others may write: the account replaces the file"
+          sudo -n install -m 0644 -o root -g root "$draft" "$file"
+          sudo -n chmod 0777 "$dir"
+          if ordinary sh -c "echo x >> $file"; then echo "== FAILED: the file itself was writable"; exit 1; fi
+          ordinary sh -c "cp $file $dir/new && echo '# replaced' >> $dir/new && mv -f $dir/new $file" || no_counter_test
+          stat -c "%U:%G %a %n" "$dir" "$file"
+          verdict folder_others_can_write
+          echo "== 5. a link in the place of the file"
+          sudo -n chmod 0755 "$dir"; sudo -n rm "$file"
+          sudo -n install -m 0644 -o root -g root "$draft" /etc/airlock-elsewhere.toml
+          sudo -n ln -s /etc/airlock-elsewhere.toml "$file"
+          verdict not_a_regular_file
+          sudo -n rm -r "$dir" /etc/airlock-elsewhere.toml
+          echo "== 6. the owner's command: dry run, wrong confirmation, apply, again, another draft"
+          air pins --from "$draft"
+          test ! -e "$dir"
+          code=0; echo yes | air pins --from "$draft" --apply || code=$?
+          test "$code" = 1; test ! -e "$dir"
+          echo pins.toml | air pins --from "$draft" --apply
+          stat -c "%U:%G %a %n" "$dir" "$file"
+          sudo -n cmp "$draft" "$file"
+          verdict trusted
+          echo pins.toml | air pins --from "$draft" --apply
+          { cat "$draft"; echo; } > "$RUNNER_TEMP/other-draft.toml"
+          code=0; echo pins.toml | air pins --from "$RUNNER_TEMP/other-draft.toml" --apply || code=$?
+          test "$code" = 1; sudo -n cmp "$draft" "$file"
+          echo "== 7. the ordinary account tries what is ruled out: append, create beside, remove"
+          ordinary cat "$file" > /dev/null
+          if ordinary sh -c "echo x >> $file"; then echo "== FAILED: appended"; exit 1; fi
+          if ordinary sh -c "echo x > $dir/beside"; then echo "== FAILED: created"; exit 1; fi
+          if ordinary rm "$file"; then echo "== FAILED: removed"; exit 1; fi
+          sudo -n cmp "$draft" "$file"
+          verdict trusted
+          sudo -n userdel airlock-ordinary
+          echo "== pins: every refusal and every counter-test was shown"
       - name: Provision (the Linux half, apply)
         # The owner's command; the typed confirmation is the runner user's name.
         run: echo "$RUNNER_USER" | uv run airlock --config "$RUNNER_TEMP/airlock.toml" provision --apply --wheel "$WHEEL"
@@ -134,7 +204,8 @@ jobs:
           as_runner() { sudo -n -H -u "$RUNNER_USER" -- "$@"; }
           cd /  # the checkout is not readable by the runner user
           for path in /opt/airlock/venv/bin/airlock /opt/airlock/wheels /etc/airlock/airlock.toml \
-                      /etc/airlock/kit.sha256 /usr/local/bin/airlock; do
+                      /etc/airlock/kit.sha256 /usr/local/bin/airlock /etc/agent-airlock \
+                      /etc/agent-airlock/pins.toml; do
             if as_runner test -w "$path"; then echo "runner can write $path"; ls -ld "$path"; exit 1; fi
           done
           as_runner test -w /srv/airlock/out || { echo "output area not writable"; exit 1; }
@@ -175,7 +246,7 @@ jobs:
           sudo -n stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount \
             /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf \
             /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 \
-            /usr/local/bin/airlock /var/lib/airlock
+            /usr/local/bin/airlock /var/lib/airlock /etc/agent-airlock /etc/agent-airlock/pins.toml
           echo "root's umask: $(sudo -n sh -c umask)"
       - name: Doctor checks owner and mode (a loose drop-in must be found)
         run: |
@@ -185,3 +256,13 @@ jobs:
           sudo -n chmod 0644 "$drop"
           cat "$RUNNER_TEMP/d.txt"
           grep -E "^(wrong|failed) +install_files_owned" "$RUNNER_TEMP/d.txt" && test "$code" != 0
+      - name: Doctor finds a pins file that others may write (after install, too)
+        run: |
+          sudo -n chmod 0666 /etc/agent-airlock/pins.toml
+          code=0; uv run airlock --config "$RUNNER_TEMP/airlock.toml" doctor > "$RUNNER_TEMP/p.txt" || code=$?
+          sudo -n chmod 0644 /etc/agent-airlock/pins.toml
+          cat "$RUNNER_TEMP/p.txt"
+          grep -E "^wrong +pins_owner_only$" "$RUNNER_TEMP/p.txt"
+          grep -F "note    pins: others_can_write: " "$RUNNER_TEMP/p.txt"
+          test "$code" = 1
+          uv run airlock --config "$RUNNER_TEMP/airlock.toml" doctor | grep -E "^ok +pins_owner_only$"

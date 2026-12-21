@@ -15,9 +15,11 @@ on:
       - "src/agent_airlock/hosts/command.py"
       - "src/agent_airlock/selftest.py"
       - "src/agent_airlock/cli.py"
+      - "src/agent_airlock/pins.py"
       - ".github/workflows/wsl-trial.yml"
       - ".github/wsl_trial.py"
       - ".github/probe_states.py"
+      - ".github/pins_ci.py"
   push:
     branches: [main]
   schedule:
@@ -99,6 +101,7 @@ jobs:
       # in the same folder. Podman comes from the Ubuntu archive during install (4.9).
       IMAGE_URL: https://cloud-images.ubuntu.com/wsl/releases/noble/20240423/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz
       IMAGE_SHA256: 8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea
+      IMAGE_SUMS: https://cloud-images.ubuntu.com/wsl/releases/noble/20240423/SHA256SUMS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,13 +115,20 @@ jobs:
           $got = (Get-FileHash "$env:RUNNER_TEMP\ubuntu.tar.gz" -Algorithm SHA256).Hash.ToLower()
           if ($got -ne $env:IMAGE_SHA256) { "hash mismatch: $got"; exit 1 }
           "hash ok"
-      - name: Build the kit's wheel and pin it, with the image, in a configuration
+      - name: Build the kit's wheel; write the configuration and the draft of the pins file
         shell: pwsh
         run: |
           uv build --wheel --out-dir "$env:RUNNER_TEMP\dist"
           $wheel = (Get-ChildItem "$env:RUNNER_TEMP\dist\*.whl").FullName
           "WHEEL=$wheel" >> $env:GITHUB_ENV
-          uv run python .github/runner_ci.py write-config $wheel "$env:RUNNER_TEMP\airlock.toml" $env:IMAGE_URL $env:IMAGE_SHA256
+          uv run python .github/runner_ci.py write-config $wheel "$env:RUNNER_TEMP\airlock.toml" "$env:RUNNER_TEMP\pins-draft.toml" $env:IMAGE_URL $env:IMAGE_SHA256 $env:IMAGE_SUMS
+      - name: Pins file, its refusals and counter-tests (an ordinary account writes it, the kit refuses)
+        # Before install: without a trusted pins file nothing is installed. Ends with the file
+        # created as the owner creates it (`airlock pins --apply`, in this elevated session).
+        shell: pwsh
+        run: >-
+          uv run python .github/pins_ci.py windows "$env:RUNNER_TEMP\airlock.toml"
+          "$env:RUNNER_TEMP\pins-draft.toml" "$env:RUNNER_TEMP\airlock\wsl"
       - name: The launch probe's signature as the kit's check sees it (information only)
         shell: pwsh
         continue-on-error: true
@@ -162,6 +172,21 @@ jobs:
         run: >-
           uv run python .github/runner_ci.py expect runner_no_shared_mounts windows-doctor --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+      - name: Doctor finds a copy of the pins file in the runner instance that differs
+        # Root in the runner instance changes the copy; doctor on Windows compares it byte for
+        # byte with this machine's pins file, and the runner's own kit check reads the changed
+        # file's owner and mode only. Put back afterwards.
+        if: always()
+        shell: pwsh
+        run: |
+          $r = "airlock-runner-offline"; $f = "/etc/agent-airlock/pins.toml"
+          wsl.exe -d $r -u root --exec /bin/cp -p $f /root/pins.kept
+          wsl.exe -d $r -u root --exec /bin/sh -c "echo '# changed inside the instance' >> $f"
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts,runner_pins_are_installed windows-doctor -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+          $code = $LASTEXITCODE
+          wsl.exe -d $r -u root --exec /bin/cp -p /root/pins.kept $f
+          wsl.exe -d $r -u root --exec /bin/rm /root/pins.kept
+          exit $code
       - name: Owner and mode of what install wrote (the doctor checks them; for the record)
         if: always()
         shell: pwsh
@@ -170,7 +195,7 @@ jobs:
             wsl.exe -d $d -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/wsl.conf /etc/agent-airlock /etc/agent-airlock-probe
           }
           wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/stat -c "%U:%G %a %n" /usr/local/sbin/airlock-agent-boot /etc/airlock-agent.nft
-          wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock
+          wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock /etc/agent-airlock /etc/agent-airlock/pins.toml
       - name: The pinned test image into the runner user's store (the owner's step after install)
         shell: pwsh
         run: uv run python .github/runner_ci.py windows-pull-image "$env:RUNNER_TEMP\airlock.toml"

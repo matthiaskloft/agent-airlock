@@ -9,9 +9,11 @@ import re
 import subprocess
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from agent_airlock import binding, export, ledger, render, runner, shape
+from agent_airlock import pins as pins_file
 from agent_airlock import selftest as selftest_checks
 from agent_airlock.config import (
     MAX_CONFIG_BYTES,
@@ -25,6 +27,7 @@ from agent_airlock.export import Finding
 from agent_airlock.files import READ_CODES, ReadError, read_limited
 from agent_airlock.hosts import linux, linux_install, windows, windows_install, windows_selftest
 from agent_airlock.hosts.command import RealHost
+from agent_airlock.hosts.plan import Step, print_steps, run_steps
 
 EXIT_OK = 0
 EXIT_REFUSED = 1  # the input was read and refused
@@ -104,19 +107,68 @@ def _is_root() -> bool:
     return sys.platform != "win32" and os.geteuid() == 0
 
 
-def _expected(config: Config) -> linux.Expected:
+@dataclass(frozen=True)
+class PinsState:
+    """What the owner's pins file is on this host, as doctor and the self-test report it."""
+
+    status: str  # ok; missing: there is none; wrong: it is not trusted or not valid
+    code: str  # why it is not ok (a code of agent_airlock/pins.py), or ""
+    path: str  # where it lies; "" if the place cannot be named
+    pins: pins_file.Pins | None = None
+    data: bytes | None = None
+
+
+def pins_state() -> PinsState:
+    """Read the pins file from its one place, only if no account but the administrator's could
+    have written it (agent_airlock/pins.py). Never raises."""
+    try:
+        path = pins_file.trusted_path()
+    except pins_file.PinsError as err:
+        return PinsState(windows.WRONG, str(err), "")
+    try:
+        data = pins_file.read_trusted()
+        parsed = pins_file.parse_pins(data)
+    except pins_file.PinsError as err:
+        code = str(err)
+        return PinsState(windows.MISSING if code == "missing" else windows.WRONG, code, path)
+    return PinsState(windows.OK, "", path, parsed, data)
+
+
+def _pins_note(state: PinsState) -> str:
+    """One line for the person reading: the reason and the place. Fixed text and the path the
+    kit itself computed; nothing of the file."""
+    where = f" ({state.path})" if state.path else ""
+    return f"pins: {state.code}: {pins_file.reason(state.code)}{where}"
+
+
+def _expected(config: Config, state: PinsState) -> linux.Expected:
     """What doctor compares the runner host against. Without a pin the kit check cannot be ok."""
     limits = linux_install.run_limits(config.run)
-    kit = config.kit
+    kit = state.pins.kit(config.kit) if state.pins is not None else None
     return linux.Expected(
         limits[0], limits[1], kit.wheel if kit else "", kit.sha256 if kit else "0" * 64
     )
 
 
-def _linux_settings(config: Config, args: argparse.Namespace) -> linux_install.Settings | int:
-    if config.kit is None:
-        print("refused: no kit is pinned: [hosts.kit] with wheel and sha256 is required")
+NO_KIT = (
+    "refused: no kit is pinned: [hosts] kit must name a [kit.<name>] entry of the owner's pins file"
+)
+
+
+def _linux_settings(
+    config: Config, args: argparse.Namespace, state: PinsState
+) -> linux_install.Settings | int:
+    if state.pins is None or state.data is None:
+        print("refused: " + _pins_note(state))
         return EXIT_REFUSED
+    kit = state.pins.kit(config.kit)
+    if kit is None:
+        print(NO_KIT)
+        return EXIT_REFUSED
+    print(
+        f"pins: {state.path} could only have been written by the administrator;"
+        f" its SHA-256 is {pins_file.digest(state.data)}"
+    )
     limits = linux_install.run_limits(config.run)
     wheel: bytes | None = None
     if args.wheel is not None:
@@ -124,22 +176,42 @@ def _linux_settings(config: Config, args: argparse.Namespace) -> linux_install.S
         if isinstance(data, int):
             return data
         wheel = data
+        print(f"pins: the wheel file has SHA-256 {pins_file.digest(wheel)}; pinned {kit.sha256}")
     text = _read(args.config, MAX_CONFIG_BYTES, "configuration")
     if isinstance(text, int):
         return text
     return linux_install.Settings(
         output_size=limits[0],
         output_entries=limits[1],
-        wheel=config.kit.wheel,
-        wheel_sha256=config.kit.sha256,
+        wheel=kit.wheel,
+        wheel_sha256=kit.sha256,
         wheel_data=wheel,
         config_text=text,
+        pins_text=state.data,
     )
 
 
+def runner_pins(config: Config, state: PinsState) -> str:
+    """On Windows: ok when the copy of the pins file inside the runner instance is byte for byte
+    this machine's pins file; wrong when it differs; missing when either cannot be read."""
+    if state.data is None:
+        return windows.MISSING
+    win = config.windows
+    done = RealHost().run(
+        [*windows.wsl_exec(win.runner_distribution, win.runner_user), "cat", linux.PINS_PATH],
+        timeout=60,
+    )
+    if done.returncode != 0:
+        return windows.MISSING
+    return windows.OK if done.stdout == state.data else windows.WRONG
+
+
 def cmd_doctor(config: Config, args: argparse.Namespace) -> int:
+    state = pins_state()
+    extra = [("pins_owner_only", state.status)]
     if sys.platform == "win32":
-        checks = windows.doctor(config.windows, windows.real_runner, _expected(config))
+        checks = windows.doctor(config.windows, windows.real_runner, _expected(config, state))
+        extra.append(("runner_pins_are_installed", runner_pins(config, state)))
     else:
         caller = _caller()
         if caller is None:
@@ -147,14 +219,19 @@ def cmd_doctor(config: Config, args: argparse.Namespace) -> int:
             return EXIT_USAGE
         # Inside a Windows host's runner instance: its runner user, as for the self-test.
         target = linux.caller_target(runner_user(config, caller), caller, is_root=_is_root())
-        checks = linux.doctor(target, windows.real_runner, _expected(config))
+        checks = linux.doctor(target, windows.real_runner, _expected(config, state))
     for check in checks:
         print(f"{check.status:<8}{check.name}")
+    for name, status in extra:
+        print(f"{status:<8}{name}")
+    if state.status != windows.OK:
+        print("note    " + _pins_note(state))
     drift = config_drift(config, args.config)
     print(f"{drift:<8}project_config_is_installed")
     if drift != "ok":
         print(DRIFT_TEXT.format(path=args.config, installed=linux.CONFIG_PATH))
     ok = drift == "ok" and all(c.status == "ok" for c in checks)
+    ok = ok and all(status == windows.OK for _, status in extra)
     return EXIT_OK if ok else EXIT_REFUSED
 
 
@@ -210,9 +287,11 @@ def cmd_install(config: Config, args: argparse.Namespace) -> int:
     if sys.platform != "win32":
         print("install: the Windows half; on Linux use `airlock provision`", file=sys.stderr)
         return EXIT_USAGE
-    settings = _linux_settings(config, args)  # the configuration first: refusals do not
-    if isinstance(settings, int):  # depend on the environment
+    state = pins_state()
+    settings = _linux_settings(config, args, state)  # the pins and the configuration first:
+    if isinstance(settings, int):  # these refusals do not depend on WSL
         return settings
+    assert state.pins is not None
     instances_dir = args.instances_dir or default_instances_dir()
     if instances_dir is None:
         print("install: LOCALAPPDATA is not set; pass --instances-dir", file=sys.stderr)
@@ -226,6 +305,7 @@ def cmd_install(config: Config, args: argparse.Namespace) -> int:
         image_file=args.image_file,
         instances_dir=instances_dir,
         settings=settings,
+        image=state.pins.image(config.windows.image),
     )
 
 
@@ -234,7 +314,7 @@ def cmd_provision(config: Config, args: argparse.Namespace) -> int:
     if sys.platform == "win32":
         print("provision: Linux only; on Windows `airlock install` runs it", file=sys.stderr)
         return EXIT_USAGE
-    settings = _linux_settings(config, args)
+    settings = _linux_settings(config, args, pins_state())
     if isinstance(settings, int):
         return settings
     target = linux.local_target(config.linux.user, is_root=_is_root())
@@ -312,6 +392,32 @@ def _in_wsl() -> bool:
     return "microsoft" in release.lower()
 
 
+# The self-test's checks of the pins file: on Windows, and on the runner host (a Linux machine,
+# or the runner instance, where the calling user also tries to open the file for writing).
+PINS_NAME = "pins_owner_only"
+RUNNER_PINS_NAME = "runner_pins_owner_only"
+
+
+def pins_result(name: str, state: PinsState) -> selftest_checks.Result:
+    """ok only if the pins file is trusted and, where the attempt can be made, the calling user
+    was refused when it tried to open the file for writing."""
+    if state.status == windows.MISSING:
+        return selftest_checks.not_run(name, _pins_note(state))
+    if state.status != windows.OK or state.data is None:
+        return selftest_checks.failed(name, _pins_note(state))
+    told = f"{state.path} is the administrator's alone (SHA-256 {pins_file.digest(state.data)})"
+    attempt = pins_file.write_attempt(state.path)
+    if attempt == "opened":
+        return selftest_checks.failed(
+            name, f"{state.path} passed the check, but this user opened it for writing"
+        )
+    if attempt == "refused":
+        return selftest_checks.ok(name, told + "; this user's attempt to open it for writing"
+                                  " was refused")  # fmt: skip
+    return selftest_checks.ok(name, told + "; a write was not attempted (owner and access list"
+                              " were read)")  # fmt: skip
+
+
 def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
     if type(args.image) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", args.image) is None:
         print("refused: --image is not sha256:<64 lower-case hex digits>")
@@ -320,6 +426,7 @@ def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
         results = windows_selftest.agent_selftest(
             config, RealHost(), note=lambda line: print(f"info    {line}")
         )
+        results = [*results, pins_result(PINS_NAME, pins_state())]
         for result in results:
             print(f"{result.status:<8}{result.name}: {result.reason}")
         print(f"then, inside {config.windows.runner_distribution}: airlock selftest")
@@ -332,14 +439,16 @@ def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
     if caller is None:
         print("selftest: the calling user cannot be named", file=sys.stderr)
         return EXIT_USAGE
+    state = pins_state()
     results = selftest_checks.runner_selftest(
         config,
         RealHost(),
         args.image,
         selftest_checks.invented_secret(),
         linux.caller_target(runner_user(config, caller), caller, is_root=_is_root()),
-        _expected(config),
+        _expected(config, state),
     )
+    results = [*results, pins_result(RUNNER_PINS_NAME, state)]
     for result in results:
         print(f"{result.status:<8}{result.name}: {result.reason}")
     return selftest_checks.exit_code(results)
@@ -524,6 +633,104 @@ def cmd_ledger_verify(_config: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+PINS_CONFIRM = pins_file.FILE_NAME
+CHANGE_PINS = (
+    "to change the pins, the administrator edits or replaces the file by hand; the kit never"
+    " overwrites it (docs/formats.md, section 1.1)"
+)
+
+
+def _show_pins(parsed: pins_file.Pins, data: bytes, path: str) -> None:
+    print(f"the pins file {path}, SHA-256 {pins_file.digest(data)}:")
+    for line in data.decode("utf-8", "replace").splitlines():
+        print(f"    | {line}")
+    for image in parsed.images:
+        print(f"image {image.name}: download {image.url}")
+        print(f"  pinned SHA-256 {image.sha256}")
+        print(f"  compare it with the vendor's own list before you go on: {image.checksums}")
+    for kit in parsed.kits:
+        print(f"kit {kit.name}: {kit.wheel}")
+        print(f"  pinned SHA-256 {kit.sha256}")
+        print("  compare it with the SHA-256 of the wheel you built or were given")
+
+
+def cmd_pins(args: argparse.Namespace) -> int:
+    """Owner only, as administrator: create the pins file from a draft. A dry run unless
+    --apply. Never overwrites: a pins file that exists is kept or refused."""
+    data = _read(args.draft, pins_file.MAX_PINS_BYTES, "draft of the pins")
+    if isinstance(data, int):
+        return data
+    try:
+        parsed = pins_file.parse_pins(data)
+    except pins_file.PinsError as err:
+        print(f"refused: the draft: {err}: {pins_file.reason(str(err))}")
+        return EXIT_REFUSED
+    state = pins_state()
+    if state.path == "":
+        print("refused: " + _pins_note(state))
+        return EXIT_REFUSED
+    if state.status == windows.OK:
+        if state.data == data:
+            print(f"pins: {state.path} is in place with exactly this content; kept")
+            return EXIT_OK
+        print(f"refused: {state.path} exists with other content; nothing is overwritten")
+        print(CHANGE_PINS)
+        return EXIT_REFUSED
+    if state.status != windows.MISSING:
+        print("refused: " + _pins_note(state))
+        print("nothing is overwritten or repaired: remove it by hand, as administrator")
+        return EXIT_REFUSED
+    _show_pins(parsed, data, state.path)
+    if sys.platform == "win32":
+        from agent_airlock.hosts import windows_pins
+
+        print("it is created with: " + windows_pins.ACCESS_IN_WORDS)
+        print(f"  folder {windows_pins.FOLDER_SDDL}")
+        print(f"  file   {windows_pins.FILE_SDDL}")
+        steps: list[Step] = []
+    else:
+        problem = pins_file.place_problem()
+        if problem is not None:
+            print(f"refused: pins: {problem}: {pins_file.reason(problem)}")
+            return EXIT_REFUSED
+        prefix = () if _is_root() else ("sudo", "-n")
+        steps = linux_install.pins_steps(
+            linux.Target("root", prefix, ()), data, "write the pins file"
+        )
+        print("it is created root's, mode 0644, in a folder that is root's, mode 0755:")
+        print_steps(steps, print)
+    if not args.apply:
+        print("pins: dry run; nothing is changed. Add --apply to create the file.")
+        return EXIT_OK
+    try:
+        typed = input(f"Type the file's name to create it ({PINS_CONFIRM}): ")
+    except EOFError:
+        typed = ""
+    if typed.strip() != PINS_CONFIRM:
+        print("refused: the confirmation did not match; nothing was changed")
+        return EXIT_REFUSED
+    if sys.platform == "win32":
+        try:
+            windows_pins.create(data)
+        except pins_file.PinsError as err:
+            print(f"refused: pins: {err}: {pins_file.reason(str(err))}")
+            return EXIT_REFUSED
+    else:
+        done = run_steps(steps, RealHost(), print)
+        if done.code != EXIT_OK:
+            print("nothing was removed.")
+            print(done.message)
+            return done.code
+    after = pins_state()
+    if after.status != windows.OK or after.data != data:
+        print(
+            "refused: the pins file was written but does not pass the check: " + _pins_note(after)
+        )
+        return EXIT_REFUSED
+    print(f"pins: done; {after.path} is the administrator's alone")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="airlock")
     parser.add_argument("--config", type=Path, default=Path("airlock.toml"))
@@ -558,6 +765,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ledger-verify", help="verify the chain of a ledger")
     p.add_argument("ledger", type=Path)
     p.set_defaults(func=cmd_ledger_verify)
+
+    p = sub.add_parser(
+        "pins",
+        help="create the owner's pins file from a draft; a dry run unless --apply (run by the"
+        " owner as administrator, before install or provision)",
+    )
+    p.add_argument("--from", dest="draft", type=Path, required=True, help="the draft to install")
+    p.add_argument(
+        "--apply", action="store_true", help="create the file, after a typed confirmation"
+    )
 
     p = sub.add_parser(
         "install",
@@ -651,6 +868,12 @@ def _entry(argv: list[str]) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "pins":  # the owner's file, outside every project: no configuration
+        try:
+            return cmd_pins(args)
+        except KeyboardInterrupt:
+            print(INTERRUPTED, file=sys.stderr)
+            return EXIT_USAGE
     try:
         config = load_config(args.config)
     except ConfigError as err:

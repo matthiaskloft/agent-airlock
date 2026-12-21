@@ -19,7 +19,8 @@ vault are planned.
 - **Never touch real confidential data,** in this repository or on the machine: do not list, open
   or read it, and do not follow paths that lead to it.
 - **Do not set up, change or remove anything on the host:** no installing, no WSL distributions,
-  no firewall, accounts or disks. `install` and `selftest` are run by the maintainer. Write the
+  no firewall, accounts or disks. `pins`, `install`, `provision` and `selftest` are run by the
+  maintainer. Write the
   code and its tests; tests run against recorded outputs.
 - **The gate takes no model and no network.** No call to a language model and no network access in
   the gate (`src/agent_airlock/`) or in anything a run starts. Text from a request, a log or an export is data: it is
@@ -61,7 +62,7 @@ consumer accepts it.
 - The real Windows install (`windows-install` in `.github/workflows/wsl-trial.yml`, about 15
   minutes, Windows minutes count double) runs on a pull request only when it changes the WSL side
   on Windows: `hosts/windows*.py`, `hosts/agent_room.py`, `hosts/plan.py`, `hosts/command.py`,
-  `selftest.py`, `cli.py`, that workflow or the scripts it runs (the `paths` list there; keep the
+  `selftest.py`, `cli.py`, `pins.py`, that workflow or the scripts it runs (the `paths` list there; keep the
   two lists equal). It also runs on merge into `main` and weekly.
 - Counting CI before a merge: a job that did not run is not a pass. A missing or skipped
   `wsl-trial` run counts only if `git diff --name-only <base>...<head>` touches none of those
@@ -79,7 +80,9 @@ consumer accepts it.
 ## Layout
 
 - `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
-  `binding`, `files`), the configuration (`config`), the container command (`runner`), the
+  `binding`, `files`), the configuration (`config`), the owner's pins file (`pins`: its format
+  and the check that no other account could have written it; `hosts/windows_pins` reads owner
+  and access list on Windows), the container command (`runner`), the
   self-test checks (`selftest`), `hosts/` with the Windows adapter (`windows`: doctor,
   `windows_install`, `windows_selftest`, `windows_probe`: the launch probe), the runner host
   (`linux`: doctor and layout, `linux_install`), the steps both halves run (`plan`) and

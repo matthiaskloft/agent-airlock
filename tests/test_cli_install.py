@@ -8,10 +8,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from fakehost import FakeHost, ok, u16
+from fakehost import FakeHost, fail, ok, u16
 from wslprobe import ENVIRON, PROBE_DATA, PROBE_SRC, windows_side
 
-from agent_airlock import cli
+from agent_airlock import cli, pins
+from agent_airlock import selftest as st
 from agent_airlock.hosts import linux, windows
 
 WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
@@ -47,24 +48,45 @@ agent_distribution = "lab-agents"
 runner_distribution = "lab-runner"
 agent_user = "alice"
 runner_user = "bob"
-
-[hosts.windows.image]
-name = "invented-linux"
-url = "https://images.example.org/invented-linux.tar"
-sha256 = "{sha}"
+image = "invented-linux"
 """
-KIT = f"""
-[hosts.kit]
-wheel = "{WHEEL}"
-sha256 = "{hashlib.sha256(WHEEL_DATA).hexdigest()}"
+KIT = """
+[hosts]
+kit = "lab-kit"
 """
 SHA = "ab" * 32
+# The owner's pins file, as the kit reads it from its one trusted place (replaced here).
+PINS = f"""
+[image.invented-linux]
+url = "https://images.example.org/invented-linux.tar"
+sha256 = "{SHA}"
+checksums = "https://images.example.org/SHA256SUMS"
+
+[kit.lab-kit]
+wheel = "{WHEEL}"
+sha256 = "{hashlib.sha256(WHEEL_DATA).hexdigest()}"
+""".encode()
+PINS_PATH = "C:\\ProgramData\\agent-airlock\\pins.toml"
+
+
+@pytest.fixture(autouse=True)
+def trusted_pins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A trusted pins file with PINS, wherever the tests run."""
+    monkeypatch.setattr(pins, "trusted_path", lambda: PINS_PATH)
+    monkeypatch.setattr(pins, "read_trusted", lambda: PINS)
+
+
+def untrusted(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+    def refuse() -> bytes:
+        raise pins.PinsError(code)
+
+    monkeypatch.setattr(pins, "read_trusted", refuse)
 
 
 @pytest.fixture
 def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "airlock.toml"
-    path.write_text(CONFIG.format(sha=SHA) + KIT, encoding="utf-8")
+    path.write_text(CONFIG + KIT, encoding="utf-8")
     (tmp_path / WHEEL).write_bytes(WHEEL_DATA)
     return path
 
@@ -99,7 +121,7 @@ def test_install_without_a_kit_pin_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = tmp_path / "airlock.toml"
-    path.write_text(CONFIG.format(sha=SHA), encoding="utf-8")
+    path.write_text(CONFIG, encoding="utf-8")
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
     assert cli.main(["--config", str(path), "install"]) == 1
@@ -224,7 +246,7 @@ def test_launcher_finds_the_subcommand_after_a_config_of_the_same_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "shape"
-    path.write_text(CONFIG.format(sha=SHA), encoding="utf-8")
+    path.write_text(CONFIG, encoding="utf-8")
     code, rec = launch(monkeypatch, ["--config", str(path), "shape", "/srv/x.tsv"])
     assert code == 0
     assert rec.argv is not None and rec.argv[-2:] == ["shape", "/srv/x.tsv"]
@@ -255,3 +277,492 @@ def test_doctor_inside_the_runner_instance_checks_the_windows_runner_user(
     monkeypatch.setattr(cli, "_in_wsl", lambda: False)
     cli.main(["--config", str(config), "doctor"])
     assert seen[-1] != "bob"
+
+
+# --- the owner's pins file decides what install trusts ----------------------------------------
+
+CODES = ["missing", "others_can_write", "owner_is_not_administrators", "folder_others_can_write"]
+
+
+@pytest.mark.parametrize("code", [*CODES, "owner_is_not_root", "not_a_regular_file"])
+@pytest.mark.parametrize("command", ["install", "provision"])
+def test_install_and_provision_refuse_pins_that_are_not_trusted(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+    command: str,
+) -> None:
+    """Before anything of the host is read: no pins, no install."""
+    untrusted(monkeypatch, code)
+    monkeypatch.setattr(cli.sys, "platform", "win32" if command == "install" else "linux")
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert cli.main(["--config", str(config), command]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith(f"refused: pins: {code}: {pins.reason(code)}")
+    assert PINS_PATH in out
+
+
+def test_install_refuses_a_pins_file_that_is_not_valid(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(pins, "read_trusted", lambda: b"[image.invented-linux]\nurl = 1\n")
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert cli.main(["--config", str(config), "install"]) == 1
+    assert capsys.readouterr().out.startswith("refused: pins: not_valid: ")
+
+
+def test_install_refuses_where_the_place_of_the_pins_cannot_be_named(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_place() -> str:
+        raise pins.PinsError("no_program_data")
+
+    monkeypatch.setattr(pins, "trusted_path", no_place)
+    monkeypatch.setattr(pins, "read_trusted", lambda: pytest.fail("no place: nothing is read"))
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    assert cli.main(["--config", str(config), "install"]) == 1
+    assert capsys.readouterr().out.startswith("refused: pins: no_program_data: ")
+
+
+def test_a_kit_the_pins_file_does_not_hold_is_refused(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(pins, "read_trusted", lambda: PINS.replace(b"[kit.lab-kit]", b"[kit.b]"))
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert cli.main(["--config", str(config), "install"]) == 1
+    assert capsys.readouterr().out == cli.NO_KIT + "\n"
+
+
+def test_an_image_the_pins_file_does_not_hold_is_refused(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = PINS.replace(b"[image.invented-linux]", b"[image.other]")
+    monkeypatch.setattr(pins, "read_trusted", lambda: other)
+    host = fresh_host()
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    argv = ["--config", str(config), "install", "--instances-dir", "C:\\inst"]
+    assert cli.main(argv) == 1
+    assert "refused: no image is pinned" in capsys.readouterr().out
+    assert host.changing_calls() == []
+
+
+def test_a_pin_in_the_project_file_is_never_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The form before the pins moved: the command does not run at all."""
+    path = tmp_path / "airlock.toml"
+    old = f'\n[hosts.kit]\nwheel = "{WHEEL}"\nsha256 = "{SHA}"\n'
+    path.write_text(CONFIG + old, encoding="utf-8")
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert cli.main(["--config", str(path), "install"]) == 2
+    assert "pins live in the owner's pins file" in capsys.readouterr().err
+
+
+def test_dry_run_shows_the_pins_file_and_what_to_compare(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = fresh_host()
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    monkeypatch.setenv("SystemRoot", ENVIRON["SystemRoot"])
+    argv = ["--config", str(config), "install", "--image-file", "C:\\img\\a.tar"]
+    argv += ["--instances-dir", "C:\\inst", "--wheel", str(config.parent / WHEEL)]
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out.splitlines()
+    kit_sha = hashlib.sha256(WHEEL_DATA).hexdigest()
+    assert (
+        f"pins: {PINS_PATH} could only have been written by the administrator;"
+        f" its SHA-256 is {hashlib.sha256(PINS).hexdigest()}" in out
+    )
+    assert f"pins: the wheel file has SHA-256 {kit_sha}; pinned {kit_sha}" in out
+    assert (
+        "checked: pinned image invented-linux: https://images.example.org/invented-linux.tar" in out
+    )
+    assert (
+        f"checked: its pinned SHA-256 is {SHA}; compare it with the vendor's own list at"
+        " https://images.example.org/SHA256SUMS" in out
+    )
+    assert f"checked: image file C:\\img\\a.tar has SHA-256 {SHA}, the pinned one" in out
+    # The copy for the runner instance is the trusted file, byte for byte.
+    assert f"  writes {linux.PINS_PATH}:" in out
+    assert host.changing_calls() == []
+
+
+# --- doctor and the self-test report the pins file ---------------------------------------------
+
+
+def doctor(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> tuple[int, list[str], linux.Expected]:
+    """`doctor` on a Linux host whose every other check is ok."""
+    seen: list[linux.Expected] = []
+
+    def checks(_target: object, _run: object, expected: linux.Expected) -> tuple[()]:
+        seen.append(expected)
+        return ()
+
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli, "_caller", lambda: "bob")
+    monkeypatch.setattr(cli, "_is_root", lambda: False)
+    monkeypatch.setattr(linux, "caller_target", lambda *a, **k: object())
+    monkeypatch.setattr(linux, "doctor", checks)
+    monkeypatch.setattr(cli, "config_drift", lambda *a: "ok")
+    code = cli.main(["--config", str(config), "doctor"])
+    return code, capsys.readouterr().out.splitlines(), seen[0]
+
+
+def test_doctor_reports_trusted_pins(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, lines, expected = doctor(config, monkeypatch, capsys)
+    assert code == 0 and "ok      pins_owner_only" in lines
+    assert not any(line.startswith("note    pins") for line in lines)
+    # The kit is compared against the pin of the owner's file.
+    assert expected.wheel == WHEEL
+    assert expected.wheel_sha256 == hashlib.sha256(WHEEL_DATA).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("code", "status"), [("missing", "missing"), *((c, "wrong") for c in CODES[1:])]
+)
+def test_doctor_fails_on_pins_that_are_not_trusted(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+    status: str,
+) -> None:
+    """Every other check is ok here: the pins check alone makes doctor fail."""
+    untrusted(monkeypatch, code)
+    result, lines, expected = doctor(config, monkeypatch, capsys)
+    assert result == 1
+    assert f"{status:<8}pins_owner_only" in lines
+    assert f"note    pins: {code}: {pins.reason(code)} ({PINS_PATH})" in lines
+    # Nothing of an untrusted file is used: the kit check has no pin to be ok with.
+    assert expected.wheel == "" and expected.wheel_sha256 == "0" * 64
+
+
+@pytest.mark.parametrize(
+    ("inside", "status", "code"),
+    [(ok(PINS), "ok", 0), (ok(PINS + b"\n"), "wrong", 1), (fail(1), "missing", 1)],
+)
+def test_windows_doctor_compares_the_copy_in_the_runner_instance(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    inside: object,
+    status: str,
+    code: int,
+) -> None:
+    def respond(argv: tuple[str, ...], _: bytes | None) -> object:
+        return inside if argv[-2:] == ("cat", linux.PINS_PATH) else None
+
+    host = FakeHost(responders=[respond])  # type: ignore[list-item]
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    monkeypatch.setattr(windows, "doctor", lambda *a, **k: ())
+    monkeypatch.setattr(cli, "config_drift", lambda *a: "ok")
+    assert cli.main(["--config", str(config), "doctor"]) == code
+    lines = capsys.readouterr().out.splitlines()
+    assert "ok      pins_owner_only" in lines
+    assert f"{status:<8}runner_pins_are_installed" in lines
+    assert host.calls[0][0][:6] == ("wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec")
+
+
+STATE = cli.PinsState("ok", "", PINS_PATH, pins.parse_pins(PINS), PINS)
+
+
+@pytest.mark.parametrize(
+    ("state", "attempt", "status"),
+    [
+        (STATE, "refused", st.OK),
+        (STATE, "not_attempted", st.OK),
+        (STATE, "opened", st.FAILED),  # trusted by owner and mode, and yet this user can write
+        (cli.PinsState("wrong", "others_can_write", PINS_PATH), "refused", st.FAILED),
+        (cli.PinsState("wrong", "owner_is_not_root", PINS_PATH), "refused", st.FAILED),
+        (cli.PinsState("missing", "missing", PINS_PATH), "refused", st.NOT_RUN),
+    ],
+)
+def test_selftest_result_for_the_pins_file(
+    monkeypatch: pytest.MonkeyPatch, state: cli.PinsState, attempt: str, status: str
+) -> None:
+    monkeypatch.setattr(pins, "write_attempt", lambda _path: attempt)
+    result = cli.pins_result(cli.RUNNER_PINS_NAME, state)
+    assert (result.name, result.status) == (cli.RUNNER_PINS_NAME, status)
+    assert PINS_PATH in result.reason
+    if status == st.OK:
+        assert hashlib.sha256(PINS).hexdigest() in result.reason
+        assert ("was refused" in result.reason) == (attempt == "refused")
+
+
+# --- `airlock pins`: the owner creates the file -------------------------------------------------
+
+
+class Store:
+    """The place of the pins file: empty until the fake host or fake Windows writes it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, after: str | None = None) -> None:
+        self.data: bytes | None = None
+        self.after = after  # a code the check answers once the file is written
+        monkeypatch.setattr(pins, "read_trusted", self.read)
+
+    def read(self) -> bytes:
+        if self.data is None:
+            raise pins.PinsError("missing")
+        if self.after is not None:
+            raise pins.PinsError(self.after)
+        return self.data
+
+
+def linux_host(store: Store) -> FakeHost:
+    def respond(argv: tuple[str, ...], stdin: bytes | None) -> object:
+        if "test" in argv:
+            return fail(1)  # the folder is not there yet
+        if "dd" in argv:
+            store.data = stdin
+        return ok()
+
+    return FakeHost(responders=[respond])  # type: ignore[list-item]
+
+
+def run_pins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *args: str,
+    draft: bytes = PINS,
+    platform: str = "linux",
+    typed: str = "pins.toml",
+) -> int:
+    path = tmp_path / "draft.toml"
+    path.write_bytes(draft)
+    monkeypatch.chdir(tmp_path)  # no airlock.toml here: the command needs none
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    monkeypatch.setattr(cli, "_is_root", lambda: False)
+    monkeypatch.setattr(pins, "place_problem", lambda: None)
+    monkeypatch.setattr("builtins.input", lambda _: typed)
+    return cli.main(["pins", "--from", str(path), *args])
+
+
+def test_pins_refuses_a_draft_that_is_not_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert run_pins(tmp_path, monkeypatch, "--apply", draft=b"[image.x]\n") == 1
+    assert capsys.readouterr().out.startswith("refused: the draft: not_valid: ")
+
+
+def test_pins_keeps_a_file_with_exactly_this_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert run_pins(tmp_path, monkeypatch, "--apply") == 0
+    assert (
+        capsys.readouterr().out
+        == f"pins: {PINS_PATH} is in place with exactly this content; kept\n"
+    )
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_pins_never_overwrites(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform: str,
+) -> None:
+    from agent_airlock.hosts import windows_pins
+
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    monkeypatch.setattr(windows_pins, "create", lambda _: pytest.fail("nothing is created"))
+    code = run_pins(tmp_path, monkeypatch, "--apply", draft=PINS + b"\n", platform=platform)
+    assert code == 1
+    assert f"refused: {PINS_PATH} exists with other content; nothing is overwritten" in (
+        capsys.readouterr().out
+    )
+
+
+@pytest.mark.parametrize("code", CODES[1:])
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_pins_does_not_repair_a_file_that_is_not_trusted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+    platform: str,
+) -> None:
+    from agent_airlock.hosts import windows_pins
+
+    untrusted(monkeypatch, code)
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    monkeypatch.setattr(windows_pins, "create", lambda _: pytest.fail("nothing is created"))
+    assert run_pins(tmp_path, monkeypatch, "--apply", platform=platform) == 1
+    assert capsys.readouterr().out.startswith(f"refused: pins: {code}: ")
+
+
+def test_pins_dry_run_shows_everything_and_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Store(monkeypatch)
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("a dry run must not ask"))
+    path = tmp_path / "draft.toml"
+    path.write_bytes(PINS)
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli, "_is_root", lambda: False)
+    monkeypatch.setattr(pins, "place_problem", lambda: None)
+    assert cli.main(["pins", "--from", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert f"the pins file {PINS_PATH}, SHA-256 {hashlib.sha256(PINS).hexdigest()}:" in out
+    assert "image invented-linux: download https://images.example.org/invented-linux.tar" in out
+    assert "compare it with the vendor's own list before you go on:" in out
+    assert "https://images.example.org/SHA256SUMS" in out
+    assert f"kit lab-kit: {WHEEL}" in out
+    assert "run: sudo -n dd of=/etc/agent-airlock/pins.toml conv=excl status=none" in out
+    assert out.splitlines()[-1].startswith("pins: dry run; nothing is changed.")
+
+
+def test_pins_apply_needs_the_typed_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Store(monkeypatch)
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert run_pins(tmp_path, monkeypatch, "--apply", typed="yes") == 1
+    assert "the confirmation did not match; nothing was changed" in capsys.readouterr().out
+
+
+def test_pins_refuses_a_loose_folder_at_the_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Store(monkeypatch)
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    path = tmp_path / "draft.toml"
+    path.write_bytes(PINS)
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(pins, "place_problem", lambda: "folder_others_can_write")
+    assert cli.main(["pins", "--from", str(path), "--apply"]) == 1
+    assert "refused: pins: folder_others_can_write: " in capsys.readouterr().out
+
+
+def test_pins_apply_on_linux_writes_roots_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = Store(monkeypatch)
+    host = linux_host(store)
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    assert run_pins(tmp_path, monkeypatch, "--apply") == 0
+    sudo = ("sudo", "-n")
+    assert host.changing_calls() == [
+        (*sudo, "install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/etc/agent-airlock"),
+        (*sudo, "dd", "of=/etc/agent-airlock/pins.toml", "conv=excl", "status=none"),
+        (*sudo, "chown", "root:root", "/etc/agent-airlock/pins.toml"),
+        (*sudo, "chmod", "0644", "/etc/agent-airlock/pins.toml"),
+    ]
+    assert store.data == PINS
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        f"pins: done; {PINS_PATH} is the administrator's alone"
+    )
+
+
+def test_pins_apply_is_not_done_until_the_written_file_passes_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = Store(monkeypatch, after="folder_others_can_write")
+    host = linux_host(store)
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    assert run_pins(tmp_path, monkeypatch, "--apply") == 1
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("refused: the pins file was written but does not pass the check:")
+    assert "folder_others_can_write" in last
+
+
+def test_pins_apply_on_windows_creates_through_windows_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agent_airlock.hosts import windows_pins
+
+    store = Store(monkeypatch)
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("no command is run on Windows"))
+    monkeypatch.setattr(windows_pins, "create", lambda data: setattr(store, "data", data))
+    assert run_pins(tmp_path, monkeypatch, "--apply", platform="win32") == 0
+    out = capsys.readouterr().out
+    assert store.data == PINS
+    assert windows_pins.FILE_SDDL in out and "May write: Administrators and SYSTEM" in out
+
+
+def test_pins_apply_on_windows_says_when_the_window_is_not_elevated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agent_airlock.hosts import windows_pins
+
+    def refuse(_data: bytes) -> None:
+        raise pins.PinsError("not_elevated")
+
+    Store(monkeypatch)
+    monkeypatch.setattr(windows_pins, "create", refuse)
+    assert run_pins(tmp_path, monkeypatch, "--apply", platform="win32") == 1
+    assert "refused: pins: not_elevated: " in capsys.readouterr().out
+
+
+IMAGE_ID = "sha256:" + "e1" * 32
+
+
+@pytest.mark.parametrize(
+    ("code", "exit_code", "line"),
+    [
+        (None, 0, "ok      runner_pins_owner_only: "),
+        ("others_can_write", 1, "failed  runner_pins_owner_only: pins: others_can_write: "),
+        ("owner_is_not_root", 1, "failed  runner_pins_owner_only: pins: owner_is_not_root: "),
+        ("missing", 2, "not_run runner_pins_owner_only: pins: missing: "),
+    ],
+)
+def test_selftest_on_the_runner_host_reports_the_pins_file(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str | None,
+    exit_code: int,
+    line: str,
+) -> None:
+    """Every other check passes here: the pins check alone decides the exit code."""
+    if code is not None:
+        untrusted(monkeypatch, code)
+    monkeypatch.setattr(pins, "write_attempt", lambda _path: "refused")
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli, "_caller", lambda: "bob")
+    monkeypatch.setattr(cli, "_is_root", lambda: False)
+    monkeypatch.setattr(linux, "caller_target", lambda *a, **k: object())
+    monkeypatch.setattr(st, "runner_selftest", lambda *a: [st.ok("runner_host", "fine")])
+    assert cli.main(["--config", str(config), "selftest", "--image", IMAGE_ID]) == exit_code
+    assert any(x.startswith(line) for x in capsys.readouterr().out.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("code", "exit_code", "line"),
+    [
+        (None, 0, "ok      pins_owner_only: "),
+        ("others_can_write", 1, "failed  pins_owner_only: pins: others_can_write: "),
+        ("owner_is_not_administrators", 1, "failed  pins_owner_only: pins: owner_is_not_admin"),
+    ],
+)
+def test_selftest_on_windows_reports_the_pins_file(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str | None,
+    exit_code: int,
+    line: str,
+) -> None:
+    from agent_airlock.hosts import windows_selftest
+
+    if code is not None:
+        untrusted(monkeypatch, code)
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: object())
+    monkeypatch.setattr(windows_selftest, "agent_selftest", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_forward", lambda *a: 0)
+    assert cli.main(["--config", str(config), "selftest", "--image", IMAGE_ID]) == exit_code
+    assert any(x.startswith(line) for x in capsys.readouterr().out.splitlines())

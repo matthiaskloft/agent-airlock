@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_airlock.files import ReadError, read_limited
+from agent_airlock.pins import NAME_PATTERN as _PIN_NAME
 
 
 class ConfigError(Exception):
@@ -43,21 +44,14 @@ class RunSettings:
 
 
 @dataclass(frozen=True)
-class WindowsImage:
-    """The distribution image `install` creates both instances from, pinned by the project."""
-
-    name: str
-    url: str
-    sha256: str
-
-
-@dataclass(frozen=True)
 class WindowsHost:
     agent_distribution: str = "airlock-agents-nodata"
     runner_distribution: str = "airlock-runner-offline"
     agent_user: str = "agent"
     runner_user: str = "runner"
-    image: WindowsImage | None = None  # None: not pinned; `install` then refuses to create
+    # The entry of the owner's pins file (agent_airlock/pins.py) naming the distribution image
+    # `install` creates both instances from. None: none named; `install` then refuses to create.
+    image: str | None = None
 
 
 @dataclass(frozen=True)
@@ -69,14 +63,6 @@ class LinuxHost:
 
 
 @dataclass(frozen=True)
-class KitPin:
-    """The wheel of this kit that provisioning installs in the runner host, pinned by hash."""
-
-    wheel: str
-    sha256: str
-
-
-@dataclass(frozen=True)
 class Config:
     name: str
     export: ExportRules
@@ -85,7 +71,9 @@ class Config:
     image_digests: tuple[str, ...]
     windows: WindowsHost
     linux: LinuxHost = LinuxHost()
-    kit: KitPin | None = None  # None: not pinned; provisioning then refuses to install the kit
+    # The entry of the owner's pins file naming the wheel of this kit that provisioning installs
+    # in the runner host. None: none named; provisioning then refuses to install the kit.
+    kit: str | None = None
 
 
 # Ranges of the [export] settings. They are not policy: every value inside them is the project's
@@ -137,15 +125,21 @@ _DIGEST = "sha256:[0-9a-f]{64}"
 _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
 _ENTRY_ARG = "[\\x20-\\x7e]{1,4096}"
-_IMAGE_NAME = "[a-z0-9][a-z0-9._-]{0,63}"
-# https only, a plain lower-case host name, no user part, no query, no fragment and no %
-# (a printed download line must mean the same in cmd.exe and PowerShell).
-_IMAGE_URL = (
-    "https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/+-]{1,1000}"
+# A hash or a download address in the project's file is refused with this: an agent may edit
+# that file, so it only names an entry of the owner's pins file (agent_airlock/pins.py).
+PINS_MOVED = (
+    " holds a pin; pins live in the owner's pins file now and this file only names an entry"
+    " of it (docs/formats.md, section 1.1, has the migration)"
 )
-_HEX64 = "[0-9a-f]{64}"
-# A pure-Python wheel of this kit, as built by `uv build`; no path part.
-_WHEEL = "agent_airlock-[0-9][0-9A-Za-z.+]{0,40}-py3-none-any[.]whl"
+
+
+def _pin_name(table: dict[str, Any], where: str, key: str) -> str | None:
+    """The name of a pins entry, or None if the key is absent."""
+    if key not in table:
+        return None
+    if isinstance(table[key], dict):
+        raise ConfigError(f"{where}.{key}" + PINS_MOVED)
+    return _str(table, where, key, _PIN_NAME)
 
 
 def _table(data: dict[str, Any], key: str, *, required: bool) -> dict[str, Any] | None:
@@ -337,7 +331,7 @@ def parse_config(text: str) -> Config:
 
     windows = WindowsHost()
     linux = LinuxHost()
-    kit: KitPin | None = None
+    kit: str | None = None
     hosts = _table(data, "hosts", required=False)
     if hosts is not None:
         if set(hosts) - {"windows", "linux", "kit"}:
@@ -349,13 +343,7 @@ def parse_config(text: str) -> Config:
             linux = LinuxHost(user=_str(linux_table, "hosts.linux", "user", _USER))
             if linux.user == "root":
                 raise ConfigError("hosts.linux: the user must not be root")
-        kit_table = _table(hosts, "kit", required=False)
-        if kit_table is not None:
-            _keys(kit_table, "hosts.kit", {"wheel", "sha256"})
-            kit = KitPin(
-                wheel=_str(kit_table, "hosts.kit", "wheel", _WHEEL),
-                sha256=_str(kit_table, "hosts.kit", "sha256", _HEX64),
-            )
+        kit = _pin_name(hosts, "hosts", "kit")
 
     return Config(
         name=name,
@@ -380,16 +368,7 @@ def _windows_host(hosts: dict[str, Any]) -> WindowsHost:
         where,
         {"agent_distribution", "runner_distribution", "agent_user", "runner_user"},
     )
-    pinned: WindowsImage | None = None
-    image_table = _table(win, "image", required=False)
-    if image_table is not None:
-        where_image = "hosts.windows.image"
-        _keys(image_table, where_image, {"name", "url", "sha256"})
-        pinned = WindowsImage(
-            name=_str(image_table, where_image, "name", _IMAGE_NAME),
-            url=_str(image_table, where_image, "url", _IMAGE_URL),
-            sha256=_str(image_table, where_image, "sha256", _HEX64),
-        )
+    pinned = _pin_name(win, where, "image")
     windows = WindowsHost(
         agent_distribution=_str(names, where, "agent_distribution", _DISTRIBUTION),
         runner_distribution=_str(names, where, "runner_distribution", _DISTRIBUTION),

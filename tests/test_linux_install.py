@@ -22,7 +22,8 @@ WHEEL_SHA = hashlib.sha256(WHEEL_DATA).hexdigest()
 CONFIG = b'[project]\nname = "lab"\n'
 SIZE = 64 * 1024 * 1024
 ENTRIES = 1000
-SETTINGS = li.Settings(SIZE, ENTRIES, WHEEL, WHEEL_SHA, WHEEL_DATA, CONFIG)
+PINS = f'[kit.lab]\nwheel = "{WHEEL}"\nsha256 = "{WHEEL_SHA}"\n'.encode()
+SETTINGS = li.Settings(SIZE, ENTRIES, WHEEL, WHEEL_SHA, WHEEL_DATA, CONFIG, PINS)
 TARGET = linux.local_target(USER, is_root=False)
 
 
@@ -180,7 +181,7 @@ def test_root_under_another_name_is_refused() -> None:
 @pytest.mark.parametrize(
     ("settings", "words"),
     [
-        (replace(SETTINGS, wheel_data=b"other bytes"), "pinned SHA-256"),
+        (replace(SETTINGS, wheel_data=b"other bytes"), f"not the pinned {WHEEL_SHA}"),
         (replace(SETTINGS, wheel="../x.whl"), "wheel name"),
         (replace(SETTINGS, wheel_sha256="AB" * 32), "SHA-256 is not valid"),
         (replace(SETTINGS, output_size=1024), "below one page"),

@@ -87,7 +87,7 @@ def test_the_expected_sets_are_the_kits_own() -> None:
 def test_the_linux_selftest_set_is_what_runner_selftest_returns() -> None:
     import inspect
 
-    from agent_airlock import selftest
+    from agent_airlock import cli, selftest
 
     ci = runner_ci()
     assert "runner_host" in inspect.getsource(selftest.runner_selftest)
@@ -97,14 +97,24 @@ def test_the_linux_selftest_set_is_what_runner_selftest_returns() -> None:
         *selftest.CONTAINER_NAMES,
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
+        cli.RUNNER_PINS_NAME,
+    )
+    assert ci.NAMES["windows-selftest"][-2:] == (cli.PINS_NAME, cli.RUNNER_PINS_NAME)
+    assert ci.NAMES["windows-doctor"][-3:] == (
+        "pins_owner_only",
+        "runner_pins_are_installed",
+        "project_config_is_installed",
     )
 
 
 def test_the_linux_selftest_set_matches_a_simulated_run() -> None:
-    """The set CI expects is exactly what runner_selftest returns on a working host."""
+    """The set CI expects is exactly what runner_selftest returns on a working host, and the
+    check of the pins file that the command line adds."""
     import test_selftest as ts
+
+    from agent_airlock import cli
 
     ci = runner_ci()
     world, _ = ts.provisioned()
     names = tuple(r.name for r in ts.run_runner(world))
-    assert names == ci.NAMES["linux-selftest"]
+    assert (*names, cli.RUNNER_PINS_NAME) == ci.NAMES["linux-selftest"]
