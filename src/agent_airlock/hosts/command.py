@@ -179,7 +179,14 @@ class RealHost:
             raise
         for reader in readers:
             reader.join(timeout=5)
-        if over.is_set() or any(reader.is_alive() for reader in readers):
+        if any(reader.is_alive() for reader in readers):
+            # A child that kept the output open outlives the command: its group is ended
+            # before the run is given up, so it cannot go on changing the host.
+            _kill(proc)
+            for reader in readers:
+                reader.join(timeout=5)
+            return CommandResult(NOT_STARTED, b"", b"")
+        if over.is_set():
             return CommandResult(NOT_STARTED, b"", b"")
         if inner and code in TIMED_OUT:
             return CommandResult(NOT_STARTED, b"", b"")

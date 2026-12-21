@@ -1096,3 +1096,11 @@ def test_the_secret_in_ledger_verify_output_fails(tmp_path: Path) -> None:
 
     statuses, _ = flow(tmp_path, None, (), leaky)
     assert statuses["secret_not_in_kit_output"] == "failed"
+
+
+def test_a_set_uid_program_left_behind_fails_the_nnp_check() -> None:
+    """Codex, round 9: the root-owned set-uid test program is a route to root if left."""
+    reasons: dict[str, str] = {}
+    statuses = run_windows(room=Room(nnp_removable=False), reasons=reasons)
+    assert statuses["agent_no_new_privileges"] == "failed"
+    assert "could not be removed" in reasons["agent_no_new_privileges"]

@@ -179,6 +179,7 @@ class Room:
     listeners: dict[str, FakeListener] = field(default_factory=dict)
     quit: threading.Event = field(default_factory=threading.Event)
     nnp_made: bool = False
+    nnp_removable: bool = True  # removing the set-uid test program succeeds
 
     def listen(self, address: str) -> FakeListener | str:
         assert address in (self.gateway, *self.others), address
@@ -255,8 +256,12 @@ class Room:
             assert self.nnp_made and user != "root"
             return ok(b"0\n")
         if agent and cmd == ("rm", "-rf", "--", agent_room.NNP_DIR):
+            if not self.nnp_removable:
+                return CommandResult(1, b"", b"")
             self.nnp_made = False
             return ok()
+        if agent and cmd == ("test", "-e", agent_room.NNP_DIR):
+            return ok() if self.nnp_made else CommandResult(1, b"", b"")
         if cmd == ("sh", "-c", agent_room.GPU_SCRIPT):
             state = "absent" if agent and self.closed else "visible"
             return ok(f"/usr/lib/wsl/drivers {state}\n/usr/lib/wsl/lib {state}\n".encode())

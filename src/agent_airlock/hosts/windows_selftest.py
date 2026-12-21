@@ -488,7 +488,13 @@ def nnp_check(host: Host, name: str, user: str, note: Note) -> Result:
         shell = host.run(_as(name, user, agent_room.SHELL_PATH, "-c", agent_room.NNP_LOOK))
         bare = host.run(_as(name, user, program, "-u"))
     finally:
-        host.run(_as(name, "root", "rm", "-rf", "--", folder))
+        removed = host.run(_as(name, "root", "rm", "-rf", "--", folder)).returncode == 0
+        gone = host.run(_as(name, "root", "test", "-e", folder)).returncode == 1
+    if not (removed and gone):
+        # A root-owned set-uid program left behind is itself a route to root.
+        return failed(
+            check, f"the set-uid test program could not be removed: remove {folder} as root"
+        )
     seen = shell.stdout.decode("ascii", "replace").split() if shell.returncode == 0 else []
     counter = bare.stdout.decode("ascii", "replace").strip() if bare.returncode == 0 else ""
     note(f"set-uid id: through the agent's shell {' '.join(seen) or 'no answer'}; with wsl --exec"

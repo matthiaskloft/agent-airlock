@@ -291,3 +291,20 @@ def test_output_above_the_cap_ends_the_commands_children_too(
     assert RealHost().run([PY, s]).returncode == NOT_STARTED
     time.sleep(3)
     assert not late.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX only")
+def test_a_child_holding_the_output_open_is_ended_too(tmp_path: Path) -> None:
+    """Codex, round 9: the command exits but a child keeps its output open; the run is given
+    up (not started) and the child is ended before it, not left to finish its work."""
+    import time
+
+    late = tmp_path / "late"
+    child = f"import time\ntime.sleep(8)\nopen({str(late)!r}, 'w').close()\n"
+    s = script(
+        tmp_path,
+        f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n",
+    )
+    assert RealHost().run([PY, s]).returncode == NOT_STARTED
+    time.sleep(9)
+    assert not late.exists()
