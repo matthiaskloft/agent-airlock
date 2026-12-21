@@ -620,24 +620,29 @@ def folder_build_files(program: Path) -> dict[str, str]:
     """{file name: SHA-256} of the program and the libraries in its folder.
 
     Links are skipped, as in the release archives (the Linux ones link a library's short names
-    to its file); a link must point to a file in the same folder, which is then hashed under
-    its own name. A link that leads out of the folder is refused: the program would load
-    code that no fingerprint covers.
+    to its file); a link must point to one of the hashed files in the same folder. Any other
+    link (out of the folder, or to a file not named like a build file) is refused: the
+    program would load code that no fingerprint covers.
     """
     folder = program.parent.resolve()
     files: dict[str, str] = {}
+    links: dict[str, Path] = {}
     for item in sorted(program.parent.iterdir()):
         if not _is_build_file(item.name, program.name):
             continue
         if item.is_symlink():
-            if item.resolve().parent != folder:
-                raise VerifyError(
-                    "server_link_outside",
-                    f"{item.name} in the program's folder links to a file outside it",
-                )
-            continue
-        if item.is_file():
+            links[item.name] = item.resolve()
+        elif item.is_file():
             files[item.name] = sha256_of(item)
+    for name, target in links.items():
+        # the link's target must itself be one of the hashed files: a target in the folder
+        # that is not named like a build file would be loaded without being fingerprinted
+        if target.parent != folder or target.name not in files:
+            raise VerifyError(
+                "server_link_outside",
+                f"{name} in the program's folder links to a file that is not one of the "
+                "fingerprinted files next to the program",
+            )
     return files
 
 
