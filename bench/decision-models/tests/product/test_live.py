@@ -121,7 +121,8 @@ PROBE_SERVERS = {
 
 def test_native_repeat_probe(tmp_path: Path) -> None:
     """Ask every case many times on three servers of the native tiny model; every answer must
-    equal the first server's first answer. One CI run once saw differences here; this probe
+    equal the first server's first answer. On processors with AMX the build drifts here unless
+    weight repacking is off (see the README); this probe
     records every request so that a repeat can show where they start. It fails loudly."""
     server = os.environ.get("DECISION_BENCH_SERVER", "")
     models = os.environ.get("DECISION_BENCH_MODELS", "")

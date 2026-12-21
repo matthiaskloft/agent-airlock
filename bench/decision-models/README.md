@@ -30,13 +30,21 @@ works, not that the model is a good reviewer. The longest input a model handles 
 check of 9.7) is not measured yet. How many layers really ran on the graphics chip is not read
 as data either: the server writes it only to its log (step 4 shows how to look).
 
-**Open problem: repeatability.** In one test run on CI (run 50696714533) the tiny native test model
-gave different probabilities for the same request on the same server (up to 0.011) and between the
-two servers of one run (up to 0.128). Other runs of the same build and file gave exactly the same
-numbers, and the cause is not known. CI now repeats that model many times on three servers and
-fails loudly if it happens again. If one of your reports shows a repeat check that is not PASS:
-do not use that model's numbers, run the same check again with `--threads 1`, keep both reports,
-and report it.
+**Repeatability depends on the processor (AMX).** On CI machines whose processor has Intel AMX
+(seen on an Intel Xeon 6973P-C, in runs 50781060735 and 50782469961), the tiny native test model
+(`tiny-d3-nano-Q4_0`) gives answers that drift from the second request on: up to 0.12, the same
+sequence on every server, with one thread and with the prompt cache off. With weight repacking off
+(`--no-repack`, here through `LLAMA_ARG_REPACK=false`) the same machine repeats exactly. Five
+machines without AMX (AMD EPYC with AVX-512, an Intel Xeon with AMX switched off) repeat exactly
+either way, as do all other CI runs and both laptop runs. `vllm-d3-lite-Q8_0` repeated exactly on
+an AMX machine, so not every file is affected; which are is not known. The first sighting (run
+50696714533) was most likely the same: its machine was not recorded.
+
+`--no-repack` is not on the sheets' list of allowed flags; whether to add it (for every sheet, or
+only on processors with AMX) is the owner's decision. Until then, on a processor with AMX: if a
+report shows a repeat check that is not PASS, do not use that model's numbers. The laptop's
+processor has no AMX. The data room's processor should be checked for it (`amx_int8` in
+`/proc/cpuinfo`) before a model is chosen there.
 
 ## On the Windows laptop: step by step
 
@@ -163,8 +171,26 @@ BF16 was right. The cause was a fault in the Metal backend (Apple), fixed by pul
 which b13559 contains; the processor and Vulkan builds were not affected. Clef-Flash's BF16 file is
 too large for the laptop, so this cannot be compared there.
 
-Before a laptop run, the hand-started CI job `candidate checks` runs the checks on the processor
-for the files up to 4.5 GB; the results are in the pull request.
+Before a laptop run, the hand-started CI job `candidate-checks` ran the checks on the processor
+for the files up to 4.5 GB (run 50781053208, one CI machine each, `--gpu-layers 0`). Every repeat
+and server-to-server difference was exactly 0. These are numbers of CI machines, not of the
+laptop:
+
+| Sheet | Result | Known answers | Wrong |
+|---|---|---|---|
+| `vllm-d3-lite-Q8_0` | PASS | 10 of 10 | |
+| `vllm-d3-lite-BF16` | PASS | 10 of 10 | |
+| `vllm-d3-nano-Q8_0` | PASS | 10 of 10 | |
+| `kev-0.8b-Q8_0` | LOOK | 8 of 10 | `noul_below`, `noul_instructions` |
+| `kev-0.8b-BF16` | LOOK | 8 of 10 | the same two |
+| `d1-3b-Q8_0` | LOOK | 9 of 10 | `noul_instructions` (0.48 for the expected answer) |
+| `kev-4b-Q8_0` | PASS | 10 of 10 | |
+| `h2o-lightning-4b-Q8_0` | PASS | 10 of 10 | |
+
+Q8_0 against BF16 on CI: vllm-d3-lite largest difference 0.024, Kev 0.8B 0.021, top answer
+changed in no case (both LOOK: above the 0.02 of a PASS). Not run on CI: every file above 4.5 GB
+(vllm-d3-mini and flash, Kev 9B, Nemotron, Clef-Flash, Bespoke-Nimble), the remaining BF16 files,
+and anything on a graphics chip.
 
 Print the commit-pinned address, the size and the hash of one model:
 
@@ -307,7 +333,8 @@ not apply, so a PASS never hides what was not tested.
 - A tokenizer that puts a space before every word may make "the letter alone" and "the letter
   after a space" the same token; the codes check records the token ids of both forms, so a person can see it.
 - If the tool is killed, a server on Windows may keep running (see step 3).
-- The open repeatability problem above.
+- On a processor with AMX, answers can drift between requests unless weight repacking is off
+  (see the top); `--no-repack` is not an allowed sheet flag yet.
 
 ## For developers
 
