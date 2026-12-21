@@ -42,6 +42,11 @@ from agent_airlock.selftest import Result, failed, not_run, ok
 
 WSL = "wsl.exe"
 BINFMT = "/proc/sys/fs/binfmt_misc"
+# Doctor's checks of what the Windows half set up in both instances (windows.CHECK_NAMES), as
+# runner_host is for the runner's host: the attempts prove nothing if a prerequisite is broken
+# (the agent user could become root and lift the rules).
+WSL_HOST_NAME = "wsl_host"
+
 AGENT_NAMES = (
     "agent_no_windows_drives",
     "agent_cannot_write_mnt_wsl",
@@ -641,15 +646,43 @@ def agent_checks(
     listen: Callable[[str], Listener | str] = windows_listener,
     port: int | None = None,
 ) -> list[Result]:
-    """The agent instance sees no Windows drive, cannot start Windows programs and reaches
-    none of WSL's shared channels."""
+    """Doctor's checks of the Windows half (wsl_host), then the attempts: the agent instance
+    sees no Windows drive, cannot start Windows programs and reaches none of WSL's shared
+    channels."""
+    env = os.environ if environ is None else environ
+    port = random.randint(20000, 60999) if port is None else port
+    attempts = _agent_attempts(config, host, checks, env, note, listen, port)
+    return [wsl_host_result(checks), *attempts]
+
+
+def wsl_host_result(checks: Sequence[windows.Check]) -> Result:
+    """failed if doctor finds a check of the Windows half wrong, not_run if one is missing or
+    cannot be read, ok only when every one of them is ok."""
+    found = {c.name: c.status for c in checks}
+    wanted = windows.CHECK_NAMES
+    wrong = [n for n in wanted if found.get(n) == "wrong"]
+    other = [n for n in wanted if found.get(n) not in ("ok", "wrong")]
+    if wrong:
+        return failed(WSL_HOST_NAME, "doctor finds wrong: " + " ".join(wrong))
+    if other:
+        return not_run(WSL_HOST_NAME, "doctor finds missing or unreadable: " + " ".join(other))
+    return ok(WSL_HOST_NAME, "every doctor check of the Windows half is ok")
+
+
+def _agent_attempts(
+    config: Config,
+    host: Host,
+    checks: Sequence[windows.Check],
+    env: Mapping[str, str],
+    note: Note,
+    listen: Callable[[str], Listener | str],
+    port: int,
+) -> list[Result]:
     win = config.windows
     name, user = win.agent_distribution, win.agent_user
     runner = (win.runner_distribution, win.runner_user)
-    env = os.environ if environ is None else environ
     interop = _status(checks, "agent_interop_off")
     run = lambda argv: host.run(list(argv))  # noqa: E731
-    port = random.randint(20000, 60999) if port is None else port
 
     def gated(names: Sequence[str], attempt: Callable[[], Result | list[Result]]) -> list[Result]:
         # Before every attempt in the agent instance: WSL may have stopped it while idle (the

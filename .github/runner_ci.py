@@ -154,6 +154,7 @@ _CHECK_LINE = re.compile(r"(ok|failed|not_run|missing|wrong) +([a-z0-9_]+)(:.*)?
 NAMES = {
     "windows-doctor": (*windows.ALL_CHECK_NAMES, "project_config_is_installed"),
     "windows-selftest": (
+        windows_selftest.WSL_HOST_NAME,
         *windows_selftest.AGENT_NAMES,
         "runner_host",
         *selftest.RUNNER_NAMES,

@@ -211,8 +211,11 @@ def gate_checks(
 
         if planted_export is None or secret.encode("ascii") not in planted_export:
             results.append(not_run(names[2], "no export was written from the data zone"))
+            results.append(_ledger_check(kit, path))
         else:
             code, _ = kit("check", str(planted), "--ledger", str(path))
+            # Before the search: ledger-verify's output is searched too.
+            ledger = _ledger_check(kit, path)
             kept_files = [p.read_bytes() for p in (shape_file, path) if p.exists()]
             leaked = any(secret.encode("ascii") in data for data in outputs + kept_files)
             if code == 0:
@@ -230,7 +233,7 @@ def gate_checks(
                         " file, and not in what the container printed",
                     )
                 )
-        results.append(_ledger_check(kit, path))
+            results.append(ledger)
     return results
 
 

@@ -407,8 +407,11 @@ def run_windows(
     notes: list[str] | None = None,
     room: Room | None = None,
     reasons: dict[str, str] | None = None,
+    with_host: bool = False,
     **kwargs: CommandResult,
 ) -> dict[str, str]:
+    """The Windows self-test's results. wsl_host is left out unless asked for: this fake answers
+    what the attempts need, not every doctor check (tests/test_hosts_windows.py does those)."""
     probe = installed_probe() if probe is None else probe
     room = Room() if room is None else room
     respond = windows_responder(probe, runner_probe=runner_probe, room=room, **kwargs)
@@ -429,6 +432,9 @@ def run_windows(
         assert "cmd.exe" not in argv
         if POWERSHELL in argv:
             assert argv in (SIGNATURE_ARGV, ADDRESSES_ARGV)
+    if not with_host:
+        assert results[0].name == ws.WSL_HOST_NAME
+        results = results[1:]
     if reasons is not None:
         reasons.update({r.name: r.reason for r in results})
     return {r.name: r.status for r in results}
@@ -1041,3 +1047,45 @@ def test_the_secret_on_the_containers_stderr_is_kept() -> None:
         CONFIG, FakeHost(responders=[Runner(secret=printed)]), list(PREFIX), DIGEST, SECRET, kept
     )
     assert any(SECRET.encode() in k for k in kept)
+
+
+def test_a_broken_prerequisite_fails_the_windows_selftest() -> None:
+    """Codex, round 9: the attempts prove nothing if the agent user can become root; doctor's
+    checks of the Windows half are part of the self-test's result (wsl_host)."""
+
+    def sudo_works(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if CONFIG.windows.agent_user in argv and argv[-3:] == ("sh", "-c", SUDO_PROBE):
+            return CommandResult(0, b"present\n", b"")
+        if CONFIG.windows.agent_user in argv and argv[-3:] == ("sudo", "-n", "true"):
+            return CommandResult(0, b"", b"")
+        return None
+
+    reasons: dict[str, str] = {}
+    statuses = run_windows(sudo_works, with_host=True, reasons=reasons)
+    assert statuses[ws.WSL_HOST_NAME] == "failed"
+    assert "agent_user_no_sudo" in reasons[ws.WSL_HOST_NAME]
+
+
+def test_wsl_host_is_ok_only_when_every_windows_check_is() -> None:
+    from agent_airlock.hosts import windows
+
+    good = [windows.Check(n, "ok") for n in windows.CHECK_NAMES]
+    assert ws.wsl_host_result(good).status == "ok"
+    missing = good[1:]
+    assert ws.wsl_host_result(missing).status == "not_run"
+    unread = [windows.Check(good[0].name, "missing"), *good[1:]]
+    assert ws.wsl_host_result(unread).status == "not_run"
+    wrong = [windows.Check(good[0].name, "wrong"), *good[1:]]
+    assert ws.wsl_host_result(wrong).status == "failed"
+
+
+def test_the_secret_in_ledger_verify_output_fails(tmp_path: Path) -> None:
+    """Codex, round 9: ledger-verify runs before the secret is searched, so its output counts."""
+
+    def leaky(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if argv[:2] == (linux.LAUNCHER, "ledger-verify"):
+            return CommandResult(0, b"ok\n", b"debug: " + SECRET.encode() + b"\n")
+        return None
+
+    statuses, _ = flow(tmp_path, None, (), leaky)
+    assert statuses["secret_not_in_kit_output"] == "failed"
