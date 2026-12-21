@@ -134,7 +134,7 @@ are of the file (1 GB = 10^9 bytes). The two tiny test models of CI are not list
 | `kev-4b-Q8_0` | 4.5 GB | kev | Apache-2.0 | not until read |
 | `kev-4b-BF16` | 8.4 GB | kev | Apache-2.0 | not until read |
 | `vllm-d3-mini-Q8_0` | 5.2 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `nemotron-3.5-decision-8b-Q8_0` | 9.0 GB | nvidia-nemotron-decision | OpenMDW-1.1 | not until read |
+| `nemotron-3.5-decision-8b-Q8_0` | 9.0 GB | nvidia-nemotron-decision | not established | not until read |
 | `vllm-d3-flash-Q8_0` | 9.5 GB | vllm-d3 | Apache-2.0 | may be recommended |
 | `bespoke-nimble-9b-v3-Q8_0` | 9.5 GB | nimble | CC-BY-NC-4.0 | comparison only |
 | `kev-9b-Q8_0` | 9.5 GB | kev | Apache-2.0 | not until read |
@@ -146,10 +146,8 @@ Q8_0 files alone; 52.3 GB for the files whose licence allows recommending them.
 *Use* follows design decision 13: every model with a stated licence may be measured; only one
 whose licence text was read and is permissive may be recommended. *comparison only*: the licence
 text is not permissive (Bespoke-Nimble: CC BY-NC 4.0, non-commercial; d1 3B: the LFM Open License
-v1.0, commercial use only below 10 million US dollars of annual revenue). *not until read*: no
-licence text could be read (Kev: no licence file, only the card; Nemotron: its own text is
-OpenMDW-1.1, but its NOTICE names an origin model under the NVIDIA Nemotron Open Model License,
-whose text is not on Hugging Face). The report of such a model says so at the top.
+v1.0, commercial use only below 10 million US dollars of annual revenue). *not until read*: no governing
+licence text could be read (Kev: no licence file, only the card; Nemotron: three candidate licences disagree and none is shown to govern it: OpenMDW-1.1 from its source model's LICENSE file, Apache-2.0 from the GGUF card's tag only, and the NVIDIA Open Model License Agreement or the NVIDIA Nemotron Open Model License on nvidia.com; the sheet says where each was found). The report of such a model says so at the top.
 
 Every native type above is in the pinned build's list (`common/common.cpp`,
 `COMMON_DECISION_TYPE_NAMES`, at b13559), and the type stored in each file was checked against its
