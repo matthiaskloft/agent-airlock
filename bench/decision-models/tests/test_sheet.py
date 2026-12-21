@@ -53,13 +53,57 @@ def test_licence_use_marks_the_candidates_decision_13_limits() -> None:
     by_name = {p.stem: load_sheet(p) for p in SHEETS}
     comparison = {n for n, s in by_name.items() if s.licence_use == "comparison"}
     assert comparison == {"bespoke-nimble-9b-v3-Q8_0", "d1-3b-Q8_0", "d1-3b-BF16"}
-    for sheet in by_name.values():
-        # a laptop sheet stays below the laptop's room for a model; BF16 only below 9 GB
-        assert sheet.size < 17_000_000_000
+    for name, sheet in by_name.items():
+        # a laptop sheet stays below the laptop's room for a model; BF16 only below 9 GB. The
+        # one exception, asked for by the owner: Qwen4, above it by download size (two parts)
+        if name == "qwen4-35b-a3b-UD-IQ3_XXS":
+            assert sheet.total_size > 17_000_000_000 and len(sheet.extra_files) == 1
+        else:
+            assert sheet.total_size < 17_000_000_000
         if sheet.quantisation == "BF16":
             assert sheet.size < 9_000_000_000
         assert not sheet.server.context_measured
         assert sheet.server.flags == ()
+
+
+def test_every_part_of_a_split_file_is_checked(
+    native_model: ModelFixture, tmp_path: Path, runtime: Runtime
+) -> None:
+    part = native_model.path.parent / "native-model-00002-of-00002.gguf"
+    part.write_bytes(b"second part")
+    data = dict(
+        native_model.data,
+        extra_files=[
+            {
+                "file": "folder/" + part.name,
+                "size": part.stat().st_size,
+                "sha256": hashlib.sha256(part.read_bytes()).hexdigest(),
+            }
+        ],
+    )
+    sheet = parse_sheet(data)
+    assert sheet.total_size == native_model.data["size"] + part.stat().st_size
+    assert sheet.url_of(sheet.extra_files[0].file).endswith("/folder/" + part.name)
+    verify_model_file(sheet, native_model.path, runtime)
+    part.write_bytes(b"another part")
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(sheet, native_model.path, runtime)
+    assert err.value.code == "size_differs"
+    part.unlink()
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(sheet, native_model.path, runtime)
+    assert err.value.code == "file_missing"
+    with pytest.raises(SheetError, match="extra_files"):
+        parse_sheet(dict(native_model.data, extra_files=[{"file": "x.gguf"}]))
+
+
+def test_tensor_names_are_read_without_the_weights(tmp_path: Path) -> None:
+    path = tmp_path / "m.gguf"
+    gguf.write_metadata(path, {"general.architecture": "qwen35"})
+    assert gguf.read_tensor_names(path) == []
+    path.write_bytes(b"nope")
+    with pytest.raises(gguf.GGUFError):
+        gguf.read_tensor_names(path)
 
 
 def test_licence_use_must_be_a_known_word(native_model: ModelFixture) -> None:

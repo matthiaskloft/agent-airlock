@@ -211,6 +211,13 @@ jobs:
             echo "== $sheet"
             uv run decision-bench verify-header --sheet "$sheet" --file "$head" || refused=1
             rm -f "$head"
+            # a split file: what each further part holds (its keys and first tensor names)
+            uv run decision-bench fetch --dry-run --sheet "$sheet" | sed -n 's/^part [0-9]* address: //p' | while read -r part; do
+              echo "-- part $(basename "$part")"
+              curl -fsSL --retry 3 -r 0-67108863 -o "$head" "$part"
+              uv run decision-bench file-keys --file "$head" --tensors 5
+              rm -f "$head"
+            done
           done
           test "$refused" = 0
 

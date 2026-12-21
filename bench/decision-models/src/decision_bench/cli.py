@@ -65,6 +65,12 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     _say(f"address: {sheet.download_url}")
     _say(f"size:    {sheet.size} bytes")
     _say(f"sha256:  {sheet.sha256}")
+    for n, extra in enumerate(sheet.extra_files, start=2):
+        _say(f"part {n} address: {sheet.url_of(extra.file)}")
+        _say(f"part {n} size:    {extra.size} bytes")
+        _say(f"part {n} sha256:  {extra.sha256}")
+    if sheet.extra_files:
+        _say(f"total:   {sheet.total_size} bytes; put every part in the same folder")
     return 0
 
 
@@ -114,7 +120,34 @@ def cmd_verify_header(args: argparse.Namespace) -> int:
     return 0
 
 
-_HEADER_KEYS = frozenset({"general.architecture", "general.license", "general.file_type"})
+def cmd_file_keys(args: argparse.Namespace) -> int:
+    """Print the short metadata keys and the tensor names of a GGUF file or one of its parts."""
+    try:
+        meta = gguf.read_metadata(args.file)
+        names = gguf.read_tensor_names(args.file)
+    except gguf.GGUFError as err:
+        _say(f"REFUSED (not_gguf): {args.file.name}: {err}")
+        return 1
+    for key in sorted(meta):
+        value = meta[key]
+        if isinstance(value, (str, int, float, bool)) and len(str(value)) <= 200:
+            _say(f"  {key} = {value}")
+    _say(f"tensors: {len(names)}")
+    for name in names[: args.tensors]:
+        _say(f"  {name}")
+    return 0
+
+
+_HEADER_KEYS = frozenset(
+    {
+        "general.architecture",
+        "general.license",
+        "general.file_type",
+        "split.no",
+        "split.count",
+        "split.tensors.count",
+    }
+)
 
 
 def cmd_verify_runtime(args: argparse.Namespace) -> int:
@@ -276,6 +309,13 @@ def parser() -> argparse.ArgumentParser:
     vh.add_argument("--sheet", type=Path, required=True)
     vh.add_argument("--file", type=Path, required=True)
     vh.set_defaults(func=cmd_verify_header)
+
+    fk = sub.add_parser(
+        "file-keys", help="print the short metadata and the tensor names of a GGUF file or part"
+    )
+    fk.add_argument("--file", type=Path, required=True)
+    fk.add_argument("--tensors", type=int, default=20, help="how many tensor names to print")
+    fk.set_defaults(func=cmd_file_keys)
 
     r = sub.add_parser("verify-runtime", help="check a downloaded llama.cpp archive")
     r.add_argument("--archive", type=Path, required=True)

@@ -27,7 +27,6 @@ Kind = Literal["native", "ordinary"]
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
-_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.gguf")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(?:zip|tar\.gz)")
 _SERVER_FILE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*llama-server(?:\.exe)?")
@@ -96,6 +95,16 @@ class ServerSpec:
 
 
 @dataclass(frozen=True)
+class ExtraFile:
+    """A further part of a split GGUF file. It must lie in the same folder as the first part,
+    which names it (llama.cpp finds the parts by name); each is checked by size and hash."""
+
+    file: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class ModelSheet:
     name: str
     repository: str
@@ -115,10 +124,19 @@ class ModelSheet:
     server: ServerSpec
     verified_build: str
     verified_date: str
+    # further parts of a split file, in order (empty for a file in one part)
+    extra_files: tuple[ExtraFile, ...] = ()
 
     @property
     def download_url(self) -> str:
-        return f"https://huggingface.co/{self.repository}/resolve/{self.commit}/{self.file}"
+        return self.url_of(self.file)
+
+    def url_of(self, name: str) -> str:
+        return f"https://huggingface.co/{self.repository}/resolve/{self.commit}/{name}"
+
+    @property
+    def total_size(self) -> int:
+        return self.size + sum(e.size for e in self.extra_files)
 
 
 @dataclass(frozen=True)
@@ -244,7 +262,35 @@ _SHEET_FIELDS = {
     "protocol",
     "server",
     "verified_with",
+    "extra_files",
 }
+
+# The file of a sheet may sit in a folder of its repository (split files often do); the local
+# copy is named by the last part only.
+_REPO_FILE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*\.gguf")
+
+
+def _extra_files(data: Mapping[str, Any], where: str) -> tuple[ExtraFile, ...]:
+    raw = data.get("extra_files", [])
+    if not isinstance(raw, list) or not all(isinstance(e, dict) for e in raw):
+        raise SheetError(f"{where}: extra_files must be a list of tables")
+    out = []
+    for n, entry in enumerate(raw, start=1):
+        w = f"{where} extra_files[{n}]"
+        _take(entry, w, {"file", "size", "sha256"})
+        out.append(
+            ExtraFile(
+                file=_str(entry, "file", w, _REPO_FILE),
+                size=_int(entry, "size", w, 1, 1 << 42),
+                sha256=_str(entry, "sha256", w, _HEX64),
+            )
+        )
+    return tuple(out)
+
+
+def local_name(repo_file: str) -> str:
+    """The name of the downloaded copy of a file of the repository."""
+    return repo_file.rsplit("/", 1)[-1]
 
 
 def parse_sheet(data: Mapping[str, Any], where: str = "sheet") -> ModelSheet:
@@ -291,7 +337,7 @@ def parse_sheet(data: Mapping[str, Any], where: str = "sheet") -> ModelSheet:
         name=_str(data, "name", where, _NAME),
         repository=_str(data, "repository", where, _REPO),
         commit=_str(data, "commit", where, _HEX40),
-        file=_str(data, "file", where, _FILE),
+        file=_str(data, "file", where, _REPO_FILE),
         size=_int(data, "size", where, 1, 1 << 42),
         sha256=_str(data, "sha256", where, _HEX64),
         quantisation=_str(data, "quantisation", where, _NAME),
@@ -305,6 +351,7 @@ def parse_sheet(data: Mapping[str, Any], where: str = "sheet") -> ModelSheet:
         server=spec,
         verified_build=_str(verified, "build", f"{where} [verified_with]", empty=True),
         verified_date=_str(verified, "date", f"{where} [verified_with]", empty=True),
+        extra_files=_extra_files(data, where),
     )
 
 
@@ -422,11 +469,14 @@ def verify_model_file(sheet: ModelSheet, path: Path, runtime: Runtime) -> FileCh
 
     Order: size (cheap), hash, then the file's own metadata against the sheet and the build.
     """
-    if path.name != sheet.file:
+    if path.name != local_name(sheet.file):
         raise VerifyError(
             "name_differs", f"the file is named {path.name}, the sheet says {sheet.file}"
         )
     check_size_and_hash(path, sheet.size, sheet.sha256)
+    for extra in sheet.extra_files:
+        # llama.cpp reads the further parts from the folder of the first one, by name
+        check_size_and_hash(path.parent / local_name(extra.file), extra.size, extra.sha256)
     return check_metadata(sheet, path, runtime, path.stat().st_size)
 
 

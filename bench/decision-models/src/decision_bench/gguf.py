@@ -116,6 +116,39 @@ def read_metadata(path: Path) -> dict[str, Value]:
         raise GGUFError("the file cannot be read") from err
 
 
+MAX_TENSORS = 1_000_000
+
+
+def read_tensor_names(path: Path) -> list[str]:
+    """The names of the tensors a GGUF file (or one part of a split file) holds, in order.
+
+    Reads only the start of the file (metadata and tensor descriptions), never the weights.
+    """
+    try:
+        with path.open("rb") as handle:
+            if _read(handle, 4) != MAGIC:
+                raise GGUFError("not a GGUF file")
+            if _u32(handle) not in (2, 3):
+                raise GGUFError("GGUF version is not supported")
+            n_tensors = _u64(handle)
+            n_keys = _u64(handle)
+            if n_keys > MAX_KEYS or n_tensors > MAX_TENSORS:
+                raise GGUFError("implausible number of keys or tensors")
+            for _ in range(n_keys):
+                _skip_string(handle)
+                _value(handle, _u32(handle))
+            names = []
+            for _ in range(n_tensors):
+                names.append(_string(handle))
+                n_dims = _u32(handle)
+                if n_dims > 8:
+                    raise GGUFError("implausible tensor shape")
+                _read(handle, 8 * n_dims + 4 + 8)  # dimensions, type, offset
+            return names
+    except OSError as err:
+        raise GGUFError("the file cannot be read") from err
+
+
 def write_metadata(path: Path, meta: dict[str, Value]) -> None:
     """Write a GGUF file with this metadata and no tensors (for tests)."""
 

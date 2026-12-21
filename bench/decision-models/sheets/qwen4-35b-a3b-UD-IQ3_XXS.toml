@@ -1,0 +1,36 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file sizes and the Hub's stored SHA-256 of each part.
+
+schema = 1
+name = "qwen4-35b-a3b-UD-IQ3_XXS"
+repository = "unsloth/Qwen4-35B-A3B-GGUF"
+commit = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+file = "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+size = 17214963808
+sha256 = "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"
+quantisation = "UD-IQ3_XXS"
+licence = "Apache-2.0"
+licence_source = "LICENSE text (Apache License 2.0, Copyright 2026 Alibaba Cloud) of this repository and of the source model Qwen/Qwen4-35B-A3B (commit c93e56b88723044caa5fb44d752795e41f7a0cc8), the same bytes"
+licence_use = "permissive"
+kind = "ordinary"
+test_only = false
+note = "Qwen4 35B-A3B (architecture qwen4exp, llama.cpp pull request 33626, in b13559), a mixture-of-experts model with about 3B active parameters, thinking on by default (adapter b turns it off). BELOW THE PREFERRED Q8_0: a 3-bit dynamic quantisation, chosen because its Q8_0 (60.0 GB) does not fit the laptop. Two parts, 28.7 GB in all: above the 17 GB limit by download size. The second part (11.5 GB, the same file in every 3-bit quantisation) most likely holds the per-layer embedding table, which llama.cpp keeps on the processor and reads from disk on demand; the first part (17.2 GB) holds the rest. Expected memory use 17 to 19 GB (publisher's page, not measured); the first part is about the 17 GB usable on the graphics chip, so all layers on the chip may not fit."
+
+# The second part of the split file; it must lie in the same folder as the first.
+[[extra_files]]
+file = "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"
+size = 11520258240
+sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 2048
+ubatch = 512
+flags = []
+
+[verified_with]
+# Filled in by the owner after a run in which every check passed on the pinned build.
+build = ""
+date = ""
