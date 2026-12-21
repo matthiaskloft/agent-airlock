@@ -465,7 +465,14 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 "groups_per_type": args.per_type or "all",
                 "group_seed": args.group_seed,
             },
+            allow_unverified=args.allow_unverified_sheet,
         )
+    except VerifyError as err:
+        _say(
+            f"REFUSED ({err.code}): {err}; for screening, --allow-unverified-sheet runs it "
+            "and marks the result unverified"
+        )
+        return 1
     except ResumeError as err:
         _say(f"REFUSED: {err}")
         return 2
@@ -657,6 +664,12 @@ def parser() -> argparse.ArgumentParser:
     pc.set_defaults(func=cmd_pack_check)
 
     b = sub.add_parser("bench", help="run the benchmark for one sheet and model file")
+    b.add_argument(
+        "--allow-unverified-sheet",
+        action="store_true",
+        help="run a sheet that records no pass of the checks on the pinned build (screening, "
+        "CI); the result is marked unverified",
+    )
     b.add_argument("--server", type=Path, required=True, help="the llama-server program")
     b.add_argument("--sheet", type=Path, required=True)
     b.add_argument("--file", type=Path, required=True, help="the model file")

@@ -31,7 +31,7 @@ from decision_bench.score import (
     score,
     wilson,
 )
-from decision_bench.sheet import Runtime, parse_sheet
+from decision_bench.sheet import Runtime, VerifyError, load_runtime, parse_sheet
 
 # --- the grade rule of design 6.3 -----------------------------------------------------------
 
@@ -493,10 +493,45 @@ def test_groups_are_drawn_at_random_by_seed() -> None:
 # --- whole runs on the fake server ----------------------------------------------------------
 
 
-def big_sheet(path: Path, *, native: bool) -> Any:
+PINNED = load_runtime(Path(__file__).resolve().parents[1] / "runtime.toml")
+
+
+def big_sheet(path: Path, *, native: bool, verified: bool = True) -> Any:
     data = sheet_data(path, kind="native" if native else "ordinary")
     data["server"].update(context=8192, batch=4096, ubatch=4096)
+    if verified:
+        # a recorded pass of every check on the pinned build (design 6.10)
+        data["verified_with"] = {"build": f"{PINNED.tag}-{PINNED.commit[:9]}", "date": "2026-12-01"}
     return parse_sheet(data)
+
+
+def test_the_benchmark_refuses_a_sheet_without_a_recorded_pass(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime
+) -> None:
+    """Decision 20 (the owner's): refused by default; allowed with the switch, and then the
+    result says so in its facts, its report and the comparison."""
+    model = make_model(tmp_path, "m", native=True)
+    pack = builtin_pack()
+    items = select(pack, ["L1"], 1)
+
+    def settings(verified: bool) -> Settings:
+        return Settings(
+            command=fake_command, sheet=big_sheet(model.path, native=True, verified=verified),
+            runtime=runtime, model=model.path, out_dir=tmp_path / "out", run_name="t",
+            use_socket=False,
+        )  # fmt: skip
+
+    with pytest.raises(VerifyError, match="not verified with the pinned build"):
+        run_bench(settings(False), pack, items, repeats=1)
+    marked = run_bench(settings(False), pack, items, repeats=1, allow_unverified=True)
+    assert marked["facts"]["sheet_verification"]["verified"] is False
+    assert "**Unverified" in render_bench(marked)
+    plain = run_bench(settings(True), pack, items, repeats=1)
+    assert plain["facts"]["sheet_verification"]["verified"] is True
+    assert "**Unverified" not in render_bench(plain)
+    names = render_compare(compare([marked, plain]))
+    header = next(line for line in names.splitlines() if line.startswith("| Measure |"))
+    assert header.count(", unverified") == 1
 
 
 @pytest.mark.parametrize("native", [True, False], ids=["adapter-a", "adapter-b"])
@@ -644,6 +679,7 @@ def test_a_table_that_does_not_fit_is_not_asked(
 ) -> None:
     model = make_model(tmp_path, "m", native=True)
     data = sheet_data(model.path, kind="native")  # context 1024, physical batch 512
+    data["verified_with"] = {"build": f"{PINNED.tag}-{PINNED.commit[:9]}", "date": "2026-12-01"}
     sheet = parse_sheet(data)
     pack = builtin_pack()
     items = select(pack, ["L1"], 1)
@@ -676,18 +712,22 @@ def test_the_command_line(tmp_path: Path, fake_command: list[str], monkeypatch: 
         lambda **kw: Settings(**{**kw, "command": fake_command}),
     )
     out = tmp_path / "reports"
-    code = cli.main(
-        [
-            "--runtime", str(runtime_file), "bench", "--server", str(launcher),
-            "--sheet", str(sheet_file), "--file", str(model.path), "--types", "L2,L9",
-            "--per-type", "1", "--repeats", "1", "--out", str(out), "--tcp",
-        ]
-    )  # fmt: skip
+    argv = [
+        "--runtime", str(runtime_file), "bench", "--server", str(launcher),
+        "--sheet", str(sheet_file), "--file", str(model.path), "--types", "L2,L9",
+        "--per-type", "1", "--repeats", "1", "--out", str(out), "--tcp",
+    ]  # fmt: skip
+    # the test sheet records no pass of the checks: refused without the switch
+    assert cli.main(argv) == 1
+    assert not (out / "bench").exists() or not list((out / "bench").glob("*.json"))
+    code = cli.main([*argv, "--allow-unverified-sheet"])
     assert code == 0
     results = sorted((out / "bench").glob("*.json"))
     assert len(results) == 1
     result = json.loads(results[0].read_text(encoding="utf-8"))
     assert result["scores"]["answered"] == 4
+    assert result["facts"]["sheet_verification"]["verified"] is False
+    assert "**Unverified" in results[0].with_suffix(".md").read_text(encoding="utf-8")
     assert cli.main(["bench-compare", str(results[0]), "--out", str(out)]) == 0
     assert list((out / "bench" / "comparisons").glob("*.md"))
     assert cli.main(["pack-write", "--out", str(tmp_path / "pack")]) == 0

@@ -272,6 +272,13 @@ python -m uv run decision-bench bench --server llama-cpu\llama-server.exe --shee
 
 For another model, change the sheet and the file name (the file name is the sheet's `file`
 without any folder). The tool checks the file against its sheet first and refuses a wrong one.
+
+**Only verified sheets, unless you say otherwise.** The benchmark refuses a sheet whose
+`[verified_with]` records no pass of every check on the pinned build (step 6 above). For
+screening, and on CI, add `--allow-unverified-sheet`: the run goes ahead, and the report, the
+result file (`sheet_verification` in its facts) and the comparison mark it **unverified**. Such a
+result is not a result for the model's use. The screening command below has the switch,
+because several of the small models' sheets record no pass.
 To try only some kinds of leak, or fewer tables, add for example `--types L1,L6,P1` or
 `--per-type 3`; `--per-type` draws that many groups of each kind at random, and
 `--group-seed 2` draws another set. The run prints its progress every ten tables.
@@ -315,7 +322,7 @@ So run in two stages:
    round.
 
    ```powershell
-   python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label screen --types L1,L2,L3,L5,L7,L9,L12,P1,P2,P3 --per-type 4 --repeats 1 --group-seed 1
+   python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label screen --types L1,L2,L3,L5,L7,L9,L12,P1,P2,P3 --per-type 4 --repeats 1 --group-seed 1 --allow-unverified-sheet
    ```
 
    Use the same `--group-seed` for every model, so that all are screened on the same tables.

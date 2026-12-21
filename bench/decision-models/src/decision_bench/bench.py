@@ -64,6 +64,7 @@ from decision_bench.scenario.leaks import TYPES, can_be_seen
 from decision_bench.scenario.table import MASKED
 from decision_bench.score import score
 from decision_bench.server import ServerError, running_server
+from decision_bench.sheet import VerifyError, require_verified
 
 # Room left for what the server adds around the state: the native decision prompt (its own
 # template and the nine questions) or, for adapter b, the chat template, one question and its
@@ -220,8 +221,10 @@ def run_bench(
     resume: Mapping[str, Any] | None = None,
     checkpoint: Checkpoint | None = None,
     selection: Mapping[str, Any] | None = None,
+    allow_unverified: bool = False,
 ) -> dict[str, Any]:
     say = progress or (lambda _text: None)
+    verification = sheet_verification(s, allow_unverified)
     started = dt.datetime.now(dt.UTC)
     questions = {False: question_set(pack.mask_below), True: question_set(pack.mask_below, True)}
     identity = executable_identity(s)
@@ -248,6 +251,7 @@ def run_bench(
         chosen = [t for t in TYPES if any(i.type == t for i in items)]
         facts = _facts(s, pack, chosen, started, identity, server_info, limit, failure, run)
         facts["fingerprint"] = prints
+        facts["sheet_verification"] = verification
         facts["selection"] = dict(selection or {})
         facts["order_of_options"] = ORDER_SCHEME
         out: dict[str, Any] = {
@@ -386,6 +390,19 @@ def _server_failed(records: Mapping[str, Mapping[str, Any]]) -> int:
         for a in r["asks"]
         if a is not None and not a["ok"] and a.get("error_kind") == "server"
     )
+
+
+def sheet_verification(s: Settings, allow_unverified: bool) -> dict[str, Any]:
+    """The owner's rule for the benchmark (decision 20 of the PR): a sheet must record a pass
+    of every check on the pinned build (design 6.10). Without one the run is refused, unless
+    `allow_unverified` is set for screening or CI; the result is then marked unverified."""
+    try:
+        require_verified(s.sheet, s.runtime)
+    except VerifyError as err:
+        if not allow_unverified:
+            raise
+        return {"verified": False, "build": s.sheet.verified_build or None, "why": str(err)}
+    return {"verified": True, "build": s.sheet.verified_build, "why": None}
 
 
 def _facts(

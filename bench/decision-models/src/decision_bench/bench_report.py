@@ -270,6 +270,14 @@ def render_bench(run: Mapping[str, Any]) -> str:
             "The run goes on with `--resume` and this file's `.json`.",
             "",
         ]
+    verification = facts.get("sheet_verification") or {}
+    if verification.get("verified") is False:
+        lines += [
+            "**Unverified: this result was made with a sheet that records no pass of the "
+            "checks on the pinned build** (`--allow-unverified-sheet`, for screening and CI). "
+            "It is not a result for the model's use.",
+            "",
+        ]
     if sheet["test_only"]:
         lines += [
             "**This is a random test model** (its sheet says `test_only`): the run shows that "
@@ -489,6 +497,7 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 "label": facts["label"],
                 "kind": facts["sheet"]["kind"],
                 "test_only": facts["sheet"]["test_only"],
+                "unverified": (facts.get("sheet_verification") or {}).get("verified") is False,
                 "partial": r.get("kind", "").endswith("(partial)"),
                 "stopped_early": bool(facts.get("failure")) or bool(sc.get("not_reached")),
                 "server_failed": sc.get("server_failed", 0),
@@ -541,6 +550,8 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
     head: dict[str, Any] = {}
     for row in cmp["rows"]:
         name = row["model"] + (f" ({row['label']})" if row["label"] else "")
+        if row.get("unverified"):
+            name += ", unverified"
         if row["test_only"]:
             name += ", test model"
         if row["partial"]:

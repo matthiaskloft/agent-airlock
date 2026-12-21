@@ -56,10 +56,12 @@ def test_benchmark_smoke_on_a_tiny_model(name: str, tmp_path: Path) -> None:
         label="ci-smoke",
         run_name=f"bench-smoke-{name}",
     )
-    data = run_bench(settings, pack, items, repeats=2)
+    # the tiny CI models record no pass of the checks: run with the switch (decision 20)
+    data = run_bench(settings, pack, items, repeats=2, allow_unverified=True)
     report.write(out / "bench", f"bench-smoke-{name}", render_bench(data), data)
 
     assert not data["facts"]["failure"], data["facts"]["failure"]
+    assert data["facts"]["sheet_verification"]["verified"] is False
     assert data["facts"]["server"]["build_reported"].startswith("b13559-")
     statuses = {r["status"] for r in data["records"]}
     assert statuses <= {"asked", "too_long"}, statuses
