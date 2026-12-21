@@ -204,6 +204,15 @@ def test_a_look_in_a_run_or_a_moved_validity_makes_the_comparison_look() -> None
     assert cmp["b"]["lowest_validity"] == 0.6
 
 
+def test_runs_with_and_without_repacking_are_compared_with_a_warning() -> None:
+    a, b = run_json(quant="Q8_0"), run_json(sha="b" * 64, quant="BF16")
+    b["facts"]["weight_repacking"] = "off"
+    cmp = compare_runs("quant", a, b)
+    assert "Weight repacking was on in the first run and off in the second" in cmp["meaning"]
+    assert "Weight repacking | off" in report.render_check(b)
+    assert "Weight repacking | on" in report.render_check(a)
+
+
 def test_compare_report_lists_changes() -> None:
     a = run_json()
     b = run_json(

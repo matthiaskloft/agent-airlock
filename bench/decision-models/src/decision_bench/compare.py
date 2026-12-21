@@ -158,6 +158,13 @@ def compare_runs(mode: Mode, a: dict[str, Any], b: dict[str, Any]) -> dict[str, 
         ),
         "fail": info["fail"] + f" Largest difference {worst:.3g}.",
     }[status]
+    repack_a = a["facts"].get("weight_repacking", "on")
+    repack_b = b["facts"].get("weight_repacking", "on")
+    if repack_a != repack_b:
+        meaning += (
+            f" Weight repacking was {repack_a} in the first run and {repack_b} in the second; "
+            "compare only if neither server log shows a CPU_REPACK or AMX model buffer."
+        )
     if mode == "backend":
         meaning += (
             " Shown by the program and the layers asked for; the layers actually placed on "

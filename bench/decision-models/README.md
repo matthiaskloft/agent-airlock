@@ -30,22 +30,22 @@ works, not that the model is a good reviewer. The longest input a model handles 
 check of 9.7) is not measured yet. How many layers really ran on the graphics chip is not read
 as data either: the server writes it only to its log (step 4 shows how to look).
 
-**Repeatability depends on the processor (AMX).** On CI machines whose processor has Intel AMX
-(seen on an Intel Xeon 6973P-C, in runs 50781060735 and 50782469961), the tiny native test model
-(`tiny-d3-nano-Q4_0`) gives answers that drift from the second request on: up to 0.12, the same
-sequence on every server, with one thread and with the prompt cache off. With weight repacking off
-(`--no-repack`, here through `LLAMA_ARG_REPACK=false`) the same machine repeats exactly. Five
-machines without AMX (AMD EPYC with AVX-512, an Intel Xeon with AMX switched off) repeat exactly
-either way, as do all other CI runs and both laptop runs. `vllm-d3-lite-Q8_0` repeated exactly on
-an AMX machine, so not every file is affected; which are is not known. The first sighting (run
-50696714533) was most likely the same: its machine was not recorded.
+**Weight repacking is off.** The tool starts every server with `--no-repack`, for every model on
+every machine (a fixed setting like `--offline`, not a sheet flag). With repacking on, the pinned
+build gave answers that drift between requests on processors with Intel AMX. On an Intel Xeon
+6973P-C (CI runs 50781060735, 50782469961, 50784967674) the tiny native test model drifted from the
+second request on, by up to 0.12, the same way on every server, with one thread and with the
+prompt cache off. With repacking off the same machine repeated exactly. Machines without AMX
+repeated exactly either way. Repacking only changes how the processor lays out the weights in
+memory, so turning it off can cost speed but does not change the model.
 
-`--no-repack` is not on the sheets' list of allowed flags; whether to add it (for every sheet, or
-only on processors with AMX) is the owner's decision. Until then, on a processor with AMX: if a
-report shows a repeat check that is not PASS, do not use that model's numbers. On CI, the product
-check treats that drift as an expected failure, only on a processor with AMX. The laptop's
-processor has no AMX. The data room's processor should be checked for it (`amx_int8` in
-`/proc/cpuinfo`) before a model is chosen there.
+Earlier numbers can still be compared. The build fingerprint does not depend on it (it covers the
+program files, not how they are started). On the laptop, the second run's server logs show only
+`CPU_Mapped` and Vulkan model buffers, no `CPU_REPACK` or `AMX` buffer, so no weights were
+repacked there and the numbers are those it would give with repacking off. The first laptop run
+logged no buffer lines, but used the same machine and files. The laptop run at da81881 also has
+repacking on; if a processor run's log (`server-cache-on.log`) shows a `CPU_REPACK` or `AMX`
+model buffer, run that check again with the current tool before comparing it.
 
 ## On the Windows laptop: step by step
 
@@ -334,8 +334,6 @@ not apply, so a PASS never hides what was not tested.
 - A tokenizer that puts a space before every word may make "the letter alone" and "the letter
   after a space" the same token; the codes check records the token ids of both forms, so a person can see it.
 - If the tool is killed, a server on Windows may keep running (see step 3).
-- On a processor with AMX, answers can drift between requests unless weight repacking is off
-  (see the top); `--no-repack` is not an allowed sheet flag yet.
 
 ## For developers
 

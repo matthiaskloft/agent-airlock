@@ -252,7 +252,9 @@ def executable_identity(s: Settings) -> dict[str, Any]:
 def check_server(s: Settings, server: RunningServer, identity: dict[str, Any]) -> CheckResult:
     what = (
         "Started llama-server for this one file, on localhost only, with fixed context, "
-        "batch sizes, one slot, a fixed seed, offline and without its web interface. Read "
+        "batch sizes, one slot, a fixed seed, offline, without its web interface and with "
+        "weight repacking off (`--no-repack`; with it on, processors with Intel AMX gave "
+        "answers that drift between requests). Read "
         "the build it reports, and compared one fingerprint of the program and the libraries "
         "next to it (the backend is a library) with those of the pinned release archives "
         "(runtime.toml, `build_fingerprint`)."
@@ -768,6 +770,7 @@ def run_checks(s: Settings) -> RunResult:
         "pinned_build": {"tag": s.runtime.tag, "commit": s.runtime.commit},
         "server_executable": identity,
         "backend": backend_facts(s, identity),
+        "weight_repacking": "off",
         "threads": "build default" if s.threads is None else s.threads,
         "seed": s.seed,
         "tolerances": TOLERANCES,

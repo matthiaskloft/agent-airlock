@@ -288,11 +288,10 @@ jobs:
           if-no-files-found: error
 
   repeat-probe-hardware:
-    # Started by hand only: the native repeat probe on several machines, which GitHub picks.
-    # One CI machine with AVX-512 and AMX gave answers that drift from the second request on;
-    # machines with AVX2 only repeat exactly. Each machine runs the probe as built and with
-    # weight repacking off (LLAMA_ARG_REPACK=false, the same as --no-repack), and says which
-    # processor features it has. Grades nothing here; the reports are uploaded.
+    # Started by hand only: the native repeat probe on several machines, which GitHub picks,
+    # with the tool's own server settings (weight repacking off since the AMX finding; runs
+    # 50782469961 and 50784967674 measured it on). Each machine says which processor features
+    # it has. The probe fails if any answer differs.
     if: github.event_name == 'workflow_dispatch' && (inputs.job == 'all' || inputs.job == 'repeat-probe-hardware')
     name: investigation, repeat probe ${{ matrix.n }} (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -332,25 +331,17 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/models/$(basename "$url")" "$url"
           uv run decision-bench verify-file --sheet "$sheet" --file "$RUNNER_TEMP/models/$(basename "$url")"
           echo "DECISION_BENCH_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
-      - name: probe as built
-        continue-on-error: true
+      - name: probe with the tool's settings
         run: uv run pytest -q -m needs_llama -k native_repeat_probe
         env:
           AIRLOCK_REQUIRE: "1"
-          DECISION_BENCH_REPORTS: ${{ runner.temp }}/probe/as-built
-      - name: probe with weight repacking off
-        continue-on-error: true
-        run: uv run pytest -q -m needs_llama -k native_repeat_probe
-        env:
-          AIRLOCK_REQUIRE: "1"
-          LLAMA_ARG_REPACK: "false"
-          DECISION_BENCH_REPORTS: ${{ runner.temp }}/probe/no-repack
-      - name: the largest differences
+          DECISION_BENCH_REPORTS: ${{ runner.temp }}/probe/tool
+      - name: the largest difference and the weight buffers
+        if: always()
         run: |
           grep -m1 "model name" /proc/cpuinfo
-          for d in as-built no-repack; do
-            python3 -c "import json,sys; print(sys.argv[2], json.load(open(sys.argv[1]))['max_difference'])" "$RUNNER_TEMP/probe/$d/native-repeat-probe.json" "$d" || echo "$d no result"
-          done
+          python3 -c "import json,sys; print('tool', json.load(open(sys.argv[1]))['max_difference'])" "$RUNNER_TEMP/probe/tool/native-repeat-probe.json" || echo "no result"
+          grep -rhoE "[A-Za-z_0-9]+ model buffer size" "$RUNNER_TEMP/probe" | sort | uniq -c
       - name: upload the probes and server logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

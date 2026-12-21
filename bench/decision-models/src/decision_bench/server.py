@@ -2,7 +2,7 @@
 
 The server listens on localhost only: on a Unix socket where the platform has them (Linux,
 macOS), otherwise on 127.0.0.1 at a free port. Its settings are fixed: context, batch sizes,
-one slot, seed, offline, web interface off. Its own output goes to a log file.
+one slot, seed, offline, web interface off, weight repacking off. Its own output goes to a log file.
 """
 
 from __future__ import annotations
@@ -82,6 +82,11 @@ def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endp
         str(settings.seed),
         "--offline",
         "--no-webui",
+        # Weight repacking off for every model on every machine. With it on, the pinned build
+        # gave answers that drift between requests on processors with Intel AMX (measured on
+        # CI, see the README); off, they repeat exactly. Fixed here, not a sheet flag: it changes
+        # only the memory layout the processor reads the weights from, never the model.
+        "--no-repack",
         "--metrics",
         # llama.cpp writes the library's own messages (among them "offloaded N/M layers to
         # GPU" and the buffer size per device) at its trace level 4; the default 3 hides them

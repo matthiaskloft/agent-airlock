@@ -134,6 +134,14 @@ def render_check(run: dict[str, Any]) -> str:
         f"| Pinned build | {facts['pinned_build']['tag']} (`{facts['pinned_build']['commit']}`) |",
         f"| Build the server reported | {_fmt(facts.get('build_reported'))} |",
         f"| Backend | {_backend(facts.get('backend'))} |",
+        "| Weight repacking | "
+        + (
+            "off (`--no-repack`: with it on, processors with Intel AMX gave answers that "
+            "drift between requests)"
+            if facts.get("weight_repacking") == "off"
+            else "on (a report made before the tool turned it off)"
+        )
+        + " |",
         f"| Machine | {facts['machine']} |",
         f"| Started, finished | {facts['started']}, {facts.get('finished', '')} |",
     ]
