@@ -293,10 +293,18 @@ def local_listener_check(
     if any(r != "connected" for r in root.values()):
         return not_run(check, f"root in the agent instance cannot reach the listener ({root})")
     slow = [k for k, r in mine.items() if r == "timeout"]
+    if net_mine == "timeout":
+        slow.append(f"tcp {PUBLIC_V6}")
     if slow:
         return failed(
             check, f"the agent user's attempt timed out instead of a refusal at once: {slow}"
         )
+    # Off the host, IPv6 is refused by its own rule (::1 is refused by the loopback rule first).
+    # Where this host has no IPv6 route at all, the attempt ends before any rule (root's too):
+    # there IPv6 cannot leave the host, and doctor checks the rule is loaded.
+    no_route = net_mine == net_root == "error OSError"
+    if net_mine not in _FAST and not no_route:
+        return not_run(check, f"the agent user's IPv6 attempt could not be judged ({net_mine})")
     if (
         all(r in _FAST for r in mine.values())
         and done == "connected"
@@ -304,6 +312,12 @@ def local_listener_check(
     ):
         shown = "TCP on 127.0.0.1" + (" and ::1" if v6 else "") + " and UDP on 127.0.0.1"
         v6_note = "; IPv6 on lo is absent on this host, so ::1 was not tried" if not v6 else ""
+        v6_note += (
+            "; this host has no IPv6 route (root's attempt failed alike), so the IPv6 rule was"
+            " not exercised: doctor checks it is loaded"
+            if no_route
+            else f"; refused at once on IPv6 off the host ({PUBLIC_V6})"
+        )
         return ok(
             check,
             f"the agent user is refused at once on {shown} in the runner instance; root in"

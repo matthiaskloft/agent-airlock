@@ -43,6 +43,8 @@ NFT_LISTING = (
     "\t}\n"
     "\tchain agent {\n"
     '\t\toifname "lo" reject\n'
+    "\t\treject with icmpv6 port-unreachable\n"
+    "\t\tip daddr @blocked4 reject with icmp port-unreachable\n"
     "\t\taccept\n"
     "\t}\n"
     "}\n"
@@ -1255,3 +1257,13 @@ def test_the_boot_script_stops_when_a_rule_load_fails_or_the_rules_are_absent() 
     assert f"exec 2>{agent_room.BOOT_LOG}\n" in boot
     assert 'fail() { echo "airlock-agent-boot: $1" >&2; exit 1; }' in boot
     assert "|| exit 1" not in boot.split("exec 2>", 1)[1].replace("raise SystemExit(1)", "")
+
+
+def test_the_ipv6_refusal_must_be_listed_as_nft_lists_it() -> None:
+    """Round 9 (Codex): doctor checks the IPv6 refusal is loaded, in the form nft lists it on
+    real WSL; a table without it is wrong."""
+    without = NFT_LISTING.replace(b"\t\treject with icmpv6 port-unreachable\n", b"")
+    assert statuses(Fake(loaded=ok(without)))["agent_net_rules_loaded"] == "wrong"
+    assert statuses(Fake())["agent_net_rules_loaded"] == "ok"
+    boot = agent_room.BOOT_SCRIPT.decode()
+    assert f"grep -qF '{agent_room.NFT_IPV6_LISTED}' || fail " in boot

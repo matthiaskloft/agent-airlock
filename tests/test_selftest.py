@@ -1001,3 +1001,21 @@ def test_every_agent_attempt_waits_for_the_marker() -> None:
         n: "not_run" for n in ws.AGENT_NAMES if n not in runner_side
     }
     assert len(waits) > 40 * 5  # it waited before each attempt
+
+
+def test_the_off_host_ipv6_attempt_must_be_refused_where_ipv6_is_routed() -> None:
+    """Round 9 (Codex): IPv6 off the host has its own rule (::1 is refused by the loopback
+    rule first). Where IPv6 is routed the agent user must be refused at once; where it is not
+    (root fails alike) the result says the rule was not exercised."""
+    reasons: dict[str, str] = {}
+    statuses = run_windows(room=Room(v6_route=True), reasons=reasons)
+    assert statuses["agent_no_local_listener"] == "ok"
+    assert "refused at once on IPv6 off the host" in reasons["agent_no_local_listener"]
+    statuses = run_windows(room=Room(v6_route=True, v6_refusal="timeout"))
+    assert statuses["agent_no_local_listener"] == "failed"  # the IPv6 rule is gone
+    statuses = run_windows(room=Room(v6_route=True, v6_refusal="error OSError"))
+    assert statuses["agent_no_local_listener"] == "not_run"  # root routed, the agent not
+    reasons.clear()
+    statuses = run_windows(room=Room(), reasons=reasons)
+    assert statuses["agent_no_local_listener"] == "ok"
+    assert "no IPv6 route" in reasons["agent_no_local_listener"]

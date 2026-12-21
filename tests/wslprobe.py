@@ -171,6 +171,8 @@ class Room:
     # "timeout" (the refusal's answer was lost, as round 9's review found on real WSL).
     refusal: str = "refused"
     nnp: bool = True  # the waiting shell sets no_new_privs
+    v6_route: bool = False  # this host routes IPv6 off the host (CI's does not: error OSError)
+    v6_refusal: str = "refused"  # the agent user's off-host IPv6 attempt, where routed
     marker: str | None = None
     local_accepted: dict[str, int] = field(default_factory=lambda: {"tcp4": 0, "tcp6": 0, "udp": 0})
     listener: FakeListener | None = None
@@ -217,8 +219,10 @@ class Room:
                     key = "udp" if kind == "udp" else ("tcp6" if address == "::1" else "tcp4")
                     self.local_accepted[key] += 1
                 return ok(b"connected\n")
-            if ":" in address:  # a public IPv6 address
-                return ok(f"{self.refusal}\n".encode() if narrowed else b"error OSError\n")
+            if ":" in address:  # an IPv6 address off the host
+                if not self.v6_route:  # no route: the attempt ends before any rule
+                    return ok(b"error OSError\n")
+                return ok(f"{self.v6_refusal}\n".encode() if narrowed else b"timeout\n")
             made = self.listeners[address]
             assert int(port) == made.port and kind == "tcp"
             if narrowed:

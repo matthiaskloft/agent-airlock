@@ -124,11 +124,16 @@ NFT_RULES = (
 # the hook, the jump for the agent's uid alone, the agent chain and its loopback refusal. The
 # rest of the table is compared through NFT_PATH's exact bytes; the self-test's attempts show
 # the effect.
+# The IPv6 and blocked-set refusals as nft lists them (observed on real WSL, nftables 1.0.9:
+# a match a later statement implies is left out, and the default reject type is spelled out).
+NFT_IPV6_LISTED = "reject with icmpv6 port-unreachable"
 NFT_LOADED_LINES = (
     "chain output {",
     f"meta skuid {AGENT_UID} jump agent",
     "chain agent {",
     'oifname "lo" reject',
+    NFT_IPV6_LISTED,
+    f"ip daddr @{BLOCKED_SET} reject with icmp port-unreachable",
 )
 # Run by the boot script as root (python3 -I -c), after the resolver copy: prints nft commands
 # that add to the agent's sets what this start of the instance has: every gateway and on-link
@@ -266,10 +271,11 @@ BOOT_SCRIPT = (
     "# WSL starts the first session while this script still runs (observed: the first command\n"
     "# after a start saw every share mounted and no rules). The agent user's shell waits for the\n"
     "# marker, written only if everything above holds: a failure leaves sessions refused.\n"
-    # nft lists a rule as written, except that it leaves out a match a later statement implies
-    # (observed: the IPv6 refusal is not listed as written), so only the jump is looked for.
+    # As nft lists them (NFT_LOADED_LINES): the jump, and the IPv6 refusal.
     f"nft list table inet airlock_agent | grep -qF 'meta skuid {AGENT_UID} jump agent'"
     " || fail 'the rules are not loaded'\n"
+    f"nft list table inet airlock_agent | grep -qF '{NFT_IPV6_LISTED}'"
+    " || fail 'the IPv6 refusal is not loaded'\n"
     f"for m in {' '.join(CLOSED_MOUNTS)}; do\n"
     '  ! mountpoint -q "$m" || fail "$m is still mounted"\n'
     "done\n"

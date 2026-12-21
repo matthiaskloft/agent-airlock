@@ -228,3 +228,24 @@ def test_launcher_finds_the_subcommand_after_a_config_of_the_same_name(
     code, rec = launch(monkeypatch, ["--config", str(path), "shape", "/srv/x.tsv"])
     assert code == 0
     assert rec.argv is not None and rec.argv[-2:] == ["shape", "/srv/x.tsv"]
+
+
+def test_doctor_inside_the_runner_instance_checks_the_windows_runner_user(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex, round 9: run as [hosts.windows] runner_user (bob) inside its instance, doctor
+    checks bob, as the self-test does, not [hosts.linux] user."""
+    seen: list[str] = []
+
+    def target(user: str, caller: str, *, is_root: bool) -> object:
+        seen.append(user)
+        return object()
+
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli, "_caller", lambda: "bob")
+    monkeypatch.setattr(cli, "_is_root", lambda: False)
+    monkeypatch.setattr(linux, "caller_target", target)
+    monkeypatch.setattr(linux, "doctor", lambda *a, **k: ())
+    monkeypatch.setattr(cli, "config_drift", lambda *a: "ok")
+    cli.main(["--config", str(config), "doctor"])
+    assert seen == ["bob"]

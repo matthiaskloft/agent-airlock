@@ -145,7 +145,8 @@ def cmd_doctor(config: Config, args: argparse.Namespace) -> int:
         if caller is None:
             print("doctor: the calling user cannot be named", file=sys.stderr)
             return EXIT_USAGE
-        target = linux.caller_target(config.linux.user, caller, is_root=_is_root())
+        # Inside a Windows host's runner instance: its runner user, as for the self-test.
+        target = linux.caller_target(runner_user(config, caller), caller, is_root=_is_root())
         checks = linux.doctor(target, windows.real_runner, _expected(config))
     for check in checks:
         print(f"{check.status:<8}{check.name}")
