@@ -407,21 +407,19 @@ jobs:
           if-no-files-found: error
 
   bench-slice:
-    # Started by hand only, and only by choosing bench-slice (not by "all": it runs for hours).
-    # The benchmark slice (design section 9) on the pinned small models that fit a CI machine,
-    # on its processor. First numbers before the laptop run; the timing is this machine's.
+    # Started by hand only, and only by choosing bench-slice (not by "all").
+    # A pipeline check, not the benchmark: one small model, three leak types, one group each,
+    # asked once (9 tables), on the CI machine's processor. Hard limits: 10 minutes for the
+    # run itself, 25 for the whole job. The real slice runs on the owner's laptop.
     if: github.event_name == 'workflow_dispatch' && inputs.job == 'bench-slice'
-    name: benchmark slice, ${{ matrix.sheet }} (ubuntu-latest)
+    name: benchmark slice, pipeline check (ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 340
-    strategy:
-      fail-fast: false
-      matrix:
-        sheet: [vllm-d3-edge-Q8_0, vllm-d3-lite-Q8_0, kev-0.8b-Q8_0, vllm-d3-nano-Q8_0, qwen3-0.6b-Q8_0]
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: bench/decision-models
     env:
+      SHEET: vllm-d3-edge-Q8_0
       LLAMA_ARCHIVE: llama-b13559-bin-ubuntu-x64.tar.gz
       LLAMA_URL: https://github.com/ggml-org/llama.cpp/releases/download/b13559/llama-b13559-bin-ubuntu-x64.tar.gz
     steps:
@@ -431,6 +429,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked
       - name: download the pinned llama.cpp build and check it
+        timeout-minutes: 5
         run: |
           mkdir -p "$RUNNER_TEMP/llama"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama/$LLAMA_ARCHIVE" "$LLAMA_URL"
@@ -440,9 +439,10 @@ jobs:
           test -n "$server"
           echo "DECISION_BENCH_SERVER=$server" >> "$GITHUB_ENV"
       - name: download the model file by its sheet and check it
+        timeout-minutes: 5
         run: |
           mkdir -p "$RUNNER_TEMP/models"
-          sheet="sheets/${{ matrix.sheet }}.toml"
+          sheet="sheets/$SHEET.toml"
           url=$(uv run decision-bench fetch --dry-run --sheet "$sheet" | sed -n 's/^address: //p')
           file="$RUNNER_TEMP/models/$(basename "$url")"
           curl -fsSL --retry 3 -o "$file" "$url"
@@ -450,50 +450,24 @@ jobs:
           echo "MODEL_FILE=$file" >> "$GITHUB_ENV"
       - name: check the built-in pack
         run: uv run decision-bench pack-check
-      - name: run the benchmark slice
+      - name: run a small part of the slice
+        timeout-minutes: 10
         run: |
           code=0
-          uv run decision-bench bench --server "$DECISION_BENCH_SERVER" --sheet "sheets/${{ matrix.sheet }}.toml" --file "$MODEL_FILE" --gpu-layers 0 --label ci --out "$RUNNER_TEMP/bench" || code=$?
+          uv run decision-bench bench --server "$DECISION_BENCH_SERVER" --sheet "sheets/$SHEET.toml" --file "$MODEL_FILE" --types L1,L7,P2 --per-type 1 --repeats 1 --gpu-layers 0 --label ci --out "$RUNNER_TEMP/bench" || code=$?
           cat "$RUNNER_TEMP"/bench/bench/*.md || true
           echo "bench exit $code"
           test "$code" = 0 || test "$code" = 3
+      - name: compare (one run, to check the comparison step)
+        run: |
+          files=$(find "$RUNNER_TEMP/bench/bench" -maxdepth 1 -name "*.json")
+          test -n "$files"
+          uv run decision-bench bench-compare $files --out "$RUNNER_TEMP/bench"
+          cat "$RUNNER_TEMP"/bench/bench/comparisons/*.md
       - name: upload the report and the server log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bench-slice-${{ matrix.sheet }}
+          name: bench-slice-pipeline-check
           path: ${{ runner.temp }}/bench
-          if-no-files-found: error
-
-  bench-slice-compare:
-    # One table across the models of bench-slice, from their uploaded results.
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.job == 'bench-slice'
-    needs: bench-slice
-    name: benchmark slice, comparison (ubuntu-latest)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: bench/decision-models
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: uv sync --locked
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: bench-slice-*
-          path: ${{ runner.temp }}/results
-      - name: compare
-        run: |
-          files=$(find "$RUNNER_TEMP/results" -path "*/bench/*.json" -not -path "*/comparisons/*")
-          test -n "$files"
-          uv run decision-bench bench-compare $files --out "$RUNNER_TEMP/compare"
-          cat "$RUNNER_TEMP"/compare/bench/comparisons/*.md
-      - name: upload the comparison
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bench-slice-comparison
-          path: ${{ runner.temp }}/compare
           if-no-files-found: error

@@ -40,7 +40,7 @@ EXIT = {"pass": 0, "look": 3, "fail": 1}
 
 
 def _say(text: str) -> None:
-    print(text)
+    print(text, flush=True)
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:

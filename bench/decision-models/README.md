@@ -444,9 +444,23 @@ each what was planted and where.
 
 Every table is asked twice: 720 requests per model. A native decision model answers all nine
 questions in one request; an ordinary model (adapter b) needs nine, but the table is read once
-and kept. Expected time (TIMES_FROM_CI). Larger models take longer in proportion to their
-size; for the 9B models plan for an evening per model on the processor, or use
-`--per-type 5` first (every kind of leak kept, half the tables).
+and kept. A table is about 100 to 700 tokens long.
+
+These times are **not measured yet**, only estimated. On a GitHub machine's processor, a
+0.8B model had not finished the 720 requests after 30 minutes, so there it takes more than
+about 2 seconds per request. Expect roughly 5 to 20 minutes per small model (about 1 GB) on the
+graphics chip and about an hour or more on the processor alone; an ordinary model takes
+somewhat longer than a native one of the same size, larger models longer in proportion.
+
+To know before you commit an evening, run a short trial first: one table group per kind of
+leak, asked once (36 requests).
+
+```powershell
+python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label trial --per-type 1 --repeats 1
+```
+
+In its report, the mean of "Seconds per table and ask" times 720 is about the time of the full
+run for that model.
 
 ### Reading the benchmark report
 
