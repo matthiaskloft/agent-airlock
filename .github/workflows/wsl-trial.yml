@@ -1,0 +1,364 @@
+name: wsl-trial
+
+# The Windows side for real: the WSL 2 trial (how wsl.exe behaves, .github/wsl_trial.py; never
+# fails the run) and the real Windows install (windows-install, about 15 minutes; Windows
+# minutes count double). On a pull request only when it changes the WSL side: the same list as
+# in AGENTS.md, plus the scripts this workflow runs. A pull request that changes none of these
+# gets no run of this workflow at all, which is not a pass (AGENTS.md says how to count it).
+
+on:
+  pull_request:
+    paths:
+      - "src/agent_airlock/hosts/windows*.py"
+      - "src/agent_airlock/hosts/agent_room.py"
+      - "src/agent_airlock/hosts/plan.py"
+      - "src/agent_airlock/hosts/command.py"
+      - "src/agent_airlock/selftest.py"
+      - "src/agent_airlock/cli.py"
+      - ".github/workflows/wsl-trial.yml"
+      - ".github/wsl_trial.py"
+      - ".github/probe_states.py"
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"  # weekly: WSL and the Windows image change under us
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer commit on a pull request cancels the older run (runs on main and weekly are kept).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  wsl-trial:
+    name: WSL 2 trial (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    env:
+      PYTHONUTF8: "1"  # the console's code page cannot print every character of the output
+      # Pinned: Alpine minirootfs 3.20.10, hash from the release's own .sha256 file.
+      IMAGE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.10-x86_64.tar.gz
+      IMAGE_SHA256: 0d44a414245f043ae56872a23762e6c9bee585da2cbe4aa81cbd0331eaf53223
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: WSL before anything
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          wsl.exe --version; "exit $LASTEXITCODE"
+          wsl.exe --status; "exit $LASTEXITCODE"
+          Get-ComputerInfo -Property HyperV* | Format-List
+      - name: Install WSL if missing (no distribution)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          wsl.exe --version
+          if ($LASTEXITCODE -ne 0) {
+            wsl.exe --install --no-distribution --web-download; "install exit $LASTEXITCODE"
+            wsl.exe --version; "exit $LASTEXITCODE"
+          }
+      - name: Download and verify the pinned image
+        id: image
+        shell: pwsh
+        run: |
+          curl.exe --fail --location --output "$env:RUNNER_TEMP\image.tar.gz" $env:IMAGE_URL
+          $got = (Get-FileHash "$env:RUNNER_TEMP\image.tar.gz" -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:IMAGE_SHA256) { "hash mismatch: $got"; exit 1 }
+          "hash ok"
+      - name: Trial
+        if: steps.image.outcome == 'success'
+        shell: pwsh
+        run: uv run python .github/wsl_trial.py "$env:RUNNER_TEMP\image.tar.gz" "$env:RUNNER_TEMP\wsl\airlock-trial"
+
+  windows-install:
+    # The Windows half of install for real (apply mode, on a disposable machine), which calls
+    # the Linux half inside the runner instance (with the counter-test of the launch probe in
+    # the new agent instance); then doctor, the agent part of the self-test (drive and launch
+    # attempts) and the runner part inside the runner instance. Every one must pass: nothing is
+    # tolerated. Each check step runs even if an earlier one failed, so one run shows all.
+    # About 15 minutes: on a pull request that changes the WSL side (the paths above), on merge
+    # (push to main), weekly, and by hand (Actions, "Run workflow").
+    name: Windows half for real (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      wsl_version: ${{ steps.states.outputs.wsl_version }}
+      newer: ${{ steps.states.outputs.newer }}
+      passed: ${{ steps.states.outputs.passed }}
+    env:
+      PYTHONUTF8: "1"
+      # Pinned: Ubuntu 24.04 WSL root file system of 2024-04-23; hash from Canonical's SHA256SUMS
+      # in the same folder. Podman comes from the Ubuntu archive during install (4.9).
+      IMAGE_URL: https://cloud-images.ubuntu.com/wsl/releases/noble/20240423/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz
+      IMAGE_SHA256: 8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: Download and verify the pinned image
+        shell: pwsh
+        run: |
+          curl.exe --fail --location --output "$env:RUNNER_TEMP\ubuntu.tar.gz" $env:IMAGE_URL
+          $got = (Get-FileHash "$env:RUNNER_TEMP\ubuntu.tar.gz" -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:IMAGE_SHA256) { "hash mismatch: $got"; exit 1 }
+          "hash ok"
+      - name: Build the kit's wheel and pin it, with the image, in a configuration
+        shell: pwsh
+        run: |
+          uv build --wheel --out-dir "$env:RUNNER_TEMP\dist"
+          $wheel = (Get-ChildItem "$env:RUNNER_TEMP\dist\*.whl").FullName
+          "WHEEL=$wheel" >> $env:GITHUB_ENV
+          uv run python .github/runner_ci.py write-config $wheel "$env:RUNNER_TEMP\airlock.toml" $env:IMAGE_URL $env:IMAGE_SHA256
+      - name: The launch probe's signature as the kit's check sees it (information only)
+        shell: pwsh
+        continue-on-error: true
+        run: uv run python .github/runner_ci.py probe-signature
+      - name: Install (both halves, apply), into a folder whose parent does not exist yet
+        shell: pwsh
+        # The owner's command; the typed confirmation is both instance names.
+        run: >-
+          "airlock-agents-nodata airlock-runner-offline" |
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" install --apply
+          --image-file "$env:RUNNER_TEMP\ubuntu.tar.gz" --wheel $env:WHEEL
+          --instances-dir "$env:RUNNER_TEMP\airlock\wsl"
+      - name: Root's umask under wsl.exe --exec (information)
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($d in "airlock-agents-nodata", "airlock-runner-offline") {
+            "$d umask:"; wsl.exe -d $d -u root --exec /bin/sh -c umask
+            "$d mounts:"; wsl.exe -d $d -u root --exec /bin/cat /proc/mounts
+            "$d /mnt/wsl:"; wsl.exe -d $d -u root --exec /bin/ls -ld /mnt/wsl
+          }
+          "agent rules:"; wsl.exe -d airlock-agents-nodata -u root --exec /usr/sbin/nft list table inet airlock_agent
+          "runner listeners:"; wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/ss -H -l -n -p -t -u -x
+          "agent set-uid files:"; wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/find / -xdev -type f -perm /6000 -printf "%u %m %p\n"
+          "agent subordinate ids:"; wsl.exe -d airlock-agents-nodata -u root --exec /bin/grep -c agent /etc/subuid /etc/subgid
+          "agent sudo version (the upgrade at creation; dpkg.log has old and new):"
+          wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "grep -h ' upgrade sudo:' /var/log/dpkg.log || echo 'sudo not upgraded (the image had the newest)'; dpkg-query -W sudo"
+          "agent user: DNS and the internet (allowed by the rules):"
+          wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/getent ahosts github.com; "getent exit $LASTEXITCODE"
+          wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/python3 -I -c "import socket; socket.create_connection(('github.com', 443), 10).close(); print('internet reachable')"
+          wsl.exe -d airlock-agents-nodata -u agent --exec /usr/bin/python3 -I -c "import socket; socket.create_connection(('1.1.1.1', 443), 10).close(); print('internet by address reachable')"
+          "agent resolv.conf, addresses and routes:"; wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "ls -l /etc/resolv.conf; cat /etc/resolv.conf; ip -br addr; ip route; ip -6 route"
+      - name: The agent instance's boot log (information; empty when the boot script succeeded)
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "cat /run/airlock-agent-boot.log 2>/dev/null; nft list table inet airlock_agent 2>&1 | head -40"
+      - name: Doctor (the runner keeps WSL's shares and they must be found; all else ok)
+        if: always()
+        shell: pwsh
+        run: >-
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts windows-doctor --
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+      - name: Owner and mode of what install wrote (the doctor checks them; for the record)
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($d in "airlock-agents-nodata", "airlock-runner-offline") {
+            wsl.exe -d $d -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/wsl.conf /etc/agent-airlock /etc/agent-airlock-probe
+          }
+          wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/stat -c "%U:%G %a %n" /usr/local/sbin/airlock-agent-boot /etc/airlock-agent.nft
+          wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock
+      - name: The pinned test image into the runner user's store (the owner's step after install)
+        shell: pwsh
+        run: uv run python .github/runner_ci.py windows-pull-image "$env:RUNNER_TEMP\airlock.toml"
+      - name: Let WSL's network reach this machine (disposable; for agent_no_windows_host)
+        # The self-test listens on the Windows host; its counter-test (root in the agent instance)
+        # must get through for the agent user's refusal to show the agent's rules. GitHub's
+        # firewall blocks it (observed: root timed out; the check would then be ok with a
+        # firewall-only note, which runner_ci.py expect refuses). This rule exists here only.
+        shell: pwsh
+        run: >-
+          New-NetFirewallRule -DisplayName "airlock selftest (CI only)" -Direction Inbound
+          -Action Allow -Protocol TCP -LocalPort 1024-65535 -RemoteAddress 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+          -Profile Any | Format-List DisplayName,Enabled,Action
+      - name: Self-test, exactly as the owner runs it (every check ok)
+        if: always()
+        shell: pwsh
+        run: >-
+          uv run python .github/runner_ci.py expect - windows-selftest --
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
+          --image (uv run python .github/runner_ci.py image-id id)
+      - name: The launch probe in both states (interop on; switched off but not restarted; restarted)
+        id: states
+        if: always()
+        shell: pwsh
+        # Must say started where interop is on in the running instance and refused only after
+        # the restart; a refusal in either of the first two is the false ok this guards against.
+        run: uv run python .github/probe_states.py "$env:RUNNER_TEMP\ubuntu.tar.gz" "$env:RUNNER_TEMP\probe-states"
+      - name: Other instances' traffic is untouched by the agent's rules (round 9)
+        # Packets without a socket (a TCP reset, an ICMP reply) match no uid and must pass: a
+        # closed localhost port refuses at once, ping answers, from inside and from Windows.
+        if: always()
+        shell: pwsh
+        run: |
+          $r = "airlock-runner-offline"; $fail = 0
+          $closed = "import socket, time; t = time.monotonic(); s = socket.socket(); s.settimeout(5); e = s.connect_ex(('127.0.0.1', 9)); print('errno', e, round(time.monotonic() - t, 2))"
+          foreach ($u in "root", "runner") {
+            $out = wsl.exe -d $r -u $u --exec /usr/bin/python3 -I -c $closed; "runner instance, $u, closed port 9 on 127.0.0.1: $out"
+            if (-not ("$out" -match '^errno 111 0\.')) { $fail = 1 }  # ECONNREFUSED within a second
+          }
+          wsl.exe -d $r -u root --exec /bin/ping -c 2 -W 2 127.0.0.1; "ping 127.0.0.1 in the runner instance: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
+          wsl.exe -d airlock-agents-nodata -u root --exec /bin/ping -c 2 -W 2 127.0.0.1; "ping 127.0.0.1 as root in the agent instance: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
+          $ip = (wsl.exe -d $r -u root --exec /bin/hostname -I).Trim().Split(" ")[0]
+          ping.exe -n 2 -w 2000 $ip; "ping from Windows to ${ip}: exit $LASTEXITCODE"; if ($LASTEXITCODE) { $fail = 1 }
+          exit $fail
+      - name: Cold start of the WSL VM with the agent instance first (round 7; information)
+        # Settles: does WSL mount its shares again after the boot script's unmount; can root in
+        # the agent instance reach the shared /mnt/wsl again; are the rules there when the agent
+        # instance starts first or alone; does a GPU-only global setting exist.
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $a = "airlock-agents-nodata"; $r = "airlock-runner-offline"
+          $watch = "/tmp/.X11-unix /mnt/wslg /mnt/wsl /usr/lib/wsl/drivers /usr/lib/wsl/lib"
+          $look = "for m in $watch; do mountpoint -q `$m && echo `"mounted `$m`" || echo `"gone `$m`"; done; nft list table inet airlock_agent >/dev/null 2>&1 && echo rules-loaded || echo rules-missing"
+          "== shutdown; the agent instance alone, first command at once (a race with [boot] command?)"
+          wsl.exe --shutdown; "shutdown exit $LASTEXITCODE"
+          wsl.exe -d $a -u root --exec /bin/sh -c $look
+          "== the same 2 s and 15 s later, still alone"
+          Start-Sleep 2; wsl.exe -d $a -u root --exec /bin/sh -c $look
+          Start-Sleep 13; wsl.exe -d $a -u root --exec /bin/sh -c $look
+          wsl.exe --list --verbose
+          "== start the runner instance, write a marker into its /mnt/wsl, look again in the agent"
+          wsl.exe -d $r -u runner --exec /bin/sh -c "touch /mnt/wsl/airlock-ci-marker; ls -A /mnt/wsl"
+          Start-Sleep 5; wsl.exe -d $a -u root --exec /bin/sh -c $look
+          "== root in the agent instance: /mnt/wsl, PID 1's mount namespace, any process's view"
+          wsl.exe -d $a -u root --exec /bin/sh -c "ls -A /mnt/wsl; echo exit `$?"
+          wsl.exe -d $a -u root --exec /bin/sh -c "nsenter -t 1 -m -- ls -A /mnt/wsl; echo exit `$?"
+          wsl.exe -d $a -u root --exec /bin/sh -c "readlink /proc/self/ns/mnt /proc/1/ns/mnt; grep -l ' /mnt/wsl ' /proc/[0-9]*/mountinfo; echo grep `$?"
+          wsl.exe -d $a -u root --exec /bin/sh -c "ls /proc/1/root/mnt/wsl 2>&1; cat /proc/1/cmdline | tr '\0' ' '; echo"
+          "== does a new session of the agent user see anything mounted again"
+          wsl.exe -d $a -u agent --exec /bin/sh -c "cat /proc/mounts"
+          "== 60 s later (a timer of WSL?), and after the runner instance has started a WSLg-using session"
+          Start-Sleep 60; wsl.exe -d $a -u root --exec /bin/sh -c $look
+          wsl.exe -d $r -u runner --exec /bin/rm -f /mnt/wsl/airlock-ci-marker
+          "== a GPU-only global setting? .wslconfig [wsl2] gpuSupport=false, then a cold start"
+          $cfg = "$env:USERPROFILE\.wslconfig"
+          if (Test-Path $cfg) { "a .wslconfig exists already; not touched"; Get-Content $cfg } else {
+            "[wsl2]`ngpuSupport=false`n" | Set-Content -Encoding ascii $cfg
+            wsl.exe --shutdown
+            wsl.exe -d $r -u root --exec /bin/sh -c "mountpoint /usr/lib/wsl/drivers; mountpoint /usr/lib/wsl/lib; mountpoint /mnt/wslg; ls /dev/dxg 2>&1"
+            "exit $LASTEXITCODE"
+            Remove-Item $cfg; wsl.exe --shutdown
+            "== the same without the setting, for comparison"
+            wsl.exe -d $r -u root --exec /bin/sh -c "mountpoint /usr/lib/wsl/drivers; mountpoint /usr/lib/wsl/lib; mountpoint /mnt/wslg; ls /dev/dxg 2>&1"
+          }
+      - name: The agent instance's boot log (information; empty when the boot script succeeded)
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe -d airlock-agents-nodata -u root --exec /bin/sh -c "cat /run/airlock-agent-boot.log 2>/dev/null; nft list table inet airlock_agent 2>&1 | head -40"
+      - name: Doctor after a cold start with the agent instance first
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe --shutdown
+          wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/true
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts windows-doctor -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+      - name: Self-test after a cold start with the agent instance first
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe --shutdown
+          wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/true
+          uv run python .github/runner_ci.py expect - windows-selftest -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest --image (uv run python .github/runner_ci.py image-id id)
+      - name: The start-up gap after a cold start (round 8)
+        # A program started as the agent user from the first moment (wsl --exec skips the
+        # waiting shell) must find no home and no credentials before the boot script's marker,
+        # and must not outlive its last step; after the marker: credentials there, shares gone.
+        if: always()
+        shell: pwsh
+        run: uv run python .github/gap_probe.py gated airlock-agents-nodata agent
+      - name: Counter-test of the start-up gap, in a throwaway copy without the measure
+        if: always()
+        shell: pwsh
+        run: |
+          $c = "airlock-gap-counter"; $tar = "$env:RUNNER_TEMP\agent-copy.tar"
+          wsl.exe --export airlock-agents-nodata $tar; if ($LASTEXITCODE) { exit 1 }
+          wsl.exe --import $c "$env:RUNNER_TEMP\gap-counter" $tar --version 2; if ($LASTEXITCODE) { exit 1 }
+          Remove-Item $tar
+          uv run python .github/gap_probe.py counter $c agent; $code = $LASTEXITCODE
+          wsl.exe --unregister $c
+          exit $code
+      - name: airlock agent after a cold start (the one supported start)
+        if: always()
+        shell: pwsh
+        run: |
+          wsl.exe --shutdown
+          # wsl.exe joins a command's words for the login shell: one word each, no quoting.
+          $id = uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" agent -- id -u; $c1 = $LASTEXITCODE
+          $wd = uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" agent -- pwd; $c2 = $LASTEXITCODE
+          "id -u: $id (exit $c1); pwd: $wd (exit $c2)"
+          if ($c1 -or $c2 -or "$id" -ne '47000' -or "$wd" -ne '/srv/airlock-agent') { exit 1 }
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts windows-doctor -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+      - name: The output area across a stop of the runner instance (finding 11; information)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $r = "airlock-runner-offline"
+          $uid = (wsl.exe -d $r -u runner --exec id -u)
+          "== write a file into the output area"
+          wsl.exe -d $r -u runner --exec /bin/sh -c "echo x > /srv/airlock/out/marker; ls -la /srv/airlock/out"
+          "== idle 40 s with no process in the instance, then its state"
+          Start-Sleep 40; wsl.exe --list --verbose
+          wsl.exe -d $r -u runner --exec /bin/sh -c "ls -la /srv/airlock/out; findmnt /srv/airlock/out"
+          "== terminate, start cold, and look at once"
+          wsl.exe --terminate $r; "terminate exit $LASTEXITCODE"
+          wsl.exe -d $r -u runner --exec /bin/sh -c "ls -ld /run/user/$uid; ls -la /srv/airlock/out; findmnt /srv/airlock/out"
+          "== doctor right after a cold start"
+          wsl.exe --terminate $r
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor; "doctor exit $LASTEXITCODE"
+          "== airlock clear (forwarded), then the output area"
+          uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" clear; "clear exit $LASTEXITCODE"
+          wsl.exe -d $r -u runner --exec /bin/ls -la /srv/airlock/out
+
+  alert:
+    # The weekly run is the check that the kit still works on GitHub's current WSL and Windows.
+    # Nobody watches it, so its outcome becomes an issue: a failure, or the launch probe passing
+    # its live test on a WSL newer than the one it was last confirmed on (to record).
+    name: Open or update an issue for the weekly run
+    needs: windows-install
+    if: >-
+      always() && github.event_name == 'schedule' && (needs.windows-install.result == 'failure'
+      || (needs.windows-install.outputs.passed == 'true' && needs.windows-install.outputs.newer == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RESULT: ${{ needs.windows-install.result }}
+      WSL_VERSION: ${{ needs.windows-install.outputs.wsl_version }}
+    steps:
+      - name: Open or update the issue
+        run: |
+          set -eu
+          if [ "$RESULT" = failure ]; then
+            title="Weekly Windows run failed: the kit on GitHub's current WSL needs a look"
+            body="The weekly run of the Windows half for real failed (WSL $WSL_VERSION): $RUN_URL. If the launch probe's live test (probe_states.py) failed, WSL may have changed how it refuses; re-read src/agent_airlock/hosts/windows_probe.py against .github/wsl_source.json."
+          else
+            title="Launch probe passed on a newer WSL: record it"
+            body="The launch probe's live test passed on WSL $WSL_VERSION, newer than the one recorded: $RUN_URL. If .github/wsl_drift.py also passes, record it: windows_probe.CONFIRMED_WSL and confirmed_wsl_version in .github/wsl_source.json."
+          fi
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

@@ -666,6 +666,36 @@ def run_lock() -> Iterator[None]:
         os.close(fd)  # also releases the lock
 
 
+_RUN_NAME = re.compile(r"airlock-run-[0-9a-f]{16}")
+OUTPUT_MODE = 0o700  # the output area's mode as provisioning mounts it
+
+
+def clear_stuck(out: Path, entries: int, *, podman: Sequence[str] = ("podman",)) -> int:
+    """After an interrupted run (Ctrl-C, a killed kit, `cleanup_failed`): remove every container
+    of a run and empty the output folder. Returns the number of containers removed. Raises
+    RunnerError.
+
+    Holds the run lock, so it never acts while a run is going. Only containers named like a
+    run's (`airlock-run-<16 hex>`) are touched, each removal is confirmed (`remove_container`),
+    and the folder is emptied only after that, as `clear_output` requires. Nothing in the folder
+    was checked, so nothing of value is lost: such output may never be read."""
+    with run_lock():
+        code, data = _call(
+            [*podman, "ps", "--all", "--format", "{{.Names}}", "--filter", "name=^airlock-run-"],
+            INFO_LIMIT,
+        )
+        if code != 0:
+            raise RunnerError("podman_unavailable")
+        names = data.decode("ascii", "replace").split()
+        if any(_RUN_NAME.fullmatch(n) is None for n in names):
+            raise RunnerError("cleanup_failed")
+        for name in names:
+            remove_container(podman, name)
+        restore_output_root(out, OUTPUT_MODE)
+        clear_output(out, entries)
+        return len(names)
+
+
 def _discard(out: Path, mode: int, entries: int) -> None:
     restore_output_root(out, mode)
     clear_output(out, entries)

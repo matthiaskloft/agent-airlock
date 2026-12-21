@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
-import json
+import os
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import pytest
 
 from agent_airlock.config import WindowsHost
-from agent_airlock.hosts.windows import CHECK_NAMES, CommandResult, doctor, real_runner
+from agent_airlock.hosts import agent_room, windows
+from agent_airlock.hosts.windows import (
+    CHECK_NAMES,
+    SHARE_CHECKS,
+    SUDO_PROBE,
+    CommandResult,
+    doctor,
+    real_runner,
+    unexpected_mounts,
+    wsl_conf,
+)
 
 AGENT_D = "lab-agents"
 RUNNER_D = "lab-runner"
@@ -17,18 +30,72 @@ AGENT_U = "alice"
 RUNNER_U = "bob"
 HOST = WindowsHost(AGENT_D, RUNNER_D, AGENT_U, RUNNER_U)
 
-GOOD_CONF = (
-    "[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n"
+# What install writes, byte for byte (the runner's starts systemd).
+GOOD_CONF = wsl_conf(AGENT_U, boot_command=agent_room.BOOT_PATH).decode()
+AGENT_UID = agent_room.AGENT_UID
+# `nft list table inet airlock_agent` as nft prints a loaded table (shape; doctor reads three
+# lines of it).
+NFT_LISTING = (
+    "table inet airlock_agent {\n"
+    "\tchain output {\n"
+    "\t\ttype filter hook output priority filter; policy accept;\n"
+    f"\t\tmeta skuid {AGENT_UID} jump agent\n"
+    "\t}\n"
+    "\tchain agent {\n"
+    '\t\toifname "lo" reject\n'
+    "\t\treject with icmpv6 port-unreachable\n"
+    "\t\tip daddr @blocked4 reject with icmp port-unreachable\n"
+    "\t\taccept\n"
+    "\t}\n"
+    "}\n"
+).encode()
+SHADOW = b"root:*:19000:0:99999:7:::\nalice:!:19000:0:99999:7:::\n"
+# agent_room.PRIVILEGED_SCRIPT's listing after install removed every set-uid bit.
+SETID = b"scanned 48211\n"
+# `ss -H -l -n -p -t -u -x` in the runner instance: systemd-resolved's stub only.
+LISTENERS = (
+    b'udp UNCONN 0 0 127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=80,fd=19))\n'
+    b'tcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=80,fd=15))\n'
+    b'u_str LISTEN 0 4096 /run/systemd/private 1234 * 0 users:(("systemd",pid=1,fd=40))\n'
+    b"tcp LISTEN 0 128 127.0.0.1:631 0.0.0.0:*\n"
 )
+GOOD_RUNNER_CONF = wsl_conf(RUNNER_U, systemd=True).decode()
+# Hand-made variants for the key checks; none is the exact file, so wsl_conf_exact is wrong.
+KEY_CONF = "[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n"
 GOOD_CONF_TAIL = "[interop]\nenabled=false\nappendWindowsPath=false\n"
-# Invented, in the form WSL documents: its own 9p mounts with other anames are not drives.
+# Only mounts on the allow-list: an instance without WSL's shares (a host where the owner has
+# switched them off; not the default).
 MOUNTS = (
-    "none / ext4 rw,relatime 0 0\n"
-    "proc /proc proc rw,nosuid,nodev,noexec 0 0\n"
-    "drivers /usr/lib/wsl/drivers 9p ro,relatime,aname=drivers;fmask=222,trans=fd 0 0\n"
-    "none /mnt/wslg tmpfs rw,relatime 0 0\n"
+    "/dev/sdd / ext4 rw,relatime,discard,errors=remount-ro,data=ordered 0 0\n"
+    "rootfs /init rootfs ro,size=1999360k,nr_inodes=499840 0 0\n"
+    "none /dev devtmpfs rw,nosuid,relatime,size=1999360k,nr_inodes=499840,mode=755 0 0\n"
+    "proc /proc proc rw,nosuid,nodev,noexec,noatime 0 0\n"
+    "none /run/user tmpfs rw,nosuid,nodev,noexec,noatime,mode=755 0 0\n"
+    "cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate 0 0\n"
 )
-PODMAN_OK = json.dumps({"host": {"security": {"rootless": True}}}).encode()
+# As real WSL 3.0.5 showed them with automount and interop off (the WSL trial in CI): WSL's
+# own shares are there in every instance.
+OBSERVED_MOUNTS = MOUNTS + (
+    "none /mnt/wsl tmpfs rw,relatime 0 0\n"
+    "drivers /usr/lib/wsl/drivers 9p ro,nosuid,nodev,noatime,aname=drivers;fmask=222;dmask=222,"
+    "cache=0x5,access=client,msize=65536,trans=fd,rfd=8,wfd=8 0 0\n"
+    "none /mnt/wslg tmpfs rw,relatime 0 0\n"
+    "/dev/sdd /mnt/wslg/distro ext4 ro,relatime,discard,errors=remount-ro,data=ordered 0 0\n"
+    "none /usr/lib/wsl/lib overlay rw,nosuid,nodev,noatime,lowerdir=/gpu_lib_packaged:"
+    "/gpu_lib_inbox,upperdir=/gpu_lib/rw/upper,workdir=/gpu_lib/rw/work,uuid=on 0 0\n"
+    "none /tmp/.X11-unix tmpfs ro,relatime 0 0\n"
+)
+FILES = {
+    AGENT_D: {
+        "/etc/wsl.conf",
+        "/etc/agent-airlock-instance",
+        "/etc/agent-airlock-probe",
+        agent_room.BOOT_PATH,
+        agent_room.NFT_PATH,
+        agent_room.SHELL_PATH,
+    },
+    RUNNER_D: {"/etc/wsl.conf", "/etc/agent-airlock-instance"},
+}
 
 
 def u16(text: str, bom: bool = True) -> bytes:
@@ -49,6 +116,16 @@ def fail(code: int = 1, out: bytes = b"") -> CommandResult:
     return CommandResult(code, out, b"")
 
 
+PRIVILEGED_LIST = ["python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "list"]
+VAULT_PROBE = ["find", agent_room.VAULT_PATH, "-maxdepth", "0", "-type", "d", "-user", "root",
+               "-group", "root", "-perm", "0700", "-print"]  # fmt: skip
+DATA_PROBE = ["find", agent_room.DATA_PATH, "-maxdepth", "0", "-type", "d", "-user", AGENT_U,
+              "-group", AGENT_U, "-perm", "0700", "-print"]  # fmt: skip
+BENEATH = ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-c",
+           agent_room.UNDER_HOME]  # fmt: skip
+FINDMNT = ["findmnt", "-n", "-r", "-o", "SOURCE", "-M", agent_room.HOME_PATH]
+
+
 @dataclass
 class Fake:
     """A fake host; every field can be turned into a fault."""
@@ -57,11 +134,12 @@ class Fake:
     quiet: CommandResult | None = None
     verbose: CommandResult | None = None
     agent_conf: CommandResult = field(default_factory=lambda: ok(GOOD_CONF.encode()))
-    agent_id: CommandResult = field(default_factory=lambda: ok(b"1000\n"))
+    agent_id: CommandResult = field(default_factory=lambda: ok(f"{AGENT_UID}\n".encode()))
     agent_groups: CommandResult = field(default_factory=lambda: ok(b"alice users\n"))
     agent_gids: CommandResult = field(default_factory=lambda: ok(b"1000 100\n"))
     agent_gid: CommandResult = field(default_factory=lambda: ok(b"1000\n"))
     agent_sudo: CommandResult = field(default_factory=fail)
+    agent_probe: CommandResult = field(default_factory=lambda: ok(b"present\n"))
     agent_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
     agent_mnt: CommandResult = field(default_factory=lambda: ok(b"c\nwsl\nwslg\n"))
     agent_drive: CommandResult = field(default_factory=ok)
@@ -70,7 +148,43 @@ class Fake:
     runner_gids: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     runner_gid: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
     runner_sudo: CommandResult = field(default_factory=fail)
-    runner_podman: CommandResult = field(default_factory=lambda: ok(PODMAN_OK))
+    runner_probe: CommandResult = field(default_factory=lambda: ok(b"present\n"))
+    runner_conf: CommandResult = field(default_factory=lambda: ok(GOOD_RUNNER_CONF.encode()))
+    runner_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
+    runner_mnt: CommandResult = field(default_factory=lambda: ok(b"wsl\n"))
+    runner_drive: CommandResult = field(default_factory=ok)
+    # A plain `wsl.exe -d <instance> --exec id -u`: who the default user is.
+    agent_default: CommandResult = field(default_factory=lambda: ok(f"{AGENT_UID}\n".encode()))
+    # The agent instance's hardening (hosts/agent_room.py).
+    boot: CommandResult = field(default_factory=lambda: ok(agent_room.BOOT_SCRIPT))
+    rules: CommandResult = field(default_factory=lambda: ok(agent_room.NFT_RULES))
+    loaded: CommandResult = field(default_factory=lambda: ok(NFT_LISTING))
+    uid_taken: CommandResult = field(default_factory=lambda: fail(2))
+    shadow: CommandResult = field(default_factory=lambda: ok(SHADOW))
+    setid: CommandResult = field(default_factory=lambda: ok(SETID))
+    listeners: CommandResult = field(default_factory=lambda: ok(LISTENERS))
+    subuid: CommandResult = field(default_factory=lambda: ok(b"bob:100000:65536\n"))
+    ready: CommandResult = field(default_factory=ok)
+    passwd: CommandResult = field(
+        default_factory=lambda: ok(
+            f"alice:x:{AGENT_UID}:{AGENT_UID}::{agent_room.HOME_PATH}:{agent_room.SHELL_PATH}\n".encode()
+        )
+    )
+    shell: CommandResult = field(default_factory=lambda: ok(agent_room.SHELL_SCRIPT))
+    # The home behind the boot script: vault and data folders, the folder beneath the mount,
+    # the mount's source.
+    vault: CommandResult = field(default_factory=lambda: ok(f"{agent_room.VAULT_PATH}\n".encode()))
+    data: CommandResult = field(default_factory=lambda: ok(f"{agent_room.DATA_PATH}\n".encode()))
+    beneath: CommandResult = field(default_factory=lambda: ok(f"{agent_room.HOME_PATH}\n".encode()))
+    home_source: CommandResult = field(
+        default_factory=lambda: ok(f"/dev/sdc[{agent_room.DATA_PATH}]\n".encode())
+    )
+    runner_default: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
+    # Paths that are root's with mode 0644; a path in `loose` exists with another mode.
+    files: dict[str, set[str]] = field(
+        default_factory=lambda: {k: set(v) for k, v in FILES.items()}
+    )
+    loose: set[str] = field(default_factory=set)
     bom: bool = True
     rows: list[tuple[str, str, str]] = field(
         default_factory=lambda: [(AGENT_D, "Running", "2"), (RUNNER_D, "Stopped", "2")]
@@ -91,14 +205,20 @@ class Fake:
             if self.verbose is not None:
                 return self.verbose
             return ok(u16(listing(self.rows, self.header), self.bom))
-        if a[:2] == ["wsl.exe", "-d"] and a[3] == "-u" and a[5] == "--":
-            return self._inside(a[2], a[6:])
+        if a[:2] == ["wsl.exe", "-d"] and a[3:] == ["--exec", "/usr/bin/id", "-u"]:
+            return self.agent_default if a[2] == AGENT_D else self.runner_default
+        if a[:2] == ["wsl.exe", "-d"] and a[3] == "-u" and a[5] == "--exec":
+            assert a[6:8] == [
+                "/usr/bin/env",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ], a  # the fixed search path
+            return self._inside(a[2], a[8:])
         return fail(99)
 
     def _inside(self, dist: str, cmd: list[str]) -> CommandResult:
         agent = dist == AGENT_D
         if cmd == ["cat", "/etc/wsl.conf"]:
-            return self.agent_conf
+            return self.agent_conf if agent else self.runner_conf
         if cmd[:2] == ["id", "-u"]:
             return self.agent_id if agent else self.runner_id
         if cmd[:2] == ["id", "-nG"]:
@@ -107,16 +227,58 @@ class Fake:
             return self.agent_gids if agent else self.runner_gids
         if cmd[:2] == ["id", "-g"]:
             return self.agent_gid if agent else self.runner_gid
-        if cmd == ["cat", "/proc/mounts"] and agent:
-            return self.agent_mounts
+        if cmd == ["cat", "/proc/mounts"]:
+            return self.agent_mounts if agent else self.runner_mounts
+        if cmd == ["sh", "-c", SUDO_PROBE]:
+            return self.agent_probe if agent else self.runner_probe
         if cmd == ["sudo", "-n", "true"]:
             return self.agent_sudo if agent else self.runner_sudo
         if cmd == ["ls", "-A", "/mnt"]:
-            return self.agent_mnt
+            return self.agent_mnt if agent else self.runner_mnt
         if cmd[:2] == ["ls", "-A"] and len(cmd) == 3 and cmd[2].startswith("/mnt/"):
-            return self.agent_drive
-        if cmd == ["podman", "info", "--format", "json"]:
-            return self.runner_podman
+            return self.agent_drive if agent else self.runner_drive
+        if cmd == ["cat", agent_room.BOOT_PATH]:
+            return self.boot
+        if cmd == ["cat", agent_room.NFT_PATH]:
+            return self.rules
+        if cmd == ["nft", "list", "table", "inet", "airlock_agent"]:
+            return self.loaded
+        if cmd == ["getent", "passwd", str(AGENT_UID)]:
+            return self.uid_taken
+        if cmd[:2] == ["getent", "shadow"]:
+            return self.shadow
+        if cmd == PRIVILEGED_LIST:
+            return self.setid
+        if cmd == ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"]:
+            return self.listeners
+        if cmd in (["cat", "/etc/subuid"], ["cat", "/etc/subgid"]):
+            return self.subuid
+        if cmd == ["test", "-e", agent_room.READY_PATH]:
+            return self.ready
+        if cmd[:2] == ["test", "-e"]:
+            return fail(1)
+        if cmd == ["getent", "passwd", AGENT_U]:
+            return self.passwd
+        if cmd == ["cat", agent_room.SHELL_PATH]:
+            return self.shell
+        if cmd == VAULT_PROBE:
+            return self.vault
+        if cmd == DATA_PROBE:
+            return self.data
+        if cmd == BENEATH:
+            return self.beneath
+        if cmd == FINDMNT:
+            return self.home_source
+        expected_mode = (
+            "0755" if cmd[1:2] in ([agent_room.BOOT_PATH], [agent_room.SHELL_PATH]) else "0644"
+        )
+        if cmd[0] == "find" and cmd[2:] == [
+            "-maxdepth", "0", "-type", "f", "-user", "root", "-group", "root", "-perm",
+            expected_mode, "-print",
+        ]:  # fmt: skip
+            if cmd[1] in self.loose:
+                return ok()
+            return ok(f"{cmd[1]}\n".encode()) if cmd[1] in self.files[dist] else fail(1)
         return fail(98)
 
 
@@ -135,9 +297,95 @@ def test_all_ok() -> None:
 
 
 def test_check_names_fixed() -> None:
-    assert len(CHECK_NAMES) == 13
+    assert len(CHECK_NAMES) == 30
     assert CHECK_NAMES[0] == "wsl_installed"
-    assert CHECK_NAMES[-1] == "runner_podman_rootless"
+    assert CHECK_NAMES[-1] == "runner_no_listeners"
+    assert SHARE_CHECKS == ("runner_no_shared_mounts",)
+
+
+def test_wsl_shares_as_observed_are_reported() -> None:
+    """Real WSL puts /mnt/wsl, WSLg and Windows folders into every instance: not all green."""
+    s = statuses(Fake(agent_mounts=ok(OBSERVED_MOUNTS.encode())))
+    assert s["agent_no_shared_mounts"] == "wrong"
+    assert all(v == "ok" for k, v in s.items() if k != "agent_no_shared_mounts")
+    found = unexpected_mounts(OBSERVED_MOUNTS)
+    assert found == [
+        "/mnt/wsl tmpfs (shared by all instances)",
+        "/usr/lib/wsl/drivers 9p (from Windows)",
+        "/mnt/wslg tmpfs (WSLg)",
+        "/mnt/wslg/distro ext4 (WSLg)",
+        "/usr/lib/wsl/lib overlay (from Windows)",
+        "/tmp/.X11-unix tmpfs (WSLg X socket)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("line", "what"),
+    [
+        ("x /data 9p rw,aname=other;path=x 0 0", "/data 9p (a share)"),
+        ("x /srv/v virtiofs rw 0 0", "/srv/v virtiofs (a share)"),
+        ("C: /mnt/c drvfs rw 0 0", "/mnt/c drvfs (a share)"),
+        ("x /opt/f fuse.sshfs rw 0 0", "/opt/f fuse.sshfs (a share)"),
+        ("none /var/tmp tmpfs rw 0 0", "/var/tmp tmpfs (not on the list)"),
+        ("/dev/sde / ext4 rw 0 0", None),  # the root again: allowed
+        ("none /srv/airlock/out tmpfs rw 0 0", "/srv/airlock/out tmpfs (not on the list)"),
+        ("none /run/user/1000/x tmpfs rw 0 0", "/run/user/1000/x tmpfs (not on the list)"),
+        ("none /a\\040b tmpfs rw 0 0", "/a\\040b tmpfs (not on the list)"),
+        # observed on Ubuntu 24.04 under WSL 3.0.5: the kernel's modules, by both paths
+        ("none /usr/lib/modules/6.18.58.1-microsoft-standard-WSL2 overlay rw 0 0", None),
+        ("none /lib/modules/6.18.58.1-microsoft-standard-WSL2 overlay rw 0 0", None),
+        ("none /usr/lib/modules/x tmpfs rw 0 0", "/usr/lib/modules/x tmpfs (not on the list)"),
+    ],
+)
+def test_allow_list_reports_every_other_mount(line: str, what: str | None) -> None:
+    found = unexpected_mounts(MOUNTS + line + "\n")
+    assert found == ([] if what is None else [what])
+
+
+def test_output_area_allowed_only_in_the_runner_instance() -> None:
+    line = "none /srv/airlock/out tmpfs rw,size=1m 0 0\n"
+    s = statuses(
+        Fake(agent_mounts=ok((MOUNTS + line).encode()), runner_mounts=ok((MOUNTS + line).encode()))
+    )
+    assert s["agent_no_shared_mounts"] == "wrong"
+    assert s["runner_no_shared_mounts"] == "ok"
+
+
+@pytest.mark.parametrize("result", [fail(1), ok(b""), ok(b"short\n"), ok(b"\xff\n")])
+def test_mount_table_unclear_is_wrong(result: CommandResult) -> None:
+    assert statuses(Fake(agent_mounts=result))["agent_no_shared_mounts"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "conf",
+    [
+        GOOD_CONF.replace("[user]\ndefault = alice\n", ""),  # no default user: root
+        GOOD_CONF.replace("default = alice", "default = root"),
+        GOOD_CONF + "\n[boot]\ncommand = mount -t drvfs C: /srv/c\n",
+        GOOD_CONF.replace("mountFsTab = false", "mountFsTab = true"),
+        GOOD_CONF + "# a comment\n",
+    ],
+)
+def test_wsl_conf_must_be_exactly_what_install_writes(conf: str) -> None:
+    s = statuses(Fake(agent_conf=ok(conf.encode())))
+    assert s["agent_wsl_conf_exact"] == "wrong"
+
+
+@pytest.mark.parametrize("found", [ok(b"0\n"), ok(b"1001\n"), ok(b""), fail(1)])
+def test_default_user_must_be_the_checked_user(found: CommandResult) -> None:
+    assert statuses(Fake(agent_default=found))["agent_default_user"] == "wrong"
+
+
+def test_files_install_writes_must_be_roots_with_mode_0644() -> None:
+    s = statuses(Fake(loose={"/etc/wsl.conf"}))
+    assert s["agent_wsl_files_owned"] == "wrong" and s["runner_wsl_files_owned"] == "wrong"
+    none = Fake()
+    none.files[RUNNER_D].discard("/etc/agent-airlock-instance")
+    assert statuses(none)["runner_wsl_files_owned"] == "missing"
+    no_record = Fake()
+    no_record.files[AGENT_D].discard("/etc/agent-airlock-probe")
+    assert statuses(no_record)["agent_wsl_files_owned"] == "ok"  # optional: older installs
+    assert statuses(Fake(loose={"/etc/agent-airlock-probe"}))["agent_wsl_files_owned"] == "wrong"
 
 
 def test_wsl_absent_runs_nothing_else() -> None:
@@ -180,16 +428,39 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
     (
         "agent_automount_off",
         Fake(agent_conf=ok(b"[automount]\nenabled = true\n" + GOOD_CONF_TAIL.encode())),
-        set(),
+        {"agent_wsl_conf_exact"},
     ),
     (
         "agent_interop_off",
         Fake(agent_conf=ok(b"[automount]\nenabled=false\n[interop]\nenabled=false\n")),
-        set(),
+        {"agent_wsl_conf_exact"},
     ),
-    ("agent_user_exists", Fake(agent_id=fail(1)), {"agent_user_no_sudo"}),
+    (
+        "agent_user_exists",
+        Fake(agent_id=fail(1)),
+        {
+            "agent_user_no_sudo",
+            "agent_default_user",
+            "agent_uid_unique",
+            "agent_no_route_to_root",
+            "agent_boot_files_exact",
+            "agent_home_gated",
+        },
+    ),
     ("agent_user_no_sudo", Fake(agent_sudo=ok()), set()),
     ("agent_drives_not_mounted", Fake(agent_drive=ok(b"Users\nWindows\n")), set()),
+    (
+        "agent_wsl_conf_exact",
+        Fake(agent_conf=ok(GOOD_CONF.replace(agent_room.BOOT_PATH, "/bin/true").encode())),
+        set(),
+    ),
+    ("agent_default_user", Fake(agent_default=ok(b"0\n")), set()),
+    ("agent_wsl_files_owned", Fake(loose={"/etc/agent-airlock-probe"}), set()),
+    ("agent_no_shared_mounts", Fake(agent_mounts=ok(OBSERVED_MOUNTS.encode())), set()),
+    ("agent_uid_unique", Fake(uid_taken=ok(b"bob:x:47000:47000::/var/lib/bob:/bin/sh\n")), set()),
+    ("agent_boot_files_exact", Fake(boot=ok(agent_room.BOOT_SCRIPT + b"true\n")), set()),
+    ("agent_net_rules_loaded", Fake(loaded=fail(1)), set()),
+    ("agent_no_route_to_root", Fake(shadow=ok(b"root::1:0:99999:7:::\nalice:!:1::::::\n")), set()),
     (
         "runner_distribution_exists",
         Fake(rows=[(AGENT_D, "Running", "2")]),
@@ -201,14 +472,42 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
         set(),
     ),
     (
+        "runner_automount_off",
+        Fake(
+            runner_conf=ok(
+                b"[boot]\nsystemd=true\n[automount]\nenabled=true\n" + GOOD_CONF_TAIL.encode()
+            )
+        ),
+        {"runner_wsl_conf_exact"},
+    ),
+    (
+        "runner_interop_off",
+        Fake(runner_conf=ok(b"[boot]\nsystemd=true\n[automount]\nenabled=false\n[interop]\n")),
+        {"runner_wsl_conf_exact"},
+    ),
+    ("runner_systemd_on", Fake(runner_conf=ok(KEY_CONF.encode())), {"runner_wsl_conf_exact"}),
+    (
         "runner_user_exists",
         Fake(runner_id=fail(1)),
-        {"runner_user_no_sudo", "runner_podman_rootless"},
+        {"runner_user_no_sudo", "runner_default_user"},
     ),
     ("runner_user_no_sudo", Fake(runner_sudo=ok()), set()),
+    ("runner_drives_not_mounted", Fake(runner_mnt=ok(b"c\n"), runner_drive=ok(b"x\n")), set()),
+    ("runner_wsl_conf_exact", Fake(runner_conf=ok(GOOD_CONF.encode())), {"runner_systemd_on"}),
+    ("runner_default_user", Fake(runner_default=ok(b"1000\n")), set()),
     (
-        "runner_podman_rootless",
-        Fake(runner_podman=ok(b'{"host":{"security":{"rootless":false}}}')),
+        "runner_wsl_files_owned",
+        Fake(loose={"/etc/agent-airlock-instance"}),
+        {"agent_wsl_files_owned"},
+    ),
+    ("runner_no_shared_mounts", Fake(runner_mounts=ok(OBSERVED_MOUNTS.encode())), set()),
+    (
+        "runner_no_listeners",
+        Fake(
+            listeners=ok(
+                b'tcp LISTEN 0 5 127.0.0.1:8080 0.0.0.0:* users:(("python3",pid=9,fd=3))\n'
+            )
+        ),
         set(),
     ),
 ]
@@ -284,7 +583,9 @@ def test_default_marker_not_part_of_name() -> None:
     ],
 )
 def test_conf_false_lower_case_with_spaces_or_crlf(conf: bytes) -> None:
-    assert all_ok(statuses(Fake(agent_conf=ok(conf))))
+    s = statuses(Fake(agent_conf=ok(conf)))
+    assert s["agent_automount_off"] == s["agent_interop_off"] == "ok"
+    assert s["agent_wsl_conf_exact"] == "wrong"
 
 
 @pytest.mark.parametrize("value", [b"False", b"FALSE", b"fAlse", b"false\x0b", b"\xc2\xa0false"])
@@ -358,7 +659,7 @@ def test_mnt_absent_is_wrong() -> None:
 def test_every_drive_letter_is_listed() -> None:
     fake = Fake(agent_mnt=ok(b"c\nD\nwsl\nzz\n../x\n"))
     assert drives(fake) == "ok"
-    inner = [c[6:] for c in fake.calls if c[6:8] == ["ls", "-A"]]
+    inner = [c[8:] for c in fake.calls if c[8:10] == ["ls", "-A"] and c[2] == AGENT_D]
     assert inner == [["ls", "-A", "/mnt"], ["ls", "-A", "/mnt/c"], ["ls", "-A", "/mnt/D"]]
 
 
@@ -435,29 +736,9 @@ def test_conf_comments_and_other_sections_allowed() -> None:
         b"# a comment\n  # indented comment\n\n   \n[boot]\nsystemd = true\n"
         b"; other\n[automount]\nenabled = false\n" + GOOD_CONF_TAIL.encode()
     )
-    assert all_ok(statuses(Fake(agent_conf=ok(conf))))
-
-
-@pytest.mark.parametrize(
-    "out",
-    [
-        b'{"host":{"security":{"rootless":false}}}',
-        b'{"host":{"security":{"rootless":"true"}}}',
-        b'{"host":{"security":{"rootless":1}}}',
-        b'{"host":{"security":{}}}',
-        b'{"host":{}}',
-        b"[]",
-        b"not json",
-        b"",
-        b"\xff\xfe",
-    ],
-)
-def test_podman_not_rootless(out: bytes) -> None:
-    assert statuses(Fake(runner_podman=ok(out)))["runner_podman_rootless"] != "ok"
-
-
-def test_podman_nonzero_exit() -> None:
-    assert statuses(Fake(runner_podman=fail(1, PODMAN_OK)))["runner_podman_rootless"] != "ok"
+    s = statuses(Fake(agent_conf=ok(conf)))
+    assert s["agent_automount_off"] == s["agent_interop_off"] == "ok"
+    assert s["agent_wsl_conf_exact"] == "wrong"  # the whole file is compared
 
 
 @pytest.mark.parametrize(
@@ -482,7 +763,7 @@ def test_user_pattern_differs_from_distribution_pattern() -> None:
 def test_same_distribution_for_both_is_not_ok() -> None:
     s = statuses(Fake(), replace(HOST, runner_distribution=AGENT_D.upper()))
     assert s["runner_distribution_exists"] == "wrong"
-    assert s["runner_podman_rootless"] != "ok"
+    assert s["runner_user_exists"] != "ok"
 
 
 def test_agent_user_root_is_not_ok() -> None:
@@ -497,15 +778,47 @@ ALLOWED_INSIDE = [
     ["id", "-G", "{user}"],
     ["id", "-g", "{user}"],
     ["cat", "/proc/mounts"],
+    ["sh", "-c", SUDO_PROBE],
     ["sudo", "-n", "true"],
     ["ls", "-A", "/mnt"],
     ["ls", "-A", "/mnt/c"],
-    ["podman", "info", "--format", "json"],
-]
+    ["find", "/etc/wsl.conf", "-maxdepth", "0", "-type", "f", "-user", "root", "-group", "root",
+     "-perm", "0644", "-print"],
+    ["find", "/etc/agent-airlock-instance", "-maxdepth", "0", "-type", "f", "-user", "root",
+     "-group", "root", "-perm", "0644", "-print"],
+    ["find", "/etc/agent-airlock-probe", "-maxdepth", "0", "-type", "f", "-user", "root",
+     "-group", "root", "-perm", "0644", "-print"],
+    ["cat", agent_room.BOOT_PATH],
+    ["cat", agent_room.NFT_PATH],
+    ["find", agent_room.BOOT_PATH, "-maxdepth", "0", "-type", "f", "-user", "root", "-group",
+     "root", "-perm", "0755", "-print"],
+    ["find", agent_room.NFT_PATH, "-maxdepth", "0", "-type", "f", "-user", "root", "-group",
+     "root", "-perm", "0644", "-print"],
+    ["nft", "list", "table", "inet", "airlock_agent"],
+    ["getent", "passwd", str(AGENT_UID)],
+    ["getent", "shadow", "root", "{user}"],
+    PRIVILEGED_LIST,
+    ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"],
+    ["cat", "/etc/subuid"],
+    ["cat", "/etc/subgid"],
+    ["test", "-e", "/etc/subuid"],
+    ["test", "-e", agent_room.READY_PATH],
+    ["getent", "passwd", "{user}"],
+    ["cat", agent_room.SHELL_PATH],
+    ["find", agent_room.SHELL_PATH, "-maxdepth", "0", "-type", "f", "-user", "root", "-group",
+     "root", "-perm", "0755", "-print"],
+    ["test", "-e", "/etc/subgid"],
+    VAULT_PROBE,
+    [*DATA_PROBE[:7], "{user}", "-group", "{user}", *DATA_PROBE[10:]],
+    BENEATH,
+    FINDMNT,
+]  # fmt: skip
 ALLOWED_OUTSIDE = [
     ["wsl.exe", "--version"],
     ["wsl.exe", "--list", "--quiet"],
     ["wsl.exe", "--list", "--verbose"],
+    ["wsl.exe", "-d", AGENT_D, "--exec", "/usr/bin/id", "-u"],
+    ["wsl.exe", "-d", RUNNER_D, "--exec", "/usr/bin/id", "-u"],
 ]
 
 
@@ -519,15 +832,20 @@ def test_only_read_only_commands_are_issued() -> None:
             assert call[:2] == ["wsl.exe", "-d"], call
             assert call[2] in {AGENT_D, RUNNER_D}
             assert call[3] == "-u"
-            assert call[5] == "--"
-            cmd = call[6:]
+            assert call[5] == "--exec" and call[6:8] == [
+                "/usr/bin/env",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ]
+            cmd = call[8:]
             assert any(
                 cmd == [p.format(user=u) for p in allowed]
                 for allowed in ALLOWED_INSIDE
                 for u in (AGENT_U, RUNNER_U)
             ), call
-            if cmd[0] in {"sudo", "podman"}:
+            if cmd == ["sudo", "-n", "true"]:
                 assert call[4] in {AGENT_U, RUNNER_U}
+            elif cmd == ["sh", "-c", SUDO_PROBE]:
+                assert call[4] in {AGENT_U, RUNNER_U, "root"}
             else:
                 assert call[4] == "root"
 
@@ -577,3 +895,418 @@ def test_mounts_unclear_is_wrong(result: CommandResult) -> None:
 def test_other_9p_mounts_are_not_drives() -> None:
     line = "x /y 9p rw,aname=drvfsx;path=x 0 0\n"
     assert drives(Fake(agent_mounts=ok((MOUNTS + line).encode()))) == "ok"
+
+
+def test_no_sudo_binary_counts_as_no_sudo() -> None:
+    s = statuses(Fake(agent_probe=ok(b"absent\n"), runner_probe=ok(b"absent\n")))
+    assert s["agent_user_no_sudo"] == "ok" and s["runner_user_no_sudo"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "probe", [fail(127), fail(1), ok(b""), ok(b"absent"), ok(b"maybe\n"), ok(b"absent\nx\n")]
+)
+def test_sudo_probe_that_did_not_answer_is_not_ok(probe: CommandResult) -> None:
+    s = statuses(Fake(agent_probe=probe, agent_sudo=fail(1)))
+    assert s["agent_user_no_sudo"] == "wrong"
+
+
+def test_privileged_group_is_wrong_even_without_sudo() -> None:
+    s = statuses(Fake(agent_probe=ok(b"absent\n"), agent_groups=ok(b"alice sudo\n")))
+    assert s["agent_user_no_sudo"] == "wrong"
+
+
+def test_the_runner_checks_are_the_linux_doctor_checks() -> None:
+    from agent_airlock.hosts import linux, windows
+
+    assert tuple(n for n in linux.CHECK_NAMES if n != "user_exists") == windows.LINUX_CHECK_NAMES
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        b"privileged 0o4755 /usr/bin/sudo\nscanned 48211\n",  # sudo is refused outright
+        b"privileged 0o4755 /usr/lib/openssh/ssh-keysign\nscanned 48211\n",  # none allowed
+        b"privileged 0o755 /usr/bin/ping\nscanned 48211\n",  # a file capability
+        b"",  # a scan that printed nothing is not a clean system
+        b"scanned 12\n",  # too few files: not the whole system
+        b"privileged 0o4755 /usr/bin/su\n",  # cut short: no count
+        b"scanned many\n",
+    ],
+)
+def test_route_to_root_by_privileged_files(listing: bytes) -> None:
+    assert statuses(Fake(setid=ok(listing)))["agent_no_route_to_root"] == "wrong"
+
+
+def test_route_to_root_with_locked_passwords_and_no_privileged_file_is_ok() -> None:
+    assert statuses(Fake())["agent_no_route_to_root"] == "ok"
+    assert agent_room.PRIVILEGED_ALLOWED == ()
+
+
+@pytest.mark.parametrize(
+    "fake",
+    [
+        Fake(shadow=ok(b"root:$6$salt$hash:1::::::\nalice:!:1::::::\n")),  # su with a password
+        Fake(setid=fail(1)),  # the scan did not run
+    ],
+)
+def test_route_to_root_other_faults(fake: Fake) -> None:
+    assert statuses(fake)["agent_no_route_to_root"] == "wrong"
+
+
+def test_agent_uid_must_be_the_fixed_one() -> None:
+    s = statuses(Fake(agent_id=ok(b"1000\n"), agent_default=ok(b"1000\n")))
+    assert s["agent_uid_unique"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    ("listing", "found"),
+    [
+        (b'u_str LISTEN 0 5 @/tmp/.X11-unix/X0 1 * 0 users:(("x",pid=2,fd=3))\n', True),
+        (b"u_str LISTEN 0 5 @/tmp/.X11-unix/X0 1 * 0\n", False),  # another instance's
+        (b'udp UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("avahi",pid=2,fd=3))\n', True),
+        (b'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("dnsmasq",pid=2,fd=3))\n', True),
+        (b"garbage\n", None),
+    ],
+)
+def test_runner_listeners(listing: bytes, found: bool | None) -> None:
+    from agent_airlock.hosts.windows import unexpected_listeners
+
+    result = unexpected_listeners(listing.decode())
+    if found is None:
+        assert result is None
+    else:
+        assert bool(result) is found
+
+
+def test_agent_conf_has_the_one_boot_command() -> None:
+    assert f"[boot]\ncommand = {agent_room.BOOT_PATH}\n" in GOOD_CONF
+    with pytest.raises(ValueError):
+        wsl_conf(AGENT_U, boot_command="mount -a")
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        ok(b"alice:165536:65536\n"),  # the agent user's subordinate ids: other kernel uids
+        ok(b"47000:165536:65536\n"),
+        fail(2),  # unreadable, and not simply absent
+    ],
+)
+def test_agent_subordinate_ids_are_found(table: CommandResult) -> None:
+    fake = Fake(subuid=table)
+    if table.returncode != 0:
+        fake = Fake(subuid=table)
+        original = fake._inside
+
+        def present(dist: str, cmd: list[str]) -> CommandResult:
+            return ok() if cmd[:2] == ["test", "-e"] else original(dist, cmd)
+
+        fake._inside = present  # type: ignore[method-assign]
+    assert statuses(fake)["agent_uid_unique"] == "wrong"
+
+
+def test_absent_subordinate_id_tables_are_fine() -> None:
+    assert statuses(Fake(subuid=fail(1)))["agent_uid_unique"] == "ok"
+
+
+def test_rules_evaluate_the_agents_sockets_only_and_dns_only_to_the_resolvers() -> None:
+    rules = agent_room.NFT_RULES.decode()
+    output = rules[rules.index("chain output {") : rules.index("chain agent {")]
+    # A positive match: a packet without a socket matches no uid and is never evaluated.
+    assert f"meta skuid {AGENT_UID} jump agent" in output and "!=" not in rules
+    assert "reject" not in output
+    agent = rules[rules.index("chain agent {") :]
+    lo_reject = agent.index('oifname "lo" reject')
+    assert agent.index("ip daddr @dns4 udp dport 53 accept") < lo_reject
+    assert lo_reject < agent.index("meta nfproto ipv6 reject") < agent.index("@blocked4 reject")
+    assert agent.index("@blocked4 reject") < agent.index("udp dport 53 reject")
+    assert "udp dport 53 accept" not in agent.replace("ip daddr @dns4 udp dport 53 accept", "")
+    boot = agent_room.BOOT_SCRIPT.decode()
+    # The marker comes last, only after the rules and the unmounts are verified.
+    assert boot.index("nft list table inet airlock_agent") < boot.index(agent_room.READY_PATH)
+    assert boot.rstrip().endswith(f": > {agent_room.READY_PATH}\nexit 0")
+    assert agent_room.READY_PATH in agent_room.SHELL_SCRIPT.decode()
+
+
+def test_a_boot_script_that_never_finished_fails_the_rules_check() -> None:
+    fake = Fake(ready=fail(1))
+    s = statuses(fake)
+    assert s["agent_net_rules_loaded"] == "wrong"
+    waits = [c for c in fake.calls if c[-3:] == ["test", "-e", agent_room.READY_PATH]]
+    assert len(waits) == 40  # it waited, then gave up
+
+
+def test_the_agent_users_shell_must_be_the_waiting_one() -> None:
+    passwd = ok(f"alice:x:{AGENT_UID}:{AGENT_UID}::/var/lib/alice:/bin/sh\n".encode())
+    assert statuses(Fake(passwd=passwd))["agent_boot_files_exact"] == "wrong"
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "mkfifo"), reason="POSIX")
+@pytest.mark.parametrize("kind", ["file", "link", "fifo"])
+def test_the_resolver_filter_reads_only_a_regular_file(tmp_path: Path, kind: str) -> None:
+    shared, copy = tmp_path / "resolv.conf", tmp_path / "copy"
+    secret = tmp_path / "secret"
+    secret.write_text("nameserver 10.0.0.1\n")
+    if kind == "file":
+        shared.write_text("# made by WSL\nnameserver 10.255.255.254\nevil line\nsearch lab\n")
+    elif kind == "link":
+        shared.symlink_to(secret)
+    else:
+        os.mkfifo(shared)
+    code = agent_room.RESOLV_FILTER.replace("/mnt/wsl/resolv.conf", str(shared))
+    code = code.replace(agent_room.RESOLV_COPY, str(copy))
+    subprocess.run([sys.executable, "-I", "-c", code], check=True, timeout=10)
+    if kind == "file":
+        assert copy.read_text() == "nameserver 10.255.255.254\nsearch lab\n"
+    else:
+        assert not copy.exists()
+
+
+@pytest.mark.parametrize(
+    ("fault", "status"),
+    [
+        ({"vault": ok(b"")}, "wrong"),  # exists, another owner or mode
+        ({"vault": fail(1)}, "missing"),
+        ({"data": ok(b"")}, "wrong"),
+        ({"beneath": ok(b"")}, "wrong"),  # the folder beneath is not empty, or not root's
+        ({"beneath": fail(1)}, "wrong"),
+        ({"home_source": fail(1)}, "missing"),  # not mounted
+        ({"home_source": ok(b"/dev/sdc[/srv/elsewhere]\n")}, "wrong"),
+        ({"ready": fail(1)}, "wrong"),  # the boot script never finished: the home is closed
+        (
+            {
+                "passwd": ok(
+                    f"alice:x:{AGENT_UID}:{AGENT_UID}::/var/lib/alice:{agent_room.SHELL_PATH}\n".encode()
+                )
+            },
+            "wrong",
+        ),
+    ],
+)
+def test_the_home_behind_the_boot_script_is_checked(
+    fault: dict[str, CommandResult], status: str
+) -> None:
+    assert statuses(Fake(**fault))["agent_home_gated"] == status  # type: ignore[arg-type]
+
+
+def test_the_boot_script_mounts_the_home_last() -> None:
+    text = agent_room.BOOT_SCRIPT.decode()
+    stop = text.index(f"python3 -I -c '{agent_room.STOP_AGENT}' || fail ")
+    mount = text.index(f"mount --bind {agent_room.DATA_PATH} {agent_room.HOME_PATH}")
+    assert text.index("nft list table inet airlock_agent") < stop < mount
+    assert text.index('! mountpoint -q "$m" || fail ') < stop
+    assert mount < text.index(f": > {agent_room.READY_PATH}")
+    assert "'" not in agent_room.STOP_AGENT
+    compile(agent_room.STOP_AGENT, "stop", "exec")
+
+
+def test_the_home_mount_is_allowed_in_the_agent_instance_only() -> None:
+    line = f"/dev/sdc {agent_room.HOME_PATH} ext4 rw 0 0\n"
+    s = statuses(
+        Fake(agent_mounts=ok((MOUNTS + line).encode()), runner_mounts=ok((MOUNTS + line).encode()))
+    )
+    assert s["agent_no_shared_mounts"] == "ok"
+    assert s["runner_no_shared_mounts"] == "wrong"
+
+
+ENV_WIN = {"SystemRoot": "C:\\Windows"}
+ADDRESSES = b"172.21.208.1/20\r\n203.0.113.7/24\r\n127.0.0.1/8\r\n10.1.0.4/16\r\n"
+
+
+def test_airlock_agent_waits_for_the_marker_then_starts_the_session() -> None:
+    calls: list[list[str]] = []
+    marker = iter([fail(1), fail(1), ok()])
+
+    def run(argv: Sequence[str]) -> CommandResult:
+        calls.append(list(argv))
+        if argv[-2:] == ["-e", agent_room.READY_PATH]:
+            return next(marker)
+        if "Get-NetIPAddress" in argv[-1]:
+            return ok(ADDRESSES)
+        return ok()
+
+    started: list[list[str]] = []
+    code = windows.start_agent(
+        HOST, run, lambda a: started.append(a) or 7, print, ["claude"], ENV_WIN
+    )
+    assert code == 7  # the session's own exit code
+    # Only root acts in the instance before the agent user's session: no process of it before
+    # the marker. The Windows host's public address and network are refused to the agent user.
+    inside = [c for c in calls if c[0] == "wsl.exe"]
+    assert all(c[3:5] == ["-u", "root"] for c in inside)
+    assert inside[-1][8:] == [
+        "nft", "add", "element", "inet", "airlock_agent", "blocked4", "{ 203.0.113.0/24 }"
+    ]  # fmt: skip
+    assert started == [
+        ["wsl.exe", "-d", AGENT_D, "-u", AGENT_U, "--cd", agent_room.HOME_PATH, "--", "claude"]
+    ]
+
+
+def test_airlock_agent_refuses_without_the_marker() -> None:
+    said: list[str] = []
+    started: list[list[str]] = []
+    code = windows.start_agent(HOST, lambda argv: fail(1), started.append, said.append)  # type: ignore[arg-type,func-returns-value]
+    assert code == 1 and started == []
+    assert said == [windows.AGENT_REFUSED]
+    # An instance that cannot be asked at all (wsl.exe fails): refused as well.
+    assert windows.start_agent(HOST, lambda argv: fail(127), started.append, said.append) == 1  # type: ignore[arg-type,func-returns-value]
+    assert started == []
+
+
+def test_airlock_agent_without_a_command_starts_the_login_shell() -> None:
+    assert windows.agent_session(HOST, []) == [
+        "wsl.exe", "-d", AGENT_D, "-u", AGENT_U, "--cd", agent_room.HOME_PATH
+    ]  # fmt: skip
+
+
+def test_the_windows_hosts_addresses_are_refused_unless_a_private_range_holds_them() -> None:
+    import ipaddress
+
+    found = [ipaddress.IPv4Interface(x) for x in ("203.0.113.7/24", "10.1.0.4/16", "192.0.2.8/32")]
+    assert windows.host_blocks(found) == ["192.0.2.8/32", "203.0.113.0/24"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (fail(1), "ADDRESSES_REFUSED"),
+        (ok(b"not an address\r\n"), "ADDRESSES_REFUSED"),
+    ],
+)
+def test_airlock_agent_refuses_when_the_hosts_addresses_cannot_be_read(
+    answer: CommandResult, said: str
+) -> None:
+    lines: list[str] = []
+    started: list[list[str]] = []
+
+    def run(argv: Sequence[str]) -> CommandResult:
+        return answer if "Get-NetIPAddress" in argv[-1] else ok()
+
+    code = windows.start_agent(HOST, run, started.append, lines.append, (), ENV_WIN)  # type: ignore[arg-type,func-returns-value]
+    assert code == 1 and started == [] and lines == [getattr(windows, said)]
+
+
+def test_airlock_agent_refuses_when_the_addresses_cannot_be_added() -> None:
+    lines: list[str] = []
+
+    def run(argv: Sequence[str]) -> CommandResult:
+        if "Get-NetIPAddress" in argv[-1]:
+            return ok(ADDRESSES)
+        return fail(1) if "nft" in argv else ok()
+
+    code = windows.start_agent(HOST, run, lambda a: 0, lines.append, (), ENV_WIN)
+    assert code == 1 and lines == [windows.BLOCK_REFUSED]
+
+
+def test_runner_listeners_need_a_line_with_a_process() -> None:
+    assert statuses(Fake(listeners=ok(b"")))["runner_no_listeners"] == "wrong"
+    plain = b"tcp LISTEN 0 128 127.0.0.1:631 0.0.0.0:*\n"
+    assert statuses(Fake(listeners=ok(plain)))["runner_no_listeners"] == "wrong"
+
+
+ROUTE = (
+    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+    "eth0\t00000000\t01D015AC\t0003\t0\t0\t0\t00000000\n"  # default via 172.21.208.1
+    "eth0\t00D015AC\t00000000\t0001\t0\t0\t0\t00F0FFFF\n"  # 172.21.208.0/20 (private)
+    "eth1\t007100CB\t00000000\t0001\t0\t0\t0\t00FFFFFF\n"  # 203.0.113.0/24 (public)
+)
+
+
+def net_script_output(tmp_path: Path, resolvers: str) -> list[str]:
+    import subprocess
+    import sys
+
+    route, resolv = tmp_path / "route", tmp_path / "resolv"
+    route.write_text(ROUTE)
+    resolv.write_text(resolvers)
+    code = agent_room.NET_SCRIPT.replace("/proc/net/route", route.as_posix()).replace(
+        agent_room.RESOLV_COPY, resolv.as_posix()
+    )
+    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.splitlines()
+
+
+def test_net_script_refuses_this_starts_public_networks_and_keeps_only_safe_resolvers(
+    tmp_path: Path,
+) -> None:
+    lines = net_script_output(
+        tmp_path,
+        "nameserver 10.255.255.254\n"  # WSL's tunnel: kept
+        "nameserver 172.21.208.1\n"  # the gateway (the Windows host in NAT mode): kept
+        "nameserver 192.168.7.7\n"  # another private address, from the shared file: dropped
+        "nameserver 127.0.0.9\n"  # loopback: dropped
+        "nameserver 198.51.100.53\n"  # public: kept
+        "nameserver ::1\n",  # IPv6: dropped
+    )
+    assert lines == [
+        "add element inet airlock_agent blocked4 { 203.0.113.0/24 }",
+        "add element inet airlock_agent dns4 { 10.255.255.254, 172.21.208.1, 198.51.100.53 }",
+    ]
+    # It never creates the table: without the rules loaded its commands fail.
+    assert "add table" not in agent_room.NET_SCRIPT
+
+
+def test_the_boot_script_stops_when_a_rule_load_fails_or_the_rules_are_absent() -> None:
+    boot = agent_room.BOOT_SCRIPT.decode()
+    assert f"nft -f {agent_room.NFT_PATH} || fail " in boot
+    assert f"then nft -f {agent_room.NET_PATH} || fail " in boot
+    gate = boot[boot.index("nft list table") : boot.index(agent_room.READY_PATH)]
+    assert f"grep -qF 'meta skuid {AGENT_UID} jump agent' || fail " in gate
+    # Every failure names itself in the boot log, then stops before the marker.
+    assert f"exec 2>{agent_room.BOOT_LOG}\n" in boot
+    assert 'fail() { echo "airlock-agent-boot: $1" >&2; exit 1; }' in boot
+    assert "|| exit 1" not in boot.split("exec 2>", 1)[1].replace("raise SystemExit(1)", "")
+
+
+def test_the_ipv6_refusal_must_be_listed_as_nft_lists_it() -> None:
+    """Round 9 (Codex): doctor checks the IPv6 refusal is loaded, in the form nft lists it on
+    real WSL; a table without it is wrong."""
+    without = NFT_LISTING.replace(b"\t\treject with icmpv6 port-unreachable\n", b"")
+    assert statuses(Fake(loaded=ok(without)))["agent_net_rules_loaded"] == "wrong"
+    assert statuses(Fake())["agent_net_rules_loaded"] == "ok"
+    boot = agent_room.BOOT_SCRIPT.decode()
+    assert f"grep -qF '{agent_room.NFT_IPV6_LISTED}' || fail " in boot
+
+
+def _scan(monkeypatch: pytest.MonkeyPatch, xattr_error: int) -> tuple[str, BaseException | None]:
+    """PRIVILEGED_SCRIPT run in this process against one invented file of the root device."""
+    import contextlib
+    import errno
+    import io
+    import os
+    import stat
+
+    regular = os.stat_result((stat.S_IFREG | 0o755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+
+    def getxattr(*_: object, **__: object) -> bytes:
+        raise OSError(xattr_error, os.strerror(xattr_error))
+
+    monkeypatch.setattr(os, "stat", lambda _p: regular)
+    monkeypatch.setattr(os, "lstat", lambda _p: regular)
+    monkeypatch.setattr(os, "walk", lambda _top, onerror=None: iter([("/", [], ["prog"])]))
+    monkeypatch.setattr(os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(errno, "ENODATA", getattr(errno, "ENODATA", 61), raising=False)
+    monkeypatch.setattr("sys.argv", ["-c", "list"])
+    out = io.StringIO()
+    raised: BaseException | None = None
+    with contextlib.redirect_stdout(out):
+        try:
+            exec(agent_room.PRIVILEGED_SCRIPT, {"__name__": "__main__"})
+        except SystemExit as stop:
+            raised = stop
+    return out.getvalue(), raised
+
+
+def test_an_unreadable_capability_stops_the_privileged_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex, round 9: only an absent attribute means no capability; an I/O error stops the
+    scan (no "scanned" line), so doctor and the strip step cannot pass over the file."""
+    import errno
+
+    out, raised = _scan(monkeypatch, errno.EIO)
+    assert raised is not None and "unreadable" in str(raised.code)
+    assert "scanned" not in out
+    out, raised = _scan(monkeypatch, getattr(errno, "ENODATA", 61))
+    assert raised is None and out == "scanned 1\n"

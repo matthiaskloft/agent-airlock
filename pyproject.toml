@@ -8,7 +8,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
-airlock = "agent_airlock.cli:main"
+airlock = "agent_airlock.cli:entry"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]

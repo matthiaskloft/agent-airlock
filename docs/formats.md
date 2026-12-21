@@ -64,6 +64,18 @@ agent_distribution = "airlock-agents-nodata"
 runner_distribution = "airlock-runner-offline"
 agent_user = "agent"
 runner_user = "runner"
+
+[hosts.windows.image]                 # optional; `install` refuses to create without it
+name = "invented-linux"               # [a-z0-9][a-z0-9._-]{0,63}
+url = "https://images.example.org/invented-linux.tar"  # https, lower-case host, no query
+sha256 = "<64 lower-case hex>"
+
+[hosts.linux]                         # optional; the runner user of `airlock provision`
+user = "runner"
+
+[hosts.kit]                           # optional; install and provision refuse without it
+wheel = "agent_airlock-0.1.0-py3-none-any.whl"   # agent_airlock-<version>-py3-none-any.whl
+sha256 = "<64 lower-case hex>"
 ```
 
 Every key of `[export]` and of `[run]` is required and has no default: each value is the
@@ -91,7 +103,14 @@ check, has another one (section 9).
 (section 9), and once it is enforced it is the brake on differencing between exports. `[image]`
 and `[hosts.windows]` are optional (`digests` defaults to empty; with no digest, no run can be
 recorded or pass `check`). The two distribution names must differ also when case is ignored (WSL ignores
-it); neither user may be `root`. Interface, module `agent_airlock.config`:
+it); neither user may be `root`. `[hosts.windows.image]` is optional inside `[hosts.windows]`;
+if present, all three keys are required: `url` matches
+`https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/+-]{1,1000}`.
+Each of `[hosts.windows]`, `[hosts.linux]` and `[hosts.kit]` is optional; inside each, every key
+is required. `[hosts.linux] user` follows the user pattern and is not `root`. `[hosts.kit]` pins
+the wheel of this kit that is installed in the runner host: `wheel` matches
+`agent_airlock-[0-9][0-9A-Za-z.+]{0,40}-py3-none-any[.]whl` (no path part).
+Interface, module `agent_airlock.config`:
 
 ```python
 class ConfigError(Exception): ...
@@ -108,13 +127,27 @@ class RunSettings:
     # no defaults: code cannot build settings without stating every limit
 
 @dataclass(frozen=True)
+class WindowsImage:
+    name: str; url: str; sha256: str
+
+@dataclass(frozen=True)
 class WindowsHost:
     agent_distribution: str; runner_distribution: str; agent_user: str; runner_user: str
+    image: WindowsImage | None = None
+
+@dataclass(frozen=True)
+class LinuxHost:
+    user: str = "runner"
+
+@dataclass(frozen=True)
+class KitPin:
+    wheel: str; sha256: str
 
 @dataclass(frozen=True)
 class Config:
     name: str; export: ExportRules; runs_per_day: int; run: RunSettings
     image_digests: tuple[str, ...]; windows: WindowsHost
+    linux: LinuxHost = LinuxHost(); kit: KitPin | None = None
 
 def load_config(path: Path) -> Config: ...      # raises ConfigError
 def settings_text(rules: ExportRules) -> str: ...
@@ -690,8 +723,21 @@ class Check:
     name: str        # from CHECK_NAMES
     status: str      # "ok", "missing" or "wrong"
 
-def doctor(windows: WindowsHost, run: Runner) -> tuple[Check, ...]: ...
+def doctor(windows: WindowsHost, run: Runner,
+           expected: linux.Expected | None = None) -> tuple[Check, ...]: ...
+# Without `expected`: the checks of CHECK_NAMES. With it, also the runner host's checks of
+# agent_airlock.hosts.linux (LINUX_CHECK_NAMES), prefixed runner_: ALL_CHECK_NAMES.
 def real_runner(argv: Sequence[str]) -> CommandResult: ...   # subprocess, 30 s timeout
+def wait_ready(run: Runner, dist: str) -> bool: ...  # the agent's boot-script marker, as root
+def agent_session(windows: WindowsHost, command: Sequence[str]) -> list[str]: ...
+def host_interfaces(run: Runner, environ: Mapping[str, str]) -> list[IPv4Interface] | None: ...
+def host_blocks(interfaces: Sequence[IPv4Interface]) -> list[str]: ...  # not in a private range
+def start_agent(windows: WindowsHost, run: Runner, start: Callable[[list[str]], int],
+                out: Callable[[str], None], command: Sequence[str] = (),
+                environ: Mapping[str, str] | None = None) -> int: ...
+# `airlock agent`: wait_ready, else AGENT_REFUSED and 1; the Windows host's addresses
+# (host_interfaces, else ADDRESSES_REFUSED and 1) added to the agent's refused set as root
+# (else BLOCK_REFUSED and 1); then start(agent_session(...)).
 ```
 
 Checks, always all of them and in this order. A check that cannot be made is `missing` if the
@@ -705,19 +751,32 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 | `agent_automount_off` | `/etc/wsl.conf` there has `[automount] enabled = false` |
 | `agent_interop_off` | it has `[interop] enabled = false` and `appendWindowsPath = false` |
 | `agent_user_exists` | `id -u <agent_user>` exits 0 there and prints a decimal number above 0 (uid 0: `wrong`) |
-| `agent_user_no_sudo` | the user exists with a uid above 0; `id -nG <agent_user>` exits 0 and names none of `root`, `sudo`, `admin`, `wheel`, `adm`, `docker`, `podman`, `lxd`, `incus`; `id -G <agent_user>` and `id -g <agent_user>` exit 0 and print decimal ids none of which is 0 (gid 0 is `wrong` whatever the group is called); and, as that user, `sudo -n true` exits 1 |
+| `agent_user_no_sudo` | the user exists with a uid above 0; `id -nG <agent_user>` exits 0 and names none of `root`, `sudo`, `admin`, `wheel`, `adm`, `docker`, `podman`, `lxd`, `incus`; `id -G <agent_user>` and `id -g <agent_user>` exit 0 and print decimal ids none of which is 0 (gid 0 is `wrong` whatever the group is called); and, as that user, `sh -c` with the fixed script `SUDO_PROBE` exits 0 and prints exactly `absent` (no `sudo` on the user's `PATH`: `ok`) or exactly `present`, and then `sudo -n true` exits 1; any other answer is `wrong` |
 | `agent_drives_not_mounted` | `ls -A /mnt` exits 0, and for every entry that is a single ASCII letter `ls -A /mnt/<letter>` exits 0 with empty output; and `cat /proc/mounts` exits 0 with at least one line, every line has at least four space-separated fields, and no line has filesystem type `drvfs`, or type `9p` with an option `aname=drvfs` (wherever it is mounted). Any other exit code, a missing `/mnt` or a non-empty drive folder is `wrong`. The `/proc/mounts` pattern is taken from WSL's documented behaviour (WSL's own 9p mounts, such as its driver folders, have other `aname` values and are not flagged); it has not yet been checked against a real instance |
 | `runner_distribution_exists` | as above for the runner distribution |
 | `runner_distribution_wsl2` | as above |
+| `runner_automount_off` | as above, in the runner's `/etc/wsl.conf` |
+| `runner_interop_off` | as above |
+| `runner_systemd_on` | it has `[boot] systemd = true` (exactly lower-case `true`) |
 | `runner_user_exists` | as above |
 | `runner_user_no_sudo` | as above |
-| `runner_podman_rootless` | as the runner user, `podman info --format json` exits 0 and reports rootless |
+| `runner_drives_not_mounted` | as above, in the runner distribution |
+
+Every command inside a distribution starts with `windows.wsl_exec(name, user)`:
+`wsl.exe -d <name> -u <user> --exec /usr/bin/env PATH=<windows.FIXED_PATH>`.
+
+With `expected`, the checks of the runner host follow, each prefixed `runner_`:
+`systemd_running`, `podman_version`, `subids`, `linger`, `runtime_dir`, `cgroup_delegated`,
+`podman_rootless`, `output_area`, `kit_installed` (conditions in `docs/install-linux.md`, section 5). They are
+`missing` without running anything if the runner distribution or its user is not `ok`.
 
 Rules: `wsl.exe` prints UTF-16 little endian, sometimes with a byte order mark and null bytes;
 decode it as such. Never read message texts: use exit codes, the distribution names, the last
 column of `--list --verbose`, and the output of commands run inside a distribution (UTF-8).
-Commands inside a distribution are run as `wsl.exe -d <name> -u <user> -- <command...>` with `root`
-as the user unless the table says otherwise. Every command is passed as a list; no shell string is
+Commands inside a distribution are run as `wsl.exe -d <name> -u <user> --exec <command...>` with
+`root` as the user unless the table says otherwise; `--exec` runs the command without the
+distribution's shell (with `--` the rest of the line would go to that shell). Every command is
+passed as a list; no shell string is
 built from configuration values. A drive letter taken from the output of `ls` is checked against
 `[A-Za-z]` before use.
 
@@ -726,8 +785,8 @@ byte other than printable ASCII, tab and line feed (a carriage return is allowed
 a line feed, for a file written on Windows); a line starts with whitespace followed by something
 other than a comment or nothing; a key line uses `:` instead of `=`; a section line has text after
 its `]`; a section name or key equals one of `automount`, `interop`, `enabled`,
-`appendWindowsPath` only when case is ignored; or a section `automount` or `interop`, or a key in
-one of them, occurs more than once. These rules refuse the differences between `configparser` and
+`appendWindowsPath`, `boot`, `systemd` only when case is ignored; or a section `automount`,
+`interop` or `boot`, or a key in one of them, occurs more than once. These rules refuse the differences between `configparser` and
 WSL's parser that are known here; they do not prove that no other difference exists. Then it is
 parsed with `configparser`; a value counts as false only if it is exactly lower-case `false` after
 ASCII spaces and tabs are removed from both ends (`False`, `FALSE` are `wrong`).
@@ -736,11 +795,13 @@ What the checks establish, and what they do not:
 
 - `agent_automount_off` and `agent_interop_off` read the file `/etc/wsl.conf`, not the state of
   a running instance; the file applies at the next start of the distribution.
-- `*_user_no_sudo`: `sudo -n true` failing shows that this user cannot run sudo without a
+- `*_user_no_sudo`: no `sudo` on the user's `PATH` says nothing about a `sudo` elsewhere (a
+  set-uid program is not looked for). `sudo -n true` failing shows that this user cannot run sudo without a
   password. It does not rule out a restricted sudoers rule for some other command, `su` with a
   known password, or any other route to root (a set-uid program, a writable system file).
 - `agent_drives_not_mounted` covers drives mounted at the time of the check.
-- The runner distribution's automount, interop and network settings are not checked.
+- The runner distribution's network is not checked: it has network during install and
+  between runs; only the run container has none.
 - All WSL 2 distributions of a user share one virtual machine and one kernel; the doctor does not
   and cannot check the isolation between them.
 
@@ -909,3 +970,156 @@ number of runs or a time is open: the maintainer decides.
 2. A `run` command that fetches the code by commit, runs it, and records the run itself.
 3. Locking between writers of the ledger, and a line lost in a crash before it is on disk
    (section 6).
+
+## 10 Install, provision and self-test
+
+Run by the owner, never by an agent. The owner's guides, with every command, file and check,
+are `docs/install-windows.md` (the Windows half) and `docs/install-linux.md` (the Linux half,
+the launcher, the runner host's doctor and self-test); this section is the interface.
+
+All host access goes through one interface, module `agent_airlock.hosts.command`:
+
+```python
+class Host(Protocol):
+    def run(self, argv: list[str], *, stdin: bytes | None = None, timeout: int = 60) -> CommandResult: ...
+    def exists(self, path: str) -> bool: ...
+    def sha256(self, path: str) -> str | None: ...   # regular file only; None otherwise
+    def make_folder(self, path: str) -> bool: ...    # only if nothing is at the path
+    def read_bytes(self, path: str, limit: int) -> bytes | None: ...  # regular file of at
+                                                     # most `limit` bytes; None otherwise
+
+class RealHost: ...        # subprocess without a shell; a timeout, OSError or more than
+                           # MAX_OUTPUT (8 MiB) on stdout or stderr gives code 127; sha256
+                           # reads with the checks of read_limited (files.sha256_limited).
+                           # A command inside an instance (after windows.wsl_exec's fixed
+                           # `env PATH=...`) or behind `sudo -n` runs under coreutils'
+                           # `timeout --kill-after=10 <limit>` (`command.bounded`), so the
+                           # limit ends the command itself; its 124 or 137 gives code 127.
+                           # Standard input is written by a thread, inside the time limit.
+```
+
+Module `agent_airlock.runner` also has `clear_stuck(out, entries)` (`airlock clear`): under
+the run lock, removes every container named `airlock-run-<16 hex>` (each confirmed gone), then
+gives the output folder mode 0700 back and empties it with `clear_output`.
+
+Module `agent_airlock.hosts.windows` reads `/proc/mounts` through `unexpected_mounts(text,
+extra)`, which returns `"<mount point> <type> (<what>)"` for every line not on
+`EXPECTED_MOUNTS` / `EXPECTED_MOUNT_PATTERNS` (a backslash in a mount point is never expected);
+`wsl_conf(default_user, systemd=)` is the exact file install writes and `*_wsl_conf_exact`
+compares; `owned_probe(path, mode, kind, owner)` is the `find -maxdepth 0 -type k -user o
+-group o -perm mode -print` both doctors use for owner and mode.
+
+Module `agent_airlock.hosts.plan`: `Step` (a command with optional standard input, a condition
+`unless` that must exit 1 for the step to run, a requirement on its output, or a folder to
+make), `Plan`, `print_plan`, `run_steps` (stops at the first failing step, never removes),
+`write_new(prefix, path)` (`dd of=<path> conv=excl status=none`), `InstallRefusedError`.
+
+Module `agent_airlock.hosts.linux`: the runner host's layout (`OUTPUT_AREA`, `LAUNCHER`,
+`CONFIG_PATH`, `VENV`, ...), the files written (`delegate_conf`, `output_unit`, `launcher`,
+`kit_pin`), and
+
+```python
+@dataclass(frozen=True)
+class Target:                     # how commands reach the host
+    user: str; root_prefix: tuple[str, ...]; user_prefix: tuple[str, ...]; instance: str = ""
+def local_target(user: str, *, is_root: bool) -> Target: ...     # sudo -n unless root
+def wsl_target(instance: str, user: str) -> Target: ...           # wsl.exe -d ... --exec
+
+@dataclass(frozen=True)
+class Expected:
+    output_size: int; output_entries: int; wheel: str; wheel_sha256: str
+def doctor(target: Target, run: Runner, expected: Expected) -> tuple[Check, ...]: ...
+```
+
+Module `agent_airlock.hosts.linux_install` (the Linux half):
+
+```python
+@dataclass(frozen=True)
+class Settings:
+    output_size: int; output_entries: int; wheel: str; wheel_sha256: str
+    wheel_data: bytes | None; config_text: bytes
+def provision(target: Target, host: Host, settings: Settings, out, ask, *, apply: bool) -> int: ...
+def base_plan(target, host, settings, *, fresh: bool, user_made: bool = False) -> Plan: ...
+def rest_plan(target, host, settings, *, fresh: bool) -> Plan: ...
+def apply_both(target, host, settings, out, *, base: Plan | None = None, first: int = 1) -> Outcome: ...
+```
+
+Module `agent_airlock.hosts.windows_install` (the Windows half):
+
+```python
+def install(windows: WindowsHost, host: Host, out: Callable[[str], None],
+            ask: Callable[[str], str], *, apply: bool, image_file: str | None,
+            instances_dir: str, settings: linux_install.Settings) -> int: ...
+            # 0 done or dry run, 1 refused, 2 a step failed
+def wsl_conf(default_user: str, *, systemd: bool = False) -> bytes: ...  # accepted by doctor
+def marker(name: str, role: str) -> bytes: ...     # /etc/agent-airlock-instance
+```
+
+- Without `apply` both halves issue only read commands and print the plan. With `apply`,
+  `install` asks for the two instance names separated by one space, and `provision` for the
+  runner user's name; nothing changes unless the answer matches exactly.
+- Both refuse before any change when something they would write exists with other content, and
+  neither ever runs `--unregister`, removes a file or downloads. `install` also refuses an
+  unreadable or older WSL than `MIN_WSL_VERSION` (2.0.0); an existing instance without the exact
+  marker or not intact; a name that differs only in case; an existing instance folder; a missing
+  pin; an image file without the pinned SHA-256. It checks the hash before the first change and
+  again right before each import.
+
+Self-test: module `agent_airlock.selftest` and `agent_airlock.hosts.windows_selftest`:
+
+```python
+@dataclass(frozen=True)
+class Result:
+    name: str; status: str; reason: str     # "ok", "failed" or "not_run"; reason a fixed text
+
+def exit_code(results: Sequence[Result]) -> int: ...  # 0 all ok, 1 one failed, 2 else
+
+def runner_selftest(config: Config, host: Host, image_digest: str, secret: str,
+                    target: linux.Target, expected: linux.Expected) -> list[Result]: ...
+def runner_checks(config: Config, image_digest: str, out: Path = Path(linux.OUTPUT_AREA),
+                  podman: Sequence[str] = ("podman",)) -> list[Result]: ...
+# RUNNER_NAMES: runner.check_output_area on the output area, then a real runner.run_container
+# (check_podman, check_no_run, the run lock) with the project's [run] limits and the fixed
+# LIMITS_SCRIPT, whose cgroup values must equal expected_limits(config). Empties the area after.
+def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -> list[Result]: ...
+def container_checks(config: Config, host: Host, prefix: Sequence[str], image_digest: str,
+                     secret: str) -> tuple[list[Result], bytes | None]: ...
+def agent_selftest(config: Config, host: Host, environ: Mapping[str, str] | None = None,
+                   note: Callable[[str], None] = ..., *,
+                   listen: Callable[[str], Listener | str] = windows_listener,
+                   port: int | None = None) -> list[Result]: ...  # windows_selftest
+# AGENT_NAMES: agent_no_windows_drives, agent_cannot_write_mnt_wsl, agent_no_windows_programs,
+# agent_programs_counter_test, agent_probe_cleanup, runner_no_windows_programs,
+# runner_probe_cleanup, agent_no_wslg, agent_no_gpu_share, agent_no_local_listener,
+# agent_no_windows_host, agent_no_new_privileges. Every attempt in the agent instance waits for
+# its marker first (not_run without it). `note` receives information lines that are not checks; `listen` opens
+# the listener on the Windows host, `port` is the runner listener's (random if None). The fixed
+# texts install writes into the agent instance and the scripts run there are in
+# agent_airlock.hosts.agent_room (BOOT_SCRIPT, NFT_RULES, NET_SCRIPT, PRIVILEGED_SCRIPT,
+# AGENT_UID, CONNECT, LISTEN, ...).
+```
+
+The launch probe: module `agent_airlock.hosts.windows_probe` (conditions in
+`docs/install-windows.md`, section 5):
+
+```python
+@dataclass(frozen=True)
+class Probe:
+    source: str; data: bytes; sha256: str      # %SystemRoot%\System32\whoami.exe, verified
+
+@dataclass(frozen=True)
+class Launch:
+    verdict: str     # started, interop_live, refused_silent, refused_noexec or not_run
+    reason: str; returncode: int | None; seconds: float; stderr_tail: tuple[str, ...]
+
+def load_probe(host: Host, environ: Mapping[str, str]) -> Probe | str: ...  # str: why not
+def launch(host: Host, name: str, user: str, probe: Probe) -> tuple[Launch, bool]: ...
+def classify(returncode: int, stdout: bytes, stderr: bytes) -> tuple[str, str]: ...
+RECORD_PATH = "/etc/agent-airlock-probe"  # counter_test <verdict> sha256=<64 hex>\n
+```
+
+The launcher: `airlock` (`agent_airlock.cli:entry`) on Windows forwards the subcommands of
+`cli.FORWARDED` (`shape`, `check`, `ledger-verify`) into the runner instance as `wsl.exe -d
+<runner> -u <runner user> --exec /usr/local/bin/airlock <subcommand> <args>`. `cli.main` itself
+never forwards. The check names and their conditions are listed in the two guides. The container
+scripts are fixed texts in `agent_airlock.selftest`; no configuration value enters them.
