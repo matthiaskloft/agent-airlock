@@ -139,9 +139,10 @@ are of the file (1 GB = 10^9 bytes). The two tiny test models of CI are not list
 | `bespoke-nimble-9b-v3-Q8_0` | 9.5 GB | nimble | CC-BY-NC-4.0 | comparison only |
 | `kev-9b-Q8_0` | 9.5 GB | kev | Apache-2.0 | not until read |
 | `clef-flash-Q8_0` | 9.7 GB | clef | Apache-2.0 | may be recommended |
+| `qwen4-35b-a3b-UD-IQ3_XXS` | 28.7 GB (two parts) | ordinary (adapter b) | Apache-2.0 | may be recommended |
 
-Total download: **103.9 GB** for all 22 files; 70.3 GB for the
-Q8_0 files alone; 52.3 GB for the files whose licence allows recommending them.
+Total download: **132.7 GB** for all 23 files (103.9 GB without Qwen4); 70.3 GB for the Q8_0
+files alone; 81.1 GB for the files whose licence allows recommending them.
 
 *Use* follows design decision 13: every model with a stated licence may be measured; only one
 whose licence text was read and is permissive may be recommended. *comparison only*: the licence
@@ -155,6 +156,36 @@ sheet on CI (`verify-header`). No file stores a protocol version. No sheet adds 
 working context (4096 tokens) is **not measured** for any sheet. Kev and Clef read the
 embeddings output, so llama.cpp needs the whole prompt in one physical batch: every native sheet
 sets `batch` and `ubatch` to 4096.
+
+**Qwen4 35B-A3B** (`qwen4-35b-a3b-UD-IQ3_XXS`, an exception the owner asked for: the one
+ordinary model besides Qwen3 0.6B). A mixture-of-experts model with about 3B active parameters;
+llama.cpp supports it as `qwen4exp` since pull request 33626, which b13559 contains. The
+repository has only dynamic ("UD") quantisations. I took the 3-bit **UD-IQ3_XXS**, not
+UD-Q3_K_XL: its first part is 17.2 GB against 19.4 GB, closer to the 17 GB usable on the graphics
+chip, and it is 2.1 GB less to download (28.7 GB against 30.9 GB). It is **below the preferred
+Q8_0** (60.0 GB, too large for the laptop) and **above the 17 GB limit by download size**. Memory
+use should be lower: the file comes in two parts, and the second (11.5 GB, the same file in every
+3-bit quantisation) holds only the per-layer embedding table, which llama.cpp keeps on the
+processor and reads from disk on demand (`src/models/qwen4exp.cpp` at b13559). Put **both parts
+in the same folder**; `verify-file` checks both, and llama.cpp finds the second by its name.
+Whether all its layers fit on the graphics chip (17.2 GB) is not known: run it on the processor
+first. The licence is the Apache License 2.0, read in the repository and its source model.
+
+Flags from the publisher's page, for text-only use at a 4096 context:
+
+- `--load-mode mmap`: not needed, mapping the file is the default (`auto`).
+- `--lazy-mode on`: not needed, the default `auto` reads tensors above 4 GiB on demand, and the
+  embedding table is marked for reading on demand in the model's code.
+- `-ot per_layer_token_embd=CPU`: not needed by the source, which puts that tensor (a layer
+  input) on the processor anyway. Not on the allowed list; if the laptop's log shows it on the
+  graphics chip (`Vulkan0` buffer of about 11 GB), that is a question for the owner.
+- `--ple` (another name for `--shard`): not needed, the second part is a standard split part that
+  llama.cpp finds by name in the folder of the first.
+- `--mmproj`: images only, not needed. `--spec-type draft-mtp`: faster generation only, not
+  needed for one token.
+
+No flag is added to the sheet. Nothing of Qwen4 can run on a CI machine (28.7 GB); CI read the
+metadata of both parts (`candidate-headers`, run 50792099403).
 
 Left out:
 
