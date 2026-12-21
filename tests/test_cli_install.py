@@ -656,10 +656,15 @@ def test_pins_apply_on_linux_writes_roots_file(
     assert run_pins(tmp_path, monkeypatch, "--apply") == 0
     sudo = ("sudo", "-n")
     assert host.changing_calls() == [
-        (*sudo, "install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/etc/agent-airlock"),
+        (*sudo, "install", "-d", "-m", "0700", "-o", "root", "-g", "root", "/etc/agent-airlock"),
+        # The folder is closed to all but root before the file exists, and opened only after
+        # the file has its owner and mode: no other account can open the file in between.
+        (*sudo, "chown", "root:root", "/etc/agent-airlock"),
+        (*sudo, "chmod", "0700", "/etc/agent-airlock"),
         (*sudo, "dd", "of=/etc/agent-airlock/pins.toml", "conv=excl", "status=none"),
         (*sudo, "chown", "root:root", "/etc/agent-airlock/pins.toml"),
         (*sudo, "chmod", "0644", "/etc/agent-airlock/pins.toml"),
+        (*sudo, "chmod", "0755", "/etc/agent-airlock"),
     ]
     assert store.data == PINS
     assert capsys.readouterr().out.splitlines()[-1] == (

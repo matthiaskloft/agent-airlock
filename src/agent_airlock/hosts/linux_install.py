@@ -130,8 +130,13 @@ def _own(target: Target, path: str, mode: str, owner: str = "root") -> list[Step
 
 def pins_steps(target: Target, data: bytes, title: str) -> list[Step]:
     """Create the pins file with its folder, root's and writable by root alone. The folder is
-    made only if it is missing, and the file only if nothing is at its place (dd conv=excl)."""
-    folder = ("install", "-d", "-m", "0755", "-o", "root", "-g", "root", linux.PINS_DIR)
+    made only if it is missing, and the file only if nothing is at its place (dd conv=excl).
+
+    While the file is written the folder is closed to everyone but root (mode 0700), so that
+    no other account can open the new file before its owner and mode are set: an open handle
+    would outlive the chmod. dd creates the file under root's umask, which is not relied on.
+    """
+    folder = ("install", "-d", "-m", "0700", "-o", "root", "-g", "root", linux.PINS_DIR)
     return [
         Step(
             "make the folder of the owner's pins file",
@@ -139,7 +144,13 @@ def pins_steps(target: Target, data: bytes, title: str) -> list[Step]:
             target.instance,
             unless=target.root("test", "-d", linux.PINS_DIR),
         ),
+        *_own(target, linux.PINS_DIR, "0700"),
         *_write(target, title, linux.PINS_PATH, data),
+        Step(
+            f"set the mode of {linux.PINS_DIR} to 0755",
+            target.root("chmod", "0755", linux.PINS_DIR),
+            target.instance,
+        ),
     ]
 
 

@@ -85,12 +85,14 @@ class Ordinary:
 
     def __init__(self) -> None:
         # A random password for an account that lives as long as this job; never printed.
-        password = "Aa1!" + secrets.token_urlsafe(24)
+        # 14 characters: net.exe asks a question for a longer one, and nobody is there to answer.
+        password = "Aa1!" + secrets.token_hex(5)
         made = subprocess.run(
-            ["net.exe", "user", ACCOUNT, password, "/add"], capture_output=True, check=False
+            ["net.exe", "user", ACCOUNT, password, "/add", "/y"], capture_output=True, check=False
         )
         if made.returncode != 0:
-            fail(f"the account could not be made (net.exe exit {made.returncode})")
+            said = (made.stdout + made.stderr).decode("utf-8", "replace").replace(password, "***")
+            fail(f"the account could not be made (net.exe exit {made.returncode}): {said.strip()}")
         self.advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
         self.advapi.LogonUserW.argtypes = (
             ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,

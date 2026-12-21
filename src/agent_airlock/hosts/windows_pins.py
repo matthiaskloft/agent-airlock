@@ -151,12 +151,19 @@ def pins_path() -> str:
     return pins_folder() + "\\" + FILE_NAME
 
 
+def _last_error() -> int:
+    """The error code of the last call. Fails closed on another system."""
+    if sys.platform != "win32":
+        raise PinsError("unreadable")
+    return ctypes.get_last_error()
+
+
 def _open(k: Any, path: str, access: int, share: int) -> int:
     handle = k.CreateFileW(
         path, access, share, None, _OPEN_EXISTING, _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT, None
     )
     if handle is None or handle == _INVALID:
-        raise PinsError("missing" if ctypes.get_last_error() in _NOT_FOUND else "unreadable")
+        raise PinsError("missing" if _last_error() in _NOT_FOUND else "unreadable")
     return int(handle)
 
 
@@ -276,7 +283,7 @@ def create_at(folder: str, data: bytes) -> None:
     attributes, descriptor = _attributes(k, a, FOLDER_SDDL)
     try:
         if not k.CreateDirectoryW(folder, byref(attributes)):
-            error = ctypes.get_last_error()
+            error = _last_error()
             if error in _NOT_ELEVATED:
                 raise PinsError("not_elevated")
             if error not in _EXISTS:
@@ -292,7 +299,7 @@ def create_at(folder: str, data: bytes) -> None:
             folder + "\\" + FILE_NAME, _GENERIC_WRITE, 0, byref(attributes), _CREATE_NEW,
             _ATTRIBUTE_NORMAL | _OPEN_REPARSE_POINT, None,
         )  # fmt: skip
-        error = ctypes.get_last_error()
+        error = _last_error()
     finally:
         k.LocalFree(descriptor)
     if handle is None or handle == _INVALID:

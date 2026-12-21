@@ -150,7 +150,7 @@ shared range would let another user's containers and the runner's share ids.
 | 7 | `<root> python3 -m venv /opt/airlock/venv`, only if `test -e /opt/airlock/venv` exits 1 | |
 | 8 | `<root> /opt/airlock/venv/bin/python -m pip install --no-index --no-deps --no-cache-dir /opt/airlock/wheels/<wheel>` | the kit is not installed |
 | 9 | `<root> install -d -m 0755 -o root -g root /etc/airlock`, then `dd of=/etc/airlock/airlock.toml conv=excl` | the config is absent |
-| 9a | `<root> install -d -m 0755 -o root -g root /etc/agent-airlock` (only if `test -d` exits 1), then `dd of=/etc/agent-airlock/pins.toml conv=excl`, `chown root:root`, `chmod 0644` | the pins file is absent. That is the case inside the runner instance of a Windows host; on a plain Linux machine the file is there, because it was read from there |
+| 9a | `<root> install -d -m 0700 -o root -g root /etc/agent-airlock` (only if `test -d` exits 1), `chown root:root` and `chmod 0700` on the folder, then `dd of=/etc/agent-airlock/pins.toml conv=excl`, `chown root:root`, `chmod 0644`, and last `chmod 0755` on the folder (closed to others while the file is written) | the pins file is absent. That is the case inside the runner instance of a Windows host; on a plain Linux machine the file is there, because it was read from there |
 | 10 | `<root> dd of=/usr/local/bin/airlock conv=excl`, then `<root> chmod 0755 /usr/local/bin/airlock` | the launcher is absent |
 | 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1 | |
 | 12 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |

@@ -230,8 +230,12 @@ On Windows the folder and the file are created with their owner and access list 
 call (owner Administrators; full access for Administrators and SYSTEM, read for Users; nothing
 inherited): there is no moment at which either is open to another account. From a window that
 is not elevated Windows refuses, and nothing is written. On Linux the command runs
-`install -d -m 0755 -o root -g root /etc/agent-airlock`, `dd of=/etc/agent-airlock/pins.toml
-conv=excl`, `chown root:root` and `chmod 0644`, as root or through `sudo -n`. The command never
+`install -d -m 0700 -o root -g root /etc/agent-airlock` (if the folder is missing), `chown
+root:root` and `chmod 0700` on the folder, `dd of=/etc/agent-airlock/pins.toml conv=excl`,
+`chown root:root` and `chmod 0644` on the file, and last `chmod 0755` on the folder, as root or
+through `sudo -n`. The folder is closed to every other account while the file is written, so
+that none can open the file before its owner and mode are set. If a step fails in between, the
+folder stays closed and the pins are refused as unreadable. The command never
 overwrites or repairs: a file with exactly the draft's bytes is kept, any other is refused.
 To change a pin, the administrator edits or replaces the file by hand. On a Windows host the
 Windows half installs a copy of the file inside the runner instance, where the kit's doctor and
