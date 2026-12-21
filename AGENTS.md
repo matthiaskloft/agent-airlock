@@ -66,6 +66,11 @@ consumer accepts it.
 - Counting CI before a merge: a job that did not run is not a pass. A missing or skipped
   `wsl-trial` run counts only if `git diff --name-only <base>...<head>` touches none of those
   paths; otherwise `Windows half for real` must have run and passed on the head commit itself.
+  The filter is the workflow's own `paths:`, which is safe only while `main` requires no checks
+  (it has no branch protection or ruleset now): a required check of a workflow that does not run
+  stays pending and blocks merging. If a check is ever made required, filter per job instead (a
+  small job that lists the changed files, feeding each job's `if`; a skipped job counts as
+  passed on GitHub, so the counting rule above still applies).
 - CI minutes are limited. Work through a review round locally (ruff, mypy, pytest,
   `tools/check_public.py`) and push once per round, not once per finding. A newer push to a pull
   request cancels the older run. Start no job by hand that takes more than about 10 minutes
