@@ -107,7 +107,7 @@ def test_live_checks_on_a_tiny_model(
     assert backend["shown"] == "processor", backend
     # whole MiB, rounded down by the server: the tiny native model (0.4 MB) reads 0
     assert backend["device_model_mib"] == 0, backend
-    assert backend["host_model_mib"] >= (40 if sheet.size > 40 * 2**20 else 0), backend
+    assert backend["host_model_mib"] > 0 if sheet.size > 4 * 2**20 else True, backend
     # -lv 4 lets the library's own load messages reach the log, for a person reading it;
     # here only that they appear at all is checked, the log is not read as data
     log = out / f"{name}-{run}" / result.facts["log_folder"] / "server-cache-on.log"

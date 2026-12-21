@@ -160,6 +160,14 @@ def test_a_library_link_out_of_the_program_folder_is_refused(tmp_path: Path) -> 
     except OSError:
         pytest.skip("this machine does not allow symbolic links")
     assert set(folder_build_files(folder / "llama-server")) == {"llama-server", "libggml.so.0"}
+    # a link to a file in the folder that is not fingerprinted (not named like a library)
+    (folder / "payload.bin").write_bytes(b"unhashed")
+    (folder / "libggml-cpu.so").symlink_to(folder / "payload.bin")
+    with pytest.raises(VerifyError) as err:
+        folder_build_files(folder / "llama-server")
+    assert err.value.code == "server_link_outside"
+    (folder / "libggml-cpu.so").unlink()
+    # a link out of the folder
     (folder / "libggml-vulkan.so").symlink_to(outside / "libggml-vulkan.so")
     with pytest.raises(VerifyError) as err:
         folder_build_files(folder / "llama-server")
