@@ -266,7 +266,13 @@ def render_compare(cmp: dict[str, Any]) -> str:
         f"| Label | {_escape(cmp['a']['label']) or '-'} | {_escape(cmp['b']['label']) or '-'} |",
         "",
         f"Build: {cmp['build']}. Largest probability difference: "
-        f"**{_fmt(cmp['max_difference'])}**. Tolerance: pass at most "
+        f"**{_fmt(cmp['max_difference'])}**"
+        + (
+            f" (the difference alone: {WORD[cmp['difference_status']]})"
+            if "difference_status" in cmp
+            else ""
+        )
+        + ". Tolerance: pass at most "
         f"{cmp['tolerance']['pass_at_most']:g}, look at most "
         f"{cmp['tolerance']['look_at_most']:g}. Top answer changed in "
         f"{len(cmp['top_answer_changed'])} case(s)"

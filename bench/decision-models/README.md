@@ -222,6 +222,43 @@ changed in no case (both LOOK: above the 0.02 of a PASS). Not run on CI: every f
 (vllm-d3-mini and flash, Kev 9B, Nemotron, Clef-Flash, Bespoke-Nimble), the remaining BF16 files,
 and anything on a graphics chip.
 
+**Third laptop run** (at 1b98885, weight repacking off; the owner's Windows laptop, processor and
+graphics chip with `--gpu-layers 99`). All 15 downloaded files verified against their sheets;
+every repeat and server-to-server difference was exactly 0 for the 14 models that ran.
+
+| Sheet | Processor / graphics chip | Known answers | Chip against processor |
+|---|---|---|---|
+| `qwen3-0.6b-Q8_0` | LOOK / LOOK | 9 of 10 (`choice_smallest`) | FAIL 0.196 (`choice_smallest` changed) |
+| `vllm-d3-edge-Q8_0` | LOOK / LOOK | 9 of 10 (`choice_smallest`) | LOOK 0.049 |
+| `vllm-d3-edge-BF16` | LOOK / LOOK | 9 of 10 (`choice_smallest`) | LOOK 0.014 (from the runs) |
+| `kev-0.8b-Q8_0` | LOOK / LOOK | 8 of 10 (`noul_below`, `noul_instructions`) | LOOK 0.016 (from the runs) |
+| `vllm-d3-lite-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.013 |
+| `vllm-d3-nano-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.010 |
+| `d1-3b-Q8_0` | LOOK / LOOK | 9 of 10 (`noul_instructions`) | LOOK 0.002 (from the runs) |
+| `h2o-lightning-4b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.016 |
+| `kev-4b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0024 |
+| `vllm-d3-mini-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0019 |
+| `nemotron-3.5-decision-8b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0004 |
+| `vllm-d3-flash-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0011 |
+| `bespoke-nimble-9b-v3-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0015 |
+| `kev-9b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0044 |
+| `clef-flash-Q8_0` | FAIL / FAIL | did not run: a fault of the tool, fixed since | - |
+
+The Clef failure came from the tool: llama.cpp gives the options of a choice question back
+sorted by key for the types `clef`, `cloudflare-clef-omni` and `openbmb-minicpm-ocr-jev`
+(`tools/server/server-decision.cpp`, `choice_sorted`, at b13559), and adapter a compared the keys
+by position. It now matches them by key and still refuses a missing, extra or doubled key. Every
+other type answers in the order asked, and the ten cases ask their options in an order that is
+not sorted, so no other model passed by the luck of the order. Clef-Flash is to be run again.
+"From the runs": the difference alone passes, and the comparison is LOOK only because of a check
+inside one of the runs; comparison reports now say so.
+
+Observations, not conclusions: the ten cases no longer tell the models from about 1B upward
+apart (eight score 10 of 10), so they serve as a setup check only; the difference between chip
+and processor gets smaller as the models get larger. A whole check run took from 13 s (edge) to
+532 s (Bespoke-Nimble) on the processor and 14 s to 231 s on the chip, loading included; that is
+not a speed measurement.
+
 Print the commit-pinned address, the size and the hash of one model:
 
 ```powershell

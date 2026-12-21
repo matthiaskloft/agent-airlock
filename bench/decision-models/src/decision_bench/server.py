@@ -132,6 +132,19 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+class DuplicateKeyError(ValueError):
+    """An object in the server's answer names one key twice (JSON allows it; we refuse)."""
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise DuplicateKeyError(f"the answer names the key {key!r} twice")
+        out[key] = value
+    return out
+
+
 @dataclass
 class Client:
     endpoint: Endpoint
@@ -162,9 +175,13 @@ class Client:
             conn.close()
         self.requests += 1
         try:
-            return status, json.loads(raw.decode("utf-8")) if raw else None
+            return status, (
+                json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys) if raw else None
+            )
         except (UnicodeDecodeError, json.JSONDecodeError) as err:
             raise ServerError(f"{method} {path}: the answer is not JSON", status) from err
+        except DuplicateKeyError as err:
+            raise ServerError(f"{method} {path}: {err}", status) from err
 
     def prompt_tokens(self) -> tuple[int, int]:
         """(prompt tokens processed, prompt tokens taken from the cache) since the start.

@@ -137,19 +137,21 @@ def compare_runs(mode: Mode, a: dict[str, Any], b: dict[str, Any]) -> dict[str, 
         if vdiff is not None and vdiff > TOLERANCE["validity_look_above"]:
             validity_moved.append(case)
 
+    # the difference between the runs, graded on its own; then the result, which also takes
+    # the "look" of a check inside either run (a run with a failed check is refused above)
     if worst > TOLERANCE["look_at_most"]:
-        status = "fail"
-    elif worst > TOLERANCE["pass_at_most"] or changes or looks or validity_moved:
-        status = "look"
+        difference_status = "fail"
+    elif worst > TOLERANCE["pass_at_most"] or changes or validity_moved:
+        difference_status = "look"
     else:
-        status = "pass"
+        difference_status = "pass"
+    status = "look" if difference_status == "pass" and looks else difference_status
     info = MODES[mode]
     meaning = {
         "pass": f"Within the tolerance (largest difference {worst:.3g}) and no top answer changed.",
         "look": f"Largest difference {worst:.3g}; top answer changed in "
         f"{len(changes)} case(s). Look at those cases before relying on the "
         f"{info['a']}."
-        + (f" Checks to look at in the runs: {', '.join(looks)}." if looks else "")
         + (
             f" The share on the allowed codes moved by more than "
             f"{TOLERANCE['validity_look_above']:g} in: {', '.join(validity_moved)}."
@@ -157,7 +159,14 @@ def compare_runs(mode: Mode, a: dict[str, Any], b: dict[str, Any]) -> dict[str, 
             else ""
         ),
         "fail": info["fail"] + f" Largest difference {worst:.3g}.",
-    }[status]
+    }[difference_status]
+    if looks:
+        meaning = (
+            f"The difference itself passes (largest {worst:.3g}, no top answer changed); "
+            "LOOK only because of checks inside the runs, not because of the difference: "
+            if difference_status == "pass"
+            else meaning + " Also "
+        ) + f"checks to look at in the runs: {', '.join(looks)}."
     repack_a = a["facts"].get("weight_repacking", "on")
     repack_b = b["facts"].get("weight_repacking", "on")
     if repack_a != repack_b:
@@ -198,6 +207,7 @@ def compare_runs(mode: Mode, a: dict[str, Any], b: dict[str, Any]) -> dict[str, 
         },
         "max_difference": worst,
         "top_answer_changed": changes,
+        "difference_status": difference_status,
         "checks_to_look_at": looks,
         "validity_moved": validity_moved,
         "per_case": per_case,

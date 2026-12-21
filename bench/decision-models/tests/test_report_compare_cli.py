@@ -195,6 +195,10 @@ def test_a_look_in_a_run_or_a_moved_validity_makes_the_comparison_look() -> None
     cmp = compare_runs("backend", a, b)
     assert cmp["status"] == "look"
     assert cmp["checks_to_look_at"] == ["the second run: repeat_with_cache"]
+    # a LOOK inherited from a run is not presented as a difference between the runs
+    assert cmp["difference_status"] == "pass"
+    assert cmp["meaning"].startswith("The difference itself passes")
+    assert "the difference alone: PASS" in report.render_compare(cmp)
     a, b = run_json(backend=CHIP), run_json()
     a["validity"] = {"c1": 0.95, "c2": 0.9}
     b["validity"] = {"c1": 0.95, "c2": 0.6}

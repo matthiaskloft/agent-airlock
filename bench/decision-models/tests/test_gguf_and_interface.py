@@ -108,7 +108,7 @@ def test_malformed_questions_are_refused(bad: object) -> None:
     ("probs", "message"),
     [
         ({"true": 0.5}, "keys"),
-        ({"false": 0.5, "true": 0.5}, "keys"),
+        ({"true": 0.5, "maybe": 0.5}, "keys"),
         ({"true": 1.2, "false": -0.2}, "outside"),
         ({"true": "0.5", "false": 0.5}, "not a number"),
         ({"true": 0.5, "false": 0.6}, "sum"),
@@ -118,6 +118,11 @@ def test_malformed_questions_are_refused(bad: object) -> None:
 def test_probabilities_are_validated(probs: dict[str, object], message: str) -> None:
     with pytest.raises(ProtocolError, match=message):
         check_probabilities(Question("q", "noul", "?"), probs)
+
+
+def test_probabilities_in_another_order_are_taken_in_the_order_asked() -> None:
+    out = check_probabilities(Question("q", "noul", "?"), {"false": 0.25, "true": 0.75})
+    assert list(out.items()) == [("true", 0.75), ("false", 0.25)]
 
 
 def test_ask_refuses_answers_to_other_questions() -> None:

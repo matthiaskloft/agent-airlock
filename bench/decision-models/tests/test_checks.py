@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +99,38 @@ def test_native_model_marks_adapter_b_checks_not_applicable(
     ):
         assert status[check_id] == "pass", check_id
     assert result.overall == "pass"
+
+
+def test_options_given_back_in_another_order_are_matched_by_key(
+    fake_command: list[str],
+    native_model: ModelFixture,
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """clef sorts the options of a choice by key; the answers are still the same answers."""
+    plain = run(fake_command, native_model, runtime, tmp_path / "plain", cases=CASES)
+    monkeypatch.setenv("FAKE_SORTED_CHOICE", "1")
+    result = run(fake_command, native_model, runtime, tmp_path / "sorted", cases=CASES)
+    assert by_id(result) == by_id(plain)
+    assert result.answers == plain.answers
+    for case in CASES:
+        # kept in the order asked, whatever order the server used
+        assert list(result.answers[case.id]) == list(case.request.questions[0].answer_keys)
+
+
+def test_a_key_named_twice_in_an_answer_is_refused(
+    fake_command: list[str],
+    native_model: ModelFixture,
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_DUPLICATE_KEY", "1")
+    result = run(fake_command, native_model, runtime, tmp_path, cases=CASES)
+    known = next(c for c in result.checks if c.id == "known_answers")
+    assert known.status == "fail"
+    assert "twice" in json.dumps(known.measured) + known.meaning
 
 
 def test_wrong_known_answers_fail_on_a_real_model(

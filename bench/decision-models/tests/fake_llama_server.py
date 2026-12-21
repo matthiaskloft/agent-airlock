@@ -19,6 +19,8 @@ deterministic numbers. Environment switches simulate faults:
   FAKE_FIRST_GOOD=1     the model favours the first option (default; 0 favours the last)
   FAKE_NO_TOP_K=1       the sampler settings are ignored (post-sampling list not cut to top-k)
   FAKE_EMPTY_FIRST=1    the first written token is empty
+  FAKE_SORTED_CHOICE=1  /v1/systemone gives the options of a choice sorted by key (as clef does)
+  FAKE_DUPLICATE_KEY=1  /v1/systemone names one probability key twice in its JSON text
 """
 
 from __future__ import annotations
@@ -277,6 +279,8 @@ class Handler(BaseHTTPRequestHandler):
             }
             total = sum(weights.values())
             probs = {k: v / total for k, v in weights.items()}
+            if q["type"] == "choice" and env("FAKE_SORTED_CHOICE") == "1":
+                probs = dict(sorted(probs.items()))
             top = max(probs, key=lambda k: probs[k])
             answers[qid] = {
                 "type": q["type"],
@@ -284,14 +288,25 @@ class Handler(BaseHTTPRequestHandler):
                 "confidence": 0.5,
                 q["type"]: top,
             }
-        self.reply(
-            200,
-            {
-                "model": "fake",
-                "answers": answers,
-                "usage": {"input_tokens": 10, "output_tokens": 0},
-            },
-        )
+        reply = {
+            "model": "fake",
+            "answers": answers,
+            "usage": {"input_tokens": 10, "output_tokens": 0},
+        }
+        if env("FAKE_DUPLICATE_KEY") == "1":
+            # json.dumps cannot write a key twice: patch the text of the first probabilities
+            text = json.dumps(reply)
+            at = text.index('"probabilities": {') + len('"probabilities": {')
+            key_end = text.index(",", at)
+            text = text[:at] + text[at:key_end] + ", " + text[at:]
+            data = text.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.reply(200, reply)
 
 
 def main(argv: list[str]) -> int:

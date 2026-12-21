@@ -97,11 +97,22 @@ class Answer:
 
 
 def check_probabilities(question: Question, probabilities: Mapping[str, Any]) -> dict[str, float]:
-    """Return the probabilities as floats, or raise if keys, ranges or sum are wrong."""
+    """Return the probabilities as floats in the order asked, or raise if keys, ranges or
+    sum are wrong.
+
+    Matched by key, not by position: llama.cpp answers in the order asked, except that some
+    decision types sort the options of a choice question by key (clef, cloudflare-clef-omni and
+    openbmb-minicpm-ocr-jev; tools/server/server-decision.cpp, choice_sorted, at b13559). A
+    missing or extra key is refused; a key named twice is refused when the answer is read.
+    """
     keys = question.answer_keys
-    if list(probabilities) != list(keys):
+    missing = [k for k in keys if k not in probabilities]
+    extra = [k for k in probabilities if k not in keys]
+    if missing or extra or len(probabilities) != len(keys):
         raise ProtocolError(
             f"{question.id}: answer keys {list(probabilities)} are not {list(keys)}"
+            + (f" (missing {missing})" if missing else "")
+            + (f" (extra {extra})" if extra else "")
         )
     out: dict[str, float] = {}
     for key in keys:

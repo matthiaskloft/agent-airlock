@@ -229,6 +229,31 @@ def test_native_maps_noul_and_checks_shape() -> None:
     assert client.bodies[0][1]["questions"]["c"]["criteria"]["red"] == "warm"
 
 
+def test_native_matches_choice_options_by_key() -> None:
+    def reply(probabilities: dict[str, float]) -> dict[str, Any]:
+        return {
+            "answers": {"c": {"type": "choice", "choice": "red", "probabilities": probabilities}}
+        }
+
+    asked = list(CHOICE.answer_keys)
+    sorted_reply = dict(sorted({"red": 0.5, "dark_blue": 0.3, "green": 0.2}.items()))
+    assert list(sorted_reply) != asked
+    answers = NativeAdapter(Scripted({"/v1/systemone": reply(sorted_reply)})).answer(
+        DecisionRequest("s", (CHOICE,))
+    )
+    assert list(answers["c"].probabilities) == asked
+    assert answers["c"].probabilities["dark_blue"] == 0.3
+    for bad in (
+        {"red": 0.5, "green": 0.5},  # one missing
+        {"red": 0.5, "dark_blue": 0.3, "green": 0.1, "blue": 0.1},  # one extra
+        {"red": 0.5, "dark_blue": 0.3, "violet": 0.2},  # one swapped for another
+    ):
+        with pytest.raises(ProtocolError, match="answer keys"):
+            NativeAdapter(Scripted({"/v1/systemone": reply(bad)})).answer(
+                DecisionRequest("s", (CHOICE,))
+            )
+
+
 @pytest.mark.parametrize(
     "reply",
     [
