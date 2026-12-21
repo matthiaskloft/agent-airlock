@@ -66,7 +66,10 @@ jobs:
     # the new agent instance); then doctor, the agent part of the self-test (drive and launch
     # attempts) and the runner part inside the runner instance. Every one must pass: nothing is
     # tolerated. Each check step runs even if an earlier one failed, so one run shows all.
+    # About 15 minutes, so not on every pull request: on merge (push to main), weekly, and by
+    # hand (Actions, "Run workflow" on a branch) when a change needs it before merging.
     name: Windows half for real (windows-latest)
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 60
     env:
