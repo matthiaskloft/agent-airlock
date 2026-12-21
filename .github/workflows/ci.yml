@@ -146,3 +146,32 @@ jobs:
           name: decision-model-reports
           path: ${{ runner.temp }}/reports
           if-no-files-found: error
+
+  runtime-programs:
+    # Every pinned llama.cpp archive: its own hash, and the hash of the llama-server program
+    # inside it, read without unpacking or running anything. A check run compares the program
+    # it starts with these, so the processor and graphics-chip builds can be told apart.
+    name: pinned llama.cpp archives and their programs (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: bench/decision-models
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: download every pinned archive and check the program inside
+        run: |
+          mkdir -p "$RUNNER_TEMP/archives"
+          uv run decision-bench fetch --dry-run --runtime-assets | sed -n 's/^  address: //p' > "$RUNNER_TEMP/addresses.txt"
+          test "$(wc -l < "$RUNNER_TEMP/addresses.txt")" -ge 3
+          status=0
+          while read -r url; do
+            file="$RUNNER_TEMP/archives/$(basename "$url")"
+            curl -fsSL --retry 3 -o "$file" "$url"
+            uv run decision-bench server-hash --archive "$file" || status=1
+          done < "$RUNNER_TEMP/addresses.txt"
+          exit $status

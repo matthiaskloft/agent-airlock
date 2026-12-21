@@ -136,10 +136,25 @@ def test_ordinary_widens_n_probs_until_every_code_is_reported() -> None:
             "/completion": completion(probs),
         }
     )
-    answer = OrdinaryAdapter(client, n_vocab=504).score("s", NOUL)
+    answer = OrdinaryAdapter(client, n_vocab=504, min_validity=0.0).score("s", NOUL)
     asked = [b["n_probs"] for p, b in client.bodies if p == "/completion"]
     assert asked == [64, 256, 504]
     assert answer.probabilities["true"] == pytest.approx(0.5)
+
+
+def test_ordinary_refuses_too_little_probability_on_the_codes() -> None:
+    probs = {65: 0.2, 66: 0.1, 7: 0.7}
+    client = Scripted(
+        {
+            "/tokenize": tokenize,
+            "/apply-template": {"prompt": "P"},
+            "/completion": completion(probs),
+        }
+    )
+    with pytest.raises(ProtocolError, match=r"at least 0\.5 needed"):
+        OrdinaryAdapter(client, n_vocab=1000).score("s", NOUL)
+    answer = OrdinaryAdapter(client, n_vocab=1000, min_validity=0.0).score("s", NOUL)
+    assert answer.validity == pytest.approx(0.3)
 
 
 def test_ordinary_refuses_a_code_of_two_tokens() -> None:

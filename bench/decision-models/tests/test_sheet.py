@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
+import tarfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +13,15 @@ from conftest import PROJECT, ModelFixture, make_model
 
 from decision_bench import gguf
 from decision_bench.sheet import (
+    Asset,
     Runtime,
     SheetError,
     VerifyError,
+    load_runtime,
     load_sheet,
     parse_runtime,
     parse_sheet,
+    server_hash_in_archive,
     verify_model_file,
 )
 
@@ -232,3 +238,42 @@ def test_a_file_that_is_not_gguf_is_refused(tmp_path: Path, runtime: Runtime) ->
         verify_model_file(parse_sheet(data), path, runtime)
     assert err.value.code == "not_gguf"
     assert gguf.MAGIC == b"GGUF"
+
+
+def test_the_server_program_is_hashed_inside_an_archive_without_unpacking(
+    tmp_path: Path,
+) -> None:
+    program = b"invented program bytes"
+    want = hashlib.sha256(program).hexdigest()
+
+    def asset(name: str, server_file: str) -> Asset:
+        return Asset("test", name, 1, "0" * 64, False, server_file, "")
+
+    zipped = tmp_path / "x.zip"
+    with zipfile.ZipFile(zipped, "w") as zf:
+        zf.writestr("build/bin/llama-server.exe", program)
+        zf.writestr("build/bin/llama-cli.exe", b"other")
+    assert server_hash_in_archive(zipped, asset("x.zip", "llama-server.exe")) == (
+        "build/bin/llama-server.exe",
+        want,
+    )
+    tarred = tmp_path / "x.tar.gz"
+    with tarfile.open(tarred, "w:gz") as tf:
+        info = tarfile.TarInfo("llama-b1/llama-server")
+        info.size = len(program)
+        tf.addfile(info, io.BytesIO(program))
+    assert server_hash_in_archive(tarred, asset("x.tar.gz", "llama-server")) == (
+        "llama-b1/llama-server",
+        want,
+    )
+    with pytest.raises(VerifyError) as err:
+        server_hash_in_archive(zipped, asset("x.zip", "llama-server"))
+    assert err.value.code == "server_missing"
+    assert not (tmp_path / "build").exists()  # nothing was unpacked
+
+
+def test_every_pinned_archive_names_its_server_program() -> None:
+    runtime = load_runtime(PROJECT / "runtime.toml")
+    for item in runtime.assets:
+        assert item.server_file in ("llama-server", "llama-server.exe")
+        assert item.graphics == ("vulkan" in item.name)

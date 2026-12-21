@@ -30,6 +30,9 @@ from decision_bench.server import Client
 CODES = string.ascii_uppercase
 INSTRUCTION = "Answer with the letter of one option only."
 START_N_PROBS = 64
+# Below this share of probability on the allowed codes an answer is refused: the renormalised
+# numbers would rest on too little. The checks set it to 0 and grade the share themselves.
+MIN_VALIDITY = 0.5
 
 
 @dataclass(frozen=True)
@@ -126,9 +129,15 @@ def parse_top_probs(data: Any) -> tuple[dict[int, float], str]:
 
 class OrdinaryAdapter:
     def __init__(
-        self, client: Client, n_vocab: int, seed: int = 42, default: Scoring | None = None
+        self,
+        client: Client,
+        n_vocab: int,
+        seed: int = 42,
+        default: Scoring | None = None,
+        min_validity: float = MIN_VALIDITY,
     ) -> None:
         self.client = client
+        self.min_validity = min_validity
         self.n_vocab = n_vocab
         self.seed = seed
         self.default = default or Scoring()
@@ -234,6 +243,11 @@ class OrdinaryAdapter:
         validity = sum(mass.values())
         if not validity > 0.0:
             raise ProtocolError(f"{question.id}: no probability on any allowed code")
+        if validity < self.min_validity:
+            raise ProtocolError(
+                f"{question.id}: only {validity:.3g} of the probability is on the allowed codes "
+                f"(at least {self.min_validity:g} needed)"
+            )
         probabilities = check_probabilities(
             question, {key: value / validity for key, value in mass.items()}
         )

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tarfile
 import tomllib
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +30,7 @@ _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.gguf")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(?:zip|tar\.gz)")
+_SERVER_FILE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*llama-server(?:\.exe)?")
 # The only server flags a sheet may add, each with the values it may take (None: no value).
 # An allowlist: anything else (other files, addresses, network options, or a flag the tool sets
 # itself, such as the model, host, context or seed) is refused.
@@ -122,6 +125,9 @@ class Asset:
     name: str
     size: int
     sha256: str
+    graphics: bool  # the build can put layers on a graphics chip
+    server_file: str  # the llama-server program inside the archive
+    server_sha256: str  # its SHA-256 ("" while not yet pinned)
 
 
 @dataclass(frozen=True)
@@ -140,6 +146,17 @@ class Runtime:
             if asset.name == name:
                 return asset
         raise VerifyError("unknown_asset", f"{name} is not an asset of the pinned build")
+
+    def asset_for_server(self, sha256: str) -> Asset | None:
+        """The pinned archive whose llama-server program has this hash, if any."""
+        for asset in self.assets:
+            if asset.server_sha256 and asset.server_sha256 == sha256:
+                return asset
+        return None
+
+    @property
+    def servers_pinned(self) -> bool:
+        return any(asset.server_sha256 for asset in self.assets)
 
 
 # --- field readers ---------------------------------------------------------------------------
@@ -312,13 +329,20 @@ def parse_runtime(data: Mapping[str, Any], where: str = "runtime") -> Runtime:
         if not isinstance(item, dict):
             raise SheetError(f"{where}: asset {index} must be a table")
         at = f"{where} asset {index}"
-        _take(item, at, {"use", "name", "size", "sha256"})
+        _take(
+            item,
+            at,
+            {"use", "name", "size", "sha256", "graphics", "server_file", "server_sha256"},
+        )
         assets.append(
             Asset(
                 use=_str(item, "use", at),
                 name=_str(item, "name", at, _ASSET),
                 size=_int(item, "size", at, 1, 1 << 34),
                 sha256=_str(item, "sha256", at, _HEX64),
+                graphics=_bool(item, "graphics", at),
+                server_file=_str(item, "server_file", at, _SERVER_FILE),
+                server_sha256=_str(item, "server_sha256", at, _HEX64, empty=True),
             )
         )
     return Runtime(
@@ -440,3 +464,37 @@ def verify_model_file(sheet: ModelSheet, path: Path, runtime: Runtime) -> FileCh
                 f"sheet says {protocol.stored_version or '(none)'}",
             )
     return FileCheck(path.stat().st_size, sheet.sha256, arch, decision_type, version_keys)
+
+
+def server_hash_in_archive(archive: Path, asset: Asset) -> tuple[str, str]:
+    """(member path, SHA-256) of the llama-server program inside a release archive.
+
+    Reads the archive without unpacking anything to disk. Exactly one regular file must be
+    named like the asset's `server_file`.
+    """
+    wanted = asset.server_file.rsplit("/", 1)[-1]
+    digest = hashlib.sha256()
+    if asset.name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as zf:
+            found = [
+                i
+                for i in zf.infolist()
+                if not i.is_dir() and i.filename.rsplit("/", 1)[-1] == wanted
+            ]
+            if len(found) != 1:
+                raise VerifyError("server_missing", f"{len(found)} files named {wanted}")
+            with zf.open(found[0]) as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(chunk)
+            return found[0].filename, digest.hexdigest()
+    with tarfile.open(archive, "r:gz") as tf:
+        members = [m for m in tf.getmembers() if m.isfile() and m.name.rsplit("/", 1)[-1] == wanted]
+        if len(members) != 1:
+            raise VerifyError("server_missing", f"{len(members)} files named {wanted}")
+        fh2 = tf.extractfile(members[0])
+        if fh2 is None:
+            raise VerifyError("server_missing", f"{wanted} cannot be read")
+        with fh2:
+            for chunk in iter(lambda: fh2.read(1 << 20), b""):
+                digest.update(chunk)
+        return members[0].name, digest.hexdigest()

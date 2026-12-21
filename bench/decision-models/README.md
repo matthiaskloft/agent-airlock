@@ -7,7 +7,9 @@ gives answers the review tool can read correctly, under one pinned build of `lla
 
 The tool never downloads anything. You download the program and the model files yourself, from
 the addresses this guide gives, and check their hashes. Then one command starts the server for one
-model file, runs the checks, stops the server and writes a report.
+model file, runs the checks, stops the server and writes a report. (`uv` itself, on the first
+`uv run` in this folder, downloads the tool's few Python packages, and a Python if none fits; see
+`pyproject.toml` and `uv.lock`. After that it works offline.)
 
 ## What a run shows, and what it does not
 
@@ -16,7 +18,8 @@ chip or processor), works with the tool: the file is the one its sheet names; th
 pinned build; the right adapter is used; for ordinary instruct models, the probabilities are read
 the way the design assumes (before any grammar or sampler, every answer letter one token, thinking
 off, most of the probability on the answer letters); a handful of invented questions with an
-obvious answer come out right; and the same question asked twice gives the same probabilities.
+obvious answer come out right; and whether the same question asked twice, and on a second server,
+gives the same probabilities (see the open problem below: this is measured, not promised).
 Two comparison commands show how far a quantised file is from its unquantised (BF16) original,
 and how far the graphics chip is from the processor.
 
@@ -24,12 +27,28 @@ and how far the graphics chip is from the processor.
 section 9, not built yet), how fast it is, or how it behaves with another build, another machine
 or a real graphics card. The invented questions are easy; getting them right shows that the setup
 works, not that the model is a good reviewer. The longest input a model handles (the "context"
-check of 9.7) is not measured yet.
+check of 9.7) is not measured yet. How many layers really ran on the graphics chip is not read
+as data either: the server writes it only to its log (step 4 shows how to look).
+
+**Open problem: repeatability.** In one test run on CI (run 50696714533) the tiny native test model
+gave different probabilities for the same request on the same server (up to 0.011) and between the
+two servers of one run (up to 0.128). Other runs of the same build and file gave exactly the same
+numbers, and the cause is not known. CI now repeats that model many times on three servers and
+fails loudly if it happens again. If one of your reports shows a repeat check that is not PASS:
+do not use that model's numbers, run the same check again with `--threads 1`, keep both reports,
+and report it.
 
 ## On the Windows laptop: step by step
 
 You need `uv` (as for the rest of the kit) and about 6 GB of free disk space for the first three
 models. Nothing is installed: you unpack two zip files into a folder of your choice.
+
+Run every command of this guide in this folder (`bench\decision-models` of the repository), for
+example after:
+
+```powershell
+Set-Location bench\decision-models
+```
 
 ### 1. Download the pinned llama.cpp build
 
@@ -58,7 +77,9 @@ uv run decision-bench verify-runtime --archive "$HOME\Downloads\llama-b13559-bin
 ```
 
 Unpack them into two separate folders, for example `llama-vulkan` and `llama-cpu`. Each holds a
-`llama-server.exe`.
+`llama-server.exe`. Every check run hashes the program it starts and names the pinned archive it
+comes from (the hashes are in `runtime.toml`, measured on CI); a program from anywhere else gets
+LOOK, because the version it reports is the same for both builds.
 
 ### 2. Download the first models
 
@@ -93,8 +114,7 @@ uv run decision-bench verify-file --sheet sheets\vllm-d3-edge-Q8_0.toml --file m
 
 ### 3. Run the checks
 
-Run all commands in this folder (`bench\decision-models`). One run per model and backend; each
-takes a few minutes for these small models.
+One run per model and backend; each takes a few minutes for these small models.
 
 On the graphics chip (all layers on the chip):
 
@@ -112,24 +132,56 @@ Then the same two commands for `vllm-d3-edge-BF16` and `qwen3-0.6b-Q8_0` (change
 the file). If Windows asks whether `llama-server.exe` may use the network, refuse: it listens on
 this computer only (127.0.0.1) and is started with `--offline`.
 
-### 4. Compare
-
-Quantised against unquantised, on the same backend (first the quantised run, then the BF16 run):
+The tool stops the server at the end of every run, also after an error or Ctrl+C. If the tool
+itself is killed (the window closed, the computer put to sleep mid-run), a `llama-server.exe` may
+keep running in the background. Stop it by hand:
 
 ```powershell
-uv run decision-bench compare --mode quant reports\<date>-vllm-d3-edge-Q8_0-cpu.json reports\<date>-vllm-d3-edge-BF16-cpu.json
+Stop-Process -Name llama-server
+```
+
+### 4. Compare
+
+Report names start with the date and time of the run, so no run overwrites another. Pick the
+newest report of each kind into a variable first, then compare. Quantised against unquantised,
+on the same backend (first the quantised run, then the BF16 run):
+
+```powershell
+$quant = (Get-ChildItem reports\*-vllm-d3-edge-Q8_0-cpu.json | Sort-Object Name | Select-Object -Last 1).FullName
+```
+
+```powershell
+$bf16 = (Get-ChildItem reports\*-vllm-d3-edge-BF16-cpu.json | Sort-Object Name | Select-Object -Last 1).FullName
+```
+
+```powershell
+uv run decision-bench compare --mode quant $quant $bf16
 ```
 
 Graphics chip against processor, same file (first the chip, then the processor):
 
 ```powershell
-uv run decision-bench compare --mode backend reports\<date>-vllm-d3-edge-Q8_0-vulkan.json reports\<date>-vllm-d3-edge-Q8_0-cpu.json
+$chip = (Get-ChildItem reports\*-vllm-d3-edge-Q8_0-vulkan.json | Sort-Object Name | Select-Object -Last 1).FullName
+```
+
+```powershell
+uv run decision-bench compare --mode backend $chip $quant
+```
+
+The backend comparison is refused unless the first run is shown to use the graphics chip (the
+pinned Vulkan program and `--gpu-layers` above 0) and the second the processor (the pinned
+processor program, or `--gpu-layers 0`). Either is refused if any of its own checks failed. How
+many layers the server really put on the chip is only in its log; to see it:
+
+```powershell
+Select-String -Path reports\logs\*-vulkan\server-cache-on.log -Pattern "offloaded"
 ```
 
 ## How to read a report
 
 Each run writes two files into `reports\`: a Markdown file to read and a JSON file with the same
-facts (the comparison command reads the JSON). The report starts with one line:
+facts (the comparison command reads the JSON), and the two server logs into its own folder under
+`reports\logs\`. The report starts with one line:
 
 - **PASS**: every check that applies passed.
 - **LOOK**: nothing failed, but some numbers need your look; the report says which and why.
@@ -144,22 +196,32 @@ example, the adapter b checks on a native model). A check that could not run is 
 and the tolerance it was judged by. The tolerances are fixed in the tool and printed in every
 report.
 
-When every check of a real model passes, the report ends with two lines to copy into the model's
-sheet (`[verified_with]`): the build and the date.
+When every check that applies to a real model passes, the report ends with two lines to copy into
+the model's sheet (`[verified_with]`): the build and the date. The report lists the checks that did
+not apply, so a PASS never hides what was not tested.
 
 ## The checks, in short
 
 | Check | Applies to | What it asks |
 |---|---|---|
 | Model file matches its sheet | all | size and SHA-256 as in the sheet; the protocol stored in the file is one the build implements |
-| Server started with the pinned build | all | the build the server reports is b13559 |
+| Server started with the pinned build | all | the build the server reports is b13559, and the program is byte for byte one of the pinned archives' programs (LOOK if not) |
 | Server sees the model as the sheet says | all | native decision model or ordinary model, as the sheet says |
 | Every answer code is exactly one token | ordinary | the letters A, B, C, ... are one token each (alone; after a space is reported too) |
-| Thinking is off | ordinary | no thinking block is open when the answer letter is read |
-| Probabilities before grammar and sampler | ordinary | the same prompt with and without a grammar, and with other sampler settings, gives the same reported probabilities |
+| Thinking is off | ordinary | no thinking block is open and the first token is not empty when the answer letter is read (under `--reasoning off`, the setting the answers use) |
+| Probabilities before grammar and sampler | ordinary | the same prompt with and without a grammar, and with other sampler settings, gives the same reported probabilities (absolute and relative tolerance); the grammar and the sampler settings were shown to be in force |
 | Probability on the allowed codes | ordinary | how much of the model's probability fell on the answer letters |
 | Known answers | all real models | ten invented questions with an obvious answer |
-| Same request twice, caching on / off | all | the largest difference between two identical requests, and how many prompt tokens the server took from its cache (its own counters). For a native model that reuses nothing even with the cache switched on, "caching on" is not applicable |
+| Same request twice, caching on / off | all | the largest difference between two identical requests, and how many prompt tokens the server took from its cache (its own counters). The caching-off check also compares the answers of the two servers. For a native model that reuses nothing even with the cache switched on, "caching on" is not applicable, but only if its repeats agreed |
+
+## Known limits
+
+- The layers actually placed on the graphics chip are not read (only in the server log).
+- The context size is not measured (`context_measured = false` in every sheet).
+- A tokenizer that puts a space before every word may make "the letter alone" and "the letter
+  after a space" the same token; the codes check records the token ids of both forms, so a person can see it.
+- If the tool is killed, a server on Windows may keep running (see step 3).
+- The open repeatability problem above.
 
 ## For developers
 

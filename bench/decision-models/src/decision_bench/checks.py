@@ -20,14 +20,23 @@ from decision_bench.adapter_ordinary import CODES, OrdinaryAdapter, Scoring, opt
 from decision_bench.cases import CASES, KnownCase
 from decision_bench.interface import Adapter, Answer, ask
 from decision_bench.server import RunningServer, ServerError, ServerSettings, running_server
-from decision_bench.sheet import ModelSheet, Runtime, VerifyError, verify_model_file
+from decision_bench.sheet import ModelSheet, Runtime, VerifyError, sha256_of, verify_model_file
 
 Status = Literal["pass", "look", "fail", "not_applicable"]
 
 # Tolerances, stated in every report. Differences are absolute differences of probabilities.
 TOLERANCES: dict[str, dict[str, float]] = {
-    "grammar_and_sampler": {"pass_at_most": 1e-6, "look_at_most": 1e-3},
+    # Also relative: on a random test model the codes carry probabilities near 1e-5, where an
+    # absolute 1e-6 alone would let a 10 % change pass.
+    "grammar_and_sampler": {
+        "pass_at_most": 1e-6,
+        "look_at_most": 1e-3,
+        "relative_pass_at_most": 1e-4,
+    },
     "repeat_without_cache": {"pass_at_most": 1e-6, "look_at_most": 1e-3},
+    # The answers of the first server (caching on) against the second (caching off): the same
+    # file, build and settings must give the same probabilities.
+    "between_servers": {"pass_at_most": 1e-6, "look_at_most": 1e-3},
     "repeat_with_cache": {"pass_at_most": 1e-3, "look_at_most": 2e-2},
     "validity": {"pass_at_least": 0.9, "look_at_least": 0.5},
     "known_answers": {"pass_at_least": 1.0, "look_at_least": 0.75},
@@ -106,6 +115,18 @@ TITLES = {
     "repeat_with_cache": "Same request twice, prompt caching on",
     "repeat_without_cache": "Same request twice, prompt caching off",
 }
+
+
+ORDER: dict[Status, int] = {"not_applicable": 0, "pass": 1, "look": 2, "fail": 3}
+
+
+def worse(a: Status, b: Status) -> Status:
+    return a if ORDER[a] >= ORDER[b] else b
+
+
+def relative_difference(a: float, b: float) -> float:
+    top = max(abs(a), abs(b))
+    return abs(a - b) / top if top > 0.0 else 0.0
 
 
 def graded(value: float, pass_at: float, look_at: float, *, higher: bool) -> Status:
@@ -190,7 +211,8 @@ def server_settings(s: Settings, *, cache_prompt: bool) -> ServerSettings:
 def make_adapter(s: Settings, server: RunningServer, scoring: Scoring | None = None) -> Adapter:
     if s.sheet.kind == "native":
         return NativeAdapter(server.client)
-    return OrdinaryAdapter(server.client, server.n_vocab, s.seed, scoring)
+    # validity is recorded and graded by the checks, so the adapter refuses nothing for it
+    return OrdinaryAdapter(server.client, server.n_vocab, s.seed, scoring, min_validity=0.0)
 
 
 def probabilities(answers: dict[str, Answer]) -> dict[str, float]:
@@ -201,11 +223,26 @@ def probabilities(answers: dict[str, Answer]) -> dict[str, float]:
 # --- the checks ------------------------------------------------------------------------------
 
 
-def check_server(s: Settings, server: RunningServer) -> CheckResult:
+def executable_identity(s: Settings) -> dict[str, Any]:
+    """The SHA-256 of the llama-server program and the pinned archive it comes from, if any."""
+    program = Path(s.command[-1])
+    sha = sha256_of(program)
+    asset = s.runtime.asset_for_server(sha)
+    return {
+        "program": program.name,
+        "sha256": sha,
+        "pinned_archive": asset.name if asset else None,
+        "graphics_build": asset.graphics if asset else None,
+        "pinned_values_exist": s.runtime.servers_pinned,
+    }
+
+
+def check_server(s: Settings, server: RunningServer, identity: dict[str, Any]) -> CheckResult:
     what = (
         "Started llama-server for this one file, on localhost only, with fixed context, "
-        "batch sizes, one slot, a fixed seed, offline and without its web interface, and "
-        "read the build it reports."
+        "batch sizes, one slot, a fixed seed, offline and without its web interface. Read "
+        "the build it reports, and compared the SHA-256 of the program with the programs in "
+        "the pinned release archives (runtime.toml, `server_sha256`)."
     )
     build = server.build_info
     expected = f"{s.runtime.tag}-{s.runtime.commit[:7]}"
@@ -214,20 +251,35 @@ def check_server(s: Settings, server: RunningServer) -> CheckResult:
     measured = {
         "build_reported": build,
         "build_pinned": expected,
+        "program_sha256": identity["sha256"],
+        "program_from_pinned_archive": identity["pinned_archive"],
         "listening_on": server.endpoint.describe(),
     }
-    if ok:
-        return CheckResult(
-            "server", TITLES["server"], "pass", what, "The program is the pinned build.", measured
+    if not ok:
+        status: Status = "fail"
+        meaning = "The program is not the pinned build; nothing it answers counts."
+    elif identity["pinned_archive"]:
+        status = "pass"
+        meaning = (
+            f"The program is byte for byte the one in the pinned archive "
+            f"{identity['pinned_archive']}."
         )
-    return CheckResult(
-        "server",
-        TITLES["server"],
-        "fail",
-        what,
-        "The program is not the pinned build; nothing it answers counts.",
-        measured,
-    )
+    elif identity["pinned_values_exist"]:
+        status = "look"
+        meaning = (
+            "The program reports the pinned version, but it is none of the programs in the "
+            "pinned archives (built by hand, or from another archive). The version text is "
+            "the same for the processor and the graphics-chip builds, so it does not say "
+            "which build this is."
+        )
+    else:
+        status = "pass"
+        meaning = (
+            "The program reports the pinned version. No program hash is pinned, so only the "
+            "version text was compared; it does not tell the processor and graphics-chip "
+            "builds apart."
+        )
+    return CheckResult("server", TITLES["server"], status, what, meaning, measured)
 
 
 def check_kind(s: Settings, server: RunningServer) -> CheckResult:
@@ -332,6 +384,20 @@ def check_thinking(adapter: OrdinaryAdapter, case: KnownCase) -> CheckResult:
         "first_token": first,
         "server_flag": "--reasoning off",
     }
+    limit = (
+        " Measured under the server's `--reasoning off`, the setting the answers use; it "
+        "does not show what the model would do without that flag."
+    )
+    if not first.strip():
+        return CheckResult(
+            "thinking",
+            TITLES["thinking"],
+            "fail",
+            what,
+            "The model's first token is empty or white space, so the answer would not be "
+            "read at the first token." + limit,
+            measured,
+        )
     if opener is None and not starts_thinking:
         meaning = (
             "No thinking block is open and the model does not start one: the answer "
@@ -339,7 +405,7 @@ def check_thinking(adapter: OrdinaryAdapter, case: KnownCase) -> CheckResult:
         )
         if on == off:
             meaning += " The template has no thinking switch."
-        return CheckResult("thinking", TITLES["thinking"], "pass", what, meaning, measured)
+        return CheckResult("thinking", TITLES["thinking"], "pass", what, meaning + limit, measured)
     return CheckResult(
         "thinking",
         TITLES["thinking"],
@@ -358,11 +424,15 @@ def check_grammar(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> Check
         "probability (`n_probs`, all reported tokens, not only the codes). To show the "
         "grammar was in force, compared what the model wrote with and without it. For "
         "information only, also read the probabilities after sampling "
-        "(`post_sampling_probs`) under the grammar."
+        "(`post_sampling_probs`) under the grammar. To show the sampler settings were in "
+        "force, read the probabilities after sampling with the sampler settings and no "
+        "grammar: top-k 40 leaves at most 40 tokens."
     )
     tol = TOLERANCES["grammar_and_sampler"]
     worst_grammar = 0.0
     worst_sampler = 0.0
+    worst_relative = 0.0
+    sampler_kept_most = 0
     same_tokens = True
     written_codes = True
     changed_by_grammar = 0
@@ -387,12 +457,29 @@ def check_grammar(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> Check
             codes,
             len(codes),
         )
+        kept = adapter.token_probs(
+            prompt,
+            needed,
+            Scoring(sampler="sampling", post_sampling=True),
+            codes,
+            plain.n_probs,
+        )
+        sampler_kept_most = max(sampler_kept_most, len(kept.probs))
         if set(plain.probs) != set(gram.probs) or set(plain.probs) != set(samp.probs):
             same_tokens = False
         d_gram = max((abs(p - gram.probs.get(t, 0.0)) for t, p in plain.probs.items()), default=0.0)
         d_samp = max((abs(p - samp.probs.get(t, 0.0)) for t, p in plain.probs.items()), default=0.0)
+        rel = max(
+            (
+                relative_difference(p, other.probs.get(t, 0.0))
+                for other in (gram, samp)
+                for t, p in plain.probs.items()
+            ),
+            default=0.0,
+        )
         worst_grammar = max(worst_grammar, d_gram)
         worst_sampler = max(worst_sampler, d_samp)
+        worst_relative = max(worst_relative, rel)
         code_ids = set(needed)
         mass_post = sum(p for t, p in post.probs.items() if t in code_ids)
         post_mass_min = min(post_mass_min, mass_post)
@@ -404,32 +491,41 @@ def check_grammar(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> Check
             "n_probs": plain.n_probs,
             "max_diff_grammar": d_gram,
             "max_diff_sampler": d_samp,
+            "max_relative_diff": rel,
+            "tokens_left_by_sampler": len(kept.probs),
             "written_without_grammar": plain.content,
             "written_under_grammar": gram.content,
             "post_sampling_mass_on_codes": mass_post,
         }
     worst = max(worst_grammar, worst_sampler)
+    sampler_in_force = 0 < sampler_kept_most <= 40
     measured: dict[str, Any] = {
         "max_difference_with_grammar": worst_grammar,
         "max_difference_with_sampler_settings": worst_sampler,
+        "max_relative_difference": worst_relative,
         "token_probabilities_compared": compared,
         "same_token_list": same_tokens,
         "written_under_grammar_always_a_code": written_codes,
         "cases_where_the_grammar_changed_the_written_token": changed_by_grammar,
+        "most_tokens_left_by_the_sampler_settings": sampler_kept_most,
+        "sampler_settings_in_force": sampler_in_force,
         "information_min_post_sampling_mass_on_codes": post_mass_min,
         "tolerance": tol,
         "per_case": per_case,
     }
     status = graded(worst, tol["pass_at_most"], tol["look_at_most"], higher=False)
+    if status == "pass" and worst_relative > tol["relative_pass_at_most"]:
+        status = "look"
     if not same_tokens:
         status = "fail"
-    if status == "pass" and not written_codes:
-        status = "look"  # the grammar was not obeyed: the comparison may show nothing
+    if status == "pass" and not (written_codes and sampler_in_force):
+        status = "look"  # grammar or sampler not shown in force: the comparison may show nothing
     if status == "pass":
         meaning = (
             f"The reported probabilities are the same with and without the grammar and the "
-            f"sampler settings (largest difference {worst:.3g}): they are taken before "
-            "grammar and sampler. "
+            f"sampler settings (largest difference {worst:.3g}, relative "
+            f"{worst_relative:.3g}): they are taken before grammar and sampler. The sampler "
+            f"settings were in force (at most {sampler_kept_most} tokens left after them). "
         )
         if changed_by_grammar:
             meaning += (
@@ -444,8 +540,9 @@ def check_grammar(adapter: OrdinaryAdapter, cases: Sequence[KnownCase]) -> Check
             )
     elif status == "look":
         meaning = (
-            "Small differences, or the model wrote something the grammar forbids; look at "
-            "the numbers before relying on adapter b."
+            "Small differences, or the model wrote something the grammar forbids, or the "
+            "sampler settings were not shown in force; look at the numbers before relying "
+            "on adapter b."
         )
     else:
         meaning = (
@@ -586,9 +683,34 @@ def _attempt(
     return result
 
 
+def backend_facts(s: Settings, identity: dict[str, Any]) -> dict[str, Any]:
+    """Where the model runs, as far as it is shown.
+
+    The server reports the number of layers it put on a graphics chip only in its log text,
+    which this tool does not read as data. What is shown: the layers asked for, and whether
+    the program is a pinned build that can use a graphics chip at all.
+    """
+    graphics_build = identity["graphics_build"]
+    if s.gpu_layers == 0 or graphics_build is False:
+        shown = "processor"  # no layer asked for the chip, or a build without chip support
+    elif graphics_build and s.gpu_layers is not None and s.gpu_layers > 0:
+        shown = "graphics chip asked"
+    else:
+        shown = "not shown"
+    return {
+        "gpu_layers_asked": "build default" if s.gpu_layers is None else s.gpu_layers,
+        "program_from_pinned_archive": identity["pinned_archive"],
+        "graphics_build": graphics_build,
+        "shown": shown,
+        "note": "The layers actually placed on the graphics chip are not read: llama-server "
+        "writes them only to its log (see the log files).",
+    }
+
+
 def run_checks(s: Settings) -> RunResult:
     started = dt.datetime.now(dt.UTC)
     sheet = s.sheet
+    identity = executable_identity(s)
     facts: dict[str, Any] = {
         "tool_version": __version__,
         "label": s.label,
@@ -611,11 +733,8 @@ def run_checks(s: Settings) -> RunResult:
             "verified_with": {"build": sheet.verified_build, "date": sheet.verified_date},
         },
         "pinned_build": {"tag": s.runtime.tag, "commit": s.runtime.commit},
-        "backend": (
-            "build default"
-            if s.gpu_layers is None
-            else f"{s.gpu_layers} layers on the graphics chip"
-        ),
+        "server_executable": identity,
+        "backend": backend_facts(s, identity),
         "threads": "build default" if s.threads is None else s.threads,
         "seed": s.seed,
         "tolerances": TOLERANCES,
@@ -670,7 +789,11 @@ def run_checks(s: Settings) -> RunResult:
         )
     )
 
-    log_dir = s.out_dir / "logs"
+    # one folder per run, so a second run on the same day keeps the first run's logs
+    run_name = f"{started:%Y-%m-%d-%H%M%S}-{sheet.name}" + (f"-{s.label}" if s.label else "")
+    safe_name = "".join(c if c.isalnum() or c in "._-" else "-" for c in run_name)
+    log_dir = s.out_dir / "logs" / safe_name
+    facts["log_folder"] = str(log_dir.relative_to(s.out_dir))
     ordinary_only = "This check is for adapter b (ordinary models) only."
     try:
         with running_server(
@@ -684,7 +807,7 @@ def run_checks(s: Settings) -> RunResult:
             facts["server_argv"] = [
                 Path(a).name if i == 0 else a for i, a in enumerate(server.argv)
             ]
-            results.append(check_server(s, server))
+            results.append(check_server(s, server, identity))
             results.append(check_kind(s, server))
             adapter = make_adapter(s, server)
 
@@ -754,16 +877,23 @@ def run_checks(s: Settings) -> RunResult:
                     },
                 )
                 if reused <= 0 and s.sheet.kind == "native":
-                    return not_applicable(
-                        "repeat_with_cache",
-                        what_cached,
-                        f"Could not be tested on this model: the server took no prompt token "
-                        f"from its cache although `--cache-ram {CACHE_RAM_MIB}` was given, so "
-                        "caching does not touch its answers here. (Whether another order of "
-                        f"requests would use the cache is not tested.) Repeats agreed within "
-                        f"{result.measured['max_difference']:.3g}.",
-                        result.measured,
+                    if result.status == "pass":
+                        return not_applicable(
+                            "repeat_with_cache",
+                            what_cached,
+                            f"Could not be tested on this model: the server took no prompt "
+                            f"token from its cache although `--cache-ram {CACHE_RAM_MIB}` was "
+                            "given, so caching does not touch its answers here. (Whether "
+                            "another order of requests would use the cache is not tested.) "
+                            f"Repeats agreed within {result.measured['max_difference']:.3g}.",
+                            result.measured,
+                        )
+                    # not repeatable, and the cache cannot be the cause: keep the look or fail
+                    result.meaning += (
+                        " The server took no prompt token from its cache, so the cache is not "
+                        "the cause: the model does not repeat its own answers."
                     )
+                    return result
                 if reused <= 0 and result.status == "pass":
                     result.status = "look"
                     result.meaning = (
@@ -800,8 +930,11 @@ def run_checks(s: Settings) -> RunResult:
                     "prompt_tokens_processed": after[0] - before[0],
                     "prompt_tokens_from_cache": reused,
                 }
-                if answers.keys() == first.keys():
-                    extra["max_difference_to_first_server"] = max_difference(answers, first)
+                between: float | None = None
+                if answers and answers.keys() == first.keys():
+                    between = max_difference(answers, first)
+                extra["max_difference_to_first_server"] = between
+                extra["tolerance_between_servers"] = TOLERANCES["between_servers"]
                 result = check_repeat(
                     "repeat_without_cache",
                     what_uncached,
@@ -810,12 +943,34 @@ def run_checks(s: Settings) -> RunResult:
                     TOLERANCES["repeat_without_cache"],
                     extra,
                 )
+                if between is not None:
+                    for case, row in result.measured["per_case"].items():
+                        row["difference_to_first_server"] = max(
+                            abs(v - answers[case][k]) for k, v in first[case].items()
+                        )
                 if reused > 0 and result.status == "pass":
                     result.status = "look"
                     result.meaning = (
                         "Repeatable, but the server took prompt tokens from a cache although "
                         "caching was switched off."
                     )
+                tb = TOLERANCES["between_servers"]
+                if between is None:
+                    result.status = worse(result.status, "look")
+                    result.meaning += (
+                        " The first server gave no answers, so the two servers were not compared."
+                    )
+                else:
+                    graded_between = graded(
+                        between, tb["pass_at_most"], tb["look_at_most"], higher=False
+                    )
+                    if graded_between != "pass":
+                        result.status = worse(result.status, graded_between)
+                        result.meaning += (
+                            f" The two servers (same file, build and settings) answer "
+                            f"differently: largest difference {between:.3g}, tolerance "
+                            f"{tb['pass_at_most']:g}."
+                        )
                 return result
 
             _attempt(results, "repeat_without_cache", what_uncached, uncached)

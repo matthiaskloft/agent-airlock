@@ -13,14 +13,20 @@ design's open point.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import PROJECT
 
 from decision_bench import report
-from decision_bench.checks import Settings, run_checks
+from decision_bench.adapter_native import NativeAdapter
+from decision_bench.cases import CASES
+from decision_bench.checks import Settings, probabilities, run_checks, server_settings
+from decision_bench.interface import ask
+from decision_bench.server import running_server
 from decision_bench.sheet import load_runtime, load_sheet
 
 pytestmark = pytest.mark.needs_llama
@@ -88,5 +94,80 @@ def test_live_checks_on_a_tiny_model(
         else:
             assert value == "pass", (check_id, value, data["checks"])
     assert result.facts["build_reported"].startswith("b13559-")
+    runtime = load_runtime(PROJECT / "runtime.toml")
+    if runtime.servers_pinned:
+        # the program CI unpacked is byte for byte the one of the pinned Linux archive
+        assert measured["server"]["program_from_pinned_archive"] == (
+            "llama-b13559-bin-ubuntu-x64.tar.gz"
+        )
     listening = next(c for c in result.checks if c.id == "server").measured["listening_on"]
     assert listening == ("127.0.0.1 (TCP)" if tcp else "Unix socket")
+
+
+# --- a bounded probe of the native model's repeatability --------------------------------------
+
+PROBE_REPEATS = 20
+PROBE_SERVERS = {
+    # name: (threads, prompt cache on)
+    "threads-default-cache-on": (None, True),
+    "threads-1-cache-on": (1, True),
+    "threads-1-cache-off": (1, False),
+}
+
+
+def test_native_repeat_probe(tmp_path: Path) -> None:
+    """Ask every case many times on three servers of the native tiny model; every answer must
+    equal the first server's first answer. One CI run once saw differences here; this probe
+    records every request so that a repeat can show where they start. It fails loudly."""
+    server = os.environ.get("DECISION_BENCH_SERVER", "")
+    models = os.environ.get("DECISION_BENCH_MODELS", "")
+    if not server or not Path(server).is_file():
+        _missing("DECISION_BENCH_SERVER does not name the llama-server program")
+    sheet = load_sheet(PROJECT / "sheets" / "tiny-d3-nano-Q4_0.toml")
+    model = Path(models) / sheet.file
+    if not models or not model.is_file():
+        _missing(f"model file {sheet.file} not found in DECISION_BENCH_MODELS")
+    out = Path(os.environ.get("DECISION_BENCH_REPORTS") or tmp_path)
+    runtime = load_runtime(PROJECT / "runtime.toml")
+    reference: dict[str, dict[str, float]] = {}
+    servers: dict[str, Any] = {}
+    worst = 0.0
+    for name, (threads, cache) in PROBE_SERVERS.items():
+        settings = Settings(
+            command=[server],
+            sheet=sheet,
+            runtime=runtime,
+            model=model,
+            out_dir=out,
+            threads=threads,
+        )
+        rows: dict[str, list[float]] = {}
+        with running_server(
+            settings.command,
+            server_settings(settings, cache_prompt=cache),
+            out / "probe-logs" / f"{name}.log",
+            start_timeout=120,
+        ) as running:
+            adapter = NativeAdapter(running.client)
+            for _ in range(PROBE_REPEATS):
+                for case in CASES:
+                    got = probabilities(ask(adapter, case.request))
+                    first = reference.setdefault(case.id, got)
+                    diff = max(abs(v - first[k]) for k, v in got.items())
+                    rows.setdefault(case.id, []).append(diff)
+                    worst = max(worst, diff)
+            counters = running.client.prompt_tokens()
+        servers[name] = {
+            "threads": threads,
+            "prompt_cache": cache,
+            "prompt_tokens_processed_and_cached": counters,
+            "difference_to_first_answer_per_request": rows,
+            "max_difference": max(max(r) for r in rows.values()),
+        }
+    record = {"repeats": PROBE_REPEATS, "servers": servers, "max_difference": worst}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "native-repeat-probe.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+    assert worst <= 1e-6, (
+        f"the native tiny model did not repeat itself (largest difference {worst:.3g}); "
+        "see native-repeat-probe.json in the reports"
+    )

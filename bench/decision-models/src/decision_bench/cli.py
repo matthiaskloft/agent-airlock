@@ -23,6 +23,7 @@ from decision_bench.sheet import (
     check_size_and_hash,
     load_runtime,
     load_sheet,
+    server_hash_in_archive,
     verify_model_file,
 )
 
@@ -54,7 +55,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             _say(f"  sha256:  {asset.sha256}")
         return 0
     if args.sheet is None:
-        print("give --sheet or --runtime", file=sys.stderr)
+        print("give --sheet or --runtime-assets", file=sys.stderr)
         return 2
     sheet = load_sheet(args.sheet)
     _say(f"model:   {sheet.name} ({sheet.kind}, {sheet.quantisation}, licence {sheet.licence})")
@@ -93,8 +94,30 @@ def cmd_verify_runtime(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_server_hash(args: argparse.Namespace) -> int:
+    runtime = load_runtime(args.runtime)
+    try:
+        asset = runtime.asset_named(args.archive.name)
+        check_size_and_hash(args.archive, asset.size, asset.sha256)
+        member, sha = server_hash_in_archive(args.archive, asset)
+    except VerifyError as err:
+        _say(f"REFUSED ({err.code}): {err}")
+        return 1
+    _say(f"{asset.name}: {member} has sha256 {sha}")
+    if not asset.server_sha256:
+        _say("NOT PINNED: runtime.toml has no server_sha256 for this archive yet.")
+        return 3
+    if sha != asset.server_sha256:
+        _say(f"REFUSED (server_differs): runtime.toml pins {asset.server_sha256}")
+        return 1
+    _say("OK: the program is the pinned one.")
+    return 0
+
+
 def _stem(name: str, label: str) -> str:
-    text = f"{dt.date.today().isoformat()}-{name}" + (f"-{label}" if label else "")
+    """A report name that a second run on the same day does not overwrite."""
+    now = dt.datetime.now().strftime("%Y-%m-%d-%H%M%S")
+    text = f"{now}-{name}" + (f"-{label}" if label else "")
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text)
 
 
@@ -133,11 +156,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     except CompareError as err:
         _say(f"REFUSED: {err}")
         return 1
-    stem = re.sub(
-        r"[^A-Za-z0-9._-]+",
-        "-",
-        f"{dt.date.today().isoformat()}-compare-{args.mode}-{args.first.stem}",
-    )
+    stem = _stem(f"compare-{args.mode}", args.first.stem)
     md, js = report.write(args.out, stem, report.render_compare(cmp), cmp)
     _say(f"Result: {report.WORD[cmp['status']]}")
     _say(f"Report: {md}")
@@ -173,6 +192,13 @@ def parser() -> argparse.ArgumentParser:
     r = sub.add_parser("verify-runtime", help="check a downloaded llama.cpp archive")
     r.add_argument("--archive", type=Path, required=True)
     r.set_defaults(func=cmd_verify_runtime)
+
+    h = sub.add_parser(
+        "server-hash",
+        help="hash the llama-server program inside a downloaded archive, without unpacking",
+    )
+    h.add_argument("--archive", type=Path, required=True)
+    h.set_defaults(func=cmd_server_hash)
 
     c = sub.add_parser("check", help="run the checks of design 9.7 and write a report")
     c.add_argument("--server", type=Path, required=True, help="the llama-server program")

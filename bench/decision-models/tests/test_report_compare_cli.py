@@ -11,11 +11,26 @@ from conftest import PROJECT, ModelFixture, make_model
 from decision_bench import cli, report
 from decision_bench.compare import CompareError, compare_runs
 
+CHIP = {
+    "gpu_layers_asked": 99,
+    "program_from_pinned_archive": "llama-b13559-bin-win-vulkan-x64.zip",
+    "graphics_build": True,
+    "shown": "graphics chip asked",
+    "note": "n",
+}
+PROCESSOR = {
+    "gpu_layers_asked": 0,
+    "program_from_pinned_archive": "llama-b13559-bin-win-vulkan-x64.zip",
+    "graphics_build": True,
+    "shown": "processor",
+    "note": "n",
+}
+
 
 def run_json(
     sha: str = "a" * 64,
     quant: str = "Q8_0",
-    backend: str = "build default",
+    backend: dict[str, Any] | None = None,
     answers: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     return {
@@ -36,7 +51,7 @@ def run_json(
                 "test_only": False,
             },
             "build_reported": "b13559-6a72ead8",
-            "backend": backend,
+            "backend": copy.deepcopy(backend or PROCESSOR),
             "pinned_build": {"tag": "b13559", "commit": "6" * 40},
             "machine": "Test x86_64",
             "started": "2026-12-21T00:00:00+00:00",
@@ -80,9 +95,9 @@ def test_quant_comparison_passes_within_tolerance() -> None:
 
 
 def test_a_changed_top_answer_is_at_least_look() -> None:
-    a = run_json(backend="99 layers on the graphics chip")
+    a = run_json(backend=CHIP)
     b = run_json(
-        backend="0 layers on the graphics chip",
+        backend=PROCESSOR,
         answers={"c1": {"yes": 0.9, "no": 0.1}, "c2": {"x": 0.52, "y": 0.48}},
     )
     cmp = compare_runs("backend", a, b)
@@ -103,10 +118,32 @@ def test_a_changed_top_answer_is_at_least_look() -> None:
         ("backend", lambda a, b: b["answers"].pop("c2"), "different cases"),
         ("backend", lambda a, b: b["checks"][0].update(status="fail"), "did not pass"),
         ("backend", lambda a, b: b.update(kind="other"), "not the JSON"),
+        # a run that failed any of its own checks does not count
+        (
+            "backend",
+            lambda a, b: b["checks"].append(
+                {"id": "known_answers", "status": "fail", "measured": {}}
+            ),
+            "failed its own checks",
+        ),
+        # the same run twice is not a comparison of two backends
+        ("backend", lambda a, b: a["facts"].update(backend=PROCESSOR), "graphics chip"),
+        ("backend", lambda a, b: b["facts"].update(backend=CHIP), "processor"),
+        (
+            "backend",
+            lambda a, b: a["facts"].update(backend=dict(CHIP, shown="not shown")),
+            "graphics chip",
+        ),
+        ("backend", lambda a, b: a["facts"].update(backend="99 layers"), "older version"),
+        (
+            "quant",
+            lambda a, b: b["facts"]["sheet"].update(sha256="b" * 64, quantisation="BF16"),
+            "different backends",
+        ),
     ],
 )
 def test_comparisons_that_make_no_sense_are_refused(mode: Any, change: Any, message: str) -> None:
-    a, b = run_json(), run_json()
+    a, b = run_json(backend=CHIP), run_json()
     change(a, b)
     with pytest.raises(CompareError, match=message):
         compare_runs(mode, a, b)
@@ -149,6 +186,22 @@ def test_a_passed_real_model_gets_the_verified_with_lines() -> None:
     text = report.render_check(tiny)
     assert "verified_with" not in text
     assert "random test model" in text
+
+
+def test_a_look_in_a_run_or_a_moved_validity_makes_the_comparison_look() -> None:
+    a, b = run_json(backend=CHIP), run_json()
+    assert compare_runs("backend", a, b)["status"] == "pass"
+    b["checks"].append({"id": "repeat_with_cache", "status": "look", "measured": {}})
+    cmp = compare_runs("backend", a, b)
+    assert cmp["status"] == "look"
+    assert cmp["checks_to_look_at"] == ["the second run: repeat_with_cache"]
+    a, b = run_json(backend=CHIP), run_json()
+    a["validity"] = {"c1": 0.95, "c2": 0.9}
+    b["validity"] = {"c1": 0.95, "c2": 0.6}
+    cmp = compare_runs("backend", a, b)
+    assert cmp["status"] == "look"
+    assert cmp["validity_moved"] == ["c2"]
+    assert cmp["b"]["lowest_validity"] == 0.6
 
 
 def test_compare_report_lists_changes() -> None:
@@ -241,14 +294,14 @@ def test_check_and_compare_commands(
     jsons = sorted(out.glob("*-cpu.json"))
     assert len(jsons) == 1
     assert jsons[0].with_suffix(".md").exists()
+    capsys.readouterr()
+    # the same run twice shows no difference of backend: refused, not passed
     assert (
         cli.main(["compare", "--mode", "backend", str(jsons[0]), str(jsons[0]), "--out", str(out)])
-        == 0
+        == 1
     )
-    assert any(
-        p.name.startswith(jsons[0].name[:10]) and "compare-backend" in p.name
-        for p in out.glob("*.md")
-    )
+    assert "not shown to use the graphics chip" in capsys.readouterr().out
+    assert not any("compare-backend" in p.name for p in out.glob("*.md"))
     bad = tmp_path / "bad.json"
     bad.write_text("{}", encoding="utf-8")
     assert cli.main(["compare", "--mode", "quant", str(bad), str(bad)]) == 1

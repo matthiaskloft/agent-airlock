@@ -17,8 +17,16 @@ the same probabilities.
 
 **What it does not show.** How good the model is at finding problems in tables (that is the
 benchmark, design section 9), how fast it is, or how it behaves on another machine, build or
-backend. The known-answer cases are invented and easy; getting them right shows that the setup
-works, not that the model is a good reviewer."""
+backend. Whether the context size in the sheet is enough for real requests (the sheet says
+`context_measured`; the invented cases are short). How many layers really ran on a graphics
+chip: llama-server writes that only to its log. The known-answer cases are invented and easy;
+getting them right shows that the setup works, not that the model is a good reviewer.
+
+**Open problem: repeatability.** In one test run on CI the tiny native test model gave
+different probabilities for the same request on the same server (up to 0.011) and between two
+servers (up to 0.128); other runs of the same build and file gave exactly the same numbers. The
+cause is not known. If a repeat check in this report is not PASS, do not use the model's
+numbers: run the check again with `--threads 1`, keep both reports, and report it."""
 
 
 def _fmt(value: Any) -> str:
@@ -33,6 +41,15 @@ def _fmt(value: Any) -> str:
     if isinstance(value, dict | list):
         return f"`{json.dumps(value, ensure_ascii=False)}`"
     return str(value)
+
+
+def _backend(value: Any) -> str:
+    if not isinstance(value, dict):
+        return _fmt(value)
+    return (
+        f"{value.get('shown')} (layers asked for the graphics chip: "
+        f"{value.get('gpu_layers_asked')}; graphics build: {_fmt(value.get('graphics_build'))})"
+    )
 
 
 def _escape(text: str) -> str:
@@ -61,8 +78,18 @@ def render_check(run: dict[str, Any]) -> str:
         f"look at, {counts['fail']} failed, {counts['not_applicable']} not applicable.",
         "",
     ]
+    not_applicable = [c["title"] for c in checks if c["status"] == "not_applicable"]
     if run["overall"] == "pass":
-        lines.append("Every check that applies to this model passed.")
+        lines.append(
+            "Every check that applies to this model passed."
+            + (
+                f" Not tested ({len(not_applicable)} not applicable): "
+                + "; ".join(not_applicable)
+                + "."
+                if not_applicable
+                else ""
+            )
+        )
     elif run["overall"] == "look":
         lines.append("No check failed, but some numbers need a person's look (see below).")
     else:
@@ -92,10 +119,18 @@ def render_check(run: dict[str, Any]) -> str:
         f"| Licence | {sheet['licence']} ({_escape(sheet['licence_source'])}) |",
         f"| Pinned build | {facts['pinned_build']['tag']} (`{facts['pinned_build']['commit']}`) |",
         f"| Build the server reported | {_fmt(facts.get('build_reported'))} |",
-        f"| Backend | {facts['backend']} |",
+        f"| Backend | {_backend(facts.get('backend'))} |",
         f"| Machine | {facts['machine']} |",
         f"| Started, finished | {facts['started']}, {facts.get('finished', '')} |",
     ]
+    exe = facts.get("server_executable")
+    if isinstance(exe, dict):
+        lines.append(
+            f"| Server program | `{exe.get('program')}`, SHA-256 `{exe.get('sha256')}`, from "
+            f"pinned archive: {_fmt(exe.get('pinned_archive'))} |"
+        )
+    if facts.get("log_folder"):
+        lines.append(f"| Server logs | `{facts['log_folder']}` |")
     if facts.get("label"):
         lines.append(f"| Label | {_escape(facts['label'])} |")
     if facts.get("server_argv"):
@@ -176,7 +211,9 @@ def render_check(run: dict[str, Any]) -> str:
         lines += [
             "## For the sheet",
             "",
-            "Every check passed. The sheet may now say:",
+            "Every check that applies passed"
+            + (f" ({len(not_applicable)} did not apply)" if not_applicable else "")
+            + ". The sheet may now say:",
             "",
             "```toml",
             "[verified_with]",
@@ -201,7 +238,9 @@ def render_compare(cmp: dict[str, Any]) -> str:
         f"| Role | {cmp['a']['role']} | {cmp['b']['role']} |",
         f"| File | `{cmp['a']['file']}` | `{cmp['b']['file']}` |",
         f"| SHA-256 | `{cmp['a']['sha256']}` | `{cmp['b']['sha256']}` |",
-        f"| Backend | {cmp['a']['backend']} | {cmp['b']['backend']} |",
+        f"| Backend | {_backend(cmp['a']['backend'])} | {_backend(cmp['b']['backend'])} |",
+        f"| Lowest validity | {_fmt(cmp['a'].get('lowest_validity'))} | "
+        f"{_fmt(cmp['b'].get('lowest_validity'))} |",
         f"| Label | {_escape(cmp['a']['label']) or '-'} | {_escape(cmp['b']['label']) or '-'} |",
         "",
         f"Build: {cmp['build']}. Largest probability difference: "

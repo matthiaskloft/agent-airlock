@@ -17,6 +17,8 @@ deterministic numbers. Environment switches simulate faults:
   FAKE_ARGV_LOG=path    write the command line to this file (JSON)
   FAKE_NO_REUSE=1       the cache is never reused (counted in /metrics)
   FAKE_FIRST_GOOD=1     the model favours the first option (default; 0 favours the last)
+  FAKE_NO_TOP_K=1       the sampler settings are ignored (post-sampling list not cut to top-k)
+  FAKE_EMPTY_FIRST=1    the first written token is empty
 """
 
 from __future__ import annotations
@@ -217,6 +219,9 @@ class Handler(BaseHTTPRequestHandler):
         ranked = sorted(probs, key=lambda k: -probs[k])[:n_probs]
         if body.get("post_sampling_probs"):
             pool = {k: logits[k] for k in (allowed or set(logits))}
+            top_k = int(body.get("top_k", 0))
+            if temperature > 0 and top_k > 0 and env("FAKE_NO_TOP_K") != "1":
+                pool = dict(sorted(pool.items(), key=lambda kv: -kv[1])[:top_k])
             post = softmax(pool)
             ranked_post = sorted(post, key=lambda k: -post[k])[:n_probs]
             entry: dict[str, Any] = {
@@ -240,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(
             200,
             {
-                "content": self.model.piece(chosen),
+                "content": "" if env("FAKE_EMPTY_FIRST") == "1" else self.model.piece(chosen),
                 "completion_probabilities": [entry],
                 "stop": True,
             },

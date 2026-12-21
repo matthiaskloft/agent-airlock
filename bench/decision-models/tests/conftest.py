@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from collections.abc import Iterator
@@ -79,9 +80,19 @@ def make_model(
     return ModelFixture(path, parse_sheet(data), data)
 
 
+def with_server_pins(runtime: Runtime, pins: dict[str, str]) -> Runtime:
+    """The runtime with these archives' program hashes pinned and every other one cleared."""
+    assets = tuple(
+        dataclasses.replace(asset, server_sha256=pins.get(asset.name, ""))
+        for asset in runtime.assets
+    )
+    return dataclasses.replace(runtime, assets=assets)
+
+
 @pytest.fixture
 def runtime() -> Runtime:
-    return load_runtime(RUNTIME_FILE)
+    """The pinned runtime, with no program hash pinned (the fake server is none of them)."""
+    return with_server_pins(load_runtime(RUNTIME_FILE), {})
 
 
 @pytest.fixture

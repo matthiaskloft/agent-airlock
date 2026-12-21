@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
-from conftest import ModelFixture, make_model
+from conftest import ModelFixture, make_model, with_server_pins
 
 from decision_bench.cases import CASES, KnownCase
-from decision_bench.checks import CHECK_IDS, RunResult, Settings, graded, run_checks
+from decision_bench.checks import (
+    CHECK_IDS,
+    RunResult,
+    Settings,
+    graded,
+    relative_difference,
+    run_checks,
+    worse,
+)
 from decision_bench.interface import Question
-from decision_bench.sheet import Runtime
+from decision_bench.sheet import Runtime, sha256_of
 
 # Cases whose expected answer is the first option: the fake model favours it.
 FIRST = tuple(KnownCase(c.id, c.state, c.question, c.question.answer_keys[0]) for c in CASES)
@@ -49,6 +58,14 @@ def test_graded() -> None:
     assert graded(0.1, 0.9, 0.5, higher=True) == "fail"
 
 
+def test_worse_and_relative_difference() -> None:
+    assert worse("pass", "look") == "look"
+    assert worse("fail", "look") == "fail"
+    assert worse("not_applicable", "pass") == "pass"
+    assert relative_difference(5e-6, 5.5e-6) == pytest.approx(0.0909, rel=1e-3)
+    assert relative_difference(0.0, 0.0) == 0.0
+
+
 def test_ordinary_model_passes_every_check(
     fake_command: list[str], ordinary_model: ModelFixture, runtime: Runtime, tmp_path: Path
 ) -> None:
@@ -61,7 +78,7 @@ def test_ordinary_model_passes_every_check(
     assert set(result.answers) == {c.id for c in FIRST}
     assert all(0 < v <= 1 for v in result.validity.values())
     assert result.facts["build_reported"] == "b13559-6a72ead8"
-    assert (tmp_path / "out" / "logs" / "server-cache-on.log").exists()
+    assert len(list((tmp_path / "out" / "logs").glob("*/server-cache-on.log"))) == 1
 
 
 def test_native_model_marks_adapter_b_checks_not_applicable(
@@ -182,11 +199,109 @@ def test_noise_breaks_repeatability(
     monkeypatch: pytest.MonkeyPatch,
     native: bool,
 ) -> None:
-    monkeypatch.setenv("FAKE_NOISE", "0.5")
+    monkeypatch.setenv("FAKE_NOISE", "0.05")
     model = make_model(tmp_path, "noisy", native=native)
-    status = by_id(run(fake_command, model, runtime, tmp_path))
+    result = run(fake_command, model, runtime, tmp_path)
+    status = by_id(result)
     assert status["repeat_with_cache"] in ("look", "fail")
     assert status["repeat_without_cache"] == "fail"
+    uncached = next(c for c in result.checks if c.id == "repeat_without_cache")
+    assert uncached.measured["max_difference_to_first_server"] > 0
+
+
+def test_a_native_model_that_does_not_repeat_itself_is_never_not_applicable(
+    fake_command: list[str],
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # no cache reuse AND noise: the repeat failed, so "nothing to test" would hide it
+    monkeypatch.setenv("FAKE_NO_REUSE", "1")
+    monkeypatch.setenv("FAKE_NOISE", "0.05")
+    model = make_model(tmp_path, "noisy-no-reuse", native=True)
+    result = run(fake_command, model, runtime, tmp_path)
+    cached = next(c for c in result.checks if c.id == "repeat_with_cache")
+    assert cached.status in ("look", "fail")
+    assert "cache is not the cause" in cached.meaning
+    assert result.overall == "fail"
+
+
+def test_two_servers_that_disagree_fail_even_when_each_repeats_itself(
+    fake_command: list[str],
+    native_model: ModelFixture,
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the second server favours the last option; each server is repeatable on its own
+    from decision_bench import server
+
+    calls = {"n": 0}
+
+    def second_differs(*args: Any, **kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            monkeypatch.setenv("FAKE_FIRST_GOOD", "0")
+        return server.running_server(*args, **kw)
+
+    monkeypatch.setattr("decision_bench.checks.running_server", second_differs)
+    result = run(fake_command, native_model, runtime, tmp_path)
+    uncached = next(c for c in result.checks if c.id == "repeat_without_cache")
+    assert uncached.measured["max_difference"] == 0.0
+    assert uncached.measured["max_difference_to_first_server"] > 0.1
+    assert uncached.status == "fail"
+    assert "two servers" in uncached.meaning
+
+
+def test_the_program_is_matched_against_the_pinned_archives(
+    fake_command: list[str], native_model: ModelFixture, runtime: Runtime, tmp_path: Path
+) -> None:
+    program = sha256_of(Path(fake_command[-1]))
+    vulkan = "llama-b13559-bin-win-vulkan-x64.zip"
+    pinned = with_server_pins(runtime, {vulkan: program})
+    result = run(fake_command, native_model, pinned, tmp_path)
+    server = next(c for c in result.checks if c.id == "server")
+    assert server.status == "pass"
+    assert server.measured["program_from_pinned_archive"] == vulkan
+    assert result.facts["backend"]["graphics_build"] is True
+    assert result.facts["backend"]["shown"] == "not shown"  # no --gpu-layers given
+
+    other = with_server_pins(runtime, {vulkan: "0" * 64})
+    result = run(fake_command, native_model, other, tmp_path)
+    server = next(c for c in result.checks if c.id == "server")
+    assert server.status == "look"
+    assert "none of the programs" in server.meaning
+
+    result = run(fake_command, native_model, runtime, tmp_path)
+    server = next(c for c in result.checks if c.id == "server")
+    assert server.status == "pass"
+    assert "only the version text" in server.meaning
+
+
+def test_sampler_settings_not_in_force_are_a_look(
+    fake_command: list[str],
+    ordinary_model: ModelFixture,
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_NO_TOP_K", "1")
+    result = run(fake_command, ordinary_model, runtime, tmp_path)
+    grammar = next(c for c in result.checks if c.id == "grammar")
+    assert grammar.measured["sampler_settings_in_force"] is False
+    assert grammar.status == "look"
+
+
+def test_an_empty_first_token_fails_the_thinking_check(
+    fake_command: list[str],
+    ordinary_model: ModelFixture,
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_EMPTY_FIRST", "1")
+    result = run(fake_command, ordinary_model, runtime, tmp_path)
+    assert by_id(result)["thinking"] == "fail"
 
 
 def test_another_build_fails(
