@@ -15,11 +15,12 @@ from pathlib import Path
 from decision_bench import bench_report, gguf, report, variants
 from decision_bench import pack as packs
 from decision_bench.baseline import evaluate as baseline_of
-from decision_bench.bench import run_bench
+from decision_bench.bench import ResumeError, run_bench
 from decision_bench.checks import Settings, run_checks, run_stem, server_settings
 from decision_bench.compare import CompareError, compare_runs
-from decision_bench.scenario.leaks import KIND, TYPES
+from decision_bench.scenario.leaks import GUESS_TYPES, KIND, TYPES
 from decision_bench.scenario.study import SEED
+from decision_bench.separation import separating
 from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import (
     LICENCE_USES,
@@ -360,6 +361,17 @@ def cmd_pack_check(args: argparse.Namespace) -> int:
             f"twin {row['mean_chars_twin']:>7}; "
             f"leak longer in {row['leak_longer_share']:.0%} of groups"
         )
+    _say("")
+    _say(
+        "Signs that tell every leak of a type from every clean twin (expected where the leak "
+        "can be seen; a problem for a type only a guess can find):"
+    )
+    for kind in TYPES:
+        if not any(i.type == kind for i in pack.items):
+            continue
+        found = separating(pack, kind)
+        guess = " (a guess type)" if kind in GUESS_TYPES else ""
+        _say(f"  {kind:<4}{guess}: {'; '.join(found) if found else 'none'}")
     return 0
 
 
@@ -385,6 +397,14 @@ def cmd_bench(args: argparse.Namespace) -> int:
         _say(f"REFUSED ({err.code}): {err}")
         return 1
     stem = run_stem(f"bench-{sheet.name}", args.label)
+    resume = None
+    if args.resume is not None:
+        try:
+            resume = json.loads(args.resume.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as err:
+            _say(f"REFUSED: cannot read the partial file: {err}")
+            return 2
+        stem = str(resume.get("facts", {}).get("run_name") or stem)
     settings = Settings(
         command=[str(args.server)],
         sheet=sheet,
@@ -401,9 +421,38 @@ def cmd_bench(args: argparse.Namespace) -> int:
         f"Benchmark of {sheet.name}: {len(items)} tables from {pack.name}, each asked "
         f"{args.repeats} times. This starts llama-server once."
     )
-    data = run_bench(settings, pack, items, repeats=args.repeats, progress=_say)
+    partial_stem = f"{stem}.partial"
+
+    def checkpoint(partial: dict[str, object]) -> None:
+        report.write(args.out / "bench", partial_stem, bench_report.render_bench(partial), partial)
+
+    try:
+        data = run_bench(
+            settings,
+            pack,
+            items,
+            repeats=args.repeats,
+            progress=_say,
+            resume=resume,
+            checkpoint=checkpoint,
+        )
+    except ResumeError as err:
+        _say(f"REFUSED: {err}")
+        return 2
+    except KeyboardInterrupt:
+        resume_at = args.out / "bench" / f"{partial_stem}.json"
+        _say(f"Stopped. To go on: the same command with --resume {resume_at}")
+        return 130
     md, js = report.write(args.out / "bench", stem, bench_report.render_bench(data), data)
     sc = data["scores"]
+    if data["facts"]["failure"]:
+        _say(
+            f"The run stopped early. To go on later: the same command with --resume "
+            f"{args.out / 'bench' / partial_stem}.json"
+        )
+    else:
+        for suffix in (".json", ".md"):
+            (args.out / "bench" / f"{partial_stem}{suffix}").unlink(missing_ok=True)
     _say(
         f"Answered {sc['answered']} of {sc['instances']}; leaks caught "
         f"{bench_report.pct(sc['leaks_caught'])}; "
@@ -413,7 +462,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     _say(f"Data:   {js}")
     if data["facts"]["failure"] or sc["answered"] == 0:
         return 1
-    return 3 if sc["not_asked"]["error"] or sc["not_asked"]["too_long"] else 0
+    return 3 if sc["failed"] or sc["too_long"] else 0
 
 
 def cmd_bench_compare(args: argparse.Namespace) -> int:
@@ -573,6 +622,12 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--gpu-layers", type=int, default=None)
     b.add_argument("--threads", type=int, default=None)
     b.add_argument("--label", default="", help="a short word for the report's name")
+    b.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="go on from the partial file of a run that stopped (same pack, model and options)",
+    )
     b.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
     b.set_defaults(func=cmd_bench)
 

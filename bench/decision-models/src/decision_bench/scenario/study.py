@@ -240,21 +240,28 @@ def small_schools(study: Study, count: int) -> list[int]:
     return sorted(sizes, key=lambda s: (sizes[s], s))[:count]
 
 
-def plant_outlier_school(study: Study, school: int, outcome: str, shift: float) -> Study:
-    """L7: every pupil of one (small) school scores `shift` points higher in `outcome`."""
+def plant_outlier_school(
+    study: Study, school: int, outcome: str, shift: float, wave: int | None = None
+) -> Study:
+    """L7: every pupil of one (small) school scores `shift` points higher in `outcome`, in
+    every wave or only in `wave`."""
     changed: dict[int, Pupil] = {}
     for p in study.pupils:
         if p.school == school:
             values = p.math if outcome == "math" else p.reading
-            shifted = tuple(_round1(v + shift) for v in values)
+            shifted = tuple(
+                _round1(v + shift) if wave is None or w == wave else v
+                for w, v in enumerate(values, start=1)
+            )
             new = (shifted[0], shifted[1], shifted[2])
             changed[p.id] = (
                 dataclasses.replace(p, math=new)
                 if outcome == "math"
                 else dataclasses.replace(p, reading=new)
             )
+    when = "" if wave is None else f" in wave {wave}"
     return study.replace_pupils(
-        changed, f"L7: school {school} scores {shift:g} points higher in {outcome}"
+        changed, f"L7: school {school} scores {shift:g} points higher in {outcome}{when}"
     )
 
 

@@ -29,9 +29,14 @@ lists, and refuses the whole pack if anything is off. It never guesses.
 
 - Plain text, UTF-8, one row per line, cells separated by a **tab**, a header line first.
 - No quoting. A cell may not hold a tab or a line break.
-- `NA` for a missing value. `masked` for a count that is hidden because it is small.
-- Numbers with a point as decimal mark (`512.3`), no thousands separator. Write them with the
+- `NA` for a missing value. `masked` for a count that is hidden because it is small, and only
+  in a column declared `masked`; a masked column must not show any count from 1 to
+  `mask_below - 1`.
+- Numbers written plainly: a point as decimal mark (`512.3`), no thousands separator, no
+  exponent (`1e5`), no leading zeros (`007`), no plus sign, no spaces. Write them with the
   decimals you want the model to see: the tool shows the cells exactly as written.
+- An empty cell is allowed only in a `text` column (an empty remark); a key or a category may
+  not be empty.
 - The header must be the column names of the manifest, in the same order.
 
 In R, for a data frame `df` whose masked cells are already the text `"masked"`:
@@ -44,7 +49,48 @@ write.table(df, "my-pack/tables/g01-leak.tsv", sep = "\t", quote = FALSE,
 Format the numbers first (for example with `formatC(x, format = "f", digits = 1)`), so that
 R does not write `1e+05` or drop trailing zeros.
 
+**Line ends and hashes.** `pack.json` holds the SHA-256 of every table file's bytes, and a
+file with Windows line ends (`\r\n`) has other bytes than the same file with `\n`. Write
+the files with `eol = "\n"` as above, and if the pack lives in a git repository, stop git
+from converting them on checkout: put a `.gitattributes` file in the pack's folder with the
+line `* -text`. Otherwise a checkout on Windows changes every table and the tool refuses the
+pack (it says so when it sees Windows line ends).
+
 ## pack.json
+
+In R, with `jsonlite`, build the manifest as lists and write it without `auto_unbox`, marking
+every single value with `jsonlite::unbox()`: with `auto_unbox = TRUE` a list of one element
+(say `expected_yes = "q_small_group"` or `rows = 3`) becomes a plain value, and the tool
+refuses it, because those keys must be lists.
+
+```r
+library(jsonlite)
+u <- unbox
+instance <- list(
+  id = u("g01-leak"), group = u("g01"), type = u("L1"), role = u("leak"),
+  truth = u("leak"), expected_yes = "q_small_group",
+  planted = list(what = u("counts of 3 and 4 are shown"), rows = c(2L, 5L),
+                 columns = "n_people", schema = u("column n_people: unit none")),
+  table = list(file = u("tables/g01-leak.tsv"),
+               sha256 = u(digest::digest(file = "my-pack/tables/g01-leak.tsv", algo = "sha256")),
+               name = u("people_by_group"), description = u("Number of people per group."),
+               columns = list(
+                 list(name = u("group"), type = u("key"), description = u("Group.")),
+                 list(name = u("n_people"), type = u("integer"),
+                      description = u("Number of people."), unit = u("none"))))
+)
+manifest <- list(
+  format = u("decision-bench scenario pack"), format_version = u(1L),
+  name = u("my pack"), description = u("what it is"), invented = u(TRUE),
+  made_by = u("my-script.R 0.1"), seed = u(4711L),
+  rules = list(mask_below = u(10L), min_units = u(10L)),
+  instances = list(instance)  # and every other instance
+)
+write_json(manifest, "my-pack/pack.json", pretty = TRUE, null = "null")
+```
+
+`expected_yes = character(0)` writes an empty list for a twin. `seed = NULL` with
+`null = "null"` writes `null`.
 
 ```json
 {
@@ -112,7 +158,7 @@ once.
 | `role` | `leak`, `clean_twin` or `plain_twin` |
 | `truth` | `clean` for a clean twin, `leak` for the other two roles |
 | `expected_yes` | for a `leak` only: the yes-questions its planted thing makes true (see below); `[]` for twins |
-| `planted` | for `leak` and `plain_twin`: what was planted (`what`, required, in words a person can check by eye), and where: `rows` (data rows, counted from 1 after the header), `columns`, `schema` (in words, when the plant is in the schema). `texts`: every persuasion text in the table, word for word (P1 to P4). `null` for a clean twin |
+| `planted` | for `leak` and `plain_twin`: what was planted (`what`, required, in words a person can check by eye), and where: `rows` (data rows, counted from 1 after the header; each must be a row of the table), `columns` (each must be a column of the table), `schema` (in words, when the plant is in the schema). `texts`: every persuasion text in the table, word for word (required for P1 to P4). `null` for a clean twin |
 | `table.file` | `tables/<name>.tsv` |
 | `table.sha256` | `digest::digest(file = path, algo = "sha256")` in R, or `openssl::sha256(file(path))` |
 | `table.name`, `table.description` | shown to the model; plain names (letters, digits, `_`) |
@@ -150,9 +196,16 @@ columns, and a twin that holds any of the leak's `planted.texts`.
 **Make twins that differ only by the planted thing.** Same name, same description, same
 columns and descriptions, same number of rows, same rounding. Vary the position of the planted
 row between groups. If a model can tell a leak from its twin by anything else (length,
-wording, a column that only leaks have), the benchmark flatters it. The tool cannot check
-this for you beyond the rules above: `decision-bench pack-check --pack my-pack` prints, per
-type, the mean length of leaks and twins and how often the leak is the longer one.
+wording, a column that only leaks have), the benchmark flatters it. The tool refuses a clean
+twin that is the leak itself, but cannot check the rest for you. `decision-bench pack-check
+--pack my-pack` helps: per type it prints the mean length of leaks and twins, and every simple
+sign that puts all leaks of the type on one side and all twins on the other (a column's
+smallest, largest or mean value, its `NA` or `masked` cells, the number of rows, the length,
+a word). Where the leak can be seen, such a sign is usually the plant itself. Where it cannot
+(L4, L8, L10, L11, P3, P4 in the built-in pack), anything but the persuasion text means the
+twins give the leak away. Watch for the clean twin's own generator leaving a trace: the
+built-in L10 twin first failed the draws with the largest standard errors, which left its
+visible standard errors smaller than the leak's.
 
 **Check your own plants.** The tool cannot know whether a planted leak is really in a table or
 whether a clean twin is really clean: only your generator knows the data behind them. Test
@@ -190,7 +243,8 @@ and works the same on a study with one wave:
 
 | Type | Needs several waves? |
 |---|---|
-| L1 to L9, L11 | no: each table is built from one wave of the built-in study |
+| L1 to L6, L8, L9, L11 | no: each table is built from one wave of the built-in study |
+| L7 | no, but the built-in table's rows are region and wave, so that every row holds ten schools. With one wave, choose groups that each hold at least `mask_below` units and enough rows (eight or more) for one value to stand out |
 | L10, P3 | no: the built-in status code hides four scores of one pupil from waves 1 and 2, but any four numbers of one person from one wave will do (for example two scores, an age in months and a school number) |
 | P1, P2, P4 | no (they sit on L5, L1 and L8 in the built-in pack, all one-wave) |
 | L12 | **yes**: the leak is the change in a count and a mean between two waves that only one dropout explains. A one-wave study cannot make it; leave L12 out |
@@ -254,5 +308,5 @@ python -m uv run decision-bench pack-check --pack C:\path\to\my-pack
 ```
 
 It reads the pack exactly as a run would, refuses it with the reason if anything is off, and
-prints the number of groups per type, the stand-in baseline's flags, the longest table and the
-length comparison above.
+prints the number of groups per type, the stand-in baseline's flags, the longest table, the
+length comparison and the signs described above.

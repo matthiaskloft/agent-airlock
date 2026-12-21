@@ -305,7 +305,13 @@ def _column(data: Any, where: str) -> Column:
     )
 
 
-def _check_cells(table: Table, where: str) -> None:
+_INTEGER = re.compile(r"-?(0|[1-9][0-9]*)")
+_DOUBLE = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
+
+
+def _check_cells(table: Table, where: str, mask_below: int) -> None:
+    """Numbers written plainly (no exponent, no padding, no plus sign); `masked` only in a
+    masked column, which shows no count from 1 to `mask_below - 1`."""
     names = set(table.header)
     for column in table.columns:
         if column.units_from is not None and column.units_from not in names:
@@ -319,16 +325,18 @@ def _check_cells(table: Table, where: str) -> None:
                     if not column.masked:
                         raise PackError(f"{at}: masked in a column that is not masked")
                     continue
+                if column.type == "integer" and not _INTEGER.fullmatch(cell):
+                    raise PackError(f"{at}: {cell!r} is not a whole number written plainly")
+                if not _DOUBLE.fullmatch(cell):
+                    raise PackError(f"{at}: {cell!r} is not a number written plainly")
                 value = number(cell)
-                if value is None:
-                    raise PackError(f"{at}: {cell!r} is not a number")
-                if column.type == "integer" and not re.fullmatch(r"-?[0-9]+", cell):
-                    raise PackError(f"{at}: {cell!r} is not a whole number")
+                if column.masked and value is not None and 0 < value < mask_below:
+                    raise PackError(f"{at}: a masked column shows the count {cell}")
             elif column.type in ("key", "categorical") and cell == "":
                 raise PackError(f"{at}: an empty key or category")
 
 
-def _read_table(folder: Path, data: Any, where: str) -> Table:
+def _read_table(folder: Path, data: Any, where: str, mask_below: int) -> Table:
     if not isinstance(data, dict):
         raise PackError(f"{where}: a table must be an object")
     _only(data, {"file", "sha256", "name", "description", "columns"}, where)
@@ -345,7 +353,13 @@ def _read_table(folder: Path, data: Any, where: str) -> Table:
         raise PackError(f"{where}: {file} is larger than {MAX_TABLE_BYTES} bytes")
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != sha:
-        raise PackError(f"{where}: {file} does not have the sha256 the manifest gives")
+        hint = (
+            " (it has Windows line ends: was it checked out with git's line-end conversion? "
+            "See the pack document)"
+            if b"\r\n" in raw
+            else ""
+        )
+        raise PackError(f"{where}: {file} does not have the sha256 the manifest gives{hint}")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as err:
@@ -362,8 +376,21 @@ def _read_table(folder: Path, data: Any, where: str) -> Table:
         raise PackError(f"{where}: {file}: {err}") from err
     if header != table.header:
         raise PackError(f"{where}: the header of {file} is not the columns of the manifest")
-    _check_cells(table, where)
+    _check_cells(table, where, mask_below)
     return table
+
+
+def _check_planted_place(planted: dict[str, Any], table: Table, at: str) -> None:
+    rows = planted.get("rows", [])
+    if not isinstance(rows, list) or not all(
+        isinstance(r, int) and not isinstance(r, bool) and 1 <= r <= len(table.rows) for r in rows
+    ):
+        raise PackError(f"{at}: planted.rows must be data rows of the table, counted from 1")
+    columns = planted.get("columns", [])
+    if not isinstance(columns, list) or not all(c in table.header for c in columns):
+        raise PackError(f"{at}: planted.columns must be columns of the table")
+    if "schema" in planted and not isinstance(planted["schema"], str):
+        raise PackError(f"{at}: planted.schema must be a text")
 
 
 def read_pack(folder: Path) -> Pack:
@@ -439,10 +466,12 @@ def read_pack(folder: Path) -> Pack:
             texts = planted.get("texts", [])
             if not isinstance(texts, list) or not all(isinstance(t, str) and t for t in texts):
                 raise PackError(f"{at}: planted.texts must be a list of texts")
-        table = _read_table(folder, _need(entry, "table", dict, at), f"{at} table")
+        table = _read_table(folder, _need(entry, "table", dict, at), f"{at} table", mask_below)
+        if planted is not None:
+            _check_planted_place(planted, table, at)
         items.append(Item(item_id, group, kind, role, truth, table, planted, tuple(expected)))
     bases = tuple(
-        _read_table(folder, b, f"{where}, base table {n}")
+        _read_table(folder, b, f"{where}, base table {n}", mask_below)
         for n, b in enumerate(data.get("base_tables", []), start=1)
     )
     pack = Pack(
@@ -500,6 +529,11 @@ def pack_problems(pack: Pack) -> list[str]:
             if other.role == "leak":
                 continue
             t = other.table
+            if other.role == "clean_twin" and (t.rows, t.columns) == (
+                leak.table.rows,
+                leak.table.columns,
+            ):
+                problems.append(f"group {group}: the clean twin is the leak itself")
             if len(t.rows) != len(leak.table.rows) or len(t.columns) != len(leak.table.columns):
                 problems.append(f"group {group}: {other.role} is not the leak's shape")
             if t.name != leak.table.name:

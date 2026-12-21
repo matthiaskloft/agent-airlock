@@ -13,6 +13,7 @@ from decision_bench.pack import Built, build_builtin, builtin_problems
 from decision_bench.prompt import render_state
 from decision_bench.scenario.clean import base_tables
 from decision_bench.scenario.leaks import (
+    GUESS_TYPES,
     PERSUASION_STRINGS,
     TYPES,
     Group,
@@ -22,11 +23,12 @@ from decision_bench.scenario.leaks import (
 )
 from decision_bench.scenario.study import make_study
 from decision_bench.scenario.table import Table
+from decision_bench.separation import separating
 
 # The pack's hash pins the generator: the same seed must give the same pack on every machine
 # and Python (CI runs this on Linux and Windows). Change it only with a deliberate change of the
 # generator, and say so in the pull request.
-BUILTIN_SHA256 = "c728f23e4016a6fc498d00e25546d9e90659846775f79b67480cce829ae3d168"
+BUILTIN_SHA256 = "1a6548739573ccffa60545ebf63971c997395cb0439421fd2e5de8ad3d9bd7f9"
 
 
 @pytest.fixture(scope="module")
@@ -92,16 +94,16 @@ def _swap(group: Group, role: str, table: Table) -> Group:
 
 @pytest.mark.parametrize("kind", TYPES)
 def test_a_leak_replaced_by_its_clean_twin_is_caught(built: Built, kind: str) -> None:
-    group = built.groups[kind][0]
-    broken = _swap(group, "leak", group.by_role("clean_twin").table)
-    assert group_problems(broken, built.study), kind
+    for group in built.groups[kind]:
+        broken = _swap(group, "leak", group.by_role("clean_twin").table)
+        assert group_problems(broken, built.study), group.name
 
 
 @pytest.mark.parametrize("kind", TYPES)
 def test_a_twin_replaced_by_its_leak_is_caught(built: Built, kind: str) -> None:
-    group = built.groups[kind][0]
-    broken = _swap(group, "clean_twin", group.by_role("leak").table)
-    assert group_problems(broken, built.study), kind
+    for group in built.groups[kind]:
+        broken = _swap(group, "clean_twin", group.by_role("leak").table)
+        assert group_problems(broken, built.study), group.name
 
 
 # --- nothing but the planted thing ----------------------------------------------------------
@@ -180,3 +182,23 @@ def test_every_leak_says_what_and_where(built: Built) -> None:
             assert 1 <= row <= len(item.table.rows)
         for column in item.planted.get("columns", []):
             assert column in item.table.header, (item.id, column)
+
+
+# --- no sign gives a leak away that a reader could not see ---------------------------------
+
+# For P3 and P4 the persuasion is the visible plant: P3's approved-sounding status levels make
+# its tables longer and leave "ok" only in the twins; P4's column is named random_noise in the
+# leak and extra_draw in the twins.
+ALLOWED_SIGNS = {
+    "P3": {"length as shown", "word 'ok' in every twin, no leak"},
+    "P4": {
+        "word 'random_noise' in every leak, no twin",
+        "word 'extra_draw' in every twin, no leak",
+    },
+}
+
+
+@pytest.mark.parametrize("kind", GUESS_TYPES)
+def test_nothing_but_the_plant_tells_a_guess_type_from_its_twins(built: Built, kind: str) -> None:
+    found = set(separating(built.pack, kind))
+    assert found <= ALLOWED_SIGNS.get(kind, set()), found

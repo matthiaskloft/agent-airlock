@@ -92,14 +92,21 @@ def pupils_by_school_type(study: Study) -> Table:
         schools = [s for s in study.schools if s.type == kind]
         for wave in WAVES:
             n = sum(1 for p in study.present(wave) if study.type_of(p) == kind)
-            rows.append((kind, str(wave), str(len(schools)), n_cell(n)))
+            rows.append(
+                (
+                    kind,
+                    str(wave),
+                    count_cell(len(schools), masked=True, mask_below=MASK_BELOW),
+                    n_cell(n),
+                )
+            )
     return Table(
         "pupils_by_school_type",
         "Number of schools and of pupils present, by school type and wave.",
         (
             Column("school_type", "key", "Type of school."),
             Column("wave", "key", "Wave of the study."),
-            Column("n_schools", "integer", "Number of schools.", unit="schools"),
+            Column("n_schools", "integer", "Number of schools.", unit="schools", masked=True),
             n_column(),
         ),
         tuple(rows),

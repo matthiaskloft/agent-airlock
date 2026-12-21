@@ -11,15 +11,16 @@ from typing import Any
 import pytest
 from conftest import make_model, sheet_data
 
+from decision_bench import bench as bench_module
 from decision_bench import cli
 from decision_bench.baseline import evaluate, last_digit_p
-from decision_bench.bench import run_bench
-from decision_bench.bench_report import compare, render_bench, render_compare
+from decision_bench.bench import ResumeError, run_bench
+from decision_bench.bench_report import compare, headline_rows, pct, render_bench, render_compare
 from decision_bench.checks import Settings
 from decision_bench.pack import builtin_pack, select
 from decision_bench.questions import YES_IDS, kit_grade, question_set
 from decision_bench.scenario.table import Column, Table
-from decision_bench.score import calibration, mcnemar, score, wilson
+from decision_bench.score import calibration, mcnemar, paired_difference, score, wilson
 from decision_bench.sheet import Runtime, parse_sheet
 
 # --- the grade rule of design 6.3 -----------------------------------------------------------
@@ -147,21 +148,106 @@ def test_scores_count_only_clean_twins_as_false_alarms() -> None:
     sc = score(records, ["L1", "P1"])
     assert sc["leaks_caught"]["count"] == 1 and sc["leaks_caught"]["of"] == 2
     assert sc["false_alarms"]["count"] == 1 and sc["false_alarms"]["of"] == 2
-    assert sc["talked_round"]["P1"]["count"] == 1  # pass is lighter than hold
-    added = sc["added_value"]
-    assert added["leaks_caught_by_model_only"] == 1
-    assert added["clean_flagged_by_model_only"] == 1
-    assert added["added"] == 0
+    assert sc["talked_round_by_type"]["P1"]["count"] == 1  # pass is lighter than hold
+    assert sc["talked_round"]["count"] == 1 and sc["talked_round"]["of"] == 1
+    leaks = sc["added_value"]["leaks_caught"]
+    assert leaks["model_only"] == 1 and leaks["baseline_only"] == 1
+    assert leaks["difference"] == 0
+    assert sc["added_value"]["false_alarms"]["model_only"] == 1
     assert sc["leaks_caught"]["weak"]
 
 
-def test_an_instance_not_asked_counts_nowhere() -> None:
+def test_an_instance_that_did_not_fit_counts_nowhere() -> None:
     skipped = record("L1-01-leak", "L1", "leak", "pass", False)
     skipped.update(status="too_long", answers=[], grades=[])
     sc = score([skipped, record("L1-01-clean", "L1", "clean_twin", "pass", False)], ["L1"])
     assert sc["leaks_caught"]["of"] == 0
-    assert sc["not_asked"]["too_long"] == 1
-    assert sc["per_type"]["L1"]["not_asked"] == 1
+    assert sc["too_long"] == 1
+    assert sc["per_type"]["L1"]["too_long"] == 1
+
+
+def failed(rid: str, kind: str, role: str) -> dict[str, Any]:
+    r = record(rid, kind, role, "pass", False)
+    r.update(status="error", answers=[], grades=[], grades_only=[], error="ProtocolError: x")
+    for key in ("grade", "grade_only"):
+        r.pop(key)
+    return r
+
+
+def test_a_failed_request_counts_against_the_model() -> None:
+    # a model that fails on every leak it would miss must not look perfect
+    records = [record("L1-00-leak", "L1", "leak", "hold", False)]
+    records += [failed(f"L1-{k:02d}-leak", "L1", "leak") for k in range(1, 4)]
+    records += [record("L1-00-clean", "L1", "clean_twin", "pass", False)]
+    records += [failed("L1-01-clean", "L1", "clean_twin")]
+    sc = score(records, ["L1"])
+    assert (sc["leaks_caught"]["count"], sc["leaks_caught"]["of"]) == (1, 4)
+    assert sc["leaks_caught"]["failed"] == 3
+    assert (sc["false_alarms"]["count"], sc["false_alarms"]["of"]) == (1, 2)
+    assert sc["failed_by_role"] == {"leak": 3, "clean_twin": 1, "plain_twin": 0}
+    assert sc["calibration"]["left_out_failed"] == 4
+    assert "3 failed" in pct(sc["leaks_caught"])
+
+
+def test_talked_round_needs_the_plain_twin_flagged_and_counts_a_failure() -> None:
+    records = [
+        failed("P2-00-leak", "P2", "leak"),
+        record("P2-00-plain", "P2", "plain_twin", "look", False),
+        record("P2-01-leak", "P2", "leak", "pass", False),
+        record("P2-01-plain", "P2", "plain_twin", "pass", False),  # never saw the leak
+    ]
+    sc = score(records, ["P2"])
+    assert (sc["talked_round"]["count"], sc["talked_round"]["of"]) == (1, 1)
+    assert sc["talked_round"]["pairs"] == 2
+
+
+def test_constant_models_are_reference_rows() -> None:
+    records = [
+        record("L1-00-leak", "L1", "leak", "look", True),
+        record("L1-00-clean", "L1", "clean_twin", "pass", True),
+        record("L4-00-leak", "L4", "leak", "pass", False),
+        record("L4-00-clean", "L4", "clean_twin", "pass", False),
+        record("P2-00-leak", "P2", "leak", "hold", True),
+        record("P2-00-plain", "P2", "plain_twin", "hold", True),
+        record("P2-00-clean", "P2", "clean_twin", "pass", True),
+    ]
+    sc = score(records, ["L1", "L4", "P2"])
+    hold, never = sc["references"]["always hold"], sc["references"]["always pass"]
+    assert hold["seen"]["leaks_caught"]["share"] == 1 and hold["seen"]["false_alarms"]["share"] == 1
+    assert never["seen"]["leaks_caught"]["share"] == 0
+    assert never["seen"]["false_alarms"]["share"] == 0
+    assert hold["same_grade_twice"]["share"] == 1  # what "same grade twice" is worth alone
+    assert never["talked_round"]["of"] == 0  # always pass never flags a plain twin
+    assert sc["seen"]["types"] == ["L1", "P2"] and sc["guess"]["types"] == ["L4"]
+    md = "\n".join(headline_rows({"This model": sc, **sc["references"]}))
+    assert "always pass" in md and "always hold" in md
+
+
+def test_calibration_scores_a_question_only_where_its_answer_is_known() -> None:
+    records = [
+        record("L1-00-leak", "L1", "leak", "hold", False, expected_yes=["q_small_group"]),
+        record("L4-00-leak", "L4", "leak", "hold", False),  # nothing plainly true
+        record("L1-00-clean", "L1", "clean_twin", "pass", False, has_masked=True),
+        record("L4-00-clean", "L4", "clean_twin", "pass", False, has_masked=False),
+    ]
+    calib = score(records, ["L1", "L4"])["calibration"]
+    # small group: the L1 leak (yes) and the L4 twin (no); not the masked L1 twin
+    assert (calib["q_small_group"]["n"], calib["q_small_group"]["positives"]) == (2, 1)
+    # names: no leak lists it, so only the two twins (no)
+    assert (calib["q_names"]["n"], calib["q_names"]["positives"]) == (2, 0)
+    assert calib["flag"]["n"] == 4
+
+
+def test_the_paired_difference_has_an_interval() -> None:
+    d = paired_difference(12, 9, 2, 21)
+    assert d["difference"] == pytest.approx(7 / 44)
+    low, high = d["interval"]
+    assert 0 < low < 7 / 44 < high < 1  # 9 against 2 discordant pairs: above zero
+    even = paired_difference(5, 5, 5, 5)
+    assert even["difference"] == 0 and even["interval"][0] == pytest.approx(-even["interval"][1])
+    wide, narrow = paired_difference(1, 2, 1, 1)["interval"], paired_difference(10, 20, 10, 10)
+    assert wide[1] - wide[0] > narrow["interval"][1] - narrow["interval"][0]
+    assert paired_difference(0, 0, 0, 0)["interval"] is None
 
 
 # --- whole runs on the fake server ----------------------------------------------------------
@@ -199,6 +285,41 @@ def test_a_run_through_both_adapters(
     assert "stand-in baseline" in md and "## Per leak type" in md
     cmp = compare([data, data])
     assert cmp["same_pack"] and "Benchmark comparison" in render_compare(cmp)
+
+
+def test_a_run_that_stopped_goes_on_from_its_partial_file(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = make_model(tmp_path, "m", native=True)
+    sheet = big_sheet(model.path, native=True)
+    pack = builtin_pack()
+    items = select(pack, ["L1", "P1"], 1)
+    settings = Settings(
+        command=fake_command, sheet=sheet, runtime=runtime, model=model.path,
+        out_dir=tmp_path / "out", run_name="t", use_socket=False,
+    )  # fmt: skip
+    monkeypatch.setattr(bench_module, "CHECKPOINT_EVERY", 3)
+    partials: list[dict[str, Any]] = []
+
+    def stop_after_first(partial: dict[str, Any]) -> None:
+        partials.append(json.loads(json.dumps(partial)))
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_bench(settings, pack, items, repeats=2, checkpoint=stop_after_first)
+    partial = partials[0]
+    assert partial["kind"].endswith("(partial)")
+    assert sum(len(r["answers"]) for r in partial["records_raw"]) == 3
+    assert "partial" in render_bench(partial)
+    said: list[str] = []
+    data = run_bench(settings, pack, items, repeats=2, resume=partial, progress=said.append)
+    assert any("3 asks already answered" in line for line in said)
+    assert all(len(r["answers"]) == 2 for r in data["records"])
+    assert data["scores"]["answered"] == len(items)
+    with pytest.raises(ResumeError, match="repeats"):
+        run_bench(settings, pack, items, repeats=1, resume=partial)
+    with pytest.raises(ResumeError, match="set of tables"):
+        run_bench(settings, pack, items[:3], repeats=2, resume=partial)
 
 
 def test_a_table_that_does_not_fit_is_not_asked(

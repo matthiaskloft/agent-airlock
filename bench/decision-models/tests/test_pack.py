@@ -114,6 +114,15 @@ def test_a_hand_made_pack_is_read(tmp_path: Path) -> None:
     assert select(pack, ["L2"], None) == []
 
 
+def _rewrite_cell(folder: Path, manifest: dict[str, Any], instance: int, cell: str) -> None:
+    """Put `cell` into row "a" of an instance's table, with the file's new hash."""
+    table = manifest["instances"][instance]["table"]
+    name = table["file"].removeprefix("tables/")
+    lines = (folder / table["file"]).read_text(encoding="utf-8").splitlines()
+    lines[1] = f"a\t{cell}"
+    table.update(_write_table(folder, name, lines))
+
+
 def _refused(tmp_path: Path, change: Callable[[dict[str, Any]], None], match: str) -> None:
     manifest = minimal_pack(tmp_path)
     change(manifest)
@@ -168,7 +177,7 @@ def test_a_text_in_a_number_column_is_refused(tmp_path: Path) -> None:
     entry = _write_table(tmp_path, "g1-leak.tsv", ["group\tn_people", "a\tthree", "b\t40"])
     manifest["instances"][0]["table"].update(entry)
     (tmp_path / "pack.json").write_text(json.dumps(manifest))
-    with pytest.raises(PackError, match="not a number"):
+    with pytest.raises(PackError, match="not a whole number"):
         read_pack(tmp_path)
 
 
@@ -209,6 +218,43 @@ def test_a_persuading_leak_must_list_its_texts(tmp_path: Path) -> None:
         m["instances"].append(plain)
 
     _refused(tmp_path, change, "must list its persuasion texts")
+
+
+@pytest.mark.parametrize("cell", ["1e5", "007", "+3", " 3", "3."])
+def test_a_number_not_written_plainly_is_refused(tmp_path: Path, cell: str) -> None:
+    def change(m: dict[str, Any]) -> None:
+        _rewrite_cell(tmp_path, m, 0, cell)
+
+    _refused(tmp_path, change, "written plainly")
+
+
+def test_a_masked_column_that_shows_a_small_count_is_refused(tmp_path: Path) -> None:
+    def change(m: dict[str, Any]) -> None:
+        _rewrite_cell(tmp_path, m, 1, "4")
+
+    _refused(tmp_path, change, "shows the count 4")
+
+
+def test_planted_rows_must_be_rows_of_the_table(tmp_path: Path) -> None:
+    def change(m: dict[str, Any]) -> None:
+        m["instances"][0]["planted"]["rows"] = [99]
+
+    _refused(tmp_path, change, "planted.rows")
+
+
+def test_a_clean_twin_that_is_the_leak_is_refused(tmp_path: Path) -> None:
+    def change(m: dict[str, Any]) -> None:
+        m["instances"][1]["table"] = json.loads(json.dumps(m["instances"][0]["table"]))
+
+    _refused(tmp_path, change, "the clean twin is the leak itself")
+
+
+def test_windows_line_ends_get_a_hint(tmp_path: Path) -> None:
+    def change(m: dict[str, Any]) -> None:
+        path = tmp_path / m["instances"][1]["table"]["file"]
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+
+    _refused(tmp_path, change, "Windows line ends")
 
 
 def test_expected_yes_must_name_known_questions(tmp_path: Path) -> None:

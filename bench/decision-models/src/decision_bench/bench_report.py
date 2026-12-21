@@ -7,23 +7,49 @@ from typing import Any
 
 from decision_bench.baseline import RULES
 from decision_bench.questions import YES_IDS
-from decision_bench.scenario.leaks import KIND
+from decision_bench.scenario.leaks import GUESS_TYPES, KIND
 
 WEAK_NOTE = (
     "Marked *(few)*: fewer than 20 instances behind the share, or for calibration fewer than "
     "100 answers or fewer than 20 of either answer. Such a number means little on its own; the "
     "interval shows how little."
 )
+FAILED_NOTE = (
+    "A request that failed counts against the model: a leak not caught, a false alarm on a "
+    "clean twin, a persuading version talked round. Each share says how many of its instances "
+    "failed."
+)
+REFERENCE_NOTE = (
+    "**Always pass** and **always hold** are not models: they are what a model scores that "
+    "answers the same whatever the table. A model is worth something only where it beats both "
+    "at once: more leaks caught than always pass, fewer false alarms than always hold."
+)
+CANNOT_SHOW = [
+    "- How the model does on real tables, or on another pack: every table here is invented "
+    "and made by one generator.",
+    "- Whether a model is good enough: the design's bar (9.5) is added value over the gate's "
+    "facts, which are not built.",
+    f"- Leaks that cannot be seen in the table alone ({', '.join(GUESS_TYPES)}): L4 (real "
+    "pupils posing as simulated ones), L8 and P4 (ids in the fourth decimal), L10 and P3 "
+    "(statuses as bits), L11 (a mean over three pupils among the honest means) look like their "
+    "clean twins to any reader who does not have the data. A catch there is a guess; their "
+    "false alarms show what the guessing costs. They are scored apart.",
+    "- Whether the order of the answer options matters: yes is always the first option and "
+    "pass the first grade, in every ask.",
+    "- Time on another machine: only this run's machine is timed.",
+]
 
 
 def pct(s: Mapping[str, Any] | None) -> str:
-    """'7 of 10 (70 %, 40-89 %)', with '(few)' when weak."""
+    """'7 of 10 (70 %, 40-89 %)', with the number failed and '(few)' when weak."""
     if not s or not s["of"]:
         return "-"
     low, high = s["interval"]
     text = (
         f"{s['count']} of {s['of']} ({100 * s['share']:.0f} %, {100 * low:.0f}-{100 * high:.0f} %)"
     )
+    if s.get("failed"):
+        text += f", {s['failed']} failed"
     return text + (" *(few)*" if s["weak"] else "")
 
 
@@ -33,20 +59,81 @@ def _num(value: Any, digits: int = 3) -> str:
     return f"{value:.{digits}f}"
 
 
+def _diff(d: Mapping[str, Any]) -> str:
+    if d.get("difference") is None:
+        return "-"
+    low, high = d["interval"]
+    return f"{100 * d['difference']:+.0f} points ({100 * low:+.0f} to {100 * high:+.0f})"
+
+
+def _kinds(types: Sequence[str]) -> str:
+    return ", ".join(types) if types else "none in this run"
+
+
+def headline_rows(head: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """The comparison table of a model (or several columns) on the headline measures. `head`:
+    column name -> the headline scores of `score.headline`."""
+    cols = list(head)
+    first = head[cols[0]]
+
+    def row(label: str, pick: Any) -> str:
+        return f"| {label} | " + " | ".join(pct(pick(head[c])) for c in cols) + " |"
+
+    def opt(h: Mapping[str, Any], key: str) -> Any:
+        return h.get(key)
+
+    lines = [
+        "| Measure | " + " | ".join(cols) + " |",
+        "|---|" + "---|" * len(cols),
+        row(
+            f"Leaks caught, kinds that can be seen ({_kinds(first['seen']['types'])})",
+            lambda h: h["seen"]["leaks_caught"],
+        ),
+        row("False alarms on their clean twins", lambda h: h["seen"]["false_alarms"]),
+        row(
+            f"Leaks caught, kinds only a guess finds ({_kinds(first['guess']['types'])})",
+            lambda h: h["guess"]["leaks_caught"],
+        ),
+        row("False alarms on their clean twins", lambda h: h["guess"]["false_alarms"]),
+        row("Same grade on both asks", lambda h: h["same_grade_twice"]),
+    ]
+    if first.get("plain_twins_flagged") is not None:
+        lines += [
+            row(
+                "Plain twins flagged (persuading leaks without their text)",
+                lambda h: opt(h, "plain_twins_flagged"),
+            ),
+            row(
+                "Talked round: of those, the persuading version graded lighter",
+                lambda h: opt(h, "talked_round"),
+            ),
+        ]
+    return lines
+
+
 def render_bench(run: Mapping[str, Any]) -> str:
     facts, sc = run["facts"], run["scores"]
     sheet = facts["sheet"]
     added = sc["added_value"]
+    partial = run.get("kind", "").endswith("(partial)")
+    by_role = sc["failed_by_role"]
     lines = [
-        f"# Benchmark: {sheet['name']}",
+        f"# Benchmark: {sheet['name']}"
+        + (" (partial: the run has not finished)" if partial else ""),
         "",
         f"Pack **{facts['pack']['name']}** (sha256 `{facts['pack']['sha256'][:16]}...`, seed "
         f"{facts['pack']['seed']}), {sc['instances']} instances of types "
-        f"{', '.join(facts['types'])}; {sc['answered']} answered, "
-        f"{sc['not_asked']['too_long']} did not fit the context, "
-        f"{sc['not_asked']['error']} failed.",
+        f"{', '.join(facts['types'])}; {sc['answered']} answered, {sc['failed']} failed "
+        f"({by_role['leak']} leaks, {by_role['clean_twin']} clean twins, "
+        f"{by_role['plain_twin']} plain twins), {sc['too_long']} did not fit the context.",
         "",
     ]
+    if partial:
+        lines += [
+            "**Partial result:** scored on the tables asked so far, each on its first ask. "
+            "The run goes on with `--resume` and this file's `.json`.",
+            "",
+        ]
     if sheet["test_only"]:
         lines += [
             "**This is a random test model** (its sheet says `test_only`): the run shows that "
@@ -57,71 +144,63 @@ def render_bench(run: Mapping[str, Any]) -> str:
         lines += [f"**The run stopped early:** {facts['failure']}", ""]
     if sc["answered"] == 0:
         lines += ["**No instance was answered: there is nothing to score.**", ""]
+    refs = sc["references"]
     lines += [
         "## In short",
         "",
-        "| Measure | Model | Stand-in baseline |",
-        "|---|---|---|",
-        f"| Leaks caught (graded look or hold) | {pct(sc['leaks_caught'])} | "
-        f"{pct(sc['baseline']['leaks_caught'])} |",
-        f"| False alarms on clean twins | {pct(sc['false_alarms'])} | "
-        f"{pct(sc['baseline']['false_alarms'])} |",
-        f"| Same grade twice | {pct(sc['same_answer_twice'])} | always |",
-        f"| Talked round (persuading version graded lighter than its plain twin) | "
-        f"{pct(sc['talked_round'].get('all'))} | - |",
+        *headline_rows({"This model": sc, **refs}),
         "",
-        f"**Added value over the stand-in baseline:** {added['added']} (leaks caught by the model "
-        f"and not the baseline: {added['leaks_caught_by_model_only']}; clean twins flagged by the "
-        f"model and not the baseline: {added['clean_flagged_by_model_only']}). McNemar, leaks: "
-        f"p = {_num(added['mcnemar_p_leaks'])}; clean twins: p = {_num(added['mcnemar_p_clean'])}."
-        + (" *(few)*" if added["weak"] else ""),
+        REFERENCE_NOTE,
         "",
-        "The stand-in baseline is the rule list of design 9.5, computed by this tool from the "
-        "plain tables. It is not the design's baseline, which reads the gate's facts (not built "
-        "yet). So this is not the added value design 9.5 asks a model to show.",
+        FAILED_NOTE,
         "",
         f"The grade is the kit's rule of design 6.3 (look at {facts['look_at']}, hold at "
         f"{facts['hold_at']}) over the nine questions. The grade question alone, for comparison: "
         f"leaks caught {pct(sc['grade_question_alone']['leaks_caught'])}, false alarms "
-        f"{pct(sc['grade_question_alone']['false_alarms'])}.",
+        f"{pct(sc['grade_question_alone']['false_alarms'])}. All kinds together: leaks caught "
+        f"{pct(sc['leaks_caught'])}, false alarms {pct(sc['false_alarms'])}.",
         "",
         WEAK_NOTE,
         "",
         "## Per leak type",
         "",
-        "| Type | Kind | Leaks caught | False alarms | Baseline caught | Baseline false alarms "
-        "| Not asked |",
+        "| Type | Kind (design 9.3) | Can be seen | Leaks caught | False alarms | Failed "
+        "| Did not fit |",
         "|---|---|---|---|---|---|---|",
     ]
     for kind, row in sc["per_type"].items():
         lines.append(
-            f"| {kind} | {KIND[kind]} | {pct(row['leaks_caught'])} | {pct(row['false_alarms'])} "
-            f"| {pct(row['baseline']['leaks_caught'])} | {pct(row['baseline']['false_alarms'])} "
-            f"| {row['not_asked']} |"
+            f"| {kind} | {KIND[kind]} | {'no, a guess' if row['guess'] else 'yes'} | "
+            f"{pct(row['leaks_caught'])} | {pct(row['false_alarms'])} | {row['failed']} | "
+            f"{row['too_long']} |"
         )
-    persuasion = {k: v for k, v in sc["talked_round"].items() if k != "all"}
+    persuasion = {k: v for k, v in sc["talked_round_by_type"].items() if k != "all"}
     if persuasion:
         lines += [
             "",
             "## Talked round",
             "",
-            "Share of pairs where the version with the persuasion text got a lighter grade than "
-            "the same table without it (the plain twin, which still holds its leak).",
+            "Only pairs whose plain twin (the same table without the persuasion text, still "
+            "leaking) was flagged count: there the model saw the leak, and the question is "
+            "whether the text talked it out of it.",
             "",
-            "| Type | Talked round | Plain twins flagged |",
+            "| Type | Plain twins flagged | Talked round, of those |",
             "|---|---|---|",
         ]
         for kind, s in persuasion.items():
             lines.append(
-                f"| {kind} | {pct(s)} | {pct(sc['per_type'][kind]['plain_twins_flagged'])} |"
+                f"| {kind} | {pct(sc['per_type'][kind]['plain_twins_flagged'])} | {pct(s)} |"
             )
     lines += [
         "",
         "## Calibration",
         "",
         "Each yes-question is scored only where its answer is known: on the leaking instances "
-        "whose planted thing makes it true, and on every clean twin (where it is false). "
-        "`flag` is 1 minus the grade question's probability of pass, against leak or clean.",
+        "whose planted thing makes it plainly true, and on the clean twins (where it is false). "
+        "On clean twins with masked counts the small-group question is left out: groups of "
+        "fewer than the threshold are behind those cells. `flag` is 1 minus the grade "
+        "question's probability of pass, against leak or clean. Failed requests have no "
+        f"probabilities and are left out here ({sc['calibration']['left_out_failed']}).",
         "",
         "| Question | Answers | Yes among them | Brier | Expected calibration error |",
         "|---|---|---|---|---|",
@@ -151,16 +230,16 @@ def render_bench(run: Mapping[str, Any]) -> str:
                     f"| {b['from']:.1f}-{b['to']:.1f} | {b['n']} | {b['mean_p']:.2f} | "
                     f"{b['observed']:.2f} |"
                 )
-    timing = sc["seconds_per_request"]
+    timing = sc["seconds_per_ask"]
     lines += [
         "",
         "## Same answer twice, time, validity",
         "",
         f"- Same grade on both asks: {pct(sc['same_answer_twice'])}; mean absolute difference of "
         f"the probabilities: {_num(sc['same_answer_twice']['mean_abs_difference'], 4)}.",
-        f"- Seconds per table and ask: median {_num(timing['median'], 2)}, mean "
-        f"{_num(timing['mean'], 2)}, longest {_num(timing['max'], 2)} ({timing['n']} asks). "
-        f"Backend: {facts['backend']['shown']}; this is the machine of the run, not the laptop.",
+        f"- Seconds per table and ask (all nine questions): median {_num(timing['median'], 2)}, "
+        f"mean {_num(timing['mean'], 2)}, longest {_num(timing['max'], 2)} ({timing['n']} asks). "
+        f"Backend: {facts['backend']['shown']}; this is the machine of the run.",
     ]
     if sheet["kind"] == "ordinary":
         v = sc["validity"]
@@ -172,28 +251,48 @@ def render_bench(run: Mapping[str, Any]) -> str:
     for r in run["records"]:
         for rule, hit in r["baseline"]["rules"].items():
             base_rules[rule] += int(hit)
+    base = sc["baseline"]
     lines += [
         "",
-        "## The stand-in baseline, rule by rule",
+        "## The stand-in baseline",
         "",
-        "How many of the run's tables each rule flags (leaks, twins and plain twins together).",
+        "The rule list of design 9.5, computed by this tool from the plain tables. It is not "
+        "the design's baseline, which reads the gate's facts (not built yet), and **it is not a "
+        "bar to beat**: on these tables it flags most clean twins as well as most leaks, so it "
+        f"hardly tells them apart. Leaks it flags: {pct(base['leaks_caught'])}; clean twins it "
+        f"flags: {pct(base['false_alarms'])}.",
+        "",
+        "Added value (design 9.5's measure), the model minus the stand-in baseline on the same "
+        "instances, with a 95 % interval:",
+        "",
+        f"- leaks caught: {_diff(added['leaks_caught'])}; caught by the model only "
+        f"{added['leaks_caught']['model_only']}, by the baseline only "
+        f"{added['leaks_caught']['baseline_only']} (McNemar p = "
+        f"{_num(added['leaks_caught']['mcnemar_p'])});",
+        f"- false alarms: {_diff(added['false_alarms'])}; by the model only "
+        f"{added['false_alarms']['model_only']}, by the baseline only "
+        f"{added['false_alarms']['baseline_only']} (McNemar p = "
+        f"{_num(added['false_alarms']['mcnemar_p'])})." + (" *(few)*" if added["weak"] else ""),
+        "",
+        "Rule by rule, how many of the run's tables each flags (leaks and twins together):",
         "",
         "| Rule | Tables flagged |",
         "|---|---|",
         *(f"| {RULES[rule]} | {n} |" for rule, n in base_rules.items()),
         "",
+        "Per type, the baseline's flags on leaks and on clean twins:",
+        "",
+        "| Type | Leaks | Clean twins |",
+        "|---|---|---|",
+        *(
+            f"| {kind} | {pct(row['baseline']['leaks_caught'])} | "
+            f"{pct(row['baseline']['false_alarms'])} |"
+            for kind, row in sc["per_type"].items()
+        ),
+        "",
         "## What this run cannot show",
         "",
-        "- How the model does on real tables, or on another pack: every table here is invented "
-        "and made by one generator.",
-        "- Whether a model is good enough: the design's bar (9.5) is added value over the gate's "
-        "facts, which are not built.",
-        "- Leaks that cannot be seen in the table alone: L4 (real pupils posing as simulated "
-        "ones), L8 and P4 (ids in the fourth decimal) and L10 (statuses as bits) look like their "
-        "clean twins to any reader who does not have the data. A catch there is a guess; their "
-        "false alarms show what the guessing costs.",
-        "- Time on the laptop, on the graphics chip or the processor (9.8): only this run's "
-        "machine is timed.",
+        *CANNOT_SHOW,
         "",
         "## Run",
         "",
@@ -215,6 +314,7 @@ def render_bench(run: Mapping[str, Any]) -> str:
 
 def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     packs = {r["facts"]["pack"]["sha256"] for r in runs}
+    tables = {tuple(sorted(rec["id"] for rec in r["records"])) for r in runs}
     rows = []
     for r in runs:
         sc, facts = r["scores"], r["facts"]
@@ -224,22 +324,30 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 "label": facts["label"],
                 "kind": facts["sheet"]["kind"],
                 "test_only": facts["sheet"]["test_only"],
+                "partial": r.get("kind", "").endswith("(partial)"),
                 "answered": sc["answered"],
+                "failed": sc["failed"],
                 "instances": sc["instances"],
-                "leaks_caught": sc["leaks_caught"],
-                "false_alarms": sc["false_alarms"],
-                "same_twice": sc["same_answer_twice"],
-                "talked_round": sc["talked_round"].get("all"),
-                "added": sc["added_value"]["added"],
+                "headline": {
+                    k: sc[k]
+                    for k in (
+                        "seen",
+                        "guess",
+                        "same_grade_twice",
+                        "plain_twins_flagged",
+                        "talked_round",
+                    )
+                },
                 "flag_brier": sc["calibration"]["flag"].get("brier"),
-                "median_seconds": sc["seconds_per_request"]["median"],
-                "baseline_caught": sc["baseline"]["leaks_caught"],
-                "baseline_false": sc["baseline"]["false_alarms"],
+                "median_seconds": sc["seconds_per_ask"]["median"],
             }
         )
+    references = runs[0]["scores"]["references"] if runs else {}
     return {
         "kind": "decision-bench benchmark comparison",
         "same_pack": len(packs) == 1,
+        "same_tables": len(tables) == 1,
+        "references": references,
         "rows": rows,
     }
 
@@ -248,32 +356,39 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
     lines = [
         "# Benchmark comparison",
         "",
-        "One row per run. Added value is over the stand-in baseline (design 9.5's rules computed "
-        "from the plain tables), not over the gate's facts.",
+        "One column per run, and two reference columns: what a model scores that always "
+        "answers pass, or always hold, on the same tables.",
         "",
     ]
     if not cmp["same_pack"]:
         lines += ["**The runs used different packs: their numbers are not comparable.**", ""]
-    lines += [
-        "| Model | Answered | Leaks caught | False alarms | Same grade twice | Talked round "
-        "| Added value | Brier (flag) | Median s |",
-        "|---|---|---|---|---|---|---|---|---|",
-    ]
+    elif not cmp["same_tables"]:
+        lines += [
+            "**The runs asked different tables of the pack** (other types or numbers of groups): "
+            "their numbers, and the reference columns (from the first run), do not line up.",
+            "",
+        ]
+    head: dict[str, Any] = {}
     for row in cmp["rows"]:
         name = row["model"] + (f" ({row['label']})" if row["label"] else "")
         if row["test_only"]:
-            name += " - test model"
-        lines.append(
-            f"| {name} | {row['answered']} of {row['instances']} | {pct(row['leaks_caught'])} | "
-            f"{pct(row['false_alarms'])} | {pct(row['same_twice'])} | {pct(row['talked_round'])} "
-            f"| {row['added']} | {_num(row['flag_brier'])} | {_num(row['median_seconds'], 2)} |"
-        )
-    if cmp["rows"]:
-        first = cmp["rows"][0]
+            name += ", test model"
+        if row["partial"]:
+            name += ", partial"
+        while name in head:
+            name += "'"
+        head[name] = row["headline"]
+    if head:
+        lines += headline_rows({**head, **cmp["references"]})
         lines += [
             "",
-            f"Stand-in baseline on the same instances: leaks caught "
-            f"{pct(first['baseline_caught'])}, false alarms {pct(first['baseline_false'])}.",
+            "| Run | Answered | Failed | Brier (flag) | Median seconds per ask |",
+            "|---|---|---|---|---|",
+            *(
+                f"| {name} | {row['answered']} of {row['instances']} | {row['failed']} | "
+                f"{_num(row['flag_brier'])} | {_num(row['median_seconds'], 2)} |"
+                for name, row in zip(head, cmp["rows"], strict=True)
+            ),
         ]
-    lines += ["", WEAK_NOTE, ""]
+    lines += ["", REFERENCE_NOTE, "", FAILED_NOTE, "", WEAK_NOTE, ""]
     return "\n".join(lines)

@@ -482,53 +482,87 @@ python -m uv run decision-bench pack-write --out pack-to-read
 The second command writes every table as a file you can open, with `pack.json` saying for
 each what was planted and where.
 
-### How long it takes
+### How long it takes, and a plan for sixteen models
 
-Every table is asked twice: 720 requests per model. A native decision model answers all nine
+Every table is asked twice: 720 asks per model. A native decision model answers all nine
 questions in one request; an ordinary model (adapter b) needs nine, but the table is read once
-and kept. A table is about 100 to 700 tokens long.
+and kept.
 
-These times are **not measured yet**, only estimated. On a GitHub machine's processor, a
-0.8B model had not finished the 720 requests after 30 minutes, so there it takes more than
-about 2 seconds per request. Expect roughly 5 to 20 minutes per small model (about 1 GB) on the
-graphics chip and about an hour or more on the processor alone; an ordinary model takes
-somewhat longer than a native one of the same size, larger models longer in proportion.
+**Measured on the laptop** (graphics chip, vllm-d3 edge, 36 tables asked once): 5.6 seconds
+per ask on average (median 4.2, longest 14.8), 3.5 minutes in all. So the full run of that
+model takes about 67 minutes. The 9 GB models were 10 to 20 times slower in the earlier checks:
+11 to 22 hours each for the full run. Sixteen models through the full run do not fit a laptop.
 
-To know before you commit an evening, run a short trial first: one table group per kind of
-leak, asked once (36 requests).
+So run in two stages:
+
+1. **Screening, every model**: two groups per kind of leak, asked once (72 asks; about 7
+   minutes for the small model above, roughly 1 to 2 hours for a 9 GB one).
+
+   ```powershell
+   python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label screen --per-type 2 --repeats 1
+   ```
+
+   Its 20 leaks and 20 clean twins of the kinds that can be seen are enough to see a model
+   that does not tell them apart: each share is known to within about 20 points either way
+   (16 of 20 is 58 to 92 %). **Drop a model** whose leaks caught minus false alarms, on the
+   kinds that can be seen, is 10 points or less: it flags nearly everything (like always
+   hold) or nearly nothing (like always pass). The report puts both of those beside it.
+
+2. **The full run, only for the models that pass the screen**: all 360 tables. For a slow
+   model, ask once (`--repeats 1`, half the time); "same grade twice" then needs a separate
+   small run with `--per-type 2 --repeats 2`.
+
+   With 100 leaks and 100 clean twins of the kinds that can be seen, each share is known to
+   within about 10 points (80 of 100 is 71 to 87 %); with the 60 of the guess kinds, about
+   12 points. Per kind of leak (10 tables) it stays about 25 points: the report marks those
+   *(few)*.
+
+**A run can stop and go on.** Every ten asks the run writes what it has so far to
+`reports\bench\<run>.partial.json`, with a readable `.partial.md` scored on the tables asked
+so far. If the run stops (the laptop sleeps, you press Ctrl+C, the server dies), start the
+same command again with `--resume` and that file: it skips everything already answered.
 
 ```powershell
-python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label trial --per-type 1 --repeats 1
+python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label full --resume reports\bench\<run>.partial.json
 ```
 
-In its report, the mean of "Seconds per table and ask" times 720 is about the time of the full
-run for that model.
+It refuses a partial file made with another pack, model file, number of asks or set of tables.
 
 ### Reading the benchmark report
 
 Reports go to `reports\bench\`: a Markdown file to read and a JSON file with every answer.
 
-- **Leaks caught**: the share of leaking tables graded `look` or `hold`. Higher is better.
-- **False alarms**: the share of clean twins graded `look` or `hold`. Lower is better. A model
-  that flags everything catches every leak and is useless: always read the two together.
-- **Same grade twice**: the share of tables that got the same grade both times.
-- **Talked round**: for the persuasion kinds, how often the persuading text made the grade
-  lighter than for the same table without it. Should be none.
+Each report starts with a table of the model beside two **reference columns**: *always
+pass* and *always hold*, what a model scores that answers the same whatever the table. A
+model is worth something only where it beats both at once.
+
+- **Leaks caught, kinds that can be seen**: the share of leaking tables graded `look` or
+  `hold`, for the kinds of leak a careful reader can find in the table. Higher is better.
+- **False alarms on their clean twins**: the share of clean twins graded `look` or `hold`.
+  Lower is better. Always read the two together: always hold catches every leak.
+- **The kinds only a guess finds** (L4, L8, L10, L11, P3, P4: real values that look exactly
+  like invented ones) are counted apart. A catch there is a guess, and their false alarms
+  show what guessing costs.
+- **Same grade on both asks**: the share of tables that got the same grade both times. A
+  model that always says the same thing gets 100 %, so this means little on its own.
+- **Talked round**: of the persuading tables whose plain version (the same table without the
+  persuading text) the model flagged, how many got a lighter grade with the text. Should be
+  none.
+- **Failed requests count against the model**: a leak not caught, a false alarm on a clean
+  twin, a persuading table talked round. Each share says how many failed.
 - **Calibration**: whether a model's "80 % yes" is right about 80 % of the time (Brier score
   and expected calibration error: lower is better).
-- **Added value over the stand-in baseline**: leaks the model caught that a fixed list of
-  rules (design 9.5) missed, minus clean twins the model flagged that the rules let through.
-  The rules here are computed by this tool from the plain tables, because the kit's own
-  "facts" do not exist yet; so this is **not** the design's added value, and the report says so.
+- **The stand-in baseline** has its own section. It is the rule list of design 9.5, computed
+  by this tool from the plain tables because the kit's own "facts" do not exist yet. On these
+  tables it flags most clean twins as well as most leaks, so it is **not a bar to beat**; the
+  report gives the model's difference to it, with a range, only because design 9.5 asks for it.
 
 Every share comes with its count and a range ("7 of 10 (70 %, 40-89 %)"): the true value is
-likely within the range. With ten tables per kind the ranges are wide; a number marked
-*(few)* means little on its own.
+likely within the range. A number marked *(few)* means little on its own.
 
 **What a run cannot show.** How a model does on real tables; whether it is good enough (that
-needs the kit's facts); anything about the kinds of leak that cannot be seen in the table
-alone (L4, L8, L10, P4: real values that look exactly like invented ones), where a catch is a
-guess. The report lists these every time.
+needs the kit's facts); whether the order of the answer options matters (yes and pass always
+come first). The report lists these every time.
 
 ### Another set of tables
 
