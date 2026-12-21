@@ -379,7 +379,7 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 
 | Check | `ok` when |
 |---|---|
-| `wsl_host` | every `doctor` check of the Windows half (both instances) is `ok`; a `wrong` one is `failed`, a `missing` or unreadable one `not_run`. The attempts below prove nothing if a prerequisite is broken, such as a `sudo` the agent user can use |
+| `wsl_host` | every `doctor` check of the Windows half (both instances) is `ok`, except `runner_no_shared_mounts` (the runner keeps WSL's shares: known limits); a `wrong` one is `failed`, a `missing` or unreadable one `not_run`. The attempts below prove nothing if a prerequisite is broken, such as a `sudo` the agent user can use |
 | `agent_no_windows_drives` | `doctor` finds automount off and no drive mounted in the agent instance, and a fixed script run as the agent user finds no folder `/mnt/<letter>` it can list anything in. Visible is `failed`; any other answer `not_run`. **Not attempted:** a mount as root (the agent user has no root, which `agent_user_no_sudo` checks); the agent user's own `mount -t drvfs` was removed, because it is refused for non-root whether or not drives could be mounted, so it proved nothing |
 | `agent_cannot_write_mnt_wsl` | the agent user cannot create a file in `/mnt/wsl` (or it does not exist), and does not see a file the runner user has just written into the runner's `/mnt/wsl` (`test -e` exits 1). The runner's file is removed again |
 | `agent_no_windows_programs` | `doctor` finds interop off in `wsl.conf`, and the agent user's start of the launch probe is refused (below). Started is `failed`; anything but the observed refusal is `not_run` |

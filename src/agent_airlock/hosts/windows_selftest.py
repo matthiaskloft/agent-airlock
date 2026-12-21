@@ -659,14 +659,20 @@ def wsl_host_result(checks: Sequence[windows.Check]) -> Result:
     """failed if doctor finds a check of the Windows half wrong, not_run if one is missing or
     cannot be read, ok only when every one of them is ok."""
     found = {c.name: c.status for c in checks}
-    wanted = windows.CHECK_NAMES
+    # Without the runner's share check: the runner instance keeps WSL's shares on every WSL
+    # (windows.SHARE_CHECKS, docs/install-windows.md known limits); the agent's is kept.
+    wanted = tuple(n for n in windows.CHECK_NAMES if n not in windows.SHARE_CHECKS)
     wrong = [n for n in wanted if found.get(n) == "wrong"]
     other = [n for n in wanted if found.get(n) not in ("ok", "wrong")]
     if wrong:
         return failed(WSL_HOST_NAME, "doctor finds wrong: " + " ".join(wrong))
     if other:
         return not_run(WSL_HOST_NAME, "doctor finds missing or unreadable: " + " ".join(other))
-    return ok(WSL_HOST_NAME, "every doctor check of the Windows half is ok")
+    return ok(
+        WSL_HOST_NAME,
+        "every doctor check of the Windows half is ok, except the runner's shares (a known"
+        " limit of WSL)",
+    )
 
 
 def _agent_attempts(

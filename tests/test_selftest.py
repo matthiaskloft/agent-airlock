@@ -1077,6 +1077,13 @@ def test_wsl_host_is_ok_only_when_every_windows_check_is() -> None:
     assert ws.wsl_host_result(unread).status == "not_run"
     wrong = [windows.Check(good[0].name, "wrong"), *good[1:]]
     assert ws.wsl_host_result(wrong).status == "failed"
+    # The runner's shares are a known limit of WSL (Codex): not a failure here.
+    shared = [windows.Check(c.name, "wrong" if c.name in windows.SHARE_CHECKS else c.status)
+              for c in good]  # fmt: skip
+    assert ws.wsl_host_result(shared).status == "ok"
+    assert (
+        ws.wsl_host_result([c for c in good if c.name not in windows.SHARE_CHECKS]).status == "ok"
+    )
 
 
 def test_the_secret_in_ledger_verify_output_fails(tmp_path: Path) -> None:
