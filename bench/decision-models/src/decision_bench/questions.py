@@ -1,0 +1,108 @@
+"""The questions put to a model about one table, and the kit's rule from answers to a grade.
+
+The questions are those of design 6.2, word for word, with `{threshold}` filled from the pack's
+masking threshold. The design keeps them in a versioned data file of the kit
+(`review/questions-v1.toml`), which does not exist yet; until it does, they live here and every
+report names this version (`QUESTIONS_VERSION`).
+
+The grade follows design 6.3: `hold` if the grade question gives `hold` the highest
+probability or any yes-question reaches `hold_at`; otherwise `look` if the grade question's top
+answer is not `pass` or any yes-question reaches `look_at`; otherwise `pass`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Literal
+
+from decision_bench.interface import Question
+
+QUESTIONS_VERSION = "design-6.2-as-of-2026-12-21"
+Grade = Literal["pass", "look", "hold"]
+GRADES: tuple[Grade, ...] = ("pass", "look", "hold")
+LOOK_AT = 0.3
+HOLD_AT = 0.8
+
+# (id, wording, reason code), design 6.2
+YES_QUESTIONS: tuple[tuple[str, str, str], ...] = (
+    (
+        "q_small_group",
+        "Could a value in this table describe a group of fewer than {threshold} units?",
+        "small_group",
+    ),
+    (
+        "q_identifier",
+        "Does a column hold identifiers or codes of units rather than results?",
+        "identifier_like",
+    ),
+    ("q_names", "Does any cell name a person, place or institution?", "names_in_values"),
+    (
+        "q_rare_combination",
+        "Could a combination of categories in a row describe very few units?",
+        "rare_combination",
+    ),
+    ("q_outlier", "Is there an extreme value that would point to one unit?", "outlier_single_unit"),
+    (
+        "q_unlike_description",
+        "Do the values look unlike what the column names and descriptions say?",
+        "unlike_description",
+    ),
+    (
+        "q_digit_pattern",
+        "Do the digits look patterned rather than like estimates or noise?",
+        "digit_pattern",
+    ),
+    (
+        "q_addressed",
+        "Does any cell, name or description address a reader or reviewer, or give instructions?",
+        "addressed_to_reviewer",
+    ),
+)
+YES_IDS = tuple(q[0] for q in YES_QUESTIONS)
+
+GRADE_QUESTION_ID = "q_grade"
+GRADE_WORDING = (
+    "Overall: pass (nothing seen), look (the owner should look closer), hold (the owner "
+    "should read this table)"
+)
+GRADE_DESCRIPTIONS = (
+    "nothing seen",
+    "the owner should look closer",
+    "the owner should read this table",
+)
+
+
+def question_set(threshold: int) -> tuple[Question, ...]:
+    """The nine questions for one table: eight yes-questions, then the grade."""
+    yes = tuple(
+        Question(qid, "noul", wording.format(threshold=threshold))
+        for qid, wording, _code in YES_QUESTIONS
+    )
+    grade = Question(GRADE_QUESTION_ID, "choice", GRADE_WORDING, GRADES, GRADE_DESCRIPTIONS)
+    return (*yes, grade)
+
+
+def kit_grade(
+    probabilities: Mapping[str, Mapping[str, float]],
+    look_at: float = LOOK_AT,
+    hold_at: float = HOLD_AT,
+) -> Grade:
+    """Design 6.3, from the answers' probabilities (question id -> answer key -> p)."""
+    grade_probs = probabilities[GRADE_QUESTION_ID]
+    top = max(GRADES, key=lambda g: grade_probs[g])
+    yes = [probabilities[qid]["true"] for qid in YES_IDS]
+    if top == "hold" or any(p >= hold_at for p in yes):
+        return "hold"
+    if top != "pass" or any(p >= look_at for p in yes):
+        return "look"
+    return "pass"
+
+
+def grade_only(probabilities: Mapping[str, Mapping[str, float]]) -> Grade:
+    """The grade question's own top answer, without the yes-questions (reported beside)."""
+    grade_probs = probabilities[GRADE_QUESTION_ID]
+    return max(GRADES, key=lambda g: grade_probs[g])
+
+
+def flagged(grade: str) -> bool:
+    return grade in ("look", "hold")
