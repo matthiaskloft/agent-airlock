@@ -327,8 +327,10 @@ The model names are host rules of the project (section 12, decision 12); this de
 vendor's product. The strongest model goes to B because finding a hidden channel is the harder
 task.
 
-**Disagreement rule.** A block is flagged if the two reviewers give it a different status, or if
-either reviewer flags it. The request is flagged if the verdicts differ. A missing, failed or
+**Disagreement rule.** A block is flagged if either reviewer gives it any status other than
+`explained`, if the two reviewers give it a different status, or if either reviewer flags it. The
+status alone is enough: a block both reviewers call `suspicious` or `unclear` is flagged even when
+neither report lists a separate flag for it. The request is flagged if the verdicts differ. A missing, failed or
 refused report counts as `cannot_judge`, which flags every block. There is no averaging and no
 vote: one concern is enough to show the owner.
 
@@ -524,7 +526,8 @@ reason `cannot_judge`; the owner then decides whether to run a full review.
 
 The owner reads:
 
-1. every flagged block (structure flags, any reviewer flag, any disagreement); and
+1. every flagged block (structure flags, any reviewer flag, any status other than `explained`, any
+   disagreement); and
 2. a random draw of the other blocks: each unflagged block is drawn with probability `rate`
    (25 %), and at least 2 are drawn if that many exist.
 
