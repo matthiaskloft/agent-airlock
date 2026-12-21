@@ -112,6 +112,14 @@ def test_every_part_of_a_split_file_is_checked(tmp_path: Path, runtime: Runtime)
     assert err.value.code == "file_missing"
     with pytest.raises(SheetError, match="extra_files"):
         parse_sheet(dict(model.data, extra_files=[{"file": "x.gguf"}]))
+    # a further part named otherwise than the server derives from the first part's name
+    other = dict(sheet_parts(sheet)[0], file="folder/other-00002-of-00002.gguf")
+    with pytest.raises(SheetError, match=r"native-model-00002-of-00002\.gguf"):
+        parse_sheet(dict(model.data, extra_files=[other]))
+    # a first part not named as a part
+    single = make_model(tmp_path, "plain", native=True)
+    with pytest.raises(SheetError, match="parts must be named"):
+        parse_sheet(dict(single.data, extra_files=sheet_parts(sheet)))
 
 
 def test_a_use_beyond_the_checks_needs_verified_with_for_the_pinned_build(
@@ -399,3 +407,7 @@ def test_every_pinned_archive_names_its_server_program() -> None:
     for item in runtime.assets:
         assert item.server_file in ("llama-server", "llama-server.exe")
         assert item.graphics == ("vulkan" in item.name)
+
+
+def sheet_parts(sheet: ModelSheet) -> list[dict[str, Any]]:
+    return [{"file": e.file, "size": e.size, "sha256": e.sha256} for e in sheet.extra_files]
