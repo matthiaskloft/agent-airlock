@@ -201,6 +201,26 @@ BF16 was right. The cause was a fault in the Metal backend (Apple), fixed by pul
 which b13559 contains; the processor and Vulkan builds were not affected. Clef-Flash's BF16 file is
 too large for the laptop, so this cannot be compared there.
 
+## CI
+
+The bench's jobs live in `.github/workflows/bench-decision-models.yml`, apart from the
+repository's own checks. They run on a push or pull request only when it touches
+`bench/decision-models/` or that file. Billed minutes per run (private repository: each job is
+rounded up to a whole minute, and Windows minutes count twice), from earlier runs:
+
+| Job | When | Billed minutes |
+|---|---|---|
+| bench unit tests, Ubuntu and Windows | push / pull request touching the bench | 1 + 4 |
+| llama-server product check (tiny models, real server) | push / pull request touching the bench | 5 to 7 |
+| pinned llama.cpp archives and their programs | push / pull request touching the bench | 1 |
+| `candidate-headers` (the default) | by hand | 1 |
+| `candidate-checks` (6 machines) | by hand | about 25 |
+| `prompt-variants` | by hand | about 8 |
+| `repeat-probe-hardware` (6 machines) | by hand | about 6 |
+
+A hand-started run (`gh workflow run bench-decision-models.yml -f job=<name>`) runs only the
+job named. Real model runs belong on the laptop, not on CI.
+
 Before a laptop run, the hand-started CI job `candidate-checks` ran the checks on the processor
 for the files up to 4.5 GB (run 50781053208, one CI machine each, `--gpu-layers 0`). Every repeat
 and server-to-server difference was exactly 0. These are numbers of CI machines, not of the
