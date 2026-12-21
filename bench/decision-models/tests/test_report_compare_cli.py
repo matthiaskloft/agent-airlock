@@ -290,17 +290,21 @@ def test_check_and_compare_commands(
             "--tcp",
         ]
     )
-    assert code == 0, capsys.readouterr().out
+    # the fake program is none of the pinned llama.cpp builds: LOOK, not PASS
+    assert code == 3, capsys.readouterr().out
     jsons = sorted(out.glob("*-cpu.json"))
     assert len(jsons) == 1
+    server = next(c for c in json.loads(jsons[0].read_text())["checks"] if c["id"] == "server")
+    assert server["status"] == "look"
+    assert "match none of the pinned archives" in server["meaning"]
     assert jsons[0].with_suffix(".md").exists()
     capsys.readouterr()
-    # the same run twice shows no difference of backend: refused, not passed
+    # refused: the server is not a pinned build (and the same run twice shows no backend change)
     assert (
         cli.main(["compare", "--mode", "backend", str(jsons[0]), str(jsons[0]), "--out", str(out)])
         == 1
     )
-    assert "not shown to use the graphics chip" in capsys.readouterr().out
+    assert "REFUSED" in capsys.readouterr().out  # its server check is only LOOK
     assert not any("compare-backend" in p.name for p in out.glob("*.md"))
     bad = tmp_path / "bad.json"
     bad.write_text("{}", encoding="utf-8")
