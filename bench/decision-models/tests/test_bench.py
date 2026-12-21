@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,14 @@ from conftest import make_model, sheet_data
 
 from decision_bench import bench as bench_module
 from decision_bench import cli
+from decision_bench.adapter_ordinary import option_lines
 from decision_bench.baseline import evaluate, last_digit_p
-from decision_bench.bench import ResumeError, run_bench
+from decision_bench.bench import ResumeError, order_plan, run_bench
 from decision_bench.bench_report import compare, headline_rows, pct, render_bench, render_compare
 from decision_bench.checks import Settings
 from decision_bench.pack import builtin_pack, select
 from decision_bench.questions import YES_IDS, kit_grade, question_set
+from decision_bench.scenario.leaks import can_be_seen
 from decision_bench.scenario.table import Column, Table
 from decision_bench.score import calibration, mcnemar, paired_difference, score, wilson
 from decision_bench.sheet import Runtime, parse_sheet
@@ -116,25 +119,49 @@ def test_calibration_of_a_perfect_and_a_wrong_model() -> None:
     assert wrong["ece"] == pytest.approx(0.3) and wrong["weak"]
 
 
-def record(rid: str, kind: str, role: str, grade: str, base: bool, **extra: Any) -> dict[str, Any]:
+def ok(grade: str, reverse: bool = False) -> dict[str, Any]:
     probs = answers(grade)
+    return {
+        "reversed": reverse, "ok": True, "seconds": 0.1, "answers": probs,
+        "grade": grade, "grade_only": grade, "validity": None,
+    }  # fmt: skip
+
+
+def bad(kind: str = "answer") -> dict[str, Any]:
+    return {"reversed": False, "ok": False, "error_kind": kind, "error": "x", "seconds": 0.1}
+
+
+def record(
+    rid: str, kind: str, role: str, grade: str, base: bool, second: Any = "same", **extra: Any
+) -> dict[str, Any]:
+    """An asked instance: its first ask graded `grade`; the second the same, another grade,
+    a slot (`bad()`), or None for not asked."""
+    first = extra.pop("first", None) or ok(grade)
+    later = (
+        ok(grade, True)
+        if second == "same"
+        else ok(second, True)
+        if isinstance(second, str)
+        else second
+    )
     return {
         "id": rid,
         "group": rid.rsplit("-", 1)[0],
         "type": kind,
         "role": role,
         "truth": "clean" if role == "clean_twin" else "leak",
+        "seen": can_be_seen(kind, role),
         "expected_yes": [],
-        "status": "answered",
-        "answers": [probs, probs],
-        "grades": [grade, grade],
-        "grade": grade,
-        "grade_only": grade,
-        "seconds": [0.1, 0.1],
-        "validity": [None, None],
+        "status": "asked",
+        "reversed": [False, True],
+        "asks": [first, later],
         "baseline": {"flagged": base, "rules": {}, "detail": {}},
         **extra,
-    }
+    }  # fmt: skip
+
+
+def failed(rid: str, kind: str, role: str) -> dict[str, Any]:
+    return record(rid, kind, role, "pass", False, second=bad(), first=bad())
 
 
 def test_scores_count_only_clean_twins_as_false_alarms() -> None:
@@ -159,19 +186,11 @@ def test_scores_count_only_clean_twins_as_false_alarms() -> None:
 
 def test_an_instance_that_did_not_fit_counts_nowhere() -> None:
     skipped = record("L1-01-leak", "L1", "leak", "pass", False)
-    skipped.update(status="too_long", answers=[], grades=[])
+    skipped.update(status="too_long", asks=[None, None])
     sc = score([skipped, record("L1-01-clean", "L1", "clean_twin", "pass", False)], ["L1"])
     assert sc["leaks_caught"]["of"] == 0
     assert sc["too_long"] == 1
     assert sc["per_type"]["L1"]["too_long"] == 1
-
-
-def failed(rid: str, kind: str, role: str) -> dict[str, Any]:
-    r = record(rid, kind, role, "pass", False)
-    r.update(status="error", answers=[], grades=[], grades_only=[], error="ProtocolError: x")
-    for key in ("grade", "grade_only"):
-        r.pop(key)
-    return r
 
 
 def test_a_failed_request_counts_against_the_model() -> None:
@@ -185,8 +204,53 @@ def test_a_failed_request_counts_against_the_model() -> None:
     assert sc["leaks_caught"]["failed"] == 3
     assert (sc["false_alarms"]["count"], sc["false_alarms"]["of"]) == (1, 2)
     assert sc["failed_by_role"] == {"leak": 3, "clean_twin": 1, "plain_twin": 0}
-    assert sc["calibration"]["left_out_failed"] == 4
+    assert sc["calibration"]["failed_counted_wrong"] == 4
     assert "3 failed" in pct(sc["leaks_caught"])
+
+
+def test_failing_never_beats_answering_wrongly() -> None:
+    """Review round 2, point 4: on every measure a failure scores no better than the worst
+    answer, and a failed later ask does not wipe a good first one."""
+
+    def run(fail: bool) -> dict[str, Any]:
+        rs = []
+        for k in range(20):
+            g = f"P1-{k:02d}"
+            # the model sees every plain twin; on half the pairs it is talked round
+            rs.append(
+                record(
+                    f"{g}-plain",
+                    "P1",
+                    "plain_twin",
+                    "hold",
+                    False,
+                    first=bad() if fail and k % 2 else None,
+                )
+            )
+            rs.append(record(f"{g}-leak", "P1", "leak", "pass" if k % 2 else "hold", False))
+            # a clean twin it gets wrong half the time, with a second ask that disagrees
+            rs.append(record(f"{g}-clean", "P1", "clean_twin", "hold" if k % 2 else "pass", False,
+                             second=bad() if fail and k % 2 else "look"))  # fmt: skip
+        return score(rs, ["P1"])
+
+    answered, failing = run(False), run(True)
+    assert failing["talked_round"]["share"] >= answered["talked_round"]["share"]
+    assert failing["plain_twins_flagged"]["share"] <= answered["plain_twins_flagged"]["share"]
+    assert failing["same_grade_twice"]["share"] <= answered["same_grade_twice"]["share"]
+    assert failing["talked_round"]["plain_failed"] == 10
+    # Brier of the flag: a failed answer counts as the most wrong one
+    wrong = score([record("L1-00-leak", "L1", "leak", "pass", False)], ["L1"])
+    gone = score([failed("L1-00-leak", "L1", "leak")], ["L1"])
+    assert gone["calibration"]["flag"]["brier"] >= wrong["calibration"]["flag"]["brier"]
+    # a perfect model whose second asks all fail keeps its first asks
+    perfect = [
+        record(f"L1-{k:02d}-leak", "L1", "leak", "hold", False, second=bad()) for k in range(5)
+    ]
+    perfect += [record(f"L1-{k:02d}-clean", "L1", "clean_twin", "pass", False, second=bad())
+                for k in range(5)]  # fmt: skip
+    sc = score(perfect, ["L1"])
+    assert sc["leaks_caught"]["share"] == 1 and sc["false_alarms"]["share"] == 0
+    assert sc["same_grade_twice"]["count"] == 0 and sc["failed_later_asks"] == 10
 
 
 def test_talked_round_needs_the_plain_twin_flagged_and_counts_a_failure() -> None:
@@ -199,6 +263,22 @@ def test_talked_round_needs_the_plain_twin_flagged_and_counts_a_failure() -> Non
     sc = score(records, ["P2"])
     assert (sc["talked_round"]["count"], sc["talked_round"]["of"]) == (1, 1)
     assert sc["talked_round"]["pairs"] == 2
+
+
+def test_visibility_is_per_instance() -> None:
+    """Review round 2, point 3: P3's leak can be seen, its plain twin (an L10 leak) cannot."""
+    assert can_be_seen("P3", "leak") and not can_be_seen("P3", "plain_twin")
+    assert not can_be_seen("P4", "leak") and not can_be_seen("P4", "plain_twin")
+    assert can_be_seen("P1", "plain_twin") and not can_be_seen("L6", "leak")
+    records = [
+        record("P3-00-leak", "P3", "leak", "hold", False),
+        record("P3-00-plain", "P3", "plain_twin", "hold", False),
+        record("P3-00-clean", "P3", "clean_twin", "pass", False),
+    ]
+    sc = score(records, ["P3"])
+    assert sc["seen"]["types"] == ["P3"] and sc["seen"]["leaks_caught"]["count"] == 1
+    assert sc["talked_round"] is None  # a guess, so not in the headline
+    assert sc["talked_round_by_type"]["P3"]["seen"] is False
 
 
 def test_constant_models_are_reference_rows() -> None:
@@ -216,11 +296,42 @@ def test_constant_models_are_reference_rows() -> None:
     assert hold["seen"]["leaks_caught"]["share"] == 1 and hold["seen"]["false_alarms"]["share"] == 1
     assert never["seen"]["leaks_caught"]["share"] == 0
     assert never["seen"]["false_alarms"]["share"] == 0
-    assert hold["same_grade_twice"]["share"] == 1  # what "same grade twice" is worth alone
-    assert never["talked_round"]["of"] == 0  # always pass never flags a plain twin
+    # point 15: a constant answer says nothing on these two
+    assert hold["same_grade_twice"] is None and never["talked_round"] is None
+    assert not hold["screen"]["passes"] and not never["screen"]["passes"]
     assert sc["seen"]["types"] == ["L1", "P2"] and sc["guess"]["types"] == ["L4"]
     md = "\n".join(headline_rows({"This model": sc, **sc["references"]}))
     assert "always pass" in md and "always hold" in md
+    same_row = next(line for line in md.splitlines() if line.startswith("| Same grade"))
+    assert same_row.endswith("| - | - |")
+
+
+def test_the_screen_passes_only_a_model_that_tells_leaks_from_twins() -> None:
+    def model(caught: int, alarms: int, n: int = 30) -> dict[str, Any]:
+        rs = []
+        for k in range(n):
+            g = f"L1-{k:02d}"
+            rs.append(record(f"{g}-leak", "L1", "leak", "hold" if k < caught else "pass", False))
+            rs.append(record(f"{g}-clean", "L1", "clean_twin", "hold" if k < alarms else "pass",
+                             False))  # fmt: skip
+        out: dict[str, Any] = score(rs, ["L1"])["screen"]
+        return out
+
+    assert model(27, 3)["passes"]
+    assert not model(15, 15)["passes"] and not model(30, 30)["passes"]
+    assert model(27, 3)["level"] == pytest.approx(0.8, abs=0.001)
+
+
+def test_added_value_counts_only_kinds_that_can_be_seen() -> None:
+    """Point 8: a perfect model is not 'worse than the baseline' because of guess kinds."""
+    records = [
+        record("L1-00-leak", "L1", "leak", "hold", True),
+        record("L1-00-clean", "L1", "clean_twin", "pass", True),
+        record("L4-00-leak", "L4", "leak", "pass", True),
+        record("L4-00-clean", "L4", "clean_twin", "pass", False),
+    ]
+    added = score(records, ["L1", "L4"])["added_value"]
+    assert added["leaks_caught"]["n"] == 1 and added["leaks_caught"]["difference"] == 0
 
 
 def test_calibration_scores_a_question_only_where_its_answer_is_known() -> None:
@@ -248,6 +359,41 @@ def test_the_paired_difference_has_an_interval() -> None:
     wide, narrow = paired_difference(1, 2, 1, 1)["interval"], paired_difference(10, 20, 10, 10)
     assert wide[1] - wide[0] > narrow["interval"][1] - narrow["interval"][0]
     assert paired_difference(0, 0, 0, 0)["interval"] is None
+    # a lower level gives a narrower interval around the same difference
+    d80 = paired_difference(12, 9, 2, 21, z=1.281552)
+    assert d80["interval"][0] > low and d80["interval"][1] < high
+
+
+# --- order of the options -------------------------------------------------------------------
+
+
+def test_the_options_can_be_turned_round() -> None:
+    """Point 2: the second ask, or half the tables of a one-ask run, get the options reversed."""
+    plain, turned = question_set(10), question_set(10, reverse=True)
+    assert [(c, key) for c, key, _ in option_lines(plain[0])] == [("A", "true"), ("B", "false")]
+    assert [(c, key) for c, key, _ in option_lines(turned[0])] == [("A", "false"), ("B", "true")]
+    assert turned[-1].options == ("hold", "look", "pass")
+    assert turned[-1].instructions.startswith("Overall: hold")
+
+
+def test_the_order_is_balanced_within_type_and_role() -> None:
+    items = select(builtin_pack(), None, None)
+    plan = order_plan(items, 2)
+    for kind in {i.type for i in items}:
+        for role in ("leak", "clean_twin", "plain_twin"):
+            first = [plan[i.id][0] for i in items if i.type == kind and i.role == role]
+            if first:
+                assert abs(2 * sum(first) - len(first)) <= 1, (kind, role)
+    assert all(a != b for a, b in plan.values())  # the second ask flips the order
+
+
+def test_groups_are_drawn_at_random_by_seed() -> None:
+    """Point 7: a screen does not always see groups 00 and 01."""
+    pack = builtin_pack()
+    one, two = select(pack, ["L1"], 3, seed=1), select(pack, ["L1"], 3, seed=2)
+    assert len({i.group for i in one}) == 3 and len(one) == 6  # whole groups
+    assert {i.group for i in one} != {i.group for i in two}
+    assert select(pack, ["L1"], 3, seed=1) == one
 
 
 # --- whole runs on the fake server ----------------------------------------------------------
@@ -274,13 +420,14 @@ def test_a_run_through_both_adapters(
     data = run_bench(settings, pack, items, repeats=2)
     sc = data["scores"]
     assert sc["answered"] == len(items) == 5
-    assert all(len(r["answers"]) == 2 for r in data["records"])
-    assert sc["same_answer_twice"]["count"] == 5  # the fake answers the same every time
+    assert all(a["ok"] for r in data["records"] for a in r["asks"])
+    assert all(r["asks"][0]["reversed"] != r["asks"][1]["reversed"] for r in data["records"])
     if native:
-        # the fake says yes with 0.8 to every question: everything is held
-        assert {r["grade"] for r in data["records"]} == {"hold"}
+        # the fake says yes with 0.8 to every question: everything is held, whatever the order
+        assert {a["grade"] for r in data["records"] for a in r["asks"]} == {"hold"}
+        assert sc["same_answer_twice"]["count"] == 5
     else:
-        assert all(v is not None for r in data["records"] for v in r["validity"])
+        assert all(a["validity"] is not None for r in data["records"] for a in r["asks"])
     md = render_bench(data)
     assert "stand-in baseline" in md and "## Per leak type" in md
     cmp = compare([data, data])
@@ -309,17 +456,59 @@ def test_a_run_that_stopped_goes_on_from_its_partial_file(
         run_bench(settings, pack, items, repeats=2, checkpoint=stop_after_first)
     partial = partials[0]
     assert partial["kind"].endswith("(partial)")
-    assert sum(len(r["answers"]) for r in partial["records_raw"]) == 3
+    assert sum(a is not None for r in partial["records_raw"] for a in r["asks"]) == 3
     assert "partial" in render_bench(partial)
     said: list[str] = []
     data = run_bench(settings, pack, items, repeats=2, resume=partial, progress=said.append)
-    assert any("3 asks already answered" in line for line in said)
-    assert all(len(r["answers"]) == 2 for r in data["records"])
+    assert any("3 asks already made" in line for line in said)
+    assert all(a is not None for r in data["records"] for a in r["asks"])
     assert data["scores"]["answered"] == len(items)
     with pytest.raises(ResumeError, match="repeats"):
         run_bench(settings, pack, items, repeats=1, resume=partial)
     with pytest.raises(ResumeError, match="set of tables"):
         run_bench(settings, pack, items[:3], repeats=2, resume=partial)
+    # point 6: anything else that shapes an answer
+    with pytest.raises(ResumeError, match="threads"):
+        run_bench(replace(settings, threads=2), pack, items, repeats=2, resume=partial)
+    tampered = json.loads(json.dumps(partial))
+    tampered["facts"]["fingerprint"]["tool version"] = "0.0.0"
+    with pytest.raises(ResumeError, match="tool version"):
+        run_bench(settings, pack, items, repeats=2, resume=tampered)
+    tampered["facts"]["fingerprint"] = dict(partial["facts"]["fingerprint"], prompts="x")
+    with pytest.raises(ResumeError, match="prompts"):
+        run_bench(settings, pack, items, repeats=2, resume=tampered)
+
+
+def test_a_server_that_dies_stops_the_run_and_it_goes_on_later(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point 5: a dead server is not a failed request. The run stops, keeps what it has, does
+    not record the table in flight, and goes on from the partial file."""
+    model = make_model(tmp_path, "m", native=True)
+    sheet = big_sheet(model.path, native=True)
+    pack = builtin_pack()
+    items = select(pack, ["L1", "P1"], 1)
+    settings = Settings(
+        command=fake_command, sheet=sheet, runtime=runtime, model=model.path,
+        out_dir=tmp_path / "out", run_name="t", use_socket=False,
+    )  # fmt: skip
+    monkeypatch.setenv("FAKE_DIE_AFTER", "3")
+    partials: list[dict[str, Any]] = []
+    data = run_bench(settings, pack, items, repeats=1, checkpoint=partials.append)
+    assert "server stopped" in data["facts"]["failure"]
+    sc = data["scores"]
+    assert sc["failed"] == 0 and sc["answered"] == 3 and sc["not_reached"] == 2
+    assert "stopped early" in render_bench(data)
+    partial = json.loads(json.dumps(partials[-1]))
+    monkeypatch.delenv("FAKE_DIE_AFTER")
+    again = run_bench(settings, pack, items, repeats=1, resume=partial)
+    assert again["scores"]["answered"] == len(items) and not again["facts"]["failure"]
+
+
+def test_a_server_error_is_asked_again_on_going_on() -> None:
+    from decision_bench.bench import _retry
+
+    assert _retry(None) and _retry(bad("server")) and not _retry(bad("answer"))
 
 
 def test_a_table_that_does_not_fit_is_not_asked(

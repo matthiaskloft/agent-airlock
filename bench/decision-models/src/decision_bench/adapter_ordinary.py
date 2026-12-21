@@ -93,6 +93,8 @@ def option_lines(question: Question) -> list[tuple[str, str, str]]:
     """(code, answer key, line text) per option."""
     if question.type == "noul":
         labels = [("true", "yes"), ("false", "no")]
+        if question.no_first:
+            labels.reverse()
     elif question.type == "score":
         labels = [(str(i), level) for i, level in enumerate(question.options)]
     else:

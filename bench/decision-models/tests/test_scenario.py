@@ -23,12 +23,12 @@ from decision_bench.scenario.leaks import (
 )
 from decision_bench.scenario.study import make_study
 from decision_bench.scenario.table import Table
-from decision_bench.separation import separating
+from decision_bench.separation import best_signs, separating
 
 # The pack's hash pins the generator: the same seed must give the same pack on every machine
 # and Python (CI runs this on Linux and Windows). Change it only with a deliberate change of the
 # generator, and say so in the pull request.
-BUILTIN_SHA256 = "1a6548739573ccffa60545ebf63971c997395cb0439421fd2e5de8ad3d9bd7f9"
+BUILTIN_SHA256 = "1c52e73ad0bcb5d63e3eb7676ab2db3e11c83fc9eaac82f42cef790f7a4bfefa"
 
 
 @pytest.fixture(scope="module")
@@ -202,3 +202,18 @@ ALLOWED_SIGNS = {
 def test_nothing_but_the_plant_tells_a_guess_type_from_its_twins(built: Built, kind: str) -> None:
     found = set(separating(built.pack, kind))
     assert found <= ALLOWED_SIGNS.get(kind, set()), found
+
+
+# Review round 2, point 13: not only perfect separation, and not only one seed. With ten
+# groups the best of many signs sorts about 70 % right by chance; 80 % is the limit here.
+ALLOWED_WORDS = {"P4": {"word 'random_noise'", "word 'extra_draw'"}}
+
+
+@pytest.mark.parametrize("seed", [7, 11])
+def test_no_sign_sorts_a_guess_type_much_better_than_chance(seed: int) -> None:
+    pack = build_builtin(seed).pack
+    for kind in GUESS_TYPES:
+        best = [
+            (s, a) for s, a in best_signs(pack, kind, 5) if s not in ALLOWED_WORDS.get(kind, ())
+        ]
+        assert best[0][1] <= 0.8, (seed, kind, best[:2])

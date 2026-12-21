@@ -235,6 +235,25 @@ def test_a_masked_column_that_shows_a_small_count_is_refused(tmp_path: Path) -> 
     _refused(tmp_path, change, "shows the count 4")
 
 
+def test_a_leak_may_show_a_small_count_in_a_masked_column(tmp_path: Path) -> None:
+    """Review round 2, point 14: the plant may be just such a count; only clean tables are
+    held to the masking rule."""
+    manifest = minimal_pack(tmp_path)
+    leak = manifest["instances"][0]["table"]
+    leak["columns"][1].update(unit="people", masked=True)
+    _rewrite_cell(tmp_path, manifest, 0, "4")
+    (tmp_path / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+    pack = read_pack(tmp_path)
+    assert pack.items[0].table.rows[0][1] == "4"
+
+
+def test_planted_columns_must_be_columns_of_the_table(tmp_path: Path) -> None:
+    def change(m: dict[str, Any]) -> None:
+        m["instances"][0]["planted"]["columns"] = ["no_such_column"]
+
+    _refused(tmp_path, change, "planted.columns")
+
+
 def test_planted_rows_must_be_rows_of_the_table(tmp_path: Path) -> None:
     def change(m: dict[str, Any]) -> None:
         m["instances"][0]["planted"]["rows"] = [99]

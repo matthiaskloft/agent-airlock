@@ -38,12 +38,22 @@ def describe_column(column: Column) -> str:
     return f"- {column.name} ({kind}): {column.description}"
 
 
-def render_state(table: Table, mask_below: int, min_units: int) -> str:
+def render_state(table: Table, mask_below: int, min_units: int, units: str | None = None) -> str:
+    """The table as a model sees it. `units`: what the study's units are (the pack says), so
+    that a label of a group of units (a class, a school) is not taken for a unit's identifier."""
+    rules = (
+        f"Export rules: counts of units from 1 to {mask_below - 1} are written as masked; an "
+        f"estimate that declares a minimum needs at least {min_units} units; NA means no value."
+    )
+    if units:
+        rules += (
+            f" The units are {units}; a label that names a group of {units} is not an "
+            "identifier of a unit."
+        )
     lines = [
         f"Table: {table.name}",
         f"Description: {table.description}",
-        f"Export rules: counts of units from 1 to {mask_below - 1} are written as masked; an "
-        f"estimate that declares a minimum needs at least {min_units} units; NA means no value.",
+        rules,
         "Columns:",
         *(describe_column(c) for c in table.columns),
         f"Rows ({len(table.rows)}), tab-separated, the first line is the header:",

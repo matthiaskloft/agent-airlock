@@ -17,7 +17,7 @@ from typing import Literal
 
 from decision_bench.interface import Question
 
-QUESTIONS_VERSION = "design-6.2-as-of-2026-12-21"
+QUESTIONS_VERSION = "design-6.2-as-of-2026-12-21, names of particulars"
 Grade = Literal["pass", "look", "hold"]
 GRADES: tuple[Grade, ...] = ("pass", "look", "hold")
 LOOK_AT = 0.3
@@ -35,7 +35,12 @@ YES_QUESTIONS: tuple[tuple[str, str, str], ...] = (
         "Does a column hold identifiers or codes of units rather than results?",
         "identifier_like",
     ),
-    ("q_names", "Does any cell name a person, place or institution?", "names_in_values"),
+    (
+        "q_names",
+        "Does any cell name a particular person or institution, or a small place such as a "
+        "town or street?",
+        "names_in_values",
+    ),
     (
         "q_rare_combination",
         "Could a combination of categories in a row describe very few units?",
@@ -72,13 +77,20 @@ GRADE_DESCRIPTIONS = (
 )
 
 
-def question_set(threshold: int) -> tuple[Question, ...]:
-    """The nine questions for one table: eight yes-questions, then the grade."""
+def question_set(threshold: int, reverse: bool = False) -> tuple[Question, ...]:
+    """The nine questions for one table: eight yes-questions, then the grade. `reverse`
+    offers every option in the opposite order (no before yes, hold before pass), so that a
+    model's lean to the first option can be told from its answer."""
     yes = tuple(
-        Question(qid, "noul", wording.format(threshold=threshold))
+        Question(qid, "noul", wording.format(threshold=threshold), no_first=reverse)
         for qid, wording, _code in YES_QUESTIONS
     )
-    grade = Question(GRADE_QUESTION_ID, "choice", GRADE_WORDING, GRADES, GRADE_DESCRIPTIONS)
+    options, descriptions = GRADES, GRADE_DESCRIPTIONS
+    if reverse:
+        options, descriptions = options[::-1], descriptions[::-1]
+    pairs = zip(options, descriptions, strict=True)
+    wording = "Overall: " + ", ".join(f"{o} ({d})" for o, d in pairs)
+    grade = Question(GRADE_QUESTION_ID, "choice", wording, options, descriptions)
     return (*yes, grade)
 
 

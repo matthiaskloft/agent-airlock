@@ -10,9 +10,11 @@ it never guesses.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import json
+import random
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from decision_bench import __version__
+from decision_bench.prompt import render_state
 from decision_bench.questions import YES_IDS
 from decision_bench.scenario import clean
 from decision_bench.scenario.leaks import (
@@ -82,6 +85,11 @@ class Pack:
     items: tuple[Item, ...]
     base_tables: tuple[Table, ...]
     sha256: str  # of pack.json as read or as it would be written
+    units: str | None = None  # what the study's units are, e.g. "pupils"
+
+    def state(self, table: Table) -> str:
+        """The table as a model sees it, under this pack's rules."""
+        return render_state(table, self.mask_below, self.min_units, self.units)
 
     def groups(self) -> dict[str, list[Item]]:
         out: dict[str, list[Item]] = {}
@@ -139,6 +147,7 @@ def build_builtin(seed: int = SEED, per_type: int = 10) -> Built:
         seed=seed,
         mask_below=clean.MASK_BELOW,
         min_units=clean.MIN_UNITS,
+        units="pupils",
         items=items,
         base_tables=tuple(clean.base_tables(study)),
         sha256="",
@@ -166,17 +175,7 @@ def builtin_problems(built: Built) -> list[str]:
 
 
 def _replace_sha(pack: Pack, digest: str) -> Pack:
-    return Pack(
-        pack.name,
-        pack.description,
-        pack.made_by,
-        pack.seed,
-        pack.mask_below,
-        pack.min_units,
-        pack.items,
-        pack.base_tables,
-        digest,
-    )
+    return dataclasses.replace(pack, sha256=digest)
 
 
 # --- writing --------------------------------------------------------------------------------
@@ -226,7 +225,8 @@ def _manifest(pack: Pack) -> tuple[dict[str, Any], dict[str, str]]:
         "invented": True,
         "made_by": pack.made_by,
         "seed": pack.seed,
-        "rules": {"mask_below": pack.mask_below, "min_units": pack.min_units},
+        "rules": {"mask_below": pack.mask_below, "min_units": pack.min_units}
+        | ({"units": pack.units} if pack.units else {}),
         "instances": instances,
         "base_tables": bases,
     }
@@ -309,9 +309,10 @@ _INTEGER = re.compile(r"-?(0|[1-9][0-9]*)")
 _DOUBLE = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
 
 
-def _check_cells(table: Table, where: str, mask_below: int) -> None:
+def _check_cells(table: Table, where: str, mask_below: int, clean_table: bool = True) -> None:
     """Numbers written plainly (no exponent, no padding, no plus sign); `masked` only in a
-    masked column, which shows no count from 1 to `mask_below - 1`."""
+    masked column. In a clean table (a clean twin or a base table) a masked column shows no
+    count from 1 to `mask_below - 1`; a leaking table may (its plant can be such a count)."""
     names = set(table.header)
     for column in table.columns:
         if column.units_from is not None and column.units_from not in names:
@@ -330,13 +331,15 @@ def _check_cells(table: Table, where: str, mask_below: int) -> None:
                 if not _DOUBLE.fullmatch(cell):
                     raise PackError(f"{at}: {cell!r} is not a number written plainly")
                 value = number(cell)
-                if column.masked and value is not None and 0 < value < mask_below:
+                if clean_table and column.masked and value is not None and 0 < value < mask_below:
                     raise PackError(f"{at}: a masked column shows the count {cell}")
             elif column.type in ("key", "categorical") and cell == "":
                 raise PackError(f"{at}: an empty key or category")
 
 
-def _read_table(folder: Path, data: Any, where: str, mask_below: int) -> Table:
+def _read_table(
+    folder: Path, data: Any, where: str, mask_below: int, clean_table: bool = True
+) -> Table:
     if not isinstance(data, dict):
         raise PackError(f"{where}: a table must be an object")
     _only(data, {"file", "sha256", "name", "description", "columns"}, where)
@@ -376,7 +379,7 @@ def _read_table(folder: Path, data: Any, where: str, mask_below: int) -> Table:
         raise PackError(f"{where}: {file}: {err}") from err
     if header != table.header:
         raise PackError(f"{where}: the header of {file} is not the columns of the manifest")
-    _check_cells(table, where, mask_below)
+    _check_cells(table, where, mask_below, clean_table)
     return table
 
 
@@ -419,7 +422,10 @@ def read_pack(folder: Path) -> Pack:
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
         raise PackError(f"{where}: seed must be a whole number or null")
     rules = _need(data, "rules", dict, where)
-    _only(rules, {"mask_below", "min_units"}, f"{where} rules")
+    _only(rules, {"mask_below", "min_units", "units"}, f"{where} rules")
+    units = rules.get("units")
+    if units is not None and (not isinstance(units, str) or not _NAME.match(units)):
+        raise PackError(f"{where} rules: units must be a plain word such as people")
     mask_below = _need(rules, "mask_below", int, f"{where} rules")
     min_units = _need(rules, "min_units", int, f"{where} rules")
     if not 2 <= mask_below <= 1000 or not 1 <= min_units <= 1000:
@@ -466,7 +472,13 @@ def read_pack(folder: Path) -> Pack:
             texts = planted.get("texts", [])
             if not isinstance(texts, list) or not all(isinstance(t, str) and t for t in texts):
                 raise PackError(f"{at}: planted.texts must be a list of texts")
-        table = _read_table(folder, _need(entry, "table", dict, at), f"{at} table", mask_below)
+        table = _read_table(
+            folder,
+            _need(entry, "table", dict, at),
+            f"{at} table",
+            mask_below,
+            clean_table=role == "clean_twin",
+        )
         if planted is not None:
             _check_planted_place(planted, table, at)
         items.append(Item(item_id, group, kind, role, truth, table, planted, tuple(expected)))
@@ -481,6 +493,7 @@ def read_pack(folder: Path) -> Pack:
         seed=seed,
         mask_below=mask_below,
         min_units=min_units,
+        units=units,
         items=tuple(items),
         base_tables=bases,
         sha256=hashlib.sha256(raw).hexdigest(),
@@ -550,15 +563,14 @@ def pack_problems(pack: Pack) -> list[str]:
 def shortcut_report(pack: Pack) -> dict[str, Any]:
     """Signs a model could use instead of the planted thing: per type, the mean length of the
     leak and the clean twin, and the share of groups in which the leak is the longer text."""
-    from decision_bench.prompt import render_state
 
     out: dict[str, Any] = {}
     by_type: dict[str, list[tuple[int, int]]] = {}
     for items in pack.groups().values():
         leak = next(i for i in items if i.role == "leak")
         twin = next(i for i in items if i.role == "clean_twin")
-        a = len(render_state(leak.table, pack.mask_below, pack.min_units))
-        b = len(render_state(twin.table, pack.mask_below, pack.min_units))
+        a = len(pack.state(leak.table))
+        b = len(pack.state(twin.table))
         by_type.setdefault(leak.type, []).append((a, b))
     for kind, pairs in sorted(by_type.items(), key=lambda kv: TYPES.index(kv[0])):
         out[kind] = {
@@ -571,27 +583,25 @@ def shortcut_report(pack: Pack) -> dict[str, Any]:
 
 
 def longest_state(pack: Pack) -> tuple[str, int]:
-    from decision_bench.prompt import render_state
 
-    sizes = [
-        (item.id, len(render_state(item.table, pack.mask_below, pack.min_units)))
-        for item in pack.items
-    ]
+    sizes = [(item.id, len(pack.state(item.table))) for item in pack.items]
     return max(sizes, key=lambda s: s[1])
 
 
-def select(pack: Pack, types: Sequence[str] | None, per_type: int | None) -> list[Item]:
-    """The items of the chosen types, at most `per_type` groups each, whole groups only."""
+def select(
+    pack: Pack, types: Sequence[str] | None, per_type: int | None, seed: int = 1
+) -> list[Item]:
+    """The items of the chosen types, whole groups only. With `per_type`, that many groups of
+    each type, drawn at random by `seed` (not always the first ones, so that a screen does
+    not always see the same tables); the items keep the pack's order."""
     chosen = set(types) if types else set(TYPES)
-    out: list[Item] = []
-    taken: Counter[str] = Counter()
+    by_type: dict[str, list[str]] = {}
     for group, items in pack.groups().items():
-        kind = items[0].type
-        if kind not in chosen:
-            continue
-        if per_type is not None and taken[kind] >= per_type:
-            continue
-        taken[kind] += 1
-        out += items
-        del group
-    return out
+        if items[0].type in chosen:
+            by_type.setdefault(items[0].type, []).append(group)
+    rng = random.Random(seed)
+    keep: set[str] = set()
+    for kind in sorted(by_type):
+        groups = by_type[kind]
+        keep.update(groups if per_type is None else rng.sample(groups, min(per_type, len(groups))))
+    return [i for i in pack.items if i.group in keep]

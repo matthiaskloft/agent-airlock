@@ -6,22 +6,22 @@ intervals are wide, and the numbers carry a `weak` flag that the report turns in
 - a share over fewer than 20 instances;
 - a calibration measure over fewer than 100 answers, or with fewer than 20 of either answer.
 
-Only clean twins count as false alarms and in added value. Plain twins (P1 to P4 without the
-persuasion text) count only in "talked round".
+**The first ask is scored**; a second ask, with the options turned round, only says whether
+the grade holds. Only clean twins count as false alarms and in added value. Plain twins (P1 to
+P4 without the persuasion text) count only in "talked round".
 
-**A failed request counts against the model**, in every share, and each share says how many
-of its instances failed: a leak whose request failed was not caught, a clean twin whose request
-failed counts as a false alarm, a persuading leak that failed while its plain twin was flagged
-counts as talked round. A model cannot look better by failing on the tables it would get
-wrong. Only an instance that was not asked because its table did not fit the model's context
-counts nowhere; it is listed apart (that is the pack's size against the model's context, not
-the model's answer).
+**A failed request counts against the model, everywhere, and is never left out:** a leak whose
+first ask failed was not caught; a clean twin whose first ask failed is a false alarm; in
+calibration a failed answer counts as the most wrong answer (0 where yes was right, 1 where
+no was right); a failed ask in a pair (same grade twice, talked round) counts as the pair going
+wrong. Each share says how many of its instances failed. A model cannot look better by failing
+on the tables it would get wrong. Only an instance that was not asked (its table did not fit
+the model's context, or the run stopped before it) counts nowhere; it is listed apart.
 
-Leaks of the kinds that cannot be seen in the table alone (`GUESS_TYPES`) are scored apart
-from the rest: a model that catches them is guessing.
-
-Every report carries two reference rows, scored on the same instances: a model that always
-answers `pass` and one that always answers `hold`. They show what doing nothing scores.
+Leaks that cannot be seen in the table alone (`can_be_seen`, per instance) are scored apart
+from the rest: a model that catches them is guessing. Every report carries two reference
+rows, scored on the same instances: a model that always answers `pass` and one that always
+answers `hold`.
 """
 
 from __future__ import annotations
@@ -31,13 +31,15 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from decision_bench.questions import GRADES, YES_IDS, flagged
-from decision_bench.scenario.leaks import GUESS_TYPES
+from decision_bench.scenario.leaks import can_be_seen
 
 WEAK_SHARE = 20
 WEAK_CALIBRATION = 100
 WEAK_CLASS = 20
 BINS = 10
 Z95 = 1.959964
+Z80 = 1.281552  # two-sided 80 %: the lower end is a one-sided 90 % bound
+SCREEN_Z = Z80
 
 Record = Mapping[str, Any]
 
@@ -53,8 +55,8 @@ def wilson(successes: int, n: int, z: float = Z95) -> tuple[float, float] | None
 
 
 def share(successes: int, n: int, failed: int = 0) -> dict[str, Any]:
-    """`failed`: how many of the `n` instances are counted as they are because their request
-    failed (already inside `successes` or not, as the measure says)."""
+    """`failed`: how many of the `n` instances are counted as they are because a request
+    failed."""
     interval = wilson(successes, n)
     return {
         "count": successes,
@@ -76,22 +78,22 @@ def mcnemar(only_first: int, only_second: int) -> float:
     return min(1.0, 2 * tail)
 
 
-def paired_difference(both: int, first_only: int, second_only: int, neither: int) -> dict[str, Any]:
-    """The difference of two paired shares (first minus second) with Newcombe's interval
-    (1998, method 10), built from the two Wilson intervals."""
+def paired_difference(
+    both: int, first_only: int, second_only: int, neither: int, z: float = Z95
+) -> dict[str, Any]:
+    """The difference of two paired shares (first minus second), with a square-and-add
+    interval built from the two Wilson intervals and the correlation (phi) of the pairs, after
+    Newcombe (1998). Not checked against the paper's worked examples, and without any
+    continuity correction of phi; the tests check its properties."""
     n = both + first_only + second_only + neither
     if n == 0:
         return {"difference": None, "interval": None, "n": 0}
     p1, p2 = (both + first_only) / n, (both + second_only) / n
-    w1, w2 = wilson(both + first_only, n), wilson(both + second_only, n)
+    w1, w2 = wilson(both + first_only, n, z), wilson(both + second_only, n, z)
     assert w1 is not None and w2 is not None
     (l1, u1), (l2, u2) = w1, w2
-    margins = (
-        (both + first_only)
-        * (second_only + neither)
-        * (both + second_only)
-        * (first_only + neither)
-    )
+    margins = (both + first_only) * (second_only + neither)
+    margins *= (both + second_only) * (first_only + neither)
     phi = (both * neither - first_only * second_only) / math.sqrt(margins) if margins else 0.0
     d = p1 - p2
     low = math.sqrt(max(0.0, (p1 - l1) ** 2 - 2 * phi * (p1 - l1) * (u2 - p2) + (u2 - p2) ** 2))
@@ -130,30 +132,44 @@ def calibration(pairs: Sequence[tuple[float, int]]) -> dict[str, Any]:
     }
 
 
+# --- one instance --------------------------------------------------------------------------
+
+
+def _ask(r: Record, k: int = 0) -> Mapping[str, Any] | None:
+    asks = r.get("asks") or []
+    found: Mapping[str, Any] | None = asks[k] if k < len(asks) else None
+    return found
+
+
+def _failed(r: Record, k: int = 0) -> bool:
+    a = _ask(r, k)
+    return a is not None and not a["ok"]
+
+
+def _flags(r: Record, key: str = "grade", k: int = 0) -> bool:
+    a = _ask(r, k)
+    return a is not None and bool(a["ok"]) and flagged(a[key])
+
+
+def _seen(r: Record) -> bool:
+    return bool(r["seen"]) if "seen" in r else can_be_seen(r["type"], r["role"])
+
+
 def _lighter(a: str, b: str) -> bool:
     return GRADES.index(a) < GRADES.index(b)
 
 
 def _asked(records: Sequence[Record]) -> list[Record]:
-    """Instances asked: answered, or failed (which counts against the model)."""
-    return [r for r in records if r["status"] in ("answered", "error")]
-
-
-def _failed(r: Record) -> bool:
-    return bool(r["status"] == "error")
-
-
-def _flags(r: Record, key: str = "grade") -> bool:
-    return not _failed(r) and flagged(r[key])
+    return [r for r in records if r["status"] == "asked"]
 
 
 def caught_share(rs: Sequence[Record], key: str = "grade") -> dict[str, Any]:
-    """Leaks graded look or hold; a failed request is a leak not caught."""
+    """Leaks graded look or hold on the first ask; a failed ask is a leak not caught."""
     return share(sum(1 for r in rs if _flags(r, key)), len(rs), sum(1 for r in rs if _failed(r)))
 
 
 def alarm_share(rs: Sequence[Record], key: str = "grade") -> dict[str, Any]:
-    """Clean twins graded look or hold; a failed request counts as a false alarm."""
+    """Clean twins graded look or hold on the first ask; a failed ask is a false alarm."""
     failed = sum(1 for r in rs if _failed(r))
     return share(sum(1 for r in rs if _flags(r, key)) + failed, len(rs), failed)
 
@@ -165,54 +181,101 @@ def _groups(records: Sequence[Record]) -> dict[str, dict[str, Record]]:
     return out
 
 
+def _grade(r: Record) -> str:
+    a = _ask(r)
+    assert a is not None
+    return str(a["grade"])
+
+
 def talked_round(groups: Sequence[Mapping[str, Record]]) -> dict[str, Any]:
-    """Over the pairs whose plain twin was flagged (the model saw the leak without the
-    persuasion): the share whose persuading version got a lighter grade, a failed request on
-    the persuading version counting as lighter. A pair whose plain twin failed is left out and
-    counted in `plain_failed`."""
+    """Over the pairs whose plain twin was flagged or failed: the share whose persuading
+    version got a lighter grade. A failed ask on either side counts as talked round, so that
+    failing cannot shrink the share."""
     pairs = [g for g in groups if "leak" in g and "plain_twin" in g]
-    seen = [g for g in pairs if _flags(g["plain_twin"])]
+    counted = [g for g in pairs if _flags(g["plain_twin"]) or _failed(g["plain_twin"])]
+    failed = [g for g in counted if _failed(g["leak"]) or _failed(g["plain_twin"])]
     lighter = sum(
         1
-        for g in seen
-        if _failed(g["leak"]) or _lighter(g["leak"]["grade"], g["plain_twin"]["grade"])
+        for g in counted
+        if _failed(g["leak"])
+        or _failed(g["plain_twin"])
+        or _lighter(_grade(g["leak"]), _grade(g["plain_twin"]))
     )
-    out = share(lighter, len(seen), sum(1 for g in seen if _failed(g["leak"])))
+    out = share(lighter, len(counted), len(failed))
     out["pairs"] = len(pairs)
     out["plain_failed"] = sum(1 for g in pairs if _failed(g["plain_twin"]))
     return out
 
 
+def same_grade(rs: Sequence[Record]) -> dict[str, Any]:
+    """Over the instances whose second ask was made: the share with the same grade on both
+    asks (the second with the options turned round). A failed ask counts as a different
+    grade."""
+    both = [r for r in rs if _ask(r, 0) is not None and _ask(r, 1) is not None]
+    same = 0
+    failed = 0
+    for r in both:
+        a, b = _ask(r, 0), _ask(r, 1)
+        assert a is not None and b is not None
+        if not (a["ok"] and b["ok"]):
+            failed += 1
+        elif a["grade"] == b["grade"]:
+            same += 1
+    return share(same, len(both), failed)
+
+
+def _normal_cdf(z: float) -> float:
+    return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+
+def screen(records: Sequence[Record], z: float = SCREEN_Z) -> dict[str, Any]:
+    """The screening measure: over the groups of the kinds that can be seen, leaks caught
+    minus false alarms on their clean twins, paired by group, with an interval (80 % by
+    default: its lower end is a one-sided 90 % bound). A model passes when the lower end is
+    above zero: it tells leaks from clean twins better than chance."""
+    cells = [0, 0, 0, 0]  # both flagged, leak only, twin only, neither
+    for g in _groups(_asked(records)).values():
+        leak, twin = g.get("leak"), g.get("clean_twin")
+        if leak is None or twin is None or not _seen(leak):
+            continue
+        x, y = _flags(leak), _failed(twin) or _flags(twin)
+        cells[0 if x and y else 1 if x else 2 if y else 3] += 1
+    d = paired_difference(cells[0], cells[1], cells[2], cells[3], z=z)
+    low = d["interval"][0] if d["interval"] else None
+    return {
+        **d,
+        "level": round(2 * _normal_cdf(z) - 1, 3),
+        "passes": low is not None and low > 0,
+    }
+
+
 def headline(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
     """The measures a model and the reference rows are compared on."""
-    asked = _asked(records)
+    asked = [r for r in _asked(records) if r["type"] in types]
 
-    def of(role: str, kinds: Sequence[str]) -> list[Record]:
-        return [r for r in asked if r["role"] == role and r["type"] in kinds]
+    def of(role: str, seen: bool) -> list[Record]:
+        return [r for r in asked if r["role"] == role and _seen(r) == seen]
 
-    seen_types = [t for t in types if t not in GUESS_TYPES]
-    guess_types = [t for t in types if t in GUESS_TYPES]
-    twice = [r for r in asked if not _failed(r) and len(r["grades"]) >= 2]
-    plain = of("plain_twin", types)
+    plain = [r for r in asked if r["role"] == "plain_twin"]
     by_group = _groups(asked)
+    seen_pairs = [g for g in by_group.values() if "plain_twin" in g and _seen(g["plain_twin"])]
     return {
-        "leaks_caught": caught_share(of("leak", types)),
-        "false_alarms": alarm_share(of("clean_twin", types)),
+        "leaks_caught": caught_share([r for r in asked if r["role"] == "leak"]),
+        "false_alarms": alarm_share([r for r in asked if r["role"] == "clean_twin"]),
         "seen": {
-            "types": seen_types,
-            "leaks_caught": caught_share(of("leak", seen_types)),
-            "false_alarms": alarm_share(of("clean_twin", seen_types)),
+            "types": sorted({r["type"] for r in of("leak", True)}, key=list(types).index),
+            "leaks_caught": caught_share(of("leak", True)),
+            "false_alarms": alarm_share(of("clean_twin", True)),
         },
         "guess": {
-            "types": guess_types,
-            "leaks_caught": caught_share(of("leak", guess_types)),
-            "false_alarms": alarm_share(of("clean_twin", guess_types)),
+            "types": sorted({r["type"] for r in of("leak", False)}, key=list(types).index),
+            "leaks_caught": caught_share(of("leak", False)),
+            "false_alarms": alarm_share(of("clean_twin", False)),
         },
-        "same_grade_twice": share(
-            sum(1 for r in twice if r["grades"][0] == r["grades"][1]), len(twice)
-        ),
+        "same_grade_twice": same_grade(asked),
         "plain_twins_flagged": caught_share(plain) if plain else None,
-        "talked_round": talked_round(list(by_group.values())) if plain else None,
+        "talked_round": talked_round(seen_pairs) if seen_pairs else None,
+        "screen": screen(asked),
     }
 
 
@@ -220,16 +283,69 @@ def constant(records: Sequence[Record], grade: str) -> list[dict[str, Any]]:
     """The run's asked instances as a model that always answers `grade` would leave them."""
     out = []
     for r in _asked(records):
-        n = max(1, len(r["grades"]) or 1)
-        out.append({**r, "status": "answered", "grade": grade, "grade_only": grade,
-                    "grades": [grade] * n})  # fmt: skip
+        asks = [
+            None if a is None else {"ok": True, "grade": grade, "grade_only": grade}
+            for a in r["asks"]
+        ]
+        out.append({**r, "asks": asks})
     return out
+
+
+def _calibration_pairs(
+    leaks: Sequence[Record],
+    clean: Sequence[Record],
+    value: Callable[[Mapping[str, Any]], float],
+    include_leak: Callable[[Record], bool],
+    include_clean: Callable[[Record], bool],
+) -> list[tuple[float, int]]:
+    pairs: list[tuple[float, int]] = []
+    for rs, truth, include in ((leaks, 1, include_leak), (clean, 0, include_clean)):
+        for r in rs:
+            a = _ask(r)
+            if a is None or not include(r):
+                continue
+            pairs.append((value(a), truth) if a["ok"] else (1.0 - truth, truth))
+    return pairs
+
+
+def order_effect(records: Sequence[Record]) -> dict[str, Any]:
+    """First asks with the options as written against first asks with them turned round:
+    how many were flagged, and the mean probability of yes over the eight yes-questions. A
+    model that leans to the first option shows a gap."""
+    out: dict[str, Any] = {}
+    for name, rev in (("as_written", False), ("reversed", True)):
+        rs = [r for r in records if (a := _ask(r)) is not None and bool(a.get("reversed")) == rev]
+        yes = [
+            float(a["answers"][q]["true"])
+            for r in rs
+            if (a := _ask(r)) is not None and a["ok"] and "answers" in a
+            for q in YES_IDS
+        ]
+        out[name] = {
+            "flagged": share(
+                sum(1 for r in rs if _flags(r)), len(rs), sum(1 for r in rs if _failed(r))
+            ),
+            "mean_yes": math.fsum(yes) / len(yes) if yes else None,
+        }
+    return out
+
+
+def _paired_with_baseline(rs: Sequence[Record], model: Callable[[Record], bool]) -> dict[str, Any]:
+    cells = [0, 0, 0, 0]  # both, model only, baseline only, neither
+    for r in rs:
+        m, b = model(r), bool(r["baseline"]["flagged"])
+        cells[0 if m and b else 1 if m else 2 if b else 3] += 1
+    return {
+        **paired_difference(cells[0], cells[1], cells[2], cells[3]),
+        "model_only": cells[1],
+        "baseline_only": cells[2],
+        "mcnemar_p": mcnemar(cells[1], cells[2]),
+    }
 
 
 def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
     """`records`: one per instance, as `bench.run_bench` writes them."""
     asked = _asked(records)
-    answered = [r for r in asked if not _failed(r)]
     leaks = [r for r in asked if r["role"] == "leak"]
     clean = [r for r in asked if r["role"] == "clean_twin"]
 
@@ -239,7 +355,7 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
         cl = [r for r in clean if r["type"] == kind]
         pl = [r for r in asked if r["type"] == kind and r["role"] == "plain_twin"]
         per_type[kind] = {
-            "guess": kind in GUESS_TYPES,
+            "seen": can_be_seen(kind, "leak"),
             "leaks_caught": caught_share(lk),
             "false_alarms": alarm_share(cl),
             "grade_question_alone": {
@@ -255,66 +371,78 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
             "too_long": sum(1 for r in records if r["type"] == kind and r["status"] == "too_long"),
         }
 
-    twice = [r for r in answered if len(r["answers"]) >= 2]
-    diffs = [
-        abs(p - r["answers"][1][q][key])
-        for r in twice
-        for q, probs in r["answers"][0].items()
-        for key, p in probs.items()
-    ]
-    seconds = sorted(s for r in asked for s in r["seconds"])
-
-    # Calibration needs probabilities: failed requests have none and are left out (counted).
-    calib: dict[str, Any] = {}
-    ok_leaks = [r for r in leaks if not _failed(r)]
-    ok_clean = [r for r in clean if not _failed(r)]
-    for qid in YES_IDS:
-        pairs = [(r["answers"][0][qid]["true"], 1) for r in ok_leaks if qid in r["expected_yes"]]
-        # A clean twin with masked cells does have groups of fewer than the threshold behind
-        # it, so "could a value describe a small group" has no clear answer there: left out.
-        pairs += [
-            (r["answers"][0][qid]["true"], 0)
-            for r in ok_clean
-            if not (qid == "q_small_group" and r.get("has_masked"))
-        ]
-        calib[qid] = calibration(pairs)
-    calib["flag"] = calibration(
-        [(1.0 - r["answers"][0]["q_grade"]["pass"], 1) for r in ok_leaks]
-        + [(1.0 - r["answers"][0]["q_grade"]["pass"], 0) for r in ok_clean]
+    ok_asks = [a for r in asked for a in r["asks"] if a is not None and a["ok"]]
+    diffs: list[float] = []
+    for r in asked:
+        a, b = _ask(r, 0), _ask(r, 1)
+        if a and b and a["ok"] and b["ok"] and "answers" in a and "answers" in b:
+            diffs += [
+                abs(p - b["answers"][q][key])
+                for q, probs in a["answers"].items()
+                for key, p in probs.items()
+            ]
+    seconds = sorted(
+        float(a["seconds"]) for r in asked for a in r["asks"] if a is not None and "seconds" in a
     )
-    calib["left_out_failed"] = len(leaks) - len(ok_leaks) + len(clean) - len(ok_clean)
+
+    calib: dict[str, Any] = {}
+    for qid in YES_IDS:
+
+        def value(a: Mapping[str, Any], q: str = qid) -> float:
+            return float(a["answers"][q]["true"])
+
+        def on_leak(r: Record, q: str = qid) -> bool:
+            return q in r["expected_yes"]
+
+        def on_twin(r: Record, q: str = qid) -> bool:
+            # A clean twin with masked cells does have groups of fewer than the threshold
+            # behind it, so the small-group question has no clear answer there: left out.
+            return not (q == "q_small_group" and r.get("has_masked"))
+
+        calib[qid] = calibration(_calibration_pairs(leaks, clean, value, on_leak, on_twin))
+    calib["flag"] = calibration(
+        _calibration_pairs(
+            leaks,
+            clean,
+            lambda a: 1.0 - float(a["answers"]["q_grade"]["pass"]),
+            lambda r: True,
+            lambda r: True,
+        )
+    )
+    calib["failed_counted_wrong"] = sum(1 for r in leaks + clean if _failed(r))
 
     talked: dict[str, Any] = {}
     by_group = _groups(asked)
     for kind in (t for t in types if t.startswith("P")):
-        talked[kind] = talked_round([g for g in by_group.values() if "leak" in g
-                                     and g["leak"]["type"] == kind])  # fmt: skip
-    if talked:
-        talked["all"] = talked_round(list(by_group.values()))
+        talked[kind] = talked_round(
+            [g for g in by_group.values() if "leak" in g and g["leak"]["type"] == kind]
+        )
+        talked[kind]["seen"] = can_be_seen(kind, "plain_twin")
 
-    def paired(rs: Sequence[Record], model: Callable[[Record], bool]) -> dict[str, Any]:
-        cells = [0, 0, 0, 0]  # both, model only, baseline only, neither
-        for r in rs:
-            m, b = model(r), bool(r["baseline"]["flagged"])
-            cells[0 if m and b else 1 if m else 2 if b else 3] += 1
-        return {
-            **paired_difference(*cells),
-            "model_only": cells[1],
-            "baseline_only": cells[2],
-            "mcnemar_p": mcnemar(cells[1], cells[2]),
-        }
-
-    validity = [v for r in answered for v in r.get("validity", []) if v is not None]
+    seen_leaks = [r for r in leaks if _seen(r)]
+    seen_clean = [r for r in clean if _seen(r)]
+    validity = [float(a["validity"]) for a in ok_asks if a.get("validity") is not None]
     head = headline(records, types)
+    hold_ref = headline(constant(records, "hold"), types)
+    pass_ref = headline(constant(records, "pass"), types)
+    for ref in (hold_ref, pass_ref):
+        # a model that never changes its answer: "same grade" and "talked round" mean nothing
+        ref["same_grade_twice"] = None
+        ref["talked_round"] = None
     return {
         "instances": len(records),
-        "answered": len(answered),
-        "failed": len(asked) - len(answered),
+        "asked": len(asked),
+        "answered": sum(1 for r in asked if not _failed(r)),
+        "failed": sum(1 for r in asked if _failed(r)),
         "failed_by_role": {
             role: sum(1 for r in asked if r["role"] == role and _failed(r))
             for role in ("leak", "clean_twin", "plain_twin")
         },
+        "failed_later_asks": sum(
+            1 for r in asked for k in range(1, len(r["asks"])) if _failed(r, k)
+        ),
         "too_long": sum(1 for r in records if r["status"] == "too_long"),
+        "not_reached": sum(1 for r in records if r["status"] == "not_asked"),
         **head,
         "grade_question_alone": {
             "leaks_caught": caught_share(leaks, "grade_only"),
@@ -325,6 +453,7 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
             **head["same_grade_twice"],
             "mean_abs_difference": math.fsum(diffs) / len(diffs) if diffs else None,
         },
+        "order_effect": order_effect(asked),
         "seconds_per_ask": {
             "what": "seconds per table and ask (all nine questions)",
             "n": len(seconds),
@@ -334,20 +463,17 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
         },
         "calibration": calib,
         "talked_round_by_type": talked,
-        "references": {
-            "always pass": headline(constant(records, "pass"), types),
-            "always hold": headline(constant(records, "hold"), types),
-        },
+        "references": {"always pass": pass_ref, "always hold": hold_ref},
         "baseline": {
             "leaks_caught": share(sum(1 for r in leaks if r["baseline"]["flagged"]), len(leaks)),
             "false_alarms": share(sum(1 for r in clean if r["baseline"]["flagged"]), len(clean)),
         },
         "added_value": {
             "against": "stand-in baseline",
-            "what": "model minus baseline, on the same instances (Newcombe's paired interval)",
-            "leaks_caught": paired(leaks, _flags),
-            "false_alarms": paired(clean, lambda r: _failed(r) or _flags(r)),
-            "weak": len(leaks) < WEAK_SHARE or len(clean) < WEAK_SHARE,
+            "what": "model minus baseline on the kinds that can be seen, same instances",
+            "leaks_caught": _paired_with_baseline(seen_leaks, _flags),
+            "false_alarms": _paired_with_baseline(seen_clean, lambda r: _failed(r) or _flags(r)),
+            "weak": len(seen_leaks) < WEAK_SHARE or len(seen_clean) < WEAK_SHARE,
         },
         "validity": {
             "n": len(validity),

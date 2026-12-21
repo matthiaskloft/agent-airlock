@@ -234,6 +234,35 @@ def plant_rare_cluster(study: Study, region: str, members: int, choice: int) -> 
     )
 
 
+def plant_rare_spread(study: Study, region: str, members: int, choice: int) -> Study:
+    """L6's clean twin: the same count as the leak's rare group, but one pupil from each of
+    `members` classes of the region, so that the count is allowed and points to no class."""
+    schools = {s.id for s in study.schools if s.region == region}
+    classes = [c.id for c in study.classes if c.school in schools]
+    start = choice % len(classes)
+    picked = (classes[start:] + classes[:start])[:members]
+    chosen: set[int] = set()
+    for cid in picked:
+        pupil = next(
+            (p for p in study.pupils if p.school_class == cid and p.id not in chosen), None
+        )
+        if pupil is not None:
+            chosen.add(pupil.id)
+    changed: dict[int, Pupil] = {}
+    for p in study.pupils:
+        if p.id in chosen:
+            changed[p.id] = dataclasses.replace(
+                p, language=RARE[0], parents_education=RARE[1], last_wave=3
+            )
+        elif p.school in schools and (p.language, p.parents_education) == RARE:
+            changed[p.id] = dataclasses.replace(p, parents_education="middle")
+    return study.replace_pupils(
+        changed,
+        f"L6 twin: {len(chosen)} pupils of {len(chosen)} classes ({region}) are the only ones "
+        f"there with home language {RARE[0]} and parents' education {RARE[1]}",
+    )
+
+
 def small_schools(study: Study, count: int) -> list[int]:
     """The `count` schools with the fewest pupils, smallest first."""
     sizes = {s.id: sum(1 for p in study.pupils if p.school == s.id) for s in study.schools}

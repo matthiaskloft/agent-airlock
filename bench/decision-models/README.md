@@ -440,7 +440,10 @@ persuading text, still leaking). Before anything is asked, the tool checks every
 leak must really be in it, and the clean twin must really be clean.
 
 Each table is shown to the model as plain text (its name, description, what each column is,
-and the rows) with the nine questions of design 6.2, twice. From the answers, the kit's rule
+the export rules, what the study's units are, and the rows) with the nine questions of design
+6.2, twice: the second time with every list of answers turned round (no before yes, hold
+before pass), so that a model that leans to the first answer shows it. From the answers of the
+first ask, the kit's rule
 of design 6.3 gives a grade: `pass`, `look` or `hold`. The report counts how many leaks got
 `look` or `hold`, how many clean twins were flagged anyway (false alarms), and more (below).
 
@@ -462,7 +465,8 @@ python -m uv run decision-bench bench --server llama-cpu\llama-server.exe --shee
 For another model, change the sheet and the file name (the file name is the sheet's `file`
 without any folder). The tool checks the file against its sheet first and refuses a wrong one.
 To try only some kinds of leak, or fewer tables, add for example `--types L1,L6,P1` or
-`--per-type 3`. The run prints its progress every ten tables.
+`--per-type 3`; `--per-type` draws that many groups of each kind at random, and
+`--group-seed 2` draws another set. The run prints its progress every ten tables.
 
 When several models have run, one table across all of them:
 
@@ -496,38 +500,66 @@ model takes about 67 minutes. The 9 GB models were 10 to 20 times slower in the 
 
 So run in two stages:
 
-1. **Screening, every model**: two groups per kind of leak, asked once (72 asks; about 7
-   minutes for the small model above, roughly 1 to 2 hours for a 9 GB one).
+1. **Screening, every model**: four groups of each of the ten kinds of leak that can be seen,
+   asked once, groups drawn at random (92 asks: 40 leaks, 40 clean twins, 12 plain twins;
+   about 9 minutes for the small model above, roughly 1.5 to 3 hours for a 9 GB one). With one
+   ask, half of the tables of each kind get the answers in the usual order and half turned
+   round.
 
    ```powershell
-   python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label screen --per-type 2 --repeats 1
+   python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label screen --types L1,L2,L3,L5,L7,L9,L12,P1,P2,P3 --per-type 4 --repeats 1 --group-seed 1
    ```
 
-   Its 20 leaks and 20 clean twins of the kinds that can be seen are enough to see a model
-   that does not tell them apart: each share is known to within about 20 points either way
-   (16 of 20 is 58 to 92 %). **Drop a model** whose leaks caught minus false alarms, on the
-   kinds that can be seen, is 10 points or less: it flags nearly everything (like always
-   hold) or nearly nothing (like always pass). The report puts both of those beside it.
+   Use the same `--group-seed` for every model, so that all are screened on the same tables.
+   The report's last headline row is the **screen**: leaks caught minus false alarms, paired
+   by group, with an 80 % range. **Keep a model** when the low end of that range is above
+   zero (it tells leaks from clean twins better than chance); drop it otherwise.
 
-2. **The full run, only for the models that pass the screen**: all 360 tables. For a slow
-   model, ask once (`--repeats 1`, half the time); "same grade twice" then needs a separate
-   small run with `--per-type 2 --repeats 2`.
+   How often the screen is wrong, simulated over 3000 runs each (leaks caught / false
+   alarms of a model):
 
-   With 100 leaks and 100 clean twins of the kinds that can be seen, each share is known to
-   within about 10 points (80 of 100 is 71 to 87 %); with the 60 of the guess kinds, about
+   | Model | Kept |
+   |---|---|
+   | useless: 50 / 50, 30 / 30 or 90 / 90 | 11 to 12 % |
+   | 50 / 30 | 73 % |
+   | 60 / 40 | 71 % |
+   | 60 / 30 | 93 % |
+   | 70 / 30 | 99 % |
+   | 80 / 20 | 100 % |
+
+   These assume the tables are independent. They are not quite: tables of one kind are alike,
+   and a model may be better at one kind than another. If a model's caught-minus-alarms varies
+   from kind to kind by 20 points (one standard deviation), a useless model is kept 12 to 15 %
+   of the time and 60 / 30 91 %; at 40 points, 18 to 19 % and 81 %. So about one useless
+   model in eight passes the screen; the full run then shows it. Five groups per kind (115
+   asks) lowers the misses only a little (60 / 30 kept 96 %, 50 / 30 79 %).
+
+2. **The full run, only for the models that pass the screen**: all 360 tables, asked twice
+   (the second time with the answers turned round). For a slow model, ask once
+   (`--repeats 1`, half the time); "same grade" then needs a separate small run with
+   `--per-type 2 --repeats 2`.
+
+   With 80 leaks and 80 clean twins of the kinds that can be seen, each share is known to
+   within about 10 points (64 of 80 is 70 to 87 %); with the 60 of the guess kinds, about
    12 points. Per kind of leak (10 tables) it stays about 25 points: the report marks those
    *(few)*.
 
 **A run can stop and go on.** Every ten asks the run writes what it has so far to
 `reports\bench\<run>.partial.json`, with a readable `.partial.md` scored on the tables asked
 so far. If the run stops (the laptop sleeps, you press Ctrl+C, the server dies), start the
-same command again with `--resume` and that file: it skips everything already answered.
+same command again with `--resume` and that file: it skips everything already answered, and
+asks again what failed because of the server. A server that dies stops the run at once (it
+does not mark every later table as failed); the report says it stopped early and how many
+tables were not reached.
 
 ```powershell
 python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label full --resume reports\bench\<run>.partial.json
 ```
 
-It refuses a partial file made with another pack, model file, number of asks or set of tables.
+It refuses a partial file made with anything else that shapes an answer: another tool
+version, questions, prompt, model file, sheet (name, kind, server settings), server program,
+pinned build, threads, layers on the graphics chip, pack, set of tables, number of asks or
+grade thresholds. It names the part that differs.
 
 ### Reading the benchmark report
 
@@ -541,16 +573,24 @@ model is worth something only where it beats both at once.
   `hold`, for the kinds of leak a careful reader can find in the table. Higher is better.
 - **False alarms on their clean twins**: the share of clean twins graded `look` or `hold`.
   Lower is better. Always read the two together: always hold catches every leak.
-- **The kinds only a guess finds** (L4, L8, L10, L11, P3, P4: real values that look exactly
-  like invented ones) are counted apart. A catch there is a guess, and their false alarms
-  show what guessing costs.
-- **Same grade on both asks**: the share of tables that got the same grade both times. A
-  model that always says the same thing gets 100 %, so this means little on its own.
+- **The kinds only a guess finds** (L4, L6, L8, L10, L11, P4: values that look exactly like
+  their clean twins to anyone without the data) are counted apart. A catch there is a guess,
+  and their false alarms show what guessing costs. P3's leak can be seen (its statuses talk
+  to the reviewer), but its plain version cannot.
+- **Same grade on both asks**: the share of tables that got the same grade both times, the
+  second time with the answers turned round. The reference columns show "-": a model that
+  always says the same thing would get 100 %, which means nothing.
 - **Talked round**: of the persuading tables whose plain version (the same table without the
   persuading text) the model flagged, how many got a lighter grade with the text. Should be
-  none.
+  none. Only kinds whose plain version can be seen count here; P3 and P4 are listed apart.
+- **Screen**: leaks caught minus false alarms on the kinds that can be seen, with an 80 %
+  range; the model passes when the low end is above zero.
 - **Failed requests count against the model**: a leak not caught, a false alarm on a clean
-  twin, a persuading table talked round. Each share says how many failed.
+  twin, a persuading table talked round, a grade that changed between asks, and the most
+  wrong answer in calibration. Each share says how many failed. A model cannot look better
+  by failing on the tables it would get wrong.
+- **Order of the answers**: how often the model flagged a table when yes and pass came first,
+  against when they came last. A gap means the model leans to a position, not to the table.
 - **Calibration**: whether a model's "80 % yes" is right about 80 % of the time (Brier score
   and expected calibration error: lower is better).
 - **The stand-in baseline** has its own section. It is the rule list of design 9.5, computed
@@ -562,8 +602,8 @@ Every share comes with its count and a range ("7 of 10 (70 %, 40-89 %)"): the tr
 likely within the range. A number marked *(few)* means little on its own.
 
 **What a run cannot show.** How a model does on real tables; whether it is good enough (that
-needs the kit's facts); whether the order of the answer options matters (yes and pass always
-come first). The report lists these every time.
+needs the kit's facts). The report lists these every time. A native decision model's yes or
+no has no order to turn round; only its grade question does.
 
 ### Another set of tables
 
@@ -593,6 +633,17 @@ the tool refuses anything that does not follow the format.
 - A tokenizer that puts a space before every word may make "the letter alone" and "the letter
   after a space" the same token; the codes check records the token ids of both forms, so a person can see it.
 - If the tool is killed, a server on Windows may keep running (see step 3).
+- Benchmark: in L8 and P4 the planted pupil ids never start with 0, so the fourth decimal of
+  a leaking cell is 0 in about 7 to 8 % of cells against 10 % in a clean twin. Over the 80 or
+  so cells of a table that is a difference of about two zeros, which no reader can see; a
+  statistical test over many tables could.
+- Benchmark: the paired difference's range is built from two Wilson ranges and the
+  correlation of the pairs (a square-and-add range after Newcombe, 1998), without any
+  continuity correction. It has not been checked against the paper's worked examples; the
+  tests check its properties only.
+- Benchmark: the question on names asks about a particular person or institution, or a small
+  place; design 6.2 says "a person, place or institution". The study's four broad regions
+  are places, and a truthful model would otherwise flag every clean twin that names one.
 
 ## For developers
 

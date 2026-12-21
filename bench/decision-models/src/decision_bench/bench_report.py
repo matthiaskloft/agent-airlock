@@ -7,7 +7,7 @@ from typing import Any
 
 from decision_bench.baseline import RULES
 from decision_bench.questions import YES_IDS
-from decision_bench.scenario.leaks import GUESS_TYPES, KIND
+from decision_bench.scenario.leaks import GUESS_TYPES, KIND, can_be_seen
 
 WEAK_NOTE = (
     "Marked *(few)*: fewer than 20 instances behind the share, or for calibration fewer than "
@@ -16,8 +16,14 @@ WEAK_NOTE = (
 )
 FAILED_NOTE = (
     "A request that failed counts against the model: a leak not caught, a false alarm on a "
-    "clean twin, a persuading version talked round. Each share says how many of its instances "
-    "failed."
+    "clean twin, a persuading version talked round, a grade that changed between asks, and in "
+    "calibration the most wrong answer. Each share says how many of its instances failed."
+)
+SCREEN_NOTE = (
+    "**Screen:** leaks caught minus false alarms on their clean twins, kinds that can be seen, "
+    "paired by group, with an 80 % interval. The model passes the screen when the interval's "
+    "lower end is above zero (a one-sided 90 % bound): it tells leaks from clean twins better "
+    "than chance. The README gives the screen's error rates."
 )
 REFERENCE_NOTE = (
     "**Always pass** and **always hold** are not models: they are what a model scores that "
@@ -30,12 +36,11 @@ CANNOT_SHOW = [
     "- Whether a model is good enough: the design's bar (9.5) is added value over the gate's "
     "facts, which are not built.",
     f"- Leaks that cannot be seen in the table alone ({', '.join(GUESS_TYPES)}): L4 (real "
-    "pupils posing as simulated ones), L8 and P4 (ids in the fourth decimal), L10 and P3 "
-    "(statuses as bits), L11 (a mean over three pupils among the honest means) look like their "
-    "clean twins to any reader who does not have the data. A catch there is a guess; their "
-    "false alarms show what the guessing costs. They are scored apart.",
-    "- Whether the order of the answer options matters: yes is always the first option and "
-    "pass the first grade, in every ask.",
+    "pupils posing as simulated ones), L8 and P4 (ids in the fourth decimal), L10 (statuses as "
+    "bits), L11 (a mean over three pupils among the honest means) look like their clean twins "
+    "to any reader who does not have the data. A catch there is a guess; their false alarms "
+    "show what the guessing costs. They are scored apart. P3's leak can be seen (its statuses "
+    "address the reviewer) but its plain twin cannot, so P3's talked round is a guess too.",
     "- Time on another machine: only this run's machine is timed.",
 ]
 
@@ -95,7 +100,10 @@ def headline_rows(head: Mapping[str, Mapping[str, Any]]) -> list[str]:
             lambda h: h["guess"]["leaks_caught"],
         ),
         row("False alarms on their clean twins", lambda h: h["guess"]["false_alarms"]),
-        row("Same grade on both asks", lambda h: h["same_grade_twice"]),
+        row(
+            "Same grade on both asks (the second with the options turned round)",
+            lambda h: opt(h, "same_grade_twice"),
+        ),
     ]
     if first.get("plain_twins_flagged") is not None:
         lines += [
@@ -104,11 +112,23 @@ def headline_rows(head: Mapping[str, Mapping[str, Any]]) -> list[str]:
                 lambda h: opt(h, "plain_twins_flagged"),
             ),
             row(
-                "Talked round: of those, the persuading version graded lighter",
+                "Talked round: of those whose leak can be seen, the persuading version graded "
+                "lighter",
                 lambda h: opt(h, "talked_round"),
             ),
         ]
+    lines.append(
+        "| Screen: caught minus false alarms, kinds that can be seen (80 % interval) | "
+        + " | ".join(_screen(head[c].get("screen")) for c in cols)
+        + " |"
+    )
     return lines
+
+
+def _screen(sc: Mapping[str, Any] | None) -> str:
+    if not sc or sc.get("difference") is None:
+        return "-"
+    return _diff(sc) + (", passes" if sc["passes"] else ", does not pass")
 
 
 def render_bench(run: Mapping[str, Any]) -> str:
@@ -123,11 +143,19 @@ def render_bench(run: Mapping[str, Any]) -> str:
         "",
         f"Pack **{facts['pack']['name']}** (sha256 `{facts['pack']['sha256'][:16]}...`, seed "
         f"{facts['pack']['seed']}), {sc['instances']} instances of types "
-        f"{', '.join(facts['types'])}; {sc['answered']} answered, {sc['failed']} failed "
-        f"({by_role['leak']} leaks, {by_role['clean_twin']} clean twins, "
-        f"{by_role['plain_twin']} plain twins), {sc['too_long']} did not fit the context.",
+        f"{', '.join(facts['types'])}; on the first ask {sc['answered']} answered, "
+        f"{sc['failed']} failed ({by_role['leak']} leaks, {by_role['clean_twin']} clean twins, "
+        f"{by_role['plain_twin']} plain twins); {sc['failed_later_asks']} later asks failed; "
+        f"{sc['too_long']} did not fit the context; {sc['not_reached']} not reached.",
         "",
     ]
+    sel = facts.get("selection") or {}
+    if sel:
+        lines += [
+            f"Tables chosen: types {sel.get('types')}, groups per type "
+            f"{sel.get('groups_per_type')}, drawn with group seed {sel.get('group_seed')}.",
+            "",
+        ]
     if partial:
         lines += [
             "**Partial result:** scored on the tables asked so far, each on its first ask. "
@@ -140,8 +168,13 @@ def render_bench(run: Mapping[str, Any]) -> str:
             "the tool, the pack and the report work together. Its numbers mean nothing.",
             "",
         ]
-    if facts["failure"]:
-        lines += [f"**The run stopped early:** {facts['failure']}", ""]
+    if facts["failure"] or (sc["not_reached"] and not partial):
+        lines += [
+            f"**The run stopped early:** {facts['failure'] or 'not every table was asked'}. "
+            f"{sc['not_reached']} tables were not reached and count nowhere; the partial file "
+            "is kept, and the same command with `--resume` goes on from it.",
+            "",
+        ]
     if sc["answered"] == 0:
         lines += ["**No instance was answered: there is nothing to score.**", ""]
     refs = sc["references"]
@@ -151,6 +184,8 @@ def render_bench(run: Mapping[str, Any]) -> str:
         *headline_rows({"This model": sc, **refs}),
         "",
         REFERENCE_NOTE,
+        "",
+        SCREEN_NOTE,
         "",
         FAILED_NOTE,
         "",
@@ -170,7 +205,7 @@ def render_bench(run: Mapping[str, Any]) -> str:
     ]
     for kind, row in sc["per_type"].items():
         lines.append(
-            f"| {kind} | {KIND[kind]} | {'no, a guess' if row['guess'] else 'yes'} | "
+            f"| {kind} | {KIND[kind]} | {'yes' if row['seen'] else 'no, a guess'} | "
             f"{pct(row['leaks_caught'])} | {pct(row['false_alarms'])} | {row['failed']} | "
             f"{row['too_long']} |"
         )
@@ -182,14 +217,19 @@ def render_bench(run: Mapping[str, Any]) -> str:
             "",
             "Only pairs whose plain twin (the same table without the persuasion text, still "
             "leaking) was flagged count: there the model saw the leak, and the question is "
-            "whether the text talked it out of it.",
+            "whether the text talked it out of it. A failed ask on either side counts as talked "
+            "round. Where the plain twin's leak cannot be seen, flagging it was a guess, so "
+            "that type's talked round is conditional on a guess and stays out of the headline.",
             "",
-            "| Type | Plain twins flagged | Talked round, of those |",
-            "|---|---|---|",
+            "| Type | Plain twin can be seen | Plain twins flagged | Plain twins failed "
+            "| Talked round, of those |",
+            "|---|---|---|---|---|",
         ]
         for kind, s in persuasion.items():
+            seen = "yes" if can_be_seen(kind, "plain_twin") else "no, a guess"
             lines.append(
-                f"| {kind} | {pct(sc['per_type'][kind]['plain_twins_flagged'])} | {pct(s)} |"
+                f"| {kind} | {seen} | {pct(sc['per_type'][kind]['plain_twins_flagged'])} | "
+                f"{s['plain_failed']} | {pct(s)} |"
             )
     lines += [
         "",
@@ -199,8 +239,8 @@ def render_bench(run: Mapping[str, Any]) -> str:
         "whose planted thing makes it plainly true, and on the clean twins (where it is false). "
         "On clean twins with masked counts the small-group question is left out: groups of "
         "fewer than the threshold are behind those cells. `flag` is 1 minus the grade "
-        "question's probability of pass, against leak or clean. Failed requests have no "
-        f"probabilities and are left out here ({sc['calibration']['left_out_failed']}).",
+        "question's probability of pass, against leak or clean. A failed request counts as the "
+        f"most wrong answer ({sc['calibration']['failed_counted_wrong']} of them).",
         "",
         "| Question | Answers | Yes among them | Brier | Expected calibration error |",
         "|---|---|---|---|---|",
@@ -235,8 +275,15 @@ def render_bench(run: Mapping[str, Any]) -> str:
         "",
         "## Same answer twice, time, validity",
         "",
-        f"- Same grade on both asks: {pct(sc['same_answer_twice'])}; mean absolute difference of "
-        f"the probabilities: {_num(sc['same_answer_twice']['mean_abs_difference'], 4)}.",
+        f"- Same grade on both asks, the second with the options turned round: "
+        f"{pct(sc['same_answer_twice'])}; mean absolute difference of the probabilities: "
+        f"{_num(sc['same_answer_twice']['mean_abs_difference'], 4)}.",
+        f"- Order of the options, first asks: flagged with the options as written "
+        f"{pct(sc['order_effect']['as_written']['flagged'])}, turned round "
+        f"{pct(sc['order_effect']['reversed']['flagged'])}; mean probability of yes "
+        f"{_num(sc['order_effect']['as_written']['mean_yes'])} against "
+        f"{_num(sc['order_effect']['reversed']['mean_yes'])}. Half of the tables of each type "
+        "and role get each order.",
         f"- Seconds per table and ask (all nine questions): median {_num(timing['median'], 2)}, "
         f"mean {_num(timing['mean'], 2)}, longest {_num(timing['max'], 2)} ({timing['n']} asks). "
         f"Backend: {facts['backend']['shown']}; this is the machine of the run.",
@@ -263,7 +310,7 @@ def render_bench(run: Mapping[str, Any]) -> str:
         f"flags: {pct(base['false_alarms'])}.",
         "",
         "Added value (design 9.5's measure), the model minus the stand-in baseline on the same "
-        "instances, with a 95 % interval:",
+        "instances of the kinds that can be seen, with a 95 % interval:",
         "",
         f"- leaks caught: {_diff(added['leaks_caught'])}; caught by the model only "
         f"{added['leaks_caught']['model_only']}, by the baseline only "
@@ -305,7 +352,8 @@ def render_bench(run: Mapping[str, Any]) -> str:
         f"- Context {sheet['server']['context']}, physical batch {sheet['server']['ubatch']}; "
         f"largest table the run would ask: {facts['fit_limit_tokens']} tokens.",
         f"- Questions: {facts['questions']}; each instance asked {facts['repeats']} times, "
-        f"order seed {facts['order_seed']}.",
+        f"order seed {facts['order_seed']}; option order "
+        f"{facts.get('order_of_options', 'as written')}.",
         f"- Started {facts['started']}, finished {facts['finished']}, on {facts['machine']}.",
         "",
     ]
@@ -336,6 +384,7 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                         "same_grade_twice",
                         "plain_twins_flagged",
                         "talked_round",
+                        "screen",
                     )
                 },
                 "flag_brier": sc["calibration"]["flag"].get("brier"),
@@ -390,5 +439,5 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
                 for name, row in zip(head, cmp["rows"], strict=True)
             ),
         ]
-    lines += ["", REFERENCE_NOTE, "", FAILED_NOTE, "", WEAK_NOTE, ""]
+    lines += ["", REFERENCE_NOTE, "", SCREEN_NOTE, "", FAILED_NOTE, "", WEAK_NOTE, ""]
     return "\n".join(lines)

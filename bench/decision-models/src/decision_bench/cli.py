@@ -20,7 +20,7 @@ from decision_bench.checks import Settings, run_checks, run_stem, server_setting
 from decision_bench.compare import CompareError, compare_runs
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, TYPES
 from decision_bench.scenario.study import SEED
-from decision_bench.separation import separating
+from decision_bench.separation import best_signs, separating
 from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import (
     LICENCE_USES,
@@ -372,6 +372,15 @@ def cmd_pack_check(args: argparse.Namespace) -> int:
         found = separating(pack, kind)
         guess = " (a guess type)" if kind in GUESS_TYPES else ""
         _say(f"  {kind:<4}{guess}: {'; '.join(found) if found else 'none'}")
+    _say("")
+    _say(
+        "Best single signs for the types only a guess can find, with the share of leaks and "
+        "twins they sort right (about 70 % is chance with ten groups):"
+    )
+    for kind in GUESS_TYPES:
+        if any(i.type == kind for i in pack.items):
+            best = best_signs(pack, kind, 2)
+            _say(f"  {kind:<4}: " + "; ".join(f"{s} {a:.0%}" for s, a in best))
     return 0
 
 
@@ -387,7 +396,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     except packs.PackError as err:
         _say(f"REFUSED: {err}")
         return 1
-    items = packs.select(pack, types, args.per_type)
+    items = packs.select(pack, types, args.per_type, args.group_seed)
     if not items:
         _say("REFUSED: no instance chosen")
         return 2
@@ -435,6 +444,11 @@ def cmd_bench(args: argparse.Namespace) -> int:
             progress=_say,
             resume=resume,
             checkpoint=checkpoint,
+            selection={
+                "types": types or "all",
+                "groups_per_type": args.per_type or "all",
+                "group_seed": args.group_seed,
+            },
         )
     except ResumeError as err:
         _say(f"REFUSED: {err}")
@@ -445,7 +459,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         return 130
     md, js = report.write(args.out / "bench", stem, bench_report.render_bench(data), data)
     sc = data["scores"]
-    if data["facts"]["failure"]:
+    if data["facts"]["failure"] or sc["not_reached"]:
         _say(
             f"The run stopped early. To go on later: the same command with --resume "
             f"{args.out / 'bench' / partial_stem}.json"
@@ -454,13 +468,13 @@ def cmd_bench(args: argparse.Namespace) -> int:
         for suffix in (".json", ".md"):
             (args.out / "bench" / f"{partial_stem}{suffix}").unlink(missing_ok=True)
     _say(
-        f"Answered {sc['answered']} of {sc['instances']}; leaks caught "
+        f"Answered {sc['answered']} of {sc['instances']} on the first ask; leaks caught "
         f"{bench_report.pct(sc['leaks_caught'])}; "
         f"false alarms {bench_report.pct(sc['false_alarms'])}."
     )
     _say(f"Report: {md}")
     _say(f"Data:   {js}")
-    if data["facts"]["failure"] or sc["answered"] == 0:
+    if data["facts"]["failure"] or sc["not_reached"] or sc["answered"] == 0:
         return 1
     return 3 if sc["failed"] or sc["too_long"] else 0
 
@@ -616,7 +630,12 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--file", type=Path, required=True, help="the model file")
     pack_options(b)
     b.add_argument("--types", default="", help="only these leak types, e.g. L1,L6,P1")
-    b.add_argument("--per-type", type=int, default=None, help="at most this many groups per type")
+    b.add_argument(
+        "--per-type", type=int, default=None, help="this many groups per type, drawn at random"
+    )
+    b.add_argument(
+        "--group-seed", type=int, default=1, help="which groups --per-type draws (default 1)"
+    )
     b.add_argument("--repeats", type=int, default=2, choices=[1, 2, 3], help="asks per table")
     b.add_argument("--out", type=Path, default=Path("reports"))
     b.add_argument("--gpu-layers", type=int, default=None)
