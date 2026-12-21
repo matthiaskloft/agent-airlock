@@ -100,7 +100,15 @@ def test_live_checks_on_a_tiny_model(
         assert measured["server"]["program_from_pinned_archive"] == (
             "llama-b13559-bin-ubuntu-x64.tar.gz"
         )
-    # -lv 4 lets the library's own load messages reach the log (README step 4 relies on it);
+    # The real server's own account of where the weights were, written as a typed JSON event
+    # at its clean stop (--log-jsonl): the processor build holds them all in main memory.
+    backend = result.facts["backend"]
+    assert [p["shown"] for p in backend["placements"]] == [True, True], backend
+    assert backend["shown"] == "processor", backend
+    # whole MiB, rounded down by the server: the tiny native model (0.4 MB) reads 0
+    assert backend["device_model_mib"] == 0, backend
+    assert backend["host_model_mib"] >= (40 if sheet.size > 40 * 2**20 else 0), backend
+    # -lv 4 lets the library's own load messages reach the log, for a person reading it;
     # here only that they appear at all is checked, the log is not read as data
     log = out / f"{name}-{run}" / result.facts["log_folder"] / "server-cache-on.log"
     assert "load_tensors" in log.read_text(encoding="utf-8", errors="replace")

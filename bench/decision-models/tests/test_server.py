@@ -13,8 +13,10 @@ from decision_bench.server import (
     ServerSettings,
     running_server,
     server_argv,
+    server_environment,
     unix_sockets_available,
 )
+from decision_bench.sheet import VerifyError, folder_build_files
 
 
 def settings(model: Path, **kw: object) -> ServerSettings:
@@ -123,6 +125,45 @@ def test_a_crash_while_starting_is_reported_with_the_log(
         ),
     ):
         pass
+
+
+def test_the_server_runs_in_its_own_folder_without_llama_variables(
+    fake_command: list[str],
+    native_model: ModelFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_log = tmp_path / "env.json"
+    monkeypatch.setenv("FAKE_ENV_LOG", str(env_log))
+    monkeypatch.setenv("LLAMA_ARG_N_GPU_LAYERS", "99")  # would fill in --gpu-layers
+    monkeypatch.setenv("GGML_BACKEND_PATH", str(tmp_path / "other.dll"))  # one more backend
+    monkeypatch.chdir(tmp_path)
+    with running_server(
+        fake_command, settings(native_model.path), tmp_path / "log.txt", use_socket=False
+    ):
+        pass
+    seen = json.loads(env_log.read_text())
+    assert seen["variables"] == []
+    assert Path(seen["cwd"]).resolve() == Path(fake_command[-1]).resolve().parent
+    assert server_environment({"PATH": "p", "llama_x": "1", "GGML_VK_X": "1"}) == {"PATH": "p"}
+
+
+def test_a_library_link_out_of_the_program_folder_is_refused(tmp_path: Path) -> None:
+    folder, outside = tmp_path / "llama", tmp_path / "elsewhere"
+    folder.mkdir()
+    outside.mkdir()
+    (folder / "llama-server").write_bytes(b"program")
+    (outside / "libggml-vulkan.so").write_bytes(b"foreign")
+    (folder / "libggml.so.0").write_bytes(b"library")
+    try:
+        (folder / "libggml.so").symlink_to(folder / "libggml.so.0")
+    except OSError:
+        pytest.skip("this machine does not allow symbolic links")
+    assert set(folder_build_files(folder / "llama-server")) == {"llama-server", "libggml.so.0"}
+    (folder / "libggml-vulkan.so").symlink_to(outside / "libggml-vulkan.so")
+    with pytest.raises(VerifyError) as err:
+        folder_build_files(folder / "llama-server")
+    assert err.value.code == "server_link_outside"
 
 
 def test_a_server_that_never_gets_healthy_times_out_and_is_stopped(

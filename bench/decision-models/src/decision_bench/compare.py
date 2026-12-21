@@ -70,6 +70,13 @@ def _backend(run: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _model_of(sheet: dict[str, Any]) -> str:
+    """The sheet's name without its quantisation at the end (kev-4b-Q8_0 -> kev-4b)."""
+    name, quant = str(sheet["name"]), str(sheet["quantisation"])
+    suffix = "-" + quant
+    return name[: -len(suffix)] if name.lower().endswith(suffix.lower()) else name
+
+
 def _min_validity(run: dict[str, Any]) -> float | None:
     values = [v for v in run.get("validity", {}).values() if isinstance(v, int | float)]
     return min(values) if values else None
@@ -87,6 +94,12 @@ def compare_runs(mode: Mode, a: dict[str, Any], b: dict[str, Any]) -> dict[str, 
     if mode == "quant":
         if sa["repository"] != sb["repository"]:
             raise CompareError("the files are from different repositories")
+        if _model_of(sa) != _model_of(sb):
+            raise CompareError(
+                f"the sheets name different models ({sa['name']} and {sb['name']}): a "
+                "quantisation comparison needs two sheets of one model that differ only in "
+                "the quantisation at the end of the name"
+            )
         if sa["sha256"] == sb["sha256"]:
             raise CompareError("both runs used the same file")
         if sb["quantisation"].upper() != "BF16":
@@ -96,19 +109,29 @@ def compare_runs(mode: Mode, a: dict[str, Any], b: dict[str, Any]) -> dict[str, 
             back_b["program_from_pinned_archive"],
         ):
             raise CompareError("the runs used different backends")
+        if back_a["shown"] == "not shown" or back_a["shown"] != back_b["shown"]:
+            raise CompareError(
+                "the runs are not shown to have run on the same backend (first: "
+                f"{back_a['shown']}, second: {back_b['shown']})"
+            )
     else:
         if sa["sha256"] != sb["sha256"]:
             raise CompareError("the runs used different model files")
-        # the two runs must be shown to differ: first on the chip, second on the processor
-        if back_a["shown"] != "graphics chip asked":
+        # the two runs must be shown to differ, by what the servers themselves reported when
+        # they stopped: first with weights on a graphics chip, second with none there
+        if back_a["shown"] != "graphics chip":
             raise CompareError(
-                "the first run is not shown to use the graphics chip: it needs a pinned "
-                "graphics-chip build and --gpu-layers above 0"
+                "the first run is not shown to have used a graphics chip (its servers report: "
+                f"{back_a['shown']}"
+                + (f", {back_a['reason']}" if back_a.get("reason") else "")
+                + "); a run made by an older version of the tool records no placement"
             )
         if back_b["shown"] != "processor":
             raise CompareError(
-                "the second run is not shown to run on the processor: it needs a pinned "
-                "processor build or --gpu-layers 0"
+                "the second run is not shown to have run on the processor alone (its servers "
+                f"report: {back_b['shown']}"
+                + (f", {back_b['reason']}" if back_b.get("reason") else "")
+                + ")"
             )
     if a["answers"].keys() != b["answers"].keys():
         raise CompareError("the runs asked different cases")
@@ -175,9 +198,12 @@ def compare_runs(mode: Mode, a: dict[str, Any], b: dict[str, Any]) -> dict[str, 
             "compare only if neither server log shows a CPU_REPACK or AMX model buffer."
         )
     if mode == "backend":
+        share = back_a.get("share_on_devices")
         meaning += (
-            " Shown by the program and the layers asked for; the layers actually placed on "
-            "the graphics chip are in the first run's server log only."
+            f" The first run held {back_a.get('device_model_mib')} MiB of the model's weights on "
+            f"the graphics chip and {back_a.get('host_model_mib')} MiB in main memory"
+            + (f" ({share:.0%} on the chip)" if isinstance(share, float) else "")
+            + ", as its servers reported when they stopped."
         )
     return {
         "kind": "decision-bench compare",

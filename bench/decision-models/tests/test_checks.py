@@ -32,6 +32,7 @@ def run(
     runtime: Runtime,
     tmp_path: Path,
     cases: tuple[KnownCase, ...] = FIRST,
+    allow_unpinned: bool = False,
 ) -> RunResult:
     return run_checks(
         Settings(
@@ -42,6 +43,7 @@ def run(
             out_dir=tmp_path / "out",
             cases=cases,
             start_timeout=30,
+            allow_unpinned=allow_unpinned,
         )
     )
 
@@ -286,6 +288,37 @@ def test_two_servers_that_disagree_fail_even_when_each_repeats_itself(
     assert "two servers" in uncached.meaning
 
 
+@pytest.mark.parametrize(
+    ("placement", "shown"),
+    [
+        ("chip", "graphics chip"),
+        ("processor", "processor"),
+        ("none", "not shown"),  # no breakdown at the stop
+        ("plan-only", "not shown"),  # only the startup plan says chip: not taken
+    ],
+)
+def test_where_the_model_ran_is_taken_from_the_servers_clean_stop(
+    fake_command: list[str],
+    native_model: ModelFixture,
+    runtime: Runtime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    placement: str,
+    shown: str,
+) -> None:
+    monkeypatch.setenv("FAKE_PLACEMENT", placement)
+    result = run(fake_command, native_model, runtime, tmp_path)
+    backend = result.facts["backend"]
+    assert backend["shown"] == shown
+    assert len(backend["placements"]) == 2  # both servers
+    if shown == "graphics chip":
+        assert backend["device_model_mib"] == 900
+        assert backend["share_on_devices"] == pytest.approx(0.9)
+        assert backend["devices"][0]["description"] == "Invented Chip"
+    if shown == "not shown":
+        assert backend["reason"]
+
+
 def test_the_program_is_matched_against_the_pinned_archives(
     fake_command: list[str], native_model: ModelFixture, runtime: Runtime, tmp_path: Path
 ) -> None:
@@ -297,10 +330,18 @@ def test_the_program_is_matched_against_the_pinned_archives(
     assert server.status == "pass"
     assert server.measured["program_from_pinned_archive"] == vulkan
     assert result.facts["backend"]["graphics_build"] is True
-    assert result.facts["backend"]["shown"] == "not shown"  # no --gpu-layers given
+    # the fake's clean stop reports the weights in main memory only
+    assert result.facts["backend"]["shown"] == "processor"
 
+    # a program that matches no pinned archive is not started at all ...
     other = with_server_pins(runtime, {vulkan: "0" * 64})
     result = run(fake_command, native_model, other, tmp_path)
+    server = next(c for c in result.checks if c.id == "server")
+    assert server.status == "fail"
+    assert "was not started" in server.measured["error"]
+    assert result.overall == "fail" and not result.answers
+    # ... unless asked for, and then it is a LOOK
+    result = run(fake_command, native_model, other, tmp_path, allow_unpinned=True)
     server = next(c for c in result.checks if c.id == "server")
     assert server.status == "look"
     assert "match none of the pinned archives" in server.meaning

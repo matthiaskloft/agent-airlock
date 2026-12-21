@@ -464,6 +464,24 @@ def check_size_and_hash(path: Path, size: int, sha256: str) -> None:
         )
 
 
+def require_verified(sheet: ModelSheet, runtime: Runtime) -> None:
+    """Refuse a sheet whose `verified_with` is not the pinned build (design 6.10).
+
+    For every use of a model beyond the verification itself: the checks (`check`, `compare`,
+    `prompt-variants`) are how a sheet gets `verified_with`, so they do not ask for it; the
+    benchmark and the review layer must.
+    """
+    tag, _, commit = sheet.verified_build.partition("-")
+    if not (tag == runtime.tag and len(commit) >= 7 and runtime.commit.startswith(commit)):
+        raise VerifyError(
+            "not_verified",
+            f"the sheet {sheet.name} is not verified with the pinned build "
+            f"{runtime.tag}-{runtime.commit[:8]} (verified_with build: "
+            f"{sheet.verified_build or 'none'}); run `decision-bench check` until every check "
+            "passes and fill in [verified_with]",
+        )
+
+
 def verify_model_file(sheet: ModelSheet, path: Path, runtime: Runtime) -> FileCheck:
     """Refuse unless the file is the sheet's and the pinned build implements its protocol.
 
@@ -474,10 +492,36 @@ def verify_model_file(sheet: ModelSheet, path: Path, runtime: Runtime) -> FileCh
             "name_differs", f"the file is named {path.name}, the sheet says {sheet.file}"
         )
     check_size_and_hash(path, sheet.size, sheet.sha256)
-    for extra in sheet.extra_files:
+    for number, extra in enumerate(sheet.extra_files, start=1):
         # llama.cpp reads the further parts from the folder of the first one, by name
-        check_size_and_hash(path.parent / local_name(extra.file), extra.size, extra.sha256)
+        part = path.parent / local_name(extra.file)
+        check_size_and_hash(part, extra.size, extra.sha256)
+        _check_part(part, number, 1 + len(sheet.extra_files))
     return check_metadata(sheet, path, runtime, path.stat().st_size)
+
+
+def _split(meta: dict[str, gguf.Value], name: str) -> tuple[int, int]:
+    """(split.no, split.count) of a file: (0, 1) for a file that is not split."""
+    number, count = meta.get("split.no", 0), meta.get("split.count", 1)
+    for key, value in (("split.no", number), ("split.count", count)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise VerifyError("parts_differ", f"{name} has a malformed {key}")
+    assert isinstance(number, int) and isinstance(count, int)
+    return number, count
+
+
+def _check_part(path: Path, number: int, count: int) -> None:
+    """A further part must say it is that part of that many (its own split.no, split.count)."""
+    try:
+        meta = gguf.read_metadata(path)
+    except gguf.GGUFError as err:
+        raise VerifyError("not_gguf", f"{path.name}: {err}") from err
+    if _split(meta, path.name) != (number, count):
+        raise VerifyError(
+            "parts_differ",
+            f"{path.name} says it is part {_split(meta, path.name)[0] + 1} of "
+            f"{_split(meta, path.name)[1]}; the sheet names it part {number + 1} of {count}",
+        )
 
 
 def check_metadata(sheet: ModelSheet, path: Path, runtime: Runtime, size: int) -> FileCheck:
@@ -493,6 +537,16 @@ def check_metadata(sheet: ModelSheet, path: Path, runtime: Runtime, size: int) -
     arch = meta.get("general.architecture")
     if not isinstance(arch, str) or not arch:
         raise VerifyError("not_gguf", f"{path.name} has no general.architecture")
+    # The file's own count of parts must equal the parts the sheet names: llama.cpp loads as
+    # many parts as the first one says, and a part the sheet does not name would not be hashed.
+    number, count = _split(meta, path.name)
+    parts = 1 + len(sheet.extra_files)
+    if (number, count) != (0, parts):
+        raise VerifyError(
+            "parts_differ",
+            f"{path.name} says it is part {number + 1} of {count}; the sheet names "
+            f"{parts} part(s) with this file first",
+        )
     prefix = f"{arch}.decision."
     stored_type = meta.get(prefix + "type")
     decision_type = stored_type if isinstance(stored_type, str) else ""
@@ -563,12 +617,28 @@ def _is_build_file(name: str, program: str) -> bool:
 
 
 def folder_build_files(program: Path) -> dict[str, str]:
-    """{file name: SHA-256} of the program and the libraries in its folder (links skipped)."""
-    return {
-        item.name: sha256_of(item)
-        for item in sorted(program.parent.iterdir())
-        if item.is_file() and not item.is_symlink() and _is_build_file(item.name, program.name)
-    }
+    """{file name: SHA-256} of the program and the libraries in its folder.
+
+    Links are skipped, as in the release archives (the Linux ones link a library's short names
+    to its file); a link must point to a file in the same folder, which is then hashed under
+    its own name. A link that leads out of the folder is refused: the program would load
+    code that no fingerprint covers.
+    """
+    folder = program.parent.resolve()
+    files: dict[str, str] = {}
+    for item in sorted(program.parent.iterdir()):
+        if not _is_build_file(item.name, program.name):
+            continue
+        if item.is_symlink():
+            if item.resolve().parent != folder:
+                raise VerifyError(
+                    "server_link_outside",
+                    f"{item.name} in the program's folder links to a file outside it",
+                )
+            continue
+        if item.is_file():
+            files[item.name] = sha256_of(item)
+    return files
 
 
 def _hash_stream(fh: Any) -> str:

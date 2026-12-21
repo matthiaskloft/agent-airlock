@@ -15,12 +15,17 @@ deterministic numbers. Environment switches simulate faults:
   FAKE_MULTI_CODE=C     the letter C is two tokens
   FAKE_THINK=1          the template leaves a <think> block open even with thinking off
   FAKE_ARGV_LOG=path    write the command line to this file (JSON)
+  FAKE_ENV_LOG=path     write the working folder and the LLAMA_/GGML_ variables seen (JSON)
   FAKE_NO_REUSE=1       the cache is never reused (counted in /metrics)
   FAKE_FIRST_GOOD=1     the model favours the first option (default; 0 favours the last)
   FAKE_NO_TOP_K=1       the sampler settings are ignored (post-sampling list not cut to top-k)
   FAKE_EMPTY_FIRST=1    the first written token is empty
   FAKE_SORTED_CHOICE=1  /v1/systemone gives the options of a choice sorted by key (as clef does)
   FAKE_DUPLICATE_KEY=1  /v1/systemone names one probability key twice in its JSON text
+  FAKE_PLACEMENT=x      what the clean stop reports as memory breakdown: "processor" (default,
+                        main memory only), "chip" (most weights on a device, some in main
+                        memory), "none" (no breakdown written), "plan-only" (only the startup
+                        plan, which says chip, and nothing at the stop)
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ import json
 import math
 import os
 import random
+import signal
 import socketserver
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -312,6 +318,11 @@ class Handler(BaseHTTPRequestHandler):
 def main(argv: list[str]) -> int:
     if env("FAKE_ARGV_LOG"):
         Path(env("FAKE_ARGV_LOG")).write_text(json.dumps(argv), encoding="utf-8")
+    if env("FAKE_ENV_LOG"):
+        seen = sorted(k for k in os.environ if k.upper().startswith(("LLAMA_", "GGML_")))
+        Path(env("FAKE_ENV_LOG")).write_text(
+            json.dumps({"cwd": os.getcwd(), "variables": seen}), encoding="utf-8"
+        )
     if env("FAKE_CRASH") == "1":
         print("fake: crashing as asked", flush=True)
         return 3
@@ -328,9 +339,49 @@ def main(argv: list[str]) -> int:
     else:
         port = int(argv[argv.index("--port") + 1])
         server = ThreadingHTTPServer((host, port), Handler)
-    print("fake: listening", flush=True)
+    placement = env("FAKE_PLACEMENT", "processor")
+    if placement in ("chip", "plan-only"):
+        # llama-server also writes a breakdown while it sizes the model at its start (a plan)
+        _write_breakdown("chip")
+
+    def clean_stop(signum: int, frame: Any) -> None:
+        # what llama-server does on an interrupt: stop, write the final breakdown, exit 0
+        if placement in ("processor", "chip"):
+            _write_breakdown(placement)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, clean_stop)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(getattr(signal, "SIGBREAK"), clean_stop)  # noqa: B009 - Windows only
+    print(json.dumps({"type": "log", "level": "info", "msg": "fake: listening"}), flush=True)
     server.serve_forever()
     return 0
+
+
+def _write_breakdown(placement: str) -> None:
+    host = {"kind": "host", "name": "Host", "self": 120, "model": 100, "context": 10, "compute": 10}
+    rows: list[dict[str, Any]] = [host]
+    if placement == "chip":
+        rows.insert(
+            0,
+            {
+                "kind": "device",
+                "name": "Vulkan0",
+                "description": "Invented Chip",
+                "total": 8000,
+                "free": 6000,
+                "self": 950,
+                "model": 900,
+                "context": 30,
+                "compute": 20,
+                "unaccounted": 0,
+            },
+        )
+    else:
+        host["model"] = 1000
+    event = {"type": "fit_memory_breakdown", "data": {"unit": "MiB", "rows": rows}}
+    sys.stdout.write(json.dumps(event) + "\n")
+    sys.stdout.flush()
 
 
 if __name__ == "__main__":

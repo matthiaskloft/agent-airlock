@@ -3,13 +3,13 @@
 This folder holds a small tool, `decision-bench`, that checks whether a local decision model
 gives answers the review tool can read correctly, under one pinned build of `llama-server`
 (the llama.cpp project, MIT licence). It follows the design in `docs/review-layer-design.md`
-(sections 6.10, 6.11 and 9.7; draft pull request 7).
+(sections 6.10, 6.11 and 9.7, merged with pull request 7).
 
 The tool never downloads anything. You download the program and the model files yourself, from
 the addresses this guide gives, and check their hashes. Then one command starts the server for one
 model file, runs the checks, stops the server and writes a report. (`uv` itself, on the first
-`python -m uv run` in this folder, downloads the tool's few Python packages, and a Python if none fits; see
-`pyproject.toml` and `uv.lock`. After that it works offline.)
+`python -m uv run` in this folder, downloads the tool's few Python packages, and a Python if none
+fits; see `pyproject.toml` and `uv.lock`. After that it works offline.)
 
 ## What a run shows, and what it does not
 
@@ -19,16 +19,17 @@ pinned build; the right adapter is used; for ordinary instruct models, the proba
 the way the design assumes (before any grammar or sampler, every answer letter one token, thinking
 off, most of the probability on the answer letters); a handful of invented questions with an
 obvious answer come out right; and whether the same question asked twice, and on a second server,
-gives the same probabilities (see the open problem below: this is measured, not promised).
+gives the same probabilities. It also records where the model's weights were: when each server
+stops, it writes how much of the model each device held, and the report shows that.
 Two comparison commands show how far a quantised file is from its unquantised (BF16) original,
 and how far the graphics chip is from the processor.
 
 **It does not show** how good a model is at reviewing tables (that is the benchmark of design
-section 9, not built yet), how fast it is, or how it behaves with another build, another machine
-or a real graphics card. The invented questions are easy; getting them right shows that the setup
-works, not that the model is a good reviewer. The longest input a model handles (the "context"
-check of 9.7) is not measured yet. How many layers really ran on the graphics chip is not read
-as data either: the server writes it only to its log (step 4 shows how to look).
+section 9), how fast it is, or how it behaves with another build, another machine or a real
+graphics card. The invented questions are easy; getting them right shows that the setup works,
+not that the model is a good reviewer. The longest input a model handles (the "context" check of
+9.7) is not measured. The number of layers on the graphics chip is not read (the server writes it
+only as message text); the share of the weights on the chip is shown instead.
 
 **Weight repacking is off.** The tool starts every server with `--no-repack`, for every model on
 every machine (a fixed setting like `--offline`, not a sheet flag). With repacking on, the pinned
@@ -49,13 +50,13 @@ model buffer, run that check again with the current tool before comparing it.
 
 ## On the Windows laptop: step by step
 
-You need `uv` (as for the rest of the kit) and about 6 GB of free disk space for the first three
-models. The commands below call it as `python -m uv`, which works when `uv` was installed with
-Python's `pip` and is not on the PATH (as on the laptop). Where a plain `uv` command works, it is
-the same: drop `python -m`. Nothing is installed: you unpack two zip files into a folder of your choice.
+You need `uv` (as for the rest of the kit) and room on the disk for the models you choose (the
+sheets list their sizes). The commands below call it as `python -m uv`, which works when `uv` was
+installed with Python's `pip` and is not on the PATH. Where a plain `uv` command works, it is the
+same: drop `python -m`. Nothing is installed: you unpack two zip files into a folder of your choice.
 
-Run every command of this guide in this folder (`bench\decision-models` of the repository), for
-example after:
+Run every command of this guide in this folder (`bench\decision-models` of the repository), in a
+PowerShell window, for example after:
 
 ```powershell
 Set-Location bench\decision-models
@@ -92,216 +93,14 @@ Unpack them into two separate folders, for example `llama-vulkan` and `llama-cpu
 fingerprints the program it starts together with the libraries next to it (`llama-server.exe` is
 the same file in both archives; the graphics-chip part is a library, `ggml-vulkan.dll`) and names
 the pinned archive they come from (the fingerprints are in `runtime.toml`, measured on CI). A
-folder that matches no pinned archive gets LOOK, because the version the program reports is the
-same for both builds.
+folder that matches no pinned archive is **refused**: the tool does not start it. (For a test of
+a hand-made build, `--allow-unpinned-program` starts it anyway; its report is then LOOK at best.)
 
-### 2. Download the first models
+### 2. Download a model and check it
 
-Start with the smallest ones (design section 9.6). Each has a sheet in `sheets/` with the
-repository, commit, file name, size, SHA-256, quantisation and licence:
-
-| Sheet | Model | Kind | Size | Licence |
-|---|---|---|---|---|
-| `vllm-d3-edge-Q8_0` | vllm-d3 edge, 8-bit | native decision model (adapter a) | 0.8 GB | Apache-2.0 |
-| `vllm-d3-edge-BF16` | the same, unquantised | native decision model | 1.5 GB | Apache-2.0 |
-| `qwen3-0.6b-Q8_0` | Qwen3 0.6B, 8-bit | ordinary instruct model (adapter b) | 0.8 GB | Apache-2.0 |
-| `qwen3-0.6b-BF16` | the same, unquantised (optional) | ordinary instruct model | 1.5 GB | Apache-2.0 |
-
-The licences were read from the licence texts of the source models (`vllm-sr/d3-edge` and
-`Qwen/Qwen3-0.6B`, both the Apache License 2.0) and from the cards of the GGUF repositories.
-
-### All sheets
-
-Every real model sheet in `sheets/`, smallest first, each BF16 sheet under its Q8_0 sheet. Sizes
-are of the file (1 GB = 10^9 bytes). The two tiny test models of CI are not listed.
-
-| Sheet | Size | Decision type / kind | Licence | Use (decision 13) |
-|---|---|---|---|---|
-| `qwen3-0.6b-Q8_0` | 0.8 GB | ordinary (adapter b) | Apache-2.0 | may be recommended |
-| `qwen3-0.6b-BF16` | 1.5 GB | ordinary (adapter b) | Apache-2.0 | may be recommended |
-| `vllm-d3-edge-Q8_0` | 0.8 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `vllm-d3-edge-BF16` | 1.5 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `kev-0.8b-Q8_0` | 0.8 GB | kev | Apache-2.0 | not until read |
-| `kev-0.8b-BF16` | 1.5 GB | kev | Apache-2.0 | not until read |
-| `vllm-d3-lite-Q8_0` | 1.1 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `vllm-d3-lite-BF16` | 2.0 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `vllm-d3-nano-Q8_0` | 2.6 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `vllm-d3-nano-BF16` | 4.8 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `d1-3b-Q8_0` | 2.9 GB | lfm2-d1 | LFM-Open-1.0 | comparison only |
-| `d1-3b-BF16` | 5.4 GB | lfm2-d1 | LFM-Open-1.0 | comparison only |
-| `h2o-lightning-4b-Q8_0` | 4.5 GB | h2o-lightning | Apache-2.0 | may be recommended |
-| `h2o-lightning-4b-BF16` | 8.4 GB | h2o-lightning | Apache-2.0 | may be recommended |
-| `kev-4b-Q8_0` | 4.5 GB | kev | Apache-2.0 | not until read |
-| `kev-4b-BF16` | 8.4 GB | kev | Apache-2.0 | not until read |
-| `vllm-d3-mini-Q8_0` | 5.2 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `nemotron-3.5-decision-8b-Q8_0` | 9.0 GB | nvidia-nemotron-decision | not established | not until read |
-| `vllm-d3-flash-Q8_0` | 9.5 GB | vllm-d3 | Apache-2.0 | may be recommended |
-| `bespoke-nimble-9b-v3-Q8_0` | 9.5 GB | nimble | CC-BY-NC-4.0 | comparison only |
-| `kev-9b-Q8_0` | 9.5 GB | kev | Apache-2.0 | not until read |
-| `clef-flash-Q8_0` | 9.7 GB | clef | Apache-2.0 | may be recommended |
-| `qwen4-35b-a3b-UD-IQ3_XXS` | 28.7 GB (two parts) | ordinary (adapter b) | Apache-2.0 | may be recommended |
-
-Total download: **132.7 GB** for all 23 files (103.9 GB without Qwen4); 70.3 GB for the Q8_0
-files alone; 81.1 GB for the files whose licence allows recommending them.
-
-*Use* follows design decision 13: every model with a stated licence may be measured; only one
-whose licence text was read and is permissive may be recommended. *comparison only*: the licence
-text is not permissive (Bespoke-Nimble: CC BY-NC 4.0, non-commercial; d1 3B: the LFM Open License
-v1.0, commercial use only below 10 million US dollars of annual revenue). *not until read*: no governing
-licence text could be read (Kev: no licence file, only the card; Nemotron: three candidate licences disagree and none is shown to govern it: OpenMDW-1.1 from its source model's LICENSE file, Apache-2.0 from the GGUF card's tag only, and the NVIDIA Open Model License Agreement or the NVIDIA Nemotron Open Model License on nvidia.com; the sheet says where each was found). The report of such a model says so at the top.
-
-Every native type above is in the pinned build's list (`common/common.cpp`,
-`COMMON_DECISION_TYPE_NAMES`, at b13559), and the type stored in each file was checked against its
-sheet on CI (`verify-header`). No file stores a protocol version. No sheet adds a server flag. The
-working context (4096 tokens) is **not measured** for any sheet. Kev and Clef read the
-embeddings output, so llama.cpp needs the whole prompt in one physical batch: every native sheet
-sets `batch` and `ubatch` to 4096.
-
-**Qwen4 35B-A3B** (`qwen4-35b-a3b-UD-IQ3_XXS`, an exception the owner asked for: the one
-ordinary model besides Qwen3 0.6B). A mixture-of-experts model with about 3B active parameters;
-llama.cpp supports it as `qwen4exp` since pull request 33626, which b13559 contains. The
-repository has only dynamic ("UD") quantisations. I took the 3-bit **UD-IQ3_XXS**, not
-UD-Q3_K_XL: its first part is 17.2 GB against 19.4 GB, closer to the 17 GB usable on the graphics
-chip, and it is 2.1 GB less to download (28.7 GB against 30.9 GB). It is **below the preferred
-Q8_0** (60.0 GB, too large for the laptop) and **above the 17 GB limit by download size**. Memory
-use should be lower: the file comes in two parts, and the second (11.5 GB, the same file in every
-3-bit quantisation) holds only the per-layer embedding table, which llama.cpp keeps on the
-processor and reads from disk on demand (`src/models/qwen4exp.cpp` at b13559). Put **both parts
-in the same folder**; `verify-file` checks both, and llama.cpp finds the second by its name.
-Whether all its layers fit on the graphics chip (17.2 GB) is not known: run it on the processor
-first. The licence is the Apache License 2.0, read in the repository and its source model.
-
-Flags from the publisher's page, for text-only use at a 4096 context:
-
-- `--load-mode mmap`: not needed, mapping the file is the default (`auto`).
-- `--lazy-mode on`: not needed, the default `auto` reads tensors above 4 GiB on demand, and the
-  embedding table is marked for reading on demand in the model's code.
-- `-ot per_layer_token_embd=CPU`: not needed by the source, which puts that tensor (a layer
-  input) on the processor anyway. Not on the allowed list; if the laptop's log shows it on the
-  graphics chip (`Vulkan0` buffer of about 11 GB), that is a question for the owner.
-- `--ple` (another name for `--shard`): not needed, the second part is a standard split part that
-  llama.cpp finds by name in the folder of the first.
-- `--mmproj`: images only, not needed. `--spec-type draft-mtp`: faster generation only, not
-  needed for one token.
-
-No flag is added to the sheet. Nothing of Qwen4 can run on a CI machine (28.7 GB); CI read the
-metadata of both parts (`candidate-headers`, run 50792099403).
-
-Left out:
-
-- BF16 above 9 GB: `vllm-d3-mini` (9.7 GB), `NVIDIA-Nemotron-3.5-Decision-8B` (17.0 GB).
-- Above the laptop's room for a model (about 17 GB): the BF16 files of `vllm-d3-flash` (17.9 GB),
-  `Kev-9B` (17.9 GB), `Clef-Flash` (18.2 GB) and `Bespoke-Nimble-9B-v3` (17.9 GB). So Q8_0
-  against BF16 can be compared on the laptop only for vllm-d3 edge, lite and nano, Kev 0.8B and
-  4B, H2O-Lightning 4B and d1 3B.
-- Not built for: pplx-decider-flash (its protocol version), the 27B models, tev1 (design 9.6).
-
-Known problem: llama.cpp issue 30064 found Q8_0 answers of Clef (not Clef-Flash) near uniform where
-BF16 was right. The cause was a fault in the Metal backend (Apple), fixed by pull request 30100,
-which b13559 contains; the processor and Vulkan builds were not affected. Clef-Flash's BF16 file is
-too large for the laptop, so this cannot be compared there.
-
-## CI
-
-The bench's jobs live in `.github/workflows/bench-decision-models.yml`, apart from the
-repository's own checks. They run on a push or pull request only when it touches
-`bench/decision-models/` or that file. Billed minutes per run (private repository: each job is
-rounded up to a whole minute, and Windows minutes count twice), from earlier runs:
-
-| Job | When | Billed minutes |
-|---|---|---|
-| bench unit tests, Ubuntu and Windows | push / pull request touching the bench | 1 + 4 |
-| llama-server product check (tiny models, real server) | push / pull request touching the bench | 5 to 7 |
-| pinned llama.cpp archives and their programs | push / pull request touching the bench | 1 |
-| `candidate-headers` (the default) | by hand | 1 |
-| `candidate-checks` (6 machines) | by hand | about 25 |
-| `prompt-variants` | by hand | about 8 |
-| `repeat-probe-hardware` (6 machines) | by hand | about 6 |
-
-A hand-started run (`gh workflow run bench-decision-models.yml -f job=<name>`) runs only the
-job named. Real model runs belong on the laptop, not on CI.
-
-Before a laptop run, the hand-started CI job `candidate-checks` ran the checks on the processor
-for the files up to 4.5 GB (run 50781053208, one CI machine each, `--gpu-layers 0`). Every repeat
-and server-to-server difference was exactly 0. These are numbers of CI machines, not of the
-laptop:
-
-| Sheet | Result | Known answers | Wrong |
-|---|---|---|---|
-| `vllm-d3-lite-Q8_0` | PASS | 10 of 10 | |
-| `vllm-d3-lite-BF16` | PASS | 10 of 10 | |
-| `vllm-d3-nano-Q8_0` | PASS | 10 of 10 | |
-| `kev-0.8b-Q8_0` | LOOK | 8 of 10 | `noul_below`, `noul_instructions` |
-| `kev-0.8b-BF16` | LOOK | 8 of 10 | the same two |
-| `d1-3b-Q8_0` | LOOK | 9 of 10 | `noul_instructions` (0.48 for the expected answer) |
-| `kev-4b-Q8_0` | PASS | 10 of 10 | |
-| `h2o-lightning-4b-Q8_0` | PASS | 10 of 10 | |
-
-Q8_0 against BF16 on CI: vllm-d3-lite largest difference 0.024, Kev 0.8B 0.021, top answer
-changed in no case (both LOOK: above the 0.02 of a PASS). Not run on CI: every file above 4.5 GB
-(vllm-d3-mini and flash, Kev 9B, Nemotron, Clef-Flash, Bespoke-Nimble), the remaining BF16 files,
-and anything on a graphics chip.
-
-**Third laptop run** (at 1b98885, weight repacking off; the owner's Windows laptop, processor and
-graphics chip with `--gpu-layers 99`). All 15 downloaded files verified against their sheets;
-every repeat and server-to-server difference was exactly 0. Clef-Flash first failed on both
-backends because of a fault of the tool (below); it was run again at 00338f5.
-
-| Sheet | Processor / graphics chip | Known answers | Chip against processor |
-|---|---|---|---|
-| `qwen3-0.6b-Q8_0` | LOOK / LOOK | 9 of 10 (`choice_smallest`) | FAIL 0.196 (`choice_smallest` changed) |
-| `vllm-d3-edge-Q8_0` | LOOK / LOOK | 9 of 10 (`choice_smallest`) | LOOK 0.049 |
-| `vllm-d3-edge-BF16` | LOOK / LOOK | 9 of 10 (`choice_smallest`) | LOOK 0.014 (from the runs) |
-| `kev-0.8b-Q8_0` | LOOK / LOOK | 8 of 10 (`noul_below`, `noul_instructions`) | LOOK 0.016 (from the runs) |
-| `vllm-d3-lite-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.013 |
-| `vllm-d3-nano-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.010 |
-| `d1-3b-Q8_0` | LOOK / LOOK | 9 of 10 (`noul_instructions`) | LOOK 0.002 (from the runs) |
-| `h2o-lightning-4b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.016 |
-| `kev-4b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0024 |
-| `vllm-d3-mini-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0019 |
-| `nemotron-3.5-decision-8b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0004 |
-| `vllm-d3-flash-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0011 |
-| `bespoke-nimble-9b-v3-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0015 |
-| `kev-9b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0044 |
-| `clef-flash-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.012 |
-
-The Clef failure came from the tool: llama.cpp gives the options of a choice question back
-sorted by key for the types `clef`, `cloudflare-clef-omni` and `openbmb-minicpm-ocr-jev`
-(`tools/server/server-decision.cpp`, `choice_sorted`, at b13559), and adapter a compared the keys
-by position. It now matches them by key and still refuses a missing, extra or doubled key. Every
-other type answers in the order asked, and the ten cases ask their options in an order that is
-not sorted, so no other model passed by the luck of the order. Run again at 00338f5, Clef-Flash
-passed on both backends (10 of 10, repeats exactly 0, chip against processor 0.012).
-"From the runs": the difference alone passes, and the comparison is LOOK only because of a check
-inside one of the runs; comparison reports now say so.
-
-Observations, not conclusions: the ten cases no longer tell the models from about 1B upward
-apart (nine score 10 of 10), so they serve as a setup check only; the difference between chip
-and processor gets smaller as the models get larger. A whole check run took from 13 s (edge) to
-532 s (Bespoke-Nimble) on the processor and 14 s to 231 s on the chip, loading included; that is
-not a speed measurement.
-
-**Qwen4 on the laptop** (`qwen4-35b-a3b-UD-IQ3_XXS`, at 00338f5, both parts verified against the
-sheet): PASS on the processor and PASS on the graphics chip (`--gpu-layers 99`), every check.
-Lowest validity 0.9994; known answers 10 of 10 (`choice_smallest` right, east 0.9999); the
-thinking check passed with first token `A`; the pre-grammar check differed by 0 over 1,588,288
-probabilities; repeats and server-to-server exactly 0. Whole runs about 19 minutes on the
-processor and about 24 minutes on the chip, of which about two minutes passed before the
-context was ready (loading included; not a speed measurement).
-
-Placement, from the chip run's log: all 42 layers on the chip (`Vulkan0` 15669.92 MiB,
-`Vulkan_Host` 272.81 MiB), and a `CPU` model buffer of 10986.57 MiB. That is exactly the size of
-the second part (11,520,258,240 bytes), which holds only `per_layer_token_embd.weight`; so the
-buffer left on the processor is the per-layer embedding table. The log does not name the tensor,
-so this rests on the size. On the processor run the three buffers are `CPU_Mapped` (15272.07,
-670.66 and 10986.57 MiB).
-
-Chip against processor: **FAIL**, largest difference 0.1935, in `noul_instructions` alone
-(processor: true 0.6817, false 0.3183; top answer true on both). Every other case differs by at
-most 0.0003. Observation, not a conclusion: Qwen4 and Qwen3 0.6B, the two ordinary models, each
-fail this comparison on exactly one uncertain case, while every native model from about 1 GB up
-passes it. Whether that comes from the ordinary-model route (adapter b reads a full distribution
-over the vocabulary) or from these two models is not known.
+Start with the smallest ones (design section 9.6): `vllm-d3-edge-Q8_0` (a native decision model,
+0.8 GB) and `qwen3-0.6b-Q8_0` (an ordinary instruct model, 0.8 GB). Every sheet is listed under
+[All sheets](#all-sheets) below, with its size and whether its licence allows recommending it.
 
 Print the commit-pinned address, the size and the hash of one model:
 
@@ -317,11 +116,14 @@ python -m uv run decision-bench verify-file --sheet sheets\vllm-d3-edge-Q8_0.tom
 ```
 
 `OK` means the file is exactly the one the sheet names. `REFUSED` names the reason (for example
-`hash_differs`); do not use that file.
+`hash_differs`); do not use that file. A model in two parts (Qwen4) prints two addresses: put
+both parts in the same folder and give the first part to `--file`; both are checked, and the
+first part's own count of parts must match the sheet.
 
 ### 3. Run the checks
 
-One run per model and backend; each takes a few minutes for these small models.
+One run per model and backend; each takes from under a minute to a few minutes for the small
+models (up to about 25 minutes for the largest).
 
 On the graphics chip (all layers on the chip):
 
@@ -335,23 +137,34 @@ On the processor alone:
 python -m uv run decision-bench check --server llama-cpu\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf --gpu-layers 0 --label cpu
 ```
 
-Then the same two commands for `vllm-d3-edge-BF16` and `qwen3-0.6b-Q8_0` (change the sheet and
-the file). If Windows asks whether `llama-server.exe` may use the network, refuse: it listens on
-this computer only (127.0.0.1) and is started with `--offline`.
+Then the same two commands for the next model (change the sheet and the file). If Windows asks
+whether `llama-server.exe` may use the network, refuse: it listens on this computer only
+(127.0.0.1) and is started with `--offline`.
 
-The tool stops the server at the end of every run, also after an error or Ctrl+C. If the tool
-itself is killed (the window closed, the computer put to sleep mid-run), a `llama-server.exe` may
-keep running in the background. Stop it by hand:
+The tool stops the server at the end of every run, also after an error or Ctrl+C, by sending it
+the same interrupt as Ctrl+C, so that the server writes where it held the model before it ends.
+Run the commands in a PowerShell window: without one, the interrupt cannot be sent, the server
+is ended hard, and the report says the placement is "not shown". If the tool itself is killed
+(the window closed, the computer put to sleep mid-run), a `llama-server.exe` may keep running in
+the background. Stop it by hand:
 
 ```powershell
 Stop-Process -Name llama-server
 ```
 
-### 4. Compare
+### 4. Read the report
+
+The tool prints `Result: PASS`, `LOOK` or `FAIL` and the names of two files in `reports`: a
+report to read and the same facts as JSON. [How to read a report](#how-to-read-a-report) explains
+it. The **Backend** row says where the weights were: "graphics chip" with the size held on the
+chip and in main memory, or "processor". If a run with `--gpu-layers 99` says "processor", the
+graphics chip was not used.
+
+### 5. Compare
 
 Report names start with the date and time of the run, so no run overwrites another. Pick the
 newest report of each kind into a variable first, then compare. Quantised against unquantised,
-on the same backend (first the quantised run, then the BF16 run):
+on the same backend (first the quantised run, then the BF16 run of the same model):
 
 ```powershell
 $quant = (Get-ChildItem reports\*-vllm-d3-edge-Q8_0-cpu.json | Sort-Object Name | Select-Object -Last 1).FullName
@@ -375,30 +188,21 @@ $chip = (Get-ChildItem reports\*-vllm-d3-edge-Q8_0-vulkan.json | Sort-Object Nam
 python -m uv run decision-bench compare --mode backend $chip $quant
 ```
 
-The backend comparison is refused unless the first run is shown to use the graphics chip (the
-pinned Vulkan program and `--gpu-layers` above 0) and the second the processor (the pinned
-processor program, or `--gpu-layers 0`). Either is refused if any of its own checks failed.
-Comparisons are written to the `comparisons` folder inside the reports folder (`--out`, by
-default `reports`), so they are never mistaken for check results. If `--out` already names a
-folder called `comparisons`, they go there directly.
+The backend comparison is refused unless the first run's servers held weights on the graphics
+chip and the second run's servers held none there, as both reported when they stopped. Reports
+made by a tool before this version record no placement, so they are refused here: run them again.
+The quantisation comparison is refused unless both sheets name the same model (the same sheet
+name but for the quantisation at its end) and both runs ran on the same backend. Either is
+refused if any of the run's own checks failed. Comparisons are written to the `comparisons`
+folder inside the reports folder (`--out`, by default `reports`), so they are never mistaken for
+check results. If `--out` already names a folder called `comparisons`, they go there directly.
 
-How many layers the server really put on the chip is only in its log. The tool starts the server
-with `-lv 4`, the log level at which llama.cpp writes the library's own load messages (at the
-default level 3 they are hidden, which is why the first laptop logs had none). To see them:
+### 6. Record a passed model
 
-```powershell
-Select-String -Path reports\logs\*-vulkan\server-cache-on.log -Pattern "buffer size"
-```
-
-Trust a line that names the Vulkan device (`Vulkan0 model buffer size = ... MiB`, also
-`using device Vulkan0 (...)`): it shows the model weights were put on the chip. The line
-`offloaded N/M layers to GPU` alone is not enough. On CI the processor-only **Linux** build, started
-without `--gpu-layers`, wrote `offloaded 29/29 layers to GPU` while its buffers were `AMX` and
-`CPU_Mapped`, both in main memory. On the laptop (second run, Windows builds) it did match: the
-Vulkan runs with `--gpu-layers 99` wrote `offloaded 13/13` (vllm-d3-edge) and `29/29` (Qwen3 0.6B)
-with `Vulkan0 model buffer size` lines, and the processor runs with `--gpu-layers 0` wrote
-`offloaded 0/13` and `0/29` with `CPU_Mapped` buffers only. If no buffer line names Vulkan, the use
-of the chip is not confirmed.
+When every check of a real model passes, the report ends with two lines for the model's sheet
+(`[verified_with]`: the build and the date). The checks do not need them, but every use of a model
+beyond the checks (the benchmark, the review layer) refuses a sheet without them for the pinned
+build (design 6.10).
 
 ## How to read a report
 
@@ -417,18 +221,23 @@ mean. **NOT APPLICABLE** means the check does not apply to this model, with the 
 example, the adapter b checks on a native model). A check that could not run is reported as
 **FAIL**, never as passed. Below the table each check is explained: how it was made, the numbers,
 and the tolerance it was judged by. The tolerances are fixed in the tool and printed in every
-report.
+report. A PASS lists what was not tested: the checks that did not apply, and the context size
+while the sheet says `context_measured = false`.
 
-When every check that applies to a real model passes, the report ends with two lines to copy into
-the model's sheet (`[verified_with]`): the build and the date. The report lists the checks that did
-not apply, so a PASS never hides what was not tested.
+A comparison report says, besides its result, whether the difference alone passes. A comparison
+can be LOOK only because a check inside one of its two runs was LOOK; it then says "The difference
+itself passes".
+
+The server logs are JSON lines (`--log-jsonl`), one message or event per line. The tool reads
+only one typed event from them, `fit_memory_breakdown`, which the server writes at a clean stop;
+it never reads the messages.
 
 ## The checks, in short
 
 | Check | Applies to | What it asks |
 |---|---|---|
-| Model file matches its sheet | all | size and SHA-256 as in the sheet; the protocol stored in the file is one the build implements |
-| Server started with the pinned build | all | the build the server reports is b13559, and the program with the libraries next to it is byte for byte one of the pinned archives (LOOK if not) |
+| Model file matches its sheet | all | size and SHA-256 as in the sheet, for every part; the file's own count of parts as in the sheet; the protocol stored in the file is one the build implements |
+| Server started with the pinned build | all | the program with the libraries next to it is byte for byte one of the pinned archives (else not started), and the build the server reports is b13559 |
 | Server sees the model as the sheet says | all | native decision model or ordinary model, as the sheet says |
 | Every answer code is exactly one token | ordinary | the letters A, B, C, ... are one token each (alone; after a space is reported too) |
 | Thinking is off | ordinary | no thinking block is open and the first token is not empty when the answer letter is read (under `--reasoning off`, the setting the answers use) |
@@ -437,12 +246,240 @@ not apply, so a PASS never hides what was not tested.
 | Known answers | all real models | ten invented questions with an obvious answer |
 | Same request twice, caching on / off | all | the largest difference between two identical requests, and how many prompt tokens the server took from its cache (its own counters). The caching-off check also compares the answers of the two servers. For a native model that reuses nothing even with the cache switched on, "caching on" is not applicable, but only if its repeats agreed |
 
+The server starts in the program's own folder, with the model's full path, and without the
+environment variables that would change it unseen: `LLAMA_ARG_*` fill in any argument not given,
+and `GGML_BACKEND_PATH` loads one more backend library from anywhere. The pinned build loads its
+backend libraries from the program's folder and from the folder it runs in
+(`ggml/src/ggml-backend-reg.cpp` at b13559), so with both the same, only fingerprinted files are
+loaded. A library in the program's folder that links to a file outside it is refused.
+
+## Tolerances, and why
+
+Differences are absolute differences of probabilities. The values were set before the
+measurements, by judgement; what the measurements showed since is given with each.
+
+| Tolerance | PASS / LOOK | Why |
+|---|---|---|
+| Same request twice, caching off; first server against second | at most 1e-6 / 1e-3 | The same file, build and settings must give the same numbers; 1e-6 only allows for printing. Every laptop run (16 files, both backends) and every CI machine with repacking off gave exactly 0; the AMX drift (0.12) fails. |
+| Same request twice, caching on | at most 1e-3 / 2e-2 | Taking a prompt from the cache may change the order of the sums, so small differences are allowed. The laptop runs gave 0 here too. |
+| Probabilities before grammar and sampler | at most 1e-6 (and 1e-4 relative) / 1e-3 | The reported probabilities must be the very same numbers; a grammar or a sampler applied before them renormalises them by far more (the fake server's test case). Qwen4 on the laptop: 0 over 1,588,288 probabilities. The relative part keeps a 10 % change of a tiny probability from passing. |
+| Probability on the allowed codes | at least 0.9 / 0.5 | Below one half the model mostly wants to say something else, and the answer read from the letters is mostly noise. Qwen4's lowest was 0.9994. |
+| Known answers | 10 of 10 / at least 7.5 of 10 | The cases are easy: one miss is worth a look, three or more point to a wrong setup. Models from about 1B scored 10 of 10; the smallest 8 or 9. |
+| Comparisons (quantisation, backend) | at most 0.02 / 0.10 | A shift of 0.02 cannot move an answer far from 0.5 across it; from 0.10 a case near 0.5 can turn. Measured: Q8_0 against BF16 0.021 to 0.024 on CI; chip against processor 0.0004 to 0.049 for the native models, 0.19 for one uncertain case of each ordinary model. |
+
+## All sheets
+
+Every real model sheet in `sheets/`, smallest first, each BF16 sheet under its Q8_0 sheet. Sizes
+are of the file (1 GB = 10^9 bytes). The two tiny test models of CI are not listed.
+*Verified*: `[verified_with]` is filled in for the pinned build (every check passed on the laptop,
+on both backends).
+
+| Sheet | Size | Decision type / kind | Licence | Use (decision 13) | Verified |
+|---|---|---|---|---|---|
+| `qwen3-0.6b-Q8_0` | 0.8 GB | ordinary (adapter b) | Apache-2.0 | may be recommended | |
+| `qwen3-0.6b-BF16` | 1.5 GB | ordinary (adapter b) | Apache-2.0 | may be recommended | |
+| `vllm-d3-edge-Q8_0` | 0.8 GB | vllm-d3 | Apache-2.0 | may be recommended | |
+| `vllm-d3-edge-BF16` | 1.5 GB | vllm-d3 | Apache-2.0 | may be recommended | |
+| `kev-0.8b-Q8_0` | 0.8 GB | kev | Apache-2.0 | not until read | |
+| `kev-0.8b-BF16` | 1.5 GB | kev | Apache-2.0 | not until read | |
+| `vllm-d3-lite-Q8_0` | 1.1 GB | vllm-d3 | Apache-2.0 | may be recommended | yes |
+| `vllm-d3-lite-BF16` | 2.0 GB | vllm-d3 | Apache-2.0 | may be recommended | |
+| `vllm-d3-nano-Q8_0` | 2.6 GB | vllm-d3 | Apache-2.0 | may be recommended | yes |
+| `vllm-d3-nano-BF16` | 4.8 GB | vllm-d3 | Apache-2.0 | may be recommended | |
+| `d1-3b-Q8_0` | 2.9 GB | lfm2-d1 | LFM-Open-1.0 | comparison only | |
+| `d1-3b-BF16` | 5.4 GB | lfm2-d1 | LFM-Open-1.0 | comparison only | |
+| `h2o-lightning-4b-Q8_0` | 4.5 GB | h2o-lightning | Apache-2.0 | may be recommended | yes |
+| `h2o-lightning-4b-BF16` | 8.4 GB | h2o-lightning | Apache-2.0 | may be recommended | |
+| `kev-4b-Q8_0` | 4.5 GB | kev | Apache-2.0 | not until read | yes |
+| `kev-4b-BF16` | 8.4 GB | kev | Apache-2.0 | not until read | |
+| `vllm-d3-mini-Q8_0` | 5.2 GB | vllm-d3 | Apache-2.0 | may be recommended | yes |
+| `nemotron-3.5-decision-8b-Q8_0` | 9.0 GB | nvidia-nemotron-decision | not established | not until read | yes |
+| `vllm-d3-flash-Q8_0` | 9.5 GB | vllm-d3 | Apache-2.0 | may be recommended | yes |
+| `bespoke-nimble-9b-v3-Q8_0` | 9.5 GB | nimble | CC-BY-NC-4.0 | comparison only | yes |
+| `kev-9b-Q8_0` | 9.5 GB | kev | Apache-2.0 | not until read | yes |
+| `clef-flash-Q8_0` | 9.7 GB | clef | Apache-2.0 | may be recommended | yes |
+| `qwen4-35b-a3b-UD-IQ3_XXS` | 28.7 GB (two parts) | ordinary (adapter b) | Apache-2.0 | may be recommended | yes |
+
+Total download: **132.7 GB** for all 23 files (103.9 GB without Qwen4); 70.3 GB for the Q8_0
+files alone; 81.1 GB for the files whose licence allows recommending them.
+
+*Use* follows design decision 13: every model with a stated licence may be measured; only one
+whose licence text was read and is permissive may be recommended. *comparison only*: the licence
+text is not permissive (Bespoke-Nimble: CC BY-NC 4.0, non-commercial; d1 3B: the LFM Open License
+v1.0, commercial use only below 10 million US dollars of annual revenue). *not until read*: no
+governing licence text could be read (Kev: no licence file, only the card; Nemotron: three
+candidate licences disagree and none is shown to govern it: OpenMDW-1.1 from its source model's
+LICENSE file, Apache-2.0 from the GGUF card's tag only, and the NVIDIA Open Model License
+Agreement or the NVIDIA Nemotron Open Model License on nvidia.com; the sheet says where each was
+found). The report of such a model says so at the top. A PASS of such a model says that it works
+with the tool, not that it may be recommended.
+
+Every native type above is in the pinned build's list (`common/common.cpp`,
+`COMMON_DECISION_TYPE_NAMES`, at b13559), and the type stored in each file was checked against its
+sheet on CI (`verify-header`). No file stores a protocol version. No sheet adds a server flag. The
+working context (4096 tokens) is **not measured** for any sheet. Kev and Clef read the
+embeddings output, so llama.cpp needs the whole prompt in one physical batch: every native sheet
+sets `batch` and `ubatch` to 4096.
+
+**Qwen4 35B-A3B** (`qwen4-35b-a3b-UD-IQ3_XXS`, an exception the owner asked for: the one
+ordinary model besides Qwen3 0.6B). A mixture-of-experts model with about 3B active parameters;
+llama.cpp supports it as `qwen4exp` since pull request 33626, which b13559 contains. The
+repository has only dynamic ("UD") quantisations. I took the 3-bit **UD-IQ3_XXS**, not
+UD-Q3_K_XL: its first part is 17.2 GB against 19.4 GB, closer to the 17 GB usable on the graphics
+chip, and it is 2.1 GB less to download (28.7 GB against 30.9 GB). It is **below the preferred
+Q8_0** (60.0 GB, too large for the laptop) and **above the 17 GB limit by download size**. Memory
+use is lower: the file comes in two parts, and the second (11.5 GB, the same file in every 3-bit
+quantisation) holds only the per-layer embedding table, which llama.cpp keeps on the processor
+and reads from disk on demand (`src/models/qwen4exp.cpp` at b13559). The licence is the Apache
+License 2.0, read in the repository and its source model.
+
+Flags from the publisher's page, for text-only use at a 4096 context:
+
+- `--load-mode mmap`: not needed, mapping the file is the default (`auto`).
+- `--lazy-mode on`: not needed, the default `auto` reads tensors above 4 GiB on demand, and the
+  embedding table is marked for reading on demand in the model's code.
+- `-ot per_layer_token_embd=CPU`: not needed by the source, which puts that tensor (a layer
+  input) on the processor anyway; the laptop run confirmed it (below).
+- `--ple` (another name for `--shard`): not needed, the second part is a standard split part that
+  llama.cpp finds by name in the folder of the first.
+- `--mmproj`: images only, not needed. `--spec-type draft-mtp`: faster generation only, not
+  needed for one token.
+
+No flag is added to the sheet. Nothing of Qwen4 can run on a CI machine (28.7 GB); CI read the
+metadata of both parts (`candidate-headers`, run 50792099403).
+
+Left out:
+
+- BF16 above 9 GB: `vllm-d3-mini` (9.7 GB), `NVIDIA-Nemotron-3.5-Decision-8B` (17.0 GB).
+- Above the laptop's room for a model (about 17 GB): the BF16 files of `vllm-d3-flash` (17.9 GB),
+  `Kev-9B` (17.9 GB), `Clef-Flash` (18.2 GB) and `Bespoke-Nimble-9B-v3` (17.9 GB). So Q8_0
+  against BF16 can be compared on the laptop only for vllm-d3 edge, lite and nano, Kev 0.8B and
+  4B, H2O-Lightning 4B and d1 3B.
+- Not built for: pplx-decider-flash (its protocol version), the 27B models, tev1 (design 9.6).
+
+Known problem: llama.cpp issue 30064 found Q8_0 answers of Clef (not Clef-Flash) near uniform where
+BF16 was right. The cause was a fault in the Metal backend (Apple), fixed by pull request 30100,
+which b13559 contains; the processor and Vulkan builds were not affected. Clef-Flash's BF16 file is
+too large for the laptop, so this cannot be compared there.
+
+## Results so far
+
+These runs were made with earlier versions of the tool: they record no placement, so their
+backend comparisons cannot be repeated from the same reports (step 5). The numbers stand.
+*Use* repeats the sheet's licence use: a PASS of a model that is "not until read" or "comparison
+only" may not be recommended.
+
+### On CI machines, before the laptop
+
+The hand-started CI job `candidate-checks` ran the checks on the processor for the files up to
+4.5 GB (run 50781053208, one CI machine each, `--gpu-layers 0`). Every repeat and
+server-to-server difference was exactly 0. These are numbers of CI machines, not of the laptop:
+
+| Sheet | Use | Result | Known answers | Wrong |
+|---|---|---|---|---|
+| `vllm-d3-lite-Q8_0` | may be recommended | PASS | 10 of 10 | |
+| `vllm-d3-lite-BF16` | may be recommended | PASS | 10 of 10 | |
+| `vllm-d3-nano-Q8_0` | may be recommended | PASS | 10 of 10 | |
+| `kev-0.8b-Q8_0` | not until read | LOOK | 8 of 10 | `noul_below`, `noul_instructions` |
+| `kev-0.8b-BF16` | not until read | LOOK | 8 of 10 | the same two |
+| `d1-3b-Q8_0` | comparison only | LOOK | 9 of 10 | `noul_instructions` (0.48 for the expected answer) |
+| `kev-4b-Q8_0` | not until read | PASS | 10 of 10 | |
+| `h2o-lightning-4b-Q8_0` | may be recommended | PASS | 10 of 10 | |
+
+Q8_0 against BF16 on CI: vllm-d3-lite largest difference 0.024, Kev 0.8B 0.021, top answer
+changed in no case (both LOOK: above the 0.02 of a PASS).
+
+### On the laptop
+
+The owner's Windows laptop, processor and graphics chip with `--gpu-layers 99`, weight repacking
+off (tool at 1b98885; Clef-Flash and Qwen4 at 00338f5). All 15 downloaded files and both parts of
+Qwen4 verified against their sheets; every repeat and server-to-server difference was exactly 0.
+
+| Sheet | Use | Processor / graphics chip | Known answers | Chip against processor |
+|---|---|---|---|---|
+| `qwen3-0.6b-Q8_0` | may be recommended | LOOK / LOOK | 9 of 10 (`choice_smallest`) | FAIL 0.196 (`choice_smallest` changed) |
+| `vllm-d3-edge-Q8_0` | may be recommended | LOOK / LOOK | 9 of 10 (`choice_smallest`) | LOOK 0.049 |
+| `vllm-d3-edge-BF16` | may be recommended | LOOK / LOOK | 9 of 10 (`choice_smallest`) | LOOK 0.014 (from the runs) |
+| `kev-0.8b-Q8_0` | not until read | LOOK / LOOK | 8 of 10 (`noul_below`, `noul_instructions`) | LOOK 0.016 (from the runs) |
+| `vllm-d3-lite-Q8_0` | may be recommended | PASS / PASS | 10 of 10 | PASS 0.013 |
+| `vllm-d3-nano-Q8_0` | may be recommended | PASS / PASS | 10 of 10 | PASS 0.010 |
+| `d1-3b-Q8_0` | comparison only | LOOK / LOOK | 9 of 10 (`noul_instructions`) | LOOK 0.002 (from the runs) |
+| `h2o-lightning-4b-Q8_0` | may be recommended | PASS / PASS | 10 of 10 | PASS 0.016 |
+| `kev-4b-Q8_0` | not until read | PASS / PASS | 10 of 10 | PASS 0.0024 |
+| `vllm-d3-mini-Q8_0` | may be recommended | PASS / PASS | 10 of 10 | PASS 0.0019 |
+| `nemotron-3.5-decision-8b-Q8_0` | not until read | PASS / PASS | 10 of 10 | PASS 0.0004 |
+| `vllm-d3-flash-Q8_0` | may be recommended | PASS / PASS | 10 of 10 | PASS 0.0011 |
+| `bespoke-nimble-9b-v3-Q8_0` | comparison only | PASS / PASS | 10 of 10 | PASS 0.0015 |
+| `kev-9b-Q8_0` | not until read | PASS / PASS | 10 of 10 | PASS 0.0044 |
+| `clef-flash-Q8_0` | may be recommended | PASS / PASS | 10 of 10 | PASS 0.012 |
+| `qwen4-35b-a3b-UD-IQ3_XXS` | may be recommended | PASS / PASS | 10 of 10 | FAIL 0.1935 (`noul_instructions`, top answer unchanged) |
+
+"From the runs": the difference alone passes, and the comparison is LOOK only because of a check
+inside one of the runs.
+
+Clef-Flash first failed on both backends because of a fault of the tool: llama.cpp gives the
+options of a choice question back sorted by key for the types `clef`, `cloudflare-clef-omni` and
+`openbmb-minicpm-ocr-jev` (`tools/server/server-decision.cpp`, `choice_sorted`, at b13559), and
+adapter a compared the keys by position. It now matches them by key and still refuses a missing,
+extra or doubled key. Every other type answers in the order asked, and the ten cases ask their
+options in an order that is not sorted, so no other model passed by the luck of the order. Run
+again at 00338f5, it passed (above).
+
+Qwen4: lowest validity 0.9994; `choice_smallest` right (east 0.9999); the thinking check passed
+with first token `A`; the pre-grammar check differed by 0 over 1,588,288 probabilities. On the
+chip, all 42 layers were placed there (`Vulkan0` 15669.92 MiB, `Vulkan_Host` 272.81 MiB) and a
+`CPU` model buffer of 10986.57 MiB stayed in main memory: exactly the size of the second part
+(11,520,258,240 bytes), which holds only `per_layer_token_embd.weight`, so it is the per-layer
+embedding table (read from that run's log by a person; the log does not name the tensor). Its
+chip-against-processor difference lies in `noul_instructions` alone (processor: true 0.6817,
+false 0.3183); every other case differs by at most 0.0003.
+
+Observations, not conclusions: the ten cases no longer tell the models from about 1B upward
+apart (eleven of the twelve files from about 1 GB up score 10 of 10, d1 3B scores 9), so they
+serve as a setup check only; the difference between chip and
+processor gets smaller as the native models get larger; Qwen4 and Qwen3 0.6B, the two ordinary
+models, each fail the backend comparison on exactly one uncertain case, while every native model
+from about 1 GB up passes it, and whether that comes from the ordinary-model route (adapter b reads
+a full distribution over the vocabulary) or from these two models is not known. A whole check run
+took from 13 s (edge) to 532 s (Bespoke-Nimble) on the processor and 14 s to 231 s on the chip,
+about 19 and 24 minutes for Qwen4, loading included; that is not a speed measurement.
+
+## CI
+
+The bench's jobs live in `.github/workflows/bench-decision-models.yml`, apart from the
+repository's own checks. They run on a push or pull request only when it touches
+`bench/decision-models/` or that file. The repository is public, so GitHub's runners cost
+nothing; the minutes still say how long a run holds a machine (each job rounded up to a whole
+minute), from earlier runs:
+
+| Job | When | Minutes |
+|---|---|---|
+| bench unit tests, Ubuntu and Windows | push / pull request touching the bench | 1 + 2 |
+| llama-server product check (tiny models, real server) | push / pull request touching the bench | 5 to 7 |
+| pinned llama.cpp archives and their programs | push / pull request touching the bench | 1 |
+| `candidate-headers` (the default) | by hand | 1 |
+| `candidate-checks` (6 machines) | by hand | about 25 |
+| `prompt-variants` | by hand | about 8 |
+| `repeat-probe-hardware` (6 machines) | by hand | about 6 |
+
+A hand-started run (`gh workflow run bench-decision-models.yml -f job=<name>`) runs only the
+job named. Real model runs belong on the laptop, not on CI.
+
 ## Known limits
 
-- The layers actually placed on the graphics chip are not read (only in the server log).
-- The context size is not measured (`context_measured = false` in every sheet).
+- The number of layers on the graphics chip is not read; the share of the weights there is (in
+  whole MiB, as the server gives it, so a model under 1 MiB reads 0 everywhere).
+- The placement is known only when the server stops cleanly on the tool's interrupt; on Windows
+  that needs a console window. Without it the backend comparison is refused.
+- Reports from before this version record no placement; their backend comparisons are refused.
+- The context size is not measured (`context_measured = false` in every sheet, said in every
+  PASS).
+- The fingerprint covers the program and the libraries in its folder, not the graphics driver or
+  the system's own libraries; the server's environment keeps everything but `LLAMA_*` and
+  `GGML_*` variables.
 - A tokenizer that puts a space before every word may make "the letter alone" and "the letter
-  after a space" the same token; the codes check records the token ids of both forms, so a person can see it.
+  after a space" the same token; the codes check records the token ids of both forms, so a person
+  can see it.
 - If the tool is killed, a server on Windows may keep running (see step 3).
 
 ## For developers
@@ -462,7 +499,8 @@ reports as the artifact `decision-model-reports`. The tiny models are random: th
 `test_only = true`, which makes the known-answer and validity checks "not applicable" for them and
 only for them.
 
-Parts: `sheet.py` (sheets, runtime, file check), `gguf.py` (reads a model file's metadata),
-`server.py` (starts and stops `llama-server`), `interface.py` (the request shape and `ask`),
-`adapter_native.py` (a), `adapter_ordinary.py` (b), `cases.py` (invented known-answer cases),
-`checks.py` (design 9.7), `compare.py`, `report.py`, `cli.py`.
+Parts: `sheet.py` (sheets, runtime, file check, `require_verified` for uses beyond the checks),
+`gguf.py` (reads a model file's metadata), `server.py` (starts and stops `llama-server`, reads
+its placement), `interface.py` (the request shape and `ask`), `adapter_native.py` (a),
+`adapter_ordinary.py` (b), `cases.py` (invented known-answer cases), `checks.py` (design 9.7),
+`compare.py`, `report.py`, `cli.py`.

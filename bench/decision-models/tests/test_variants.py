@@ -86,7 +86,7 @@ def test_comparisons_get_their_own_folder(tmp_path: Path) -> None:
     out = tmp_path / "reports"
     assert cli.main(["compare", "--mode", "quant", str(first), str(second), "--out", str(out)]) == 0
     assert list(out.glob("*.json")) == []  # nothing a check-result pattern could pick up
-    made = list((out / "comparisons").glob("*-compare-quant-m.json"))
+    made = list((out / "comparisons").glob("*-compare-quant-m-Q8_0.json"))
     assert len(made) == 1
     assert json.loads(made[0].read_text())["kind"] == "decision-bench compare"
     # an --out that already names the comparisons folder is not nested again
@@ -95,7 +95,7 @@ def test_comparisons_get_their_own_folder(tmp_path: Path) -> None:
         cli.main(["compare", "--mode", "quant", str(first), str(second), "--out", str(target)]) == 0
     )
     assert not (target / "comparisons").exists()
-    assert list(target.glob("*-compare-quant-m.json"))  # same second: may replace the first
+    assert list(target.glob("*-compare-quant-m-Q8_0.json"))  # same second: may replace the first
     assert report.WORD["pass"] == "PASS"
 
 
