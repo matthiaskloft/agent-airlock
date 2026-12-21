@@ -201,6 +201,26 @@ BF16 was right. The cause was a fault in the Metal backend (Apple), fixed by pul
 which b13559 contains; the processor and Vulkan builds were not affected. Clef-Flash's BF16 file is
 too large for the laptop, so this cannot be compared there.
 
+## CI
+
+The bench's jobs live in `.github/workflows/bench-decision-models.yml`, apart from the
+repository's own checks. They run on a push or pull request only when it touches
+`bench/decision-models/` or that file. Billed minutes per run (private repository: each job is
+rounded up to a whole minute, and Windows minutes count twice), from earlier runs:
+
+| Job | When | Billed minutes |
+|---|---|---|
+| bench unit tests, Ubuntu and Windows | push / pull request touching the bench | 1 + 4 |
+| llama-server product check (tiny models, real server) | push / pull request touching the bench | 5 to 7 |
+| pinned llama.cpp archives and their programs | push / pull request touching the bench | 1 |
+| `candidate-headers` (the default) | by hand | 1 |
+| `candidate-checks` (6 machines) | by hand | about 25 |
+| `prompt-variants` | by hand | about 8 |
+| `repeat-probe-hardware` (6 machines) | by hand | about 6 |
+
+A hand-started run (`gh workflow run bench-decision-models.yml -f job=<name>`) runs only the
+job named. Real model runs belong on the laptop, not on CI.
+
 Before a laptop run, the hand-started CI job `candidate-checks` ran the checks on the processor
 for the files up to 4.5 GB (run 50781053208, one CI machine each, `--gpu-layers 0`). Every repeat
 and server-to-server difference was exactly 0. These are numbers of CI machines, not of the
@@ -260,6 +280,28 @@ apart (nine score 10 of 10), so they serve as a setup check only; the difference
 and processor gets smaller as the models get larger. A whole check run took from 13 s (edge) to
 532 s (Bespoke-Nimble) on the processor and 14 s to 231 s on the chip, loading included; that is
 not a speed measurement.
+
+**Qwen4 on the laptop** (`qwen4-35b-a3b-UD-IQ3_XXS`, at 00338f5, both parts verified against the
+sheet): PASS on the processor and PASS on the graphics chip (`--gpu-layers 99`), every check.
+Lowest validity 0.9994; known answers 10 of 10 (`choice_smallest` right, east 0.9999); the
+thinking check passed with first token `A`; the pre-grammar check differed by 0 over 1,588,288
+probabilities; repeats and server-to-server exactly 0. Whole runs about 19 minutes on the
+processor and about 24 minutes on the chip, of which about two minutes passed before the
+context was ready (loading included; not a speed measurement).
+
+Placement, from the chip run's log: all 42 layers on the chip (`Vulkan0` 15669.92 MiB,
+`Vulkan_Host` 272.81 MiB), and a `CPU` model buffer of 10986.57 MiB. That is exactly the size of
+the second part (11,520,258,240 bytes), which holds only `per_layer_token_embd.weight`; so the
+buffer left on the processor is the per-layer embedding table. The log does not name the tensor,
+so this rests on the size. On the processor run the three buffers are `CPU_Mapped` (15272.07,
+670.66 and 10986.57 MiB).
+
+Chip against processor: **FAIL**, largest difference 0.1935, in `noul_instructions` alone
+(processor: true 0.6817, false 0.3183; top answer true on both). Every other case differs by at
+most 0.0003. Observation, not a conclusion: Qwen4 and Qwen3 0.6B, the two ordinary models, each
+fail this comparison on exactly one uncertain case, while every native model from about 1 GB up
+passes it. Whether that comes from the ordinary-model route (adapter b reads a full distribution
+over the vocabulary) or from these two models is not known.
 
 Print the commit-pinned address, the size and the hash of one model:
 
