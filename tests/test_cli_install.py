@@ -247,5 +247,11 @@ def test_doctor_inside_the_runner_instance_checks_the_windows_runner_user(
     monkeypatch.setattr(linux, "caller_target", target)
     monkeypatch.setattr(linux, "doctor", lambda *a, **k: ())
     monkeypatch.setattr(cli, "config_drift", lambda *a: "ok")
+    monkeypatch.setattr(cli, "_in_wsl", lambda: True)
     cli.main(["--config", str(config), "doctor"])
     assert seen == ["bob"]
+    # On a Linux machine a login named like the Windows runner user (GitHub's runner is
+    # `runner`) is not taken for it: [hosts.linux] user is checked (observed in CI).
+    monkeypatch.setattr(cli, "_in_wsl", lambda: False)
+    cli.main(["--config", str(config), "doctor"])
+    assert seen[-1] != "bob"

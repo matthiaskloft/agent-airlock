@@ -294,12 +294,22 @@ def _to_stderr(line: str) -> None:
 
 
 def runner_user(config: Config, caller: str) -> str:
-    """The runner user whose host the self-test checks: [hosts.linux] user, or inside the
-    runner instance of a Windows host (where the launcher runs as [hosts.windows] runner_user)
-    that user."""
-    if caller == config.windows.runner_user and caller != config.linux.user:
+    """The runner user whose host doctor and the self-test check: [hosts.linux] user, or inside
+    the runner instance of a Windows host (WSL's kernel, where the launcher runs as
+    [hosts.windows] runner_user) that user."""
+    if caller == config.windows.runner_user and caller != config.linux.user and _in_wsl():
         return config.windows.runner_user
     return config.linux.user
+
+
+def _in_wsl() -> bool:
+    """Running under WSL 2's kernel (inside a Windows host's instance), not on a Linux machine
+    where a login of the same name may exist (GitHub's Ubuntu runner logs in as `runner`)."""
+    try:
+        release = Path("/proc/sys/kernel/osrelease").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+    return "microsoft" in release.lower()
 
 
 def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
