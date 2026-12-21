@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import IO, Protocol
@@ -177,8 +178,10 @@ class RealHost:
             # is ended before the interruption goes on, so a retry cannot overlap it.
             _stop(proc)
             raise
+        # One deadline for all readers: a child holding the output open is given 5 s in all.
+        deadline = time.monotonic() + 5
         for reader in readers:
-            reader.join(timeout=5)
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
         if any(reader.is_alive() for reader in readers):
             # A child that kept the output open outlives the command: its group is ended
             # before the run is given up, so it cannot go on changing the host.

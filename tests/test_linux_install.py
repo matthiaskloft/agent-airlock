@@ -575,3 +575,15 @@ def test_a_loose_kit_folder_without_the_pin_is_refused_before_its_python_runs() 
     assert code == 1 and "cannot be trusted" in "\n".join(out)
     assert host.changing_calls() == before
     assert not any("pip" in c for c, _ in host.calls[start:])
+
+
+def test_a_kit_without_its_entry_point_is_wrong_and_refused() -> None:
+    """Codex, round 9: the pin alone does not make a kit installed; the launcher's entry point
+    must be there. doctor finds it wrong; provision refuses rather than repair in place."""
+    world, host = provisioned()
+    del world.files[linux.KIT_ENTRY]
+    assert statuses(host)["kit_installed"] == "wrong"
+    before = host.changing_calls()
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and "incomplete" in "\n".join(out)
+    assert host.changing_calls() == before

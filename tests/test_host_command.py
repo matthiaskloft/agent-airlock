@@ -300,11 +300,13 @@ def test_a_child_holding_the_output_open_is_ended_too(tmp_path: Path) -> None:
     import time
 
     late = tmp_path / "late"
-    child = f"import time\ntime.sleep(8)\nopen({str(late)!r}, 'w').close()\n"
+    child = f"import time\ntime.sleep(10)\nopen({str(late)!r}, 'w').close()\n"
     s = script(
         tmp_path,
         f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n",
     )
+    start = time.monotonic()
     assert RealHost().run([PY, s]).returncode == NOT_STARTED
-    time.sleep(9)
+    assert time.monotonic() - start < 9  # the readers share one 5 s deadline
+    time.sleep(12 - (time.monotonic() - start))
     assert not late.exists()

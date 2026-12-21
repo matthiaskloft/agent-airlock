@@ -422,8 +422,12 @@ def windows_host_check(
                 return not_run(
                     check, made + ": with mirrored networking the gateway is not Windows"
                 )
-            note(f"listener on the Windows host {address}: {made}; not tried")
-            continue
+            # An address not tried is not shown refused: the check cannot be made in full.
+            for other in opened.values():
+                other.close()
+            return not_run(
+                check, f"no listener could be made on the Windows host {address}: {made}"
+            )
         opened[address] = made
     root: dict[str, str] = {}
     mine: dict[str, str] = {}

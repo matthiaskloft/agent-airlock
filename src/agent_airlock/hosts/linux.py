@@ -40,6 +40,7 @@ from agent_airlock.hosts.windows import (
 
 KIT_DIR = "/opt/airlock"
 VENV = KIT_DIR + "/venv"
+KIT_ENTRY = VENV + "/bin/airlock"  # what the launcher runs
 WHEEL_DIR = KIT_DIR + "/wheels"
 CONFIG_DIR = "/etc/airlock"
 CONFIG_PATH = CONFIG_DIR + "/airlock.toml"
@@ -510,7 +511,11 @@ class _Doctor:
             return WRONG
         # Nothing of the kit belongs to another user or can be written by group or others.
         loose = self._ok(self.t.root(*find_loose()))
-        return OK if loose.returncode == 0 and loose.stdout == b"" else WRONG
+        if loose.returncode != 0 or loose.stdout != b"":
+            return WRONG
+        # The installed entry point the launcher runs (a file test: nothing of the kit is run).
+        entry = self._ok(self.t.root("test", "-x", KIT_ENTRY))
+        return OK if entry.returncode == 0 else WRONG
 
     def install_files_owned(self) -> str:
         """Owner and exact mode of every file and folder provisioning creates."""

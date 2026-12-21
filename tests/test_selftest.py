@@ -1104,3 +1104,13 @@ def test_a_set_uid_program_left_behind_fails_the_nnp_check() -> None:
     statuses = run_windows(room=Room(nnp_removable=False), reasons=reasons)
     assert statuses["agent_no_new_privileges"] == "failed"
     assert "could not be removed" in reasons["agent_no_new_privileges"]
+
+
+def test_an_address_without_a_listener_makes_the_windows_host_check_not_run() -> None:
+    """Codex, round 9: a Windows address that could not be tried is not shown refused."""
+    reasons: dict[str, str] = {}
+    room = Room(unbindable=("203.0.113.7",))
+    statuses = run_windows(room=room, reasons=reasons)
+    assert statuses["agent_no_windows_host"] == "not_run"
+    assert "203.0.113.7" in reasons["agent_no_windows_host"]
+    assert all(m.closed for m in room.listeners.values())

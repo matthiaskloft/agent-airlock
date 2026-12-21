@@ -179,11 +179,12 @@ class Room:
     listeners: dict[str, FakeListener] = field(default_factory=dict)
     quit: threading.Event = field(default_factory=threading.Event)
     nnp_made: bool = False
+    unbindable: tuple[str, ...] = ()  # Windows addresses no listener can be made on
     nnp_removable: bool = True  # removing the set-uid test program succeeds
 
     def listen(self, address: str) -> FakeListener | str:
         assert address in (self.gateway, *self.others), address
-        if not self.windows_listen:
+        if not self.windows_listen or address in self.unbindable:
             return f"cannot listen on {address} (OSError)"
         made = FakeListener(50123 + len(self.listeners))
         self.listeners[address] = made

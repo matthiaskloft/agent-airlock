@@ -387,6 +387,15 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                 raise InstallRefusedError(f"cannot check whether {linux.KIT_DIR} exists")
             if code == 0:
                 loose_paths = (linux.KIT_DIR,)
+        if not kit_missing:
+            code = host.run(list(root("test", "-x", linux.KIT_ENTRY))).returncode
+            if code != 0:
+                raise InstallRefusedError(
+                    f"the pin is in place but {linux.KIT_ENTRY} is not; the kit is incomplete and"
+                    " is never repaired in place. Remove /opt/airlock, /etc/airlock and"
+                    " /usr/local/bin/airlock by hand (docs/install-linux.md, removal) and"
+                    " provision again"
+                )
         if loose_paths is not None:
             loose = host.run(list(root(*linux.find_loose(loose_paths))))
             if loose.returncode != 0 or loose.stdout != b"":
