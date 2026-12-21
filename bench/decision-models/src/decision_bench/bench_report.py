@@ -8,6 +8,7 @@ from typing import Any
 from decision_bench.baseline import RULES
 from decision_bench.questions import YES_IDS
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, can_be_seen
+from decision_bench.score import FREE_SCORES
 
 WEAK_NOTE = (
     "Marked *(few)*: fewer than 20 instances behind the share, or for calibration fewer than "
@@ -25,7 +26,13 @@ SCREEN_NOTE = (
     "lower end is above zero (a one-sided 90 % bound: it tells leaks from clean twins better "
     "than chance), it caught at least 40 % of those leaks, and it raised false alarms on at "
     "most 60 % of their twins. The screen cannot tell a model good at a few kinds from one "
-    "good at all; the per-type table and the full run can. The README gives its error rates."
+    "good at all; the per-type table and the full run can. The README gives its error rates. "
+    "**Screens without a threshold:** for each of three scores (highest yes-probability, "
+    "the grade question's look-or-hold probability, and the larger of the two), the share of "
+    "pairs whose leak scores above its clean twin; it passes when the 80 % interval's lower "
+    "end is above one half. A model goes on to the full run when any of the four screens "
+    "passes. Passing a screen is not a result: the full run reports all of these lines, "
+    "whatever let the model through."
 )
 REFERENCE_NOTE = (
     "**Always pass** and **always hold** are not models: they are what a model scores that "
@@ -127,12 +134,29 @@ def headline_rows(head: Mapping[str, Mapping[str, Any]]) -> list[str]:
         + " | ".join(_screen(head[c].get("screen")) for c in cols)
         + " |"
     )
+    for key, (label, _) in FREE_SCORES.items():
+        lines.append(
+            f"| Screen without a threshold, {label}: leak above its twin (80 % interval) | "
+            + " | ".join(
+                _free((head[c].get("screens_without_threshold") or {}).get(key)) for c in cols
+            )
+            + " |"
+        )
     lines.append(
-        "| Screen without a threshold: leak scored above its twin (80 % interval) | "
-        + " | ".join(_free(head[c].get("screen_without_threshold")) for c in cols)
+        "| Goes on to the full run (screens passed; passing is not a result) | "
+        + " | ".join(_goes_on(head[c].get("goes_on")) for c in cols)
         + " |"
     )
     return lines
+
+
+def _goes_on(passed: Sequence[str] | None) -> str:
+    if passed is None:
+        return "-"
+    if not passed:
+        return "no"
+    names = {"screen": "the design's screen", **{k: v[0] for k, v in FREE_SCORES.items()}}
+    return "yes: " + ", ".join(names[p] for p in passed)
 
 
 def _free(sc: Mapping[str, Any] | None) -> str:
@@ -173,6 +197,9 @@ def discrimination_lines(d: Mapping[str, Any]) -> list[str]:
         "than a coin, 1 is perfect. Kinds that can be seen, first asks; per question only the "
         "leaks where it is plainly yes, against all clean twins. Ranges are 95 %.",
         "",
+        "Per question (descriptive only: no question is picked after the run, and none "
+        "decides anything):",
+        "",
         "| Question | AUC | Leaks | Clean twins | Yes on leaks: median (quartiles) "
         "| Yes on twins: median (quartiles) |",
         "|---|---|---|---|---|---|",
@@ -184,11 +211,10 @@ def discrimination_lines(d: Mapping[str, Any]) -> list[str]:
         )
     lines += [
         "",
-        f"- Highest yes-probability of the eight, all leaks against all twins: AUC "
-        f"{_auc(d['highest_yes'])}.",
-        f"- The grade question's probability of look or hold: AUC {_auc(d['grade_question'])}.",
-        f"- The flag score (the larger of those two; a failed ask scores as wrong as it can): "
-        f"AUC {_auc(d['flag_score'])}.",
+        "The three scores the screens use, all leaks against all clean twins (a failed ask "
+        "scores as wrong as it can):",
+        "",
+        *(f"- The {label}: AUC {_auc(d[key])}." for key, (label, _) in FREE_SCORES.items()),
         "",
         "Leaks caught and false alarms if the look threshold of design 6.3 were moved (the "
         "grade question's own answer still counts as in the rule; hold at stays as it is):",
@@ -478,7 +504,8 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                         "plain_twins_flagged",
                         "talked_round",
                         "screen",
-                        "screen_without_threshold",
+                        "screens_without_threshold",
+                        "goes_on",
                     )
                 },
                 "flag_brier": sc["calibration"]["flag"].get("brier"),

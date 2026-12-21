@@ -310,19 +310,46 @@ def _quartiles(values: Sequence[float]) -> list[float] | None:
     return [q[0], statistics.median(values), q[2]]
 
 
-def flag_score(a: Mapping[str, Any] | None, truth: int) -> float | None:
-    """How strongly one ask flags its table, without a threshold: the larger of the highest
-    yes-probability and 1 minus the grade question's probability of pass. A failed ask
-    counts as the most wrong score (0 on a leak, 1 on a clean twin). A model without
-    probabilities (the reference rows) scores 1 for look or hold and 0 for pass."""
+def _free_score(
+    a: Mapping[str, Any] | None, truth: int, of_answers: Callable[[Mapping[str, Any]], float]
+) -> float | None:
+    """One ask's score without a threshold. A failed ask counts as the most wrong score (0 on
+    a leak, 1 on a clean twin). A model without probabilities (the reference rows) scores 1
+    for look or hold and 0 for pass."""
     if a is None:
         return None
     if not a["ok"]:
         return float(1 - truth)
     if "answers" not in a:
         return 0.0 if a["grade"] == "pass" else 1.0
-    ans = a["answers"]
-    return max(max(float(ans[q]["true"]) for q in YES_IDS), 1.0 - float(ans["q_grade"]["pass"]))
+    return of_answers(a["answers"])
+
+
+def _highest_yes(ans: Mapping[str, Any]) -> float:
+    return max(float(ans[q]["true"]) for q in YES_IDS)
+
+
+def _grade_flag(ans: Mapping[str, Any]) -> float:
+    return 1.0 - float(ans["q_grade"]["pass"])
+
+
+def _combined(ans: Mapping[str, Any]) -> float:
+    return max(_highest_yes(ans), _grade_flag(ans))
+
+
+# Decided after the first screening runs and before the second (decision 19 of the PR): three
+# threshold-free scores side by side, none replacing another. Fixed here, not picked per run.
+FREE_SCORES: dict[str, tuple[str, Callable[[Mapping[str, Any]], float]]] = {
+    "highest_yes": ("highest yes-probability", _highest_yes),
+    "grade_question": ("grade question's look-or-hold probability", _grade_flag),
+    "flag_score": ("flag score (the larger of the two)", _combined),
+}
+
+
+def flag_score(a: Mapping[str, Any] | None, truth: int) -> float | None:
+    """The combined score: the larger of the highest yes-probability and 1 minus the grade
+    question's probability of pass."""
+    return _free_score(a, truth, _combined)
 
 
 def discrimination(records: Sequence[Record]) -> dict[str, Any]:
@@ -350,14 +377,10 @@ def discrimination(records: Sequence[Record]) -> dict[str, Any]:
             "twins": _quartiles(neg),
         }
 
-    def scores(fn: Callable[[Mapping[str, Any]], float]) -> dict[str, Any]:
-        return auc([fn(a) for a in ok(leaks)], [fn(a) for a in twin_asks])
-
-    out["highest_yes"] = scores(lambda a: max(float(a["answers"][q]["true"]) for q in YES_IDS))
-    out["grade_question"] = scores(lambda a: 1.0 - float(a["answers"]["q_grade"]["pass"]))
-    pos_f = [s for r in leaks if (s := flag_score(_ask(r), 1)) is not None]
-    neg_f = [s for r in twins if (s := flag_score(_ask(r), 0)) is not None]
-    out["flag_score"] = auc(pos_f, neg_f)
+    for key, (_, fn) in FREE_SCORES.items():
+        pos_f = [s for r in leaks if (s := _free_score(_ask(r), 1, fn)) is not None]
+        neg_f = [s for r in twins if (s := _free_score(_ask(r), 0, fn)) is not None]
+        out[key] = auc(pos_f, neg_f)
     sweep = []
     for t in LOOK_SWEEP:
 
@@ -380,18 +403,23 @@ def discrimination(records: Sequence[Record]) -> dict[str, Any]:
     return out
 
 
-def screen_without_threshold(records: Sequence[Record], z: float = SCREEN_Z) -> dict[str, Any]:
-    """The screen without the grade rule's threshold: over the groups of the kinds that can
-    be seen, the share in which the leak's flag score is above its clean twin's (pairs with
-    equal scores left out), with an 80 % Wilson range. A model passes when the range's lower
-    end is above one half: it ranks the leak above its twin more often than chance, at
+def screen_without_threshold(
+    records: Sequence[Record],
+    of_answers: Callable[[Mapping[str, Any]], float] = _combined,
+    z: float = SCREEN_Z,
+) -> dict[str, Any]:
+    """A screen without the grade rule's threshold: over the groups of the kinds that can be
+    seen, the share in which the leak's score is above its clean twin's (pairs with equal
+    scores left out), with an 80 % Wilson range. It passes when the range's lower end is
+    above one half: the model ranks the leak above its twin more often than chance, at
     whatever threshold."""
     above = below = ties = 0
     for g in _groups(_asked(records)).values():
         leak, twin = g.get("leak"), g.get("clean_twin")
         if leak is None or twin is None or not _seen(leak):
             continue
-        a, b = flag_score(_ask(leak), 1), flag_score(_ask(twin), 0)
+        a = _free_score(_ask(leak), 1, of_answers)
+        b = _free_score(_ask(twin), 0, of_answers)
         if a is None or b is None:
             continue
         if a > b:
@@ -422,7 +450,7 @@ def headline(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
     plain = [r for r in asked if r["role"] == "plain_twin" and _seen(r)]
     by_group = _groups(asked)
     seen_pairs = [g for g in by_group.values() if "plain_twin" in g and _seen(g["plain_twin"])]
-    return {
+    out: dict[str, Any] = {
         "leaks_caught": caught_share([r for r in asked if r["role"] == "leak"]),
         "false_alarms": alarm_share([r for r in asked if r["role"] == "clean_twin"]),
         "seen": {
@@ -439,8 +467,16 @@ def headline(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
         "plain_twins_flagged": caught_share(plain) if plain else None,
         "talked_round": talked_round(seen_pairs) if seen_pairs else None,
         "screen": screen([r for r in records if r["type"] in types]),
-        "screen_without_threshold": screen_without_threshold(asked),
     }
+    out["screens_without_threshold"] = {
+        key: screen_without_threshold(asked, fn) for key, (_, fn) in FREE_SCORES.items()
+    }
+    # a model goes on to the full run when any screen passes; passing is not a result
+    passed = [k for k, v in out["screens_without_threshold"].items() if v["passes"]]
+    if out["screen"]["passes"]:
+        passed.insert(0, "screen")
+    out["goes_on"] = passed
+    return out
 
 
 def constant(records: Sequence[Record], grade: str) -> list[dict[str, Any]]:

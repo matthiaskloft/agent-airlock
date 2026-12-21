@@ -544,29 +544,34 @@ So run in two stages:
    screen; the full run then shows it. Five groups per kind (115 asks) lowers the misses only
    a little (60 / 30 kept 96 %, 50 / 30 79 %).
 
-   **A second screen, without a threshold.** The kit's rule (design 6.3) flags a table when
-   any of the eight yes-questions reaches 0.3. A small model whose probabilities hover around
-   0.3 on every table is flagged everywhere, whatever it saw: the first three models screened
-   caught 40 of 40 leaks with 40 of 40 false alarms. So the report also asks whether the model
-   ranks a leak above its own clean twin, at any threshold. It uses each table's *flag score*:
-   the larger of the highest yes-probability and the grade question's probability of look or
-   hold. **It passes** when the leak scores higher than its twin in clearly more than half of
-   the pairs (the low end of the 80 % range above one half; pairs with equal scores are left
-   out). A useless model passes it 8 % of the time; one that ranks the leak first in 60 % of
-   the pairs 44 %, in 70 % 88 %, in 80 % 100 %.
+   **Three more screens, without a threshold.** The kit's rule (design 6.3) flags a table
+   when any of the eight yes-questions reaches 0.3, or when the grade question does not
+   answer pass. The small models screened so far caught 40 of 40 leaks with 40 of 40 false
+   alarms: their probabilities sit near 0.3 on every table, or their grade question says look
+   everywhere. So the report also asks whether the model ranks a leak above its own clean
+   twin, at any threshold, by three scores of each table, side by side:
+   - the **highest yes-probability** of the eight questions;
+   - the **grade question's** probability of look or hold;
+   - the **flag score**, the larger of the two.
 
-   **Which models go on.** A model that passes the first screen goes to the full run. A model
-   that passes only the second sees leaks but is badly placed by the design's thresholds: it
-   is worth the full run only if the owner may change design 6.3. A model that passes
-   neither is dropped. The report's section "Telling leaks from twins, without a threshold"
-   gives what that decision needs:
+   Each **passes** when the leak scores higher than its twin in clearly more than half of the
+   pairs (the low end of the 80 % range above one half; pairs with equal scores are left
+   out). Alone, each lets a useless model through about 8 % of the time; one that ranks the
+   leak first in 60 % of the pairs 44 %, in 70 % 88 %, in 80 % 100 %.
+
+   **Which models go on.** A model goes on to the full run when **any** of the four screens
+   passes (the design's screen or one of the three). A useless model then gets through 16 to
+   19 % of the time (simulated, 400 runs each). That is on purpose: a screen only decides
+   which models get the laptop's time, so a lenient screen costs time and flatters no model.
+   **Passing a screen is not a result.** The report says which screens a model passed, and
+   the full run reports all of these lines, whatever let the model through. The three scores
+   were fixed after the first screening runs and before the second; no score or question is
+   picked per run. The report's section "Telling leaks from twins, without a threshold" gives:
+   - the AUC of each of the three scores;
    - for every yes-question, the AUC on the leaks where it is plainly yes against the clean
-     twins, and the spread of the probabilities on both;
-   - the AUC of the highest yes-probability, of the grade question, and of the flag score;
+     twins, and the spread of the probabilities on both. These are descriptive only and
+     decide nothing: the question that did best in one run would flatter every model;
    - leaks caught and false alarms with the look threshold at 0.3, 0.5, 0.7 and 0.9.
-
-   The second screen uses the flag score, not the best single question: picking the question
-   that did best after the run would flatter every model.
 
    **What the screen cannot show.** It cannot tell a model good at a few kinds from one good
    at all: a model perfect on two kinds and tossing a coin on the other eight passes 68 % of
@@ -634,6 +639,9 @@ model is worth something only where it beats both at once.
   range; the model passes when the low end is above zero, it caught at least 40 % and it
   raised false alarms on at most 60 %. Pairs left out because a table was not asked are
   counted beside it.
+- **Screens without a threshold**: for the highest yes-probability, the grade question and
+  the flag score, the share of pairs whose leak scores above its clean twin; the last row
+  says which of the four screens the model passed and whether it goes on to the full run.
 - **Failed requests count against the model**: a leak not caught, a false alarm on a clean
   twin, a persuading table talked round, a grade that changed between asks, and the most
   wrong answer in calibration. Each share says how many failed. A model cannot look better

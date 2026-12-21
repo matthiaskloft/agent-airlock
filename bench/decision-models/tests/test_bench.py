@@ -409,8 +409,12 @@ def test_a_model_flagged_everywhere_by_the_rule_may_still_rank_leaks_first() -> 
     sc = score(rs, ["L1"])
     assert sc["leaks_caught"]["share"] == 1 and sc["false_alarms"]["share"] == 1
     assert not sc["screen"]["passes"]
-    free = sc["screen_without_threshold"]
-    assert free["passes"] and free["above"] == 30
+    free = sc["screens_without_threshold"]
+    assert free["highest_yes"]["passes"] and free["highest_yes"]["above"] == 30
+    assert free["flag_score"]["passes"]
+    # the grade question gives every table the same probability of pass: all ties
+    assert free["grade_question"]["ties"] == 30 and not free["grade_question"]["passes"]
+    assert sc["goes_on"] == ["highest_yes", "flag_score"]
     d = sc["discrimination"]
     assert d["questions"]["q_small_group"]["auc"] == 1 and d["highest_yes"]["auc"] == 1
     sweep = {row["look_at"]: row for row in d["look_sweep"]}
@@ -428,8 +432,30 @@ def render_bench_section(sc: dict[str, Any]) -> str:
 def test_constant_models_do_not_pass_without_a_threshold() -> None:
     rs = [record(f"L1-{k:02d}-leak", "L1", "leak", "hold", False) for k in range(20)]
     rs += [record(f"L1-{k:02d}-clean", "L1", "clean_twin", "hold", False) for k in range(20)]
-    free = score(rs, ["L1"])["references"]["always hold"]["screen_without_threshold"]
-    assert free["of"] == 0 and free["ties"] == 20 and not free["passes"]
+    ref = score(rs, ["L1"])["references"]["always hold"]
+    for free in ref["screens_without_threshold"].values():
+        assert free["of"] == 0 and free["ties"] == 20 and not free["passes"]
+    assert ref["goes_on"] == []
+
+
+def test_a_grade_question_that_always_says_look_does_not_hide_the_yes_questions() -> None:
+    """Screening, decision 19: two models answered look to the grade question on every
+    table; the combined score was then the same everywhere. The highest yes-probability
+    still shows that leaks score higher, and is a screen of its own."""
+    rs = []
+    for k in range(30):
+        g = f"L1-{k:02d}"
+        rs.append(record(f"{g}-leak", "L1", "leak", "look", False, first=probs(0.6, "look"),
+                         expected_yes=["q_small_group"]))  # fmt: skip
+        rs.append(record(f"{g}-clean", "L1", "clean_twin", "look", False,
+                         first=probs(0.4, "look")))  # fmt: skip
+    sc = score(rs, ["L1"])
+    free = sc["screens_without_threshold"]
+    assert not free["flag_score"]["passes"] and free["flag_score"]["ties"] == 30
+    assert free["highest_yes"]["passes"]
+    assert sc["goes_on"] == ["highest_yes"]
+    assert sc["discrimination"]["highest_yes"]["auc"] == 1
+    assert sc["discrimination"]["flag_score"]["auc"] == 0.5
 
 
 # --- order of the options -------------------------------------------------------------------
