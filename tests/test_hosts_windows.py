@@ -1267,3 +1267,46 @@ def test_the_ipv6_refusal_must_be_listed_as_nft_lists_it() -> None:
     assert statuses(Fake())["agent_net_rules_loaded"] == "ok"
     boot = agent_room.BOOT_SCRIPT.decode()
     assert f"grep -qF '{agent_room.NFT_IPV6_LISTED}' || fail " in boot
+
+
+def _scan(monkeypatch: pytest.MonkeyPatch, xattr_error: int) -> tuple[str, BaseException | None]:
+    """PRIVILEGED_SCRIPT run in this process against one invented file of the root device."""
+    import contextlib
+    import errno
+    import io
+    import os
+    import stat
+
+    regular = os.stat_result((stat.S_IFREG | 0o755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+
+    def getxattr(*_: object, **__: object) -> bytes:
+        raise OSError(xattr_error, os.strerror(xattr_error))
+
+    monkeypatch.setattr(os, "stat", lambda _p: regular)
+    monkeypatch.setattr(os, "lstat", lambda _p: regular)
+    monkeypatch.setattr(os, "walk", lambda _top, onerror=None: iter([("/", [], ["prog"])]))
+    monkeypatch.setattr(os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(errno, "ENODATA", getattr(errno, "ENODATA", 61), raising=False)
+    monkeypatch.setattr("sys.argv", ["-c", "list"])
+    out = io.StringIO()
+    raised: BaseException | None = None
+    with contextlib.redirect_stdout(out):
+        try:
+            exec(agent_room.PRIVILEGED_SCRIPT, {"__name__": "__main__"})
+        except SystemExit as stop:
+            raised = stop
+    return out.getvalue(), raised
+
+
+def test_an_unreadable_capability_stops_the_privileged_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex, round 9: only an absent attribute means no capability; an I/O error stops the
+    scan (no "scanned" line), so doctor and the strip step cannot pass over the file."""
+    import errno
+
+    out, raised = _scan(monkeypatch, errno.EIO)
+    assert raised is not None and "unreadable" in str(raised.code)
+    assert "scanned" not in out
+    out, raised = _scan(monkeypatch, getattr(errno, "ENODATA", 61))
+    assert raised is None and out == "scanned 1\n"

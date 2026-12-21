@@ -476,7 +476,9 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             ),
             Step(
                 "make the kit's virtual environment",
-                root("python3", "-m", "venv", linux.VENV),
+                # -I: the caller's folder and environment are not looked in for modules (a
+                # venv.py or pip.py there would otherwise run as root).
+                root("python3", "-I", "-m", "venv", linux.VENV),
                 where,
                 unless=root("test", "-e", linux.VENV),
             ),
@@ -484,6 +486,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                 "install the kit from the wheel only (no index, no other package)",
                 root(
                     f"{linux.VENV}/bin/python",
+                    "-I",
                     "-m",
                     "pip",
                     "install",

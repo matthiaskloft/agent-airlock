@@ -315,24 +315,30 @@ SHELL_SCRIPT = (
 # Prints "privileged <mode> <path>" for each, then "scanned <n>" (n: regular files looked at),
 # so that an empty listing is told apart from a scan that did not run.
 PRIVILEGED_SCRIPT = """\
-import os, stat, sys
+import errno, os, stat, sys
 strip = sys.argv[1] == "strip"
 root = os.stat("/").st_dev
 scanned = 0
-for top, dirs, files in os.walk("/"):
+# Only a path that vanished meanwhile is passed over; any other error stops the scan (exit 1,
+# no "scanned" line), so a file never read is never taken for one without privileges.
+def unread(error):
+    if error.errno != errno.ENOENT:
+        sys.exit("unreadable: " + str(error))
+for top, dirs, files in os.walk("/", onerror=unread):
     keep = []
     for d in dirs:
         try:
             if os.lstat(os.path.join(top, d)).st_dev == root:
                 keep.append(d)
-        except OSError:
-            pass
+        except OSError as error:
+            unread(error)
     dirs[:] = keep
     for name in files:
         path = os.path.join(top, name)
         try:
             st = os.lstat(path)
-        except OSError:
+        except OSError as error:
+            unread(error)
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_dev != root:
             continue
@@ -340,7 +346,10 @@ for top, dirs, files in os.walk("/"):
         try:
             os.getxattr(path, "security.capability", follow_symlinks=False)
             caps = True
-        except OSError:
+        except OSError as error:
+            # No such attribute, or a file system without extended attributes: no capability.
+            if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                unread(error)
             caps = False
         if st.st_mode & (stat.S_ISUID | stat.S_ISGID) or caps:
             print("privileged", oct(stat.S_IMODE(st.st_mode)), path)

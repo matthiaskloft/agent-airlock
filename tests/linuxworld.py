@@ -237,13 +237,14 @@ class LinuxWorld:
         if name == "sha256sum":
             source = stdin if cmd[-1] == "-" else self.files.get(cmd[-1])
             return fail(1) if source is None else self._sha_check(source)
-        if cmd[:3] == ("python3", "-m", "venv"):
-            self.dirs.add(cmd[3])
-            self._new(cmd[3], folder=True)
+        if cmd[:4] == ("python3", "-I", "-m", "venv"):
+            self.dirs.add(cmd[4])
+            self._new(cmd[4], folder=True)
             if self.loose_umask:
-                self.loose.add(cmd[3])
+                self.loose.add(cmd[4])
             return ok()
         if name == f"{linux.VENV}/bin/python":
+            assert cmd[1:4] == ("-I", "-m", "pip")  # isolated: no module from the caller's folder
             if linux.VENV not in self.dirs or cmd[-1] not in self.files:
                 return fail(1)
             self.files[f"{linux.VENV}/bin/airlock"] = b""
