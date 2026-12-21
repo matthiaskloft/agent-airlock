@@ -278,18 +278,20 @@ class LinuxWorld:
             if not self.mounted:
                 return fail(1)
             return ok(f"{self._unit_options()['uid']} 700\n".encode())
-        if name == "find" and cmd[1:4] == linux.KIT_PATHS:
-            assert cmd == linux.find_loose()
+        if name == "find" and "-lname" in cmd:
+            paths = cmd[1 : cmd.index("(")]
+            assert cmd == linux.find_loose(paths) and set(paths) <= set(linux.KIT_PATHS)
             under = [
                 p
                 for p, (o, m) in self.meta.items()
-                if p.startswith(linux.KIT_PATHS) and (o != "root" or m & 0o022)
+                if p.startswith(paths) and (o != "root" or m & 0o022)
             ]
             # As find_loose's -lname tests: absolute outside /usr, or with "..".
             leaving = [
                 p
                 for p, target in self.links.items()
-                if (target.startswith("/") and not target.startswith("/usr/")) or ".." in target
+                if p.startswith(paths)
+                and ((target.startswith("/") and not target.startswith("/usr/")) or ".." in target)
             ]
             first = sorted(self.loose | set(under) | set(leaving))[:1]
             return ok("".join(f"{p}\n" for p in first).encode())

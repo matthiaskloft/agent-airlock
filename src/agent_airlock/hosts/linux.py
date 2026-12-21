@@ -188,7 +188,7 @@ def launcher() -> bytes:
 KIT_PATHS = (KIT_DIR, CONFIG_DIR, LAUNCHER)  # root's alone: the runner user writes none
 
 
-def find_loose() -> tuple[str, ...]:
+def find_loose(paths: tuple[str, ...] = KIT_PATHS) -> tuple[str, ...]:
     """Prints the first path of the kit not owned by root or writable by group or others, or a
     symbolic link that may lead out of the kit.
 
@@ -199,7 +199,7 @@ def find_loose() -> tuple[str, ...]:
     checks), or absolute into `/usr` (the system's Python, root's by the distribution). Any
     other link (absolute elsewhere, or with `..`) is printed. `-lname` matches without treating
     `/` specially, so `/usr/*` covers every depth."""
-    return ("find", *KIT_PATHS, "(", "!", "-user", "root",
+    return ("find", *paths, "(", "!", "-user", "root",
             "-o", "(", "!", "-type", "l", "-perm", "/022", ")",
             "-o", "(", "-type", "l", "(", "-lname", "/*", "!", "-lname", "/usr/*",
             "-o", "-lname", "*..*", ")", ")",

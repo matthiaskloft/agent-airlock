@@ -1031,3 +1031,13 @@ def test_unreadable_windows_addresses_make_the_windows_host_check_not_run() -> N
     statuses = run_windows(no_addresses, reasons=reasons)
     assert statuses["agent_no_windows_host"] == "not_run"
     assert "Get-NetIPAddress" in reasons["agent_no_windows_host"]
+
+
+def test_the_secret_on_the_containers_stderr_is_kept() -> None:
+    """Codex, round 9: what the secret's container prints on stderr is searched too."""
+    printed = CommandResult(0, b"", b"debug: " + SECRET.encode() + b"\n")
+    kept: list[bytes] = []
+    st.container_checks(
+        CONFIG, FakeHost(responders=[Runner(secret=printed)]), list(PREFIX), DIGEST, SECRET, kept
+    )
+    assert any(SECRET.encode() in k for k in kept)

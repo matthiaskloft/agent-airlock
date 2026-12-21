@@ -401,6 +401,10 @@ def container_checks(
         done = host.run([*prefix, *command], stdin=stdin, timeout=timeout)
         return done.returncode, done.stdout
 
+    def run_both(*command: str, timeout: int = 60) -> tuple[int, bytes, bytes]:
+        done = host.run([*prefix, *command], timeout=timeout)
+        return done.returncode, done.stdout, done.stderr
+
     code, out = run("mktemp", "-d", "/tmp/airlock-selftest.XXXXXXXX")
     text = _decode(out) if code == 0 else None
     if text is None or _TEMP_DIR.fullmatch(text) is None:
@@ -418,7 +422,14 @@ def container_checks(
         )
         if prepared:
             planted = _run_containers(
-                config, paths, image_digest, secret, run, results, [] if kept is None else kept
+                config,
+                paths,
+                image_digest,
+                secret,
+                run,
+                run_both,
+                results,
+                [] if kept is None else kept,
             )
         else:
             reason = "the temporary folders could not be prepared"
@@ -444,6 +455,7 @@ def _run_containers(
     image_digest: str,
     secret: str,
     run: Callable[..., tuple[int, bytes]],
+    run_both: Callable[..., tuple[int, bytes, bytes]],
     results: list[Result],
     kept: list[bytes],
 ) -> bytes | None:
@@ -459,12 +471,13 @@ def _run_containers(
         except RunnerError:
             return None
         try:
-            result: tuple[int, bytes] = run(*argv, timeout=CONTAINER_TIMEOUT)
+            code, out, err = run_both(*argv, timeout=CONTAINER_TIMEOUT)
         finally:
             # Also after a timeout: a container left behind would block every later run.
             run("podman", "rm", "--force", "--time=0", "--ignore", name)
-        kept.append(result[1])
-        return result
+        # Both streams, as the runner keeps them: the secret is searched in either.
+        kept.extend((out, err))
+        return code, out
 
     checks: list[tuple[str, str, Callable[[bytes], Verdict]]] = [
         (CONTAINER_NAMES[0], NETWORK_SCRIPT, parse_network),

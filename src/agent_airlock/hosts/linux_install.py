@@ -374,10 +374,21 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         if code not in (0, 1):
             raise InstallRefusedError(f"cannot check whether {wheel_path} exists")
         wheel_missing = code == 1
+        # A kit folder with a file others could write cannot be trusted: the pin covers the
+        # wheel, not the virtual environment built from it. Never repaired in place. Checked
+        # also without the pin (an install stopped before it): provisioning would run the
+        # existing environment's Python as root.
+        loose_paths: tuple[str, ...] | None = None
         if not kit_missing:
-            # An installed kit with a file others could write cannot be trusted: the pin covers
-            # the wheel, not the virtual environment built from it. Never repaired in place.
-            loose = host.run(list(root(*linux.find_loose())))
+            loose_paths = linux.KIT_PATHS
+        else:
+            code = host.run(list(root("test", "-e", linux.KIT_DIR))).returncode
+            if code not in (0, 1):
+                raise InstallRefusedError(f"cannot check whether {linux.KIT_DIR} exists")
+            if code == 0:
+                loose_paths = (linux.KIT_DIR,)
+        if loose_paths is not None:
+            loose = host.run(list(root(*linux.find_loose(loose_paths))))
             if loose.returncode != 0 or loose.stdout != b"":
                 raise InstallRefusedError(
                     "a file of the installed kit is not root's alone or can be written by others;"

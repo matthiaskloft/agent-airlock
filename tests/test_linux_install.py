@@ -562,3 +562,16 @@ def test_a_failed_step_shows_the_end_of_its_error_output_as_plain_text() -> None
     assert tail[-1] == "useradd: cannot lock /etc/passwd??[0m"
     assert error_tail(b"x" * 1000) == ["x" * ERROR_WIDTH]
     assert error_tail(b"") == []
+
+
+def test_a_loose_kit_folder_without_the_pin_is_refused_before_its_python_runs() -> None:
+    """Codex, round 9: an install stopped before the pin left /opt/airlock; provisioning
+    would run its Python as root, so it is checked for loose files first."""
+    world, host = provisioned()
+    del world.files[linux.KIT_PIN_PATH]
+    world.loose.add(f"{linux.VENV}/bin/python")
+    before, start = host.changing_calls(), len(host.calls)
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and "cannot be trusted" in "\n".join(out)
+    assert host.changing_calls() == before
+    assert not any("pip" in c for c, _ in host.calls[start:])
