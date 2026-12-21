@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      job:
+        description: which hand-started job to run
+        type: choice
+        default: all
+        options: [all, candidate-headers, candidate-checks, repeat-probe-hardware, prompt-variants]
 
 permissions:
   contents: read
@@ -180,7 +186,7 @@ jobs:
     # Started by hand only. Reads the first 64 MB of every real model file the sheets name (the
     # metadata, not the weights) and checks the stored decision type against the sheet and the
     # pinned build. Size and hash are checked only where a whole file is downloaded.
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && (inputs.job == 'all' || inputs.job == 'candidate-headers')
     name: candidate sheets, stored metadata (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -212,7 +218,7 @@ jobs:
     # Started by hand only: the checks of 9.7 on the processor for the candidate files small
     # enough for a CI machine (up to about 4.5 GB), and the quantisation comparison where the
     # BF16 file is small too. Uploads the reports; the laptop runs stay the owner's.
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && (inputs.job == 'all' || inputs.job == 'candidate-checks')
     name: candidate checks, ${{ matrix.model }} (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -281,10 +287,82 @@ jobs:
           path: ${{ runner.temp }}/candidates
           if-no-files-found: error
 
+  repeat-probe-hardware:
+    # Started by hand only: the native repeat probe on several machines, which GitHub picks.
+    # One CI machine with AVX-512 and AMX gave answers that drift from the second request on;
+    # machines with AVX2 only repeat exactly. Each machine runs the probe as built and with
+    # weight repacking off (LLAMA_ARG_REPACK=false, the same as --no-repack), and says which
+    # processor features it has. Grades nothing here; the reports are uploaded.
+    if: github.event_name == 'workflow_dispatch' && (inputs.job == 'all' || inputs.job == 'repeat-probe-hardware')
+    name: investigation, repeat probe ${{ matrix.n }} (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    defaults:
+      run:
+        working-directory: bench/decision-models
+    env:
+      LLAMA_ARCHIVE: llama-b13559-bin-ubuntu-x64.tar.gz
+      LLAMA_URL: https://github.com/ggml-org/llama.cpp/releases/download/b13559/llama-b13559-bin-ubuntu-x64.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: the processor of this machine
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          for f in avx2 avx512f avx512_bf16 amx_int8 amx_bf16; do
+            if grep -qw "$f" /proc/cpuinfo; then echo "$f yes"; else echo "$f no"; fi
+          done
+      - name: download the pinned build and the tiny native model
+        run: |
+          mkdir -p "$RUNNER_TEMP/llama" "$RUNNER_TEMP/models"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama/$LLAMA_ARCHIVE" "$LLAMA_URL"
+          uv run decision-bench verify-runtime --archive "$RUNNER_TEMP/llama/$LLAMA_ARCHIVE"
+          tar -xzf "$RUNNER_TEMP/llama/$LLAMA_ARCHIVE" -C "$RUNNER_TEMP/llama"
+          server=$(find "$RUNNER_TEMP/llama" -type f -name llama-server | head -n 1)
+          echo "DECISION_BENCH_SERVER=$server" >> "$GITHUB_ENV"
+          sheet=sheets/tiny-d3-nano-Q4_0.toml
+          url=$(uv run decision-bench fetch --dry-run --sheet "$sheet" | sed -n 's/^address: //p')
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/models/$(basename "$url")" "$url"
+          uv run decision-bench verify-file --sheet "$sheet" --file "$RUNNER_TEMP/models/$(basename "$url")"
+          echo "DECISION_BENCH_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
+      - name: probe as built
+        continue-on-error: true
+        run: uv run pytest -q -m needs_llama -k native_repeat_probe
+        env:
+          AIRLOCK_REQUIRE: "1"
+          DECISION_BENCH_REPORTS: ${{ runner.temp }}/probe/as-built
+      - name: probe with weight repacking off
+        continue-on-error: true
+        run: uv run pytest -q -m needs_llama -k native_repeat_probe
+        env:
+          AIRLOCK_REQUIRE: "1"
+          LLAMA_ARG_REPACK: "false"
+          DECISION_BENCH_REPORTS: ${{ runner.temp }}/probe/no-repack
+      - name: the largest differences
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          for d in as-built no-repack; do
+            python3 -c "import json,sys; print(sys.argv[2], json.load(open(sys.argv[1]))['max_difference'])" "$RUNNER_TEMP/probe/$d/native-repeat-probe.json" "$d" || echo "$d no result"
+          done
+      - name: upload the probes and server logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repeat-probe-${{ matrix.n }}
+          path: ${{ runner.temp }}/probe
+          if-no-files-found: error
+
   prompt-variants:
     # An investigation, started by hand only: adapter b on Qwen3 0.6B (the pinned file of its
     # sheet, about 0.8 GB) under several wordings. Grades nothing; uploads the report.
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && (inputs.job == 'all' || inputs.job == 'prompt-variants')
     name: investigation, adapter b prompt variants (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -101,6 +101,71 @@ repository, commit, file name, size, SHA-256, quantisation and licence:
 The licences were read from the licence texts of the source models (`vllm-sr/d3-edge` and
 `Qwen/Qwen3-0.6B`, both the Apache License 2.0) and from the cards of the GGUF repositories.
 
+### All sheets
+
+Every real model sheet in `sheets/`, smallest first, each BF16 sheet under its Q8_0 sheet. Sizes
+are of the file (1 GB = 10^9 bytes). The two tiny test models of CI are not listed.
+
+| Sheet | Size | Decision type / kind | Licence | Use (decision 13) |
+|---|---|---|---|---|
+| `qwen3-0.6b-Q8_0` | 0.8 GB | ordinary (adapter b) | Apache-2.0 | may be recommended |
+| `qwen3-0.6b-BF16` | 1.5 GB | ordinary (adapter b) | Apache-2.0 | may be recommended |
+| `vllm-d3-edge-Q8_0` | 0.8 GB | vllm-d3 | Apache-2.0 | may be recommended |
+| `vllm-d3-edge-BF16` | 1.5 GB | vllm-d3 | Apache-2.0 | may be recommended |
+| `kev-0.8b-Q8_0` | 0.8 GB | kev | Apache-2.0 | not until read |
+| `kev-0.8b-BF16` | 1.5 GB | kev | Apache-2.0 | not until read |
+| `vllm-d3-lite-Q8_0` | 1.1 GB | vllm-d3 | Apache-2.0 | may be recommended |
+| `vllm-d3-lite-BF16` | 2.0 GB | vllm-d3 | Apache-2.0 | may be recommended |
+| `vllm-d3-nano-Q8_0` | 2.6 GB | vllm-d3 | Apache-2.0 | may be recommended |
+| `vllm-d3-nano-BF16` | 4.8 GB | vllm-d3 | Apache-2.0 | may be recommended |
+| `d1-3b-Q8_0` | 2.9 GB | lfm2-d1 | LFM-Open-1.0 | comparison only |
+| `d1-3b-BF16` | 5.4 GB | lfm2-d1 | LFM-Open-1.0 | comparison only |
+| `h2o-lightning-4b-Q8_0` | 4.5 GB | h2o-lightning | Apache-2.0 | may be recommended |
+| `h2o-lightning-4b-BF16` | 8.4 GB | h2o-lightning | Apache-2.0 | may be recommended |
+| `kev-4b-Q8_0` | 4.5 GB | kev | Apache-2.0 | not until read |
+| `kev-4b-BF16` | 8.4 GB | kev | Apache-2.0 | not until read |
+| `vllm-d3-mini-Q8_0` | 5.2 GB | vllm-d3 | Apache-2.0 | may be recommended |
+| `nemotron-3.5-decision-8b-Q8_0` | 9.0 GB | nvidia-nemotron-decision | OpenMDW-1.1 | not until read |
+| `vllm-d3-flash-Q8_0` | 9.5 GB | vllm-d3 | Apache-2.0 | may be recommended |
+| `bespoke-nimble-9b-v3-Q8_0` | 9.5 GB | nimble | CC-BY-NC-4.0 | comparison only |
+| `kev-9b-Q8_0` | 9.5 GB | kev | Apache-2.0 | not until read |
+| `clef-flash-Q8_0` | 9.7 GB | clef | Apache-2.0 | may be recommended |
+
+Total download: **103.9 GB** for all 22 files; 70.3 GB for the
+Q8_0 files alone; 52.3 GB for the files whose licence allows recommending them.
+
+*Use* follows design decision 13: every model with a stated licence may be measured; only one
+whose licence text was read and is permissive may be recommended. *comparison only*: the licence
+text is not permissive (Bespoke-Nimble: CC BY-NC 4.0, non-commercial; d1 3B: the LFM Open License
+v1.0, commercial use only below 10 million US dollars of annual revenue). *not until read*: no
+licence text could be read (Kev: no licence file, only the card; Nemotron: its own text is
+OpenMDW-1.1, but its NOTICE names an origin model under the NVIDIA Nemotron Open Model License,
+whose text is not on Hugging Face). The report of such a model says so at the top.
+
+Every native type above is in the pinned build's list (`common/common.cpp`,
+`COMMON_DECISION_TYPE_NAMES`, at b13559), and the type stored in each file was checked against its
+sheet on CI (`verify-header`). No file stores a protocol version. No sheet adds a server flag. The
+working context (4096 tokens) is **not measured** for any sheet. Kev and Clef read the
+embeddings output, so llama.cpp needs the whole prompt in one physical batch: every native sheet
+sets `batch` and `ubatch` to 4096.
+
+Left out:
+
+- BF16 above 9 GB: `vllm-d3-mini` (9.7 GB), `NVIDIA-Nemotron-3.5-Decision-8B` (17.0 GB).
+- Above the laptop's room for a model (about 17 GB): the BF16 files of `vllm-d3-flash` (17.9 GB),
+  `Kev-9B` (17.9 GB), `Clef-Flash` (18.2 GB) and `Bespoke-Nimble-9B-v3` (17.9 GB). So Q8_0
+  against BF16 can be compared on the laptop only for vllm-d3 edge, lite and nano, Kev 0.8B and
+  4B, H2O-Lightning 4B and d1 3B.
+- Not built for: pplx-decider-flash (its protocol version), the 27B models, tev1 (design 9.6).
+
+Known problem: llama.cpp issue 30064 found Q8_0 answers of Clef (not Clef-Flash) near uniform where
+BF16 was right. The cause was a fault in the Metal backend (Apple), fixed by pull request 30100,
+which b13559 contains; the processor and Vulkan builds were not affected. Clef-Flash's BF16 file is
+too large for the laptop, so this cannot be compared there.
+
+Before a laptop run, the hand-started CI job `candidate checks` runs the checks on the processor
+for the files up to 4.5 GB; the results are in the pull request.
+
 Print the commit-pinned address, the size and the hash of one model:
 
 ```powershell
