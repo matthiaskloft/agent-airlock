@@ -533,7 +533,10 @@ class _Doctor:
         statuses = []
         for path, kind, mode in owned_files(self.expected.wheel):
             owner = self.t.user if path in USER_DIRS else "root"
-            done = self._ok(self.t.root(*owned_probe(path, mode, kind, owner)))
+            # The shapes folder lies in the ledger folder, mode 0700: a caller reading without
+            # sudo (caller_target) cannot see it, so its owner is asked, as in output_area.
+            reach = self.t.as_user if path == SHAPES_DIR else self.t.root
+            done = self._ok(reach(*owned_probe(path, mode, kind, owner)))
             statuses.append(owned_status(done, path))
         if all(s == OK for s in statuses):
             return OK

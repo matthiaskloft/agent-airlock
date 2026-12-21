@@ -246,7 +246,8 @@ jobs:
           sudo -n stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount \
             /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf \
             /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 \
-            /usr/local/bin/airlock /var/lib/airlock /etc/agent-airlock /etc/agent-airlock/pins.toml
+            /usr/local/bin/airlock /var/lib/airlock /var/lib/airlock/shapes \
+            /etc/agent-airlock /etc/agent-airlock/pins.toml
           echo "root's umask: $(sudo -n sh -c umask)"
       - name: Doctor checks owner and mode (a loose drop-in must be found)
         run: |

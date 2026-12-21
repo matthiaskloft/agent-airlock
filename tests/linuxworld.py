@@ -297,6 +297,11 @@ class LinuxWorld:
             first = sorted(self.loose | set(under) | set(leaving))[:1]
             return ok("".join(f"{p}\n" for p in first).encode())
         if name == "find" and cmd[2:5] == ("-maxdepth", "0", "-type") and "-perm" in cmd:
+            if cmd[1].startswith(linux.LEDGER_DIR + "/") and user not in (
+                "root",
+                self.meta.get(linux.LEDGER_DIR, ("root", 0))[0],
+            ):
+                return fail(1)  # the ledger folder is mode 0700: others cannot look inside
             return self._owned(cmd)
         if name == "find":
             if not self.mounted:
