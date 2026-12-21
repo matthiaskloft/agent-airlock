@@ -21,11 +21,12 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
 from agent_airlock import selftest, zone
 from agent_airlock.config import Config, load_config
+from agent_airlock.hosts.windows import wsl_exec
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 ORDINARY = "ordinary"
@@ -76,7 +77,7 @@ class Machine:
 
     def inside(self, user: str, *argv: str, typed: bytes = b"") -> tuple[int, str]:
         print(f"== as {user} in {self.runner}: {' '.join(argv)[:150]}")
-        return run(["wsl.exe", "-d", self.runner, "-u", user, "--exec", *argv], typed)
+        return run([*wsl_exec(self.runner, user), *argv], typed)
 
     def root(self, *argv: str) -> str:
         code, out = self.inside("root", *argv)
@@ -175,7 +176,10 @@ def ordinary(m: Machine) -> None:
         fail("an ordinary account read the ledger")
     win = m.config.windows
     print(f"== as {win.agent_user} in {win.agent_distribution}: is there a ledger folder")
-    agent = ["wsl.exe", "-d", win.agent_distribution, "-u", win.agent_user, "--exec"]
+    agent = wsl_exec(win.agent_distribution, win.agent_user)
+    # A command that cannot start gives 1 too: the same question about a folder that is there.
+    if run([*agent, "test", "-e", str(PurePosixPath(folder).parent)])[0] != 0:
+        fail("the agent instance does not answer")
     if run([*agent, "test", "-e", folder])[0] != 1:
         fail("the agent instance has the ledger folder")
 
@@ -230,7 +234,8 @@ def cleanup(m: Machine) -> None:
     if doctor(m) != "wrong":
         fail("doctor did not find the set-uid program")
     m.root("rm", probe)
-    m.root("userdel", "--remove", ORDINARY)
+    # --force: a session manager WSL may have started for the account does not stop this.
+    m.root("userdel", "--force", "--remove", ORDINARY)
     if doctor(m) != "ok":
         fail("doctor is not ok after the program was removed")
 
