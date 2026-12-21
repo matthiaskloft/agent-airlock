@@ -399,6 +399,10 @@ def running_server(
             endpoint = Endpoint(socket_path=os.path.join(folder, "server.sock"))
         else:
             endpoint = Endpoint(port=free_port())
+        # the program by its full path: the server runs in the program's folder, where a
+        # relative path given on the command line would no longer lead to it
+        program = Path(command[-1]).resolve()
+        command = [*command[:-1], str(program)]
         argv = server_argv(command, settings, endpoint)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log = stack.enter_context(log_path.open("wb"))
@@ -412,7 +416,7 @@ def running_server(
                 # The program's own folder: the build loads backend libraries from its folder and
                 # from the current one (ggml-backend-reg.cpp at b13559), and only the files in its
                 # folder are fingerprinted.
-                cwd=Path(command[-1]).resolve().parent,
+                cwd=program.parent,
                 env=server_environment(),
             )
         except OSError as err:

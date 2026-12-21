@@ -148,6 +148,22 @@ def test_the_server_runs_in_its_own_folder_without_llama_variables(
     assert server_environment({"PATH": "p", "llama_x": "1", "GGML_VK_X": "1"}) == {"PATH": "p"}
 
 
+def test_a_relative_program_path_still_starts_the_server(
+    fake_command: list[str],
+    native_model: ModelFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server runs in the program's folder; a relative path must still find the program."""
+    script = Path(fake_command[-1]).resolve()
+    monkeypatch.chdir(script.parent.parent)
+    relative = [*fake_command[:-1], str(Path(script.parent.name) / script.name)]
+    with running_server(
+        relative, settings(native_model.path), tmp_path / "log.txt", use_socket=False
+    ) as server:
+        assert Path(server.argv[len(fake_command) - 1]).is_absolute()
+
+
 def test_a_library_link_out_of_the_program_folder_is_refused(tmp_path: Path) -> None:
     folder, outside = tmp_path / "llama", tmp_path / "elsewhere"
     folder.mkdir()
