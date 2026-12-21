@@ -102,7 +102,8 @@ def test_selftest_network_check_fails_with_network(image_digest: str) -> None:
         timeout=120,
     )
     assert done.returncode == 0, done.stderr
-    assert selftest.parse_network(done.stdout) is not None
+    status, reason = selftest.parse_network(done.stdout)
+    assert status == selftest.FAILED, reason  # a network must be found, not merely judged
 
 
 def test_selftest_privilege_check_fails_as_root(image_digest: str) -> None:
@@ -123,4 +124,5 @@ def test_selftest_privilege_check_fails_as_root(image_digest: str) -> None:
         timeout=120,
     )
     assert done.returncode == 0, done.stderr
-    assert selftest.parse_privileges(done.stdout) is not None
+    status, reason = selftest.parse_privileges(done.stdout)
+    assert status == selftest.FAILED, reason  # root's privileges must be found
