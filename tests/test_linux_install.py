@@ -1,0 +1,589 @@
+"""The Linux half of install (`provision`) and the runner host's doctor, on a simulated host."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+
+import pytest
+from fakehost import FakeHost, fail
+from linuxworld import CallerLinux, LinuxWorld, LocalLinux
+
+from agent_airlock.config import RunSettings
+from agent_airlock.hosts import linux
+from agent_airlock.hosts import linux_install as li
+from agent_airlock.hosts.plan import InstallRefusedError
+from agent_airlock.hosts.windows import CommandResult
+
+USER = "bob"
+WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
+WHEEL_DATA = b"invented wheel bytes"
+WHEEL_SHA = hashlib.sha256(WHEEL_DATA).hexdigest()
+CONFIG = b'[project]\nname = "lab"\n'
+SIZE = 64 * 1024 * 1024
+ENTRIES = 1000
+SETTINGS = li.Settings(SIZE, ENTRIES, WHEEL, WHEEL_SHA, WHEEL_DATA, CONFIG)
+TARGET = linux.local_target(USER, is_root=False)
+
+
+def make(world: LinuxWorld) -> FakeHost:
+    return FakeHost(responders=[LocalLinux(world).responder])
+
+
+def provision(
+    host: FakeHost,
+    *,
+    apply: bool = False,
+    typed: str | None = USER,
+    settings: li.Settings = SETTINGS,
+) -> tuple[int, list[str], list[str]]:
+    lines: list[str] = []
+    asked: list[str] = []
+
+    def ask(prompt: str) -> str:
+        asked.append(prompt)
+        if typed is None:
+            raise EOFError
+        return typed
+
+    code = li.provision(TARGET, host, settings, lines.append, ask, apply=apply)
+    return code, lines, asked
+
+
+def written(host: FakeHost) -> list[str]:
+    return [argv[3].removeprefix("of=") for argv, _ in host.calls if argv[2:3] == ("dd",)]
+
+
+# --- the written files -----------------------------------------------------------------------
+
+
+def test_output_unit_caps_size_and_entries() -> None:
+    text = linux.output_unit(8192, 50, 1001, 1002).decode()
+    assert "What=tmpfs\n" in text and f"Where={linux.OUTPUT_AREA}\n" in text
+    options = "size=8192,nr_inodes=50,mode=0700,uid=1001,gid=1002,nosuid,nodev,noexec"
+    assert f"Options={options}\n" in text
+
+
+@pytest.mark.parametrize(
+    ("size", "page", "expected"), [(65536, 4096, 65536), (5000, 4096, 4096), (4095, 4096, 0)]
+)
+def test_tmpfs_size_is_rounded_down_to_pages(size: int, page: int, expected: int) -> None:
+    assert linux.page_capped(size, page) == expected
+
+
+def test_launcher_runs_the_kit_with_the_fixed_config() -> None:
+    text = linux.launcher().decode()
+    assert text.startswith("#!/bin/sh\n")
+    assert f'{linux.VENV}/bin/airlock --config {linux.CONFIG_PATH} "$@"\n' in text
+    # A clean environment: only the search path, HOME, LANG and the runtime folder.
+    assert "exec /usr/bin/env -i PATH=" in text
+    assert 'XDG_RUNTIME_DIR="/run/user/$uid"' in text and 'HOME="$home"' in text
+    assert text.count("exec ") == 1
+
+
+def test_delegation_drop_in() -> None:
+    assert b"[Service]\nDelegate=cpu memory pids\n" in linux.delegate_conf()
+
+
+@pytest.mark.parametrize(
+    ("out", "expected"),
+    [
+        (b"podman version 4.9.3\n", True),
+        (b"podman version 4.3.0\n", True),
+        (b"podman version 4.2.1\n", False),
+        (b"podman version 3.4.4\n", False),
+        (b"podman version 5.0.0-dev\n", True),
+        (b"podman 4.9.3\n", False),
+        (b"\xff", False),
+    ],
+)
+def test_podman_version_gate(out: bytes, expected: bool) -> None:
+    assert linux.podman_new_enough(out) is expected
+
+
+@pytest.mark.parametrize(
+    ("size", "entries", "expected"),
+    [("64m", 1000, (64 * 1024 * 1024, 1000)), ("1k", 1, (1024, 1)), ("2g", 5, (2 * 1024**3, 5))],
+)
+def test_run_limits(size: str, entries: int, expected: tuple[int, int]) -> None:
+    run = RunSettings(("true",), ("run",), "256m", 64, "1", 60, size, entries, "64k")
+    assert li.run_limits(run) == expected
+
+
+# --- the dry run -----------------------------------------------------------------------------
+
+
+def test_dry_run_changes_nothing_and_shows_both_phases() -> None:
+    host = make(LinuxWorld())
+    code, lines, asked = provision(host)
+    assert code == 0, lines
+    assert asked == [] and host.changing_calls() == []
+    assert any("useradd" in line for line in lines)
+    assert any("uid=<uid>,gid=<gid>" in line for line in lines)  # the user does not exist yet
+    assert any(f"writes {linux.WHEEL_DIR}/{WHEEL}: {len(WHEEL_DATA)} bytes" in x for x in lines)
+    assert lines[-1].startswith("last: doctor")
+
+
+def test_dry_run_without_wheel_says_how_to_pass_it() -> None:
+    host = make(LinuxWorld())
+    code, lines, _ = provision(host, settings=replace(SETTINGS, wheel_data=None))
+    assert code == 0
+    assert any(line.startswith("manual: pass --wheel") for line in lines)
+
+
+# --- refusals before any change --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("world", "words"),
+    [
+        (LinuxWorld(systemd=False), "systemd is not the init system"),
+        (LinuxWorld(cgroup2=False), "cgroup v2"),
+        (LinuxWorld(apt=False), "Debian-family"),
+    ],
+)
+def test_host_that_cannot_be_provisioned_is_refused(world: LinuxWorld, words: str) -> None:
+    host = make(world)
+    code, lines, asked = provision(host, apply=True)
+    assert code == 1 and words in lines[-1]
+    assert asked == [] and host.changing_calls() == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [linux.DELEGATE_PATH, linux.OUTPUT_UNIT_PATH, linux.CONFIG_PATH, linux.LAUNCHER],
+)
+def test_existing_file_with_other_content_is_refused(path: str) -> None:
+    world = LinuxWorld(users={USER: 1000})
+    world.files[path] = b"something else\n"
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 1 and "nothing is overwritten" in lines[-1]
+    assert host.changing_calls() == []
+
+
+def test_a_different_installed_kit_is_refused() -> None:
+    world = LinuxWorld(users={USER: 1000})
+    world.files[linux.KIT_PIN_PATH] = linux.kit_pin(WHEEL, "cd" * 32)
+    host = make(world)
+    code, _, _ = provision(host, apply=True)
+    assert code == 1 and host.changing_calls() == []
+
+
+def test_root_under_another_name_is_refused() -> None:
+    world = LinuxWorld(users={USER: 0})
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 1 and "root" in lines[-1]
+
+
+@pytest.mark.parametrize(
+    ("settings", "words"),
+    [
+        (replace(SETTINGS, wheel_data=b"other bytes"), "pinned SHA-256"),
+        (replace(SETTINGS, wheel="../x.whl"), "wheel name"),
+        (replace(SETTINGS, wheel_sha256="AB" * 32), "SHA-256 is not valid"),
+        (replace(SETTINGS, output_size=1024), "below one page"),
+        (replace(SETTINGS, output_entries=0), "output_entries"),
+    ],
+)
+def test_bad_settings_are_refused(settings: li.Settings, words: str) -> None:
+    host = make(LinuxWorld(users={USER: 1000}))
+    code, lines, _ = provision(host, apply=True, settings=settings)
+    assert code == 1 and words in lines[-1]
+    assert host.changing_calls() == []
+
+
+def test_bad_user_name_is_refused() -> None:
+    lines: list[str] = []
+    target = linux.local_target("root", is_root=False)
+    code = li.provision(target, make(LinuxWorld()), SETTINGS, lines.append, input, apply=False)
+    assert code == 1
+
+
+# --- applying --------------------------------------------------------------------------------
+
+
+def test_apply_provisions_and_doctor_finds_everything_ok() -> None:
+    world = LinuxWorld()
+    host = make(world)
+    code, lines, asked = provision(host, apply=True)
+    assert code == 0, lines
+    assert len(asked) == 1 and USER in asked[0]
+    uid = world.users[USER]
+    assert world.files[linux.OUTPUT_UNIT_PATH] == linux.output_unit(SIZE, ENTRIES, uid, uid)
+    assert world.files[f"{linux.WHEEL_DIR}/{WHEEL}"] == WHEEL_DATA
+    assert world.files[linux.CONFIG_PATH] == CONFIG
+    assert world.subuid == {USER: (131072, 65536)} == world.subgid  # after the floor, aligned
+    assert written(host)[-1] == linux.KIT_PIN_PATH  # the pin is written last
+    for name in linux.CHECK_NAMES:
+        assert f"ok      {name}" in lines
+    assert lines[-1].startswith("provision: done")
+
+
+def test_apply_again_overwrites_nothing() -> None:
+    world = LinuxWorld()
+    host = make(world)
+    assert provision(host, apply=True)[0] == 0
+    host.calls.clear()
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    assert written(host) == []
+    assert not any("useradd" in argv or "venv" in argv for argv, _ in host.calls)
+
+
+def test_existing_user_and_subids_are_kept() -> None:
+    own = {USER: (200000, 65536)}
+    world = LinuxWorld(users={USER: 1500}, subuid=dict(own), subgid=dict(own))
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    assert not any("useradd" in argv or "usermod" in argv for argv in host.changing_calls())
+    assert b"uid=1500,gid=1500" in world.files[linux.OUTPUT_UNIT_PATH]
+
+
+def test_a_range_kept_under_the_numeric_uid_is_not_added_to() -> None:
+    """usermod --add-subuids adds a range: a table that already holds the user's, recorded by
+    uid, must get no step (Codex review)."""
+    world = LinuxWorld(users={USER: 1500}, subuid={"1500": (200000, 65536)}, subgid={})
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    assert world.subuid == {"1500": (200000, 65536)}  # untouched, no second range
+    assert USER in world.subgid
+    assert statuses(host)["subids"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("target", "found"),
+    [
+        ("/usr/bin/python3", False),  # the system's Python, as venv makes it
+        ("python", False),  # inside the kit
+        ("/tmp/elsewhere/airlock.py", True),  # absolute outside /usr
+        ("../../../tmp/x", True),  # climbs out
+        ("/usr/../tmp/x", True),
+    ],
+)
+def test_a_kit_link_that_may_lead_out_is_loose(target: str, found: bool) -> None:
+    """find never follows links: a root-owned link into a folder the runner may write would
+    pass an owner and mode check (Codex review). Such links are reported instead."""
+    world, host = provisioned()
+    world.links[f"{linux.VENV}/bin/python3"] = target
+    assert (statuses(host)["kit_installed"] == "wrong") is found
+
+
+@pytest.mark.parametrize("typed", ["", "root", "alice", None])
+def test_apply_needs_the_typed_user_name(typed: str | None) -> None:
+    host = make(LinuxWorld())
+    code, lines, asked = provision(host, apply=True, typed=typed)
+    assert code == 1 and "confirmation" in lines[-1]
+    assert len(asked) == 1 and host.changing_calls() == []
+
+
+def test_apply_needs_the_wheel() -> None:
+    host = make(LinuxWorld())
+    code, lines, asked = provision(host, apply=True, settings=replace(SETTINGS, wheel_data=None))
+    assert code == 1 and "--wheel" in lines[-1]
+    assert asked == [] and host.changing_calls() == []
+
+
+def test_too_old_podman_stops_after_apt() -> None:
+    world = LinuxWorld(podman_after_apt=b"podman version 3.4.4\n")
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 1 and "podman 4.3 or newer" in lines[-1]
+    assert linux.DELEGATE_PATH not in world.files
+    assert any("nothing was removed" in line for line in lines)
+
+
+def test_a_file_that_appears_after_the_plan_is_not_overwritten() -> None:
+    world = LinuxWorld()
+
+    def race(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if argv[2:3] == ("dd",) and linux.DELEGATE_PATH in argv[3]:
+            world.files[linux.DELEGATE_PATH] = b"written by someone else\n"
+        return None
+
+    host = FakeHost(responders=[race, LocalLinux(world).responder])
+    code, lines, _ = provision(host, apply=True)
+    assert code == 2 and "exit code 1" in lines[-1]
+    assert world.files[linux.DELEGATE_PATH] == b"written by someone else\n"
+
+
+def test_a_free_subid_range_is_taken_after_every_other() -> None:
+    taken = {"runner": (100000, 65536), "carol": (300000, 70000)}
+    world = LinuxWorld(subuid=dict(taken), subgid={"runner": (100000, 65536)})
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    assert world.subuid[USER] == world.subgid[USER] == (393216, 65536)  # after 370000, aligned
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        {USER: (100000, 65536), "runner": (100000, 65536)},  # shared with another user
+        {USER: (100000, 65536), "runner": (150000, 65536)},  # partly shared
+        {USER: (100000, 1000)},  # too few ids
+    ],
+)
+def test_an_existing_bad_subid_range_is_refused(table: dict[str, tuple[int, int]]) -> None:
+    world = LinuxWorld(users={USER: 1000}, subuid=dict(table), subgid=dict(table))
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 1 and "sub-ids" in lines[-1]
+    assert host.changing_calls() == []
+
+
+def test_doctor_finds_shared_subids_wrong() -> None:
+    world, host = provisioned()
+    world.subgid["carol"] = world.subgid[USER]
+    assert statuses(host)["subids"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"bob:100000:65536\n", [("bob", 100000, 65536)]),
+        (b"1000:5:10\n\n", [("1000", 5, 10)]),
+        (b"bob:100000\n", None),
+        (b"bob:1:0\n", None),
+        (b" bob:1:2\n", None),
+        (b"\xff", None),
+    ],
+)
+def test_parse_subids(data: bytes, expected: object) -> None:
+    assert linux.parse_subids(data) == expected
+
+
+def test_launcher_refuses_an_option_before_the_subcommand() -> None:
+    text = linux.launcher().decode()
+    case = text.index('case "${1-}" in')
+    assert case < text.index("exec ")
+    assert '""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;' in text
+
+
+@pytest.mark.parametrize("probe", [2, 127])
+def test_subid_probe_that_cannot_answer_stops(probe: int) -> None:
+    host = make(LinuxWorld(grep_code=probe))
+    code, lines, _ = provision(host, apply=True)
+    assert code == 2 and "could not be checked" in lines[-1]
+    assert not any("usermod" in argv for argv in host.changing_calls())
+
+
+def test_no_shell_is_used() -> None:
+    host = make(LinuxWorld())
+    provision(host, apply=True)
+    for argv, _ in host.calls:
+        assert not {"sh", "bash", "-c"} & set(argv), argv
+
+
+# --- the runner host's doctor ----------------------------------------------------------------
+
+EXPECTED = SETTINGS.expected()
+
+
+def provisioned(**world_options: bool) -> tuple[LinuxWorld, FakeHost]:
+    world = LinuxWorld(**world_options)
+    host = make(world)
+    assert provision(host, apply=True)[0] == 0
+    return world, host
+
+
+def test_doctor_as_another_user_without_sudo_for_reading() -> None:
+    """`airlock doctor` by the owner: the caller reads as itself and lists the output area
+    (mode 0700) as the runner user, never as root."""
+    world, _ = provisioned()
+    host = FakeHost(responders=[CallerLinux(world).responder])
+    target = linux.caller_target(USER, "owner", is_root=False)
+    checks = linux.doctor(target, lambda argv: host.run(list(argv)), EXPECTED)
+    assert {c.name: c.status for c in checks} == dict.fromkeys(linux.CHECK_NAMES, "ok")
+
+
+def statuses(host: FakeHost, expected: linux.Expected = EXPECTED) -> dict[str, str]:
+    checks = linux.doctor(TARGET, lambda argv: host.run(list(argv)), expected)
+    assert tuple(c.name for c in checks) == linux.CHECK_NAMES
+    return {c.name: c.status for c in checks}
+
+
+def test_doctor_on_an_empty_host() -> None:
+    found = statuses(make(LinuxWorld()))
+    assert found["systemd_running"] == "ok"
+    assert all(s != "ok" for n, s in found.items() if n != "systemd_running"), found
+
+
+def test_doctor_finds_a_larger_output_area_wrong() -> None:
+    _, host = provisioned()
+    found = statuses(host, replace(EXPECTED, output_size=SIZE - 4096))
+    assert found["output_area"] == "wrong"
+
+
+def test_doctor_finds_more_entries_wrong() -> None:
+    _, host = provisioned()
+    assert statuses(host, replace(EXPECTED, output_entries=ENTRIES - 1))["output_area"] == "wrong"
+
+
+def test_doctor_finds_a_changed_launcher_wrong() -> None:
+    world, host = provisioned()
+    world.files[linux.LAUNCHER] += b"echo extra\n"
+    assert statuses(host)["kit_installed"] == "wrong"
+
+
+def test_doctor_finds_a_changed_wheel_wrong() -> None:
+    world, host = provisioned()
+    world.files[f"{linux.WHEEL_DIR}/{WHEEL}"] = b"replaced"
+    assert statuses(host)["kit_installed"] == "wrong"
+
+
+def test_doctor_finds_missing_delegation() -> None:
+    world, host = provisioned()
+    del world.files[linux.DELEGATE_PATH]
+    found = statuses(host)
+    assert found["cgroup_delegated"] == "wrong" and found["podman_rootless"] == "wrong"
+
+
+def test_doctor_needs_the_systemd_cgroup_manager() -> None:
+    world, host = provisioned()
+    del world.files[f"{linux.LINGER_DIR}/{USER}"]  # no user manager: podman uses cgroupfs
+    assert statuses(host)["podman_rootless"] == "wrong"
+
+
+def test_doctor_finds_a_kit_file_others_can_write_wrong() -> None:
+    world, host = provisioned()
+    world.loose.add(f"{linux.VENV}/bin/airlock")
+    assert statuses(host)["kit_installed"] == "wrong"
+
+
+def test_install_takes_write_access_from_others_whatever_the_umask() -> None:
+    world, host = provisioned(loose_umask=True)
+    assert world.loose == set()
+    assert statuses(host)["kit_installed"] == "ok"
+
+
+def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
+    """dd creates under root's umask; install never relies on it (review finding)."""
+    world = LinuxWorld(loose_umask=True)
+    host = make(world)
+    assert provision(host, apply=True)[0] == 0
+    changes = [tuple(argv[2:]) for argv in host.changing_calls()]  # without sudo -n
+    for i, argv in enumerate(changes):
+        if argv[0] != "dd":
+            continue
+        path = argv[1].removeprefix("of=")
+        later = changes[i + 1 :]
+        assert ("chown", "root:root", path) in later, path
+        assert any(c[0] == "chmod" and c[-1] == path for c in later), path
+    assert statuses(host)["install_files_owned"] == "ok"
+    for path, _kind, mode in linux.owned_files(WHEEL):
+        owner = USER if path == linux.LEDGER_DIR else "root"
+        assert world.meta[path] == (owner, int(mode, 8)), path
+
+
+@pytest.mark.parametrize(
+    ("path", "meta"),
+    [
+        (linux.DELEGATE_PATH, ("root", 0o666)),  # a world-writable systemd drop-in
+        (linux.OUTPUT_UNIT_PATH, ("root", 0o664)),
+        (linux.LAUNCHER, ("root", 0o775)),
+        (linux.LEDGER_DIR, ("root", 0o700)),  # not the runner user's
+        (linux.KIT_DIR, ("root", 0o777)),
+    ],
+)
+def test_doctor_checks_owner_and_mode_of_everything_install_creates(
+    path: str, meta: tuple[str, int]
+) -> None:
+    world, host = provisioned()
+    world.meta[path] = meta
+    assert statuses(host)["install_files_owned"] == "wrong"
+
+
+def test_a_rerun_with_the_packages_installed_runs_no_apt() -> None:
+    _world, host = provisioned()
+    before = len(host.changing_calls())
+    assert provision(host, apply=True)[0] == 0
+    again = host.changing_calls()[before:]
+    assert not any("apt-get" in argv for argv in again), again
+
+
+def test_provision_refuses_before_any_change_when_the_user_does_not_exist_yet() -> None:
+    """A foreign launcher is found in the dry run and before --apply changes anything, even
+    though phase B cannot be planned with the user's uid yet (review finding)."""
+    world = LinuxWorld()
+    world.files[linux.LAUNCHER] = b"#!/bin/sh\necho someone else's\n"
+    host = make(world)
+    code, out, _ = provision(host)
+    assert code == 1 and "exists with other content" in "\n".join(out)
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and host.changing_calls() == []
+
+
+def test_a_unit_without_its_user_is_refused_before_any_change() -> None:
+    world = LinuxWorld()
+    world.files[linux.OUTPUT_UNIT_PATH] = b"[Mount]\n"
+    host = make(world)
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and "although" in "\n".join(out)
+    assert host.changing_calls() == []
+
+
+def test_an_installed_kit_with_a_loose_file_is_refused_not_repaired() -> None:
+    world, host = provisioned()
+    world.loose.add(f"{linux.VENV}/bin/airlock")
+    before = host.changing_calls()
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and "cannot be trusted" in "\n".join(out)
+    assert host.changing_calls() == before and world.loose  # nothing changed
+
+
+def test_doctor_finds_an_unmounted_output_area_missing() -> None:
+    world, host = provisioned()
+    world.mounted = False
+    assert statuses(host)["output_area"] == "missing"
+
+
+def test_doctor_without_answers_is_never_ok() -> None:
+    host = FakeHost(responders=[lambda argv, _: fail(127)])
+    found = statuses(host)
+    assert all(s != "ok" for s in found.values()), found
+
+
+def test_check_settings_accepts_a_dry_run_without_data() -> None:
+    li.check_settings(replace(SETTINGS, wheel_data=None))
+    with pytest.raises(InstallRefusedError):
+        li.check_settings(replace(SETTINGS, wheel="agent_airlock.whl"))
+
+
+def test_a_failed_step_shows_the_end_of_its_error_output_as_plain_text() -> None:
+    from agent_airlock.hosts.plan import ERROR_LINES, ERROR_WIDTH, error_tail
+
+    lines = [f"line {n}".encode() for n in range(30)]
+    tail = error_tail(b"\n".join([*lines, b"", b"useradd: cannot lock /etc/passwd\xff\x1b[0m"]))
+    assert len(tail) == ERROR_LINES
+    assert tail[-1] == "useradd: cannot lock /etc/passwd??[0m"
+    assert error_tail(b"x" * 1000) == ["x" * ERROR_WIDTH]
+    assert error_tail(b"") == []
+
+
+def test_a_loose_kit_folder_without_the_pin_is_refused_before_its_python_runs() -> None:
+    """Codex, round 9: an install stopped before the pin left /opt/airlock; provisioning
+    would run its Python as root, so it is checked for loose files first."""
+    world, host = provisioned()
+    del world.files[linux.KIT_PIN_PATH]
+    world.loose.add(f"{linux.VENV}/bin/python")
+    before, start = host.changing_calls(), len(host.calls)
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and "cannot be trusted" in "\n".join(out)
+    assert host.changing_calls() == before
+    assert not any("pip" in c for c, _ in host.calls[start:])
+
+
+def test_a_kit_without_its_entry_point_is_wrong_and_refused() -> None:
+    """Codex, round 9: the pin alone does not make a kit installed; the launcher's entry point
+    must be there. doctor finds it wrong; provision refuses rather than repair in place."""
+    world, host = provisioned()
+    del world.files[linux.KIT_ENTRY]
+    assert statuses(host)["kit_installed"] == "wrong"
+    before = host.changing_calls()
+    code, out, _ = provision(host, apply=True)
+    assert code == 1 and "incomplete" in "\n".join(out)
+    assert host.changing_calls() == before

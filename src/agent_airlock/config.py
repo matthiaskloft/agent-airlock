@@ -43,11 +43,37 @@ class RunSettings:
 
 
 @dataclass(frozen=True)
+class WindowsImage:
+    """The distribution image `install` creates both instances from, pinned by the project."""
+
+    name: str
+    url: str
+    sha256: str
+
+
+@dataclass(frozen=True)
 class WindowsHost:
     agent_distribution: str = "airlock-agents-nodata"
     runner_distribution: str = "airlock-runner-offline"
     agent_user: str = "agent"
     runner_user: str = "runner"
+    image: WindowsImage | None = None  # None: not pinned; `install` then refuses to create
+
+
+@dataclass(frozen=True)
+class LinuxHost:
+    """The runner host on plain Linux (`airlock provision`); on Windows the runner user is
+    hosts.windows.runner_user."""
+
+    user: str = "runner"
+
+
+@dataclass(frozen=True)
+class KitPin:
+    """The wheel of this kit that provisioning installs in the runner host, pinned by hash."""
+
+    wheel: str
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -58,6 +84,8 @@ class Config:
     run: RunSettings
     image_digests: tuple[str, ...]
     windows: WindowsHost
+    linux: LinuxHost = LinuxHost()
+    kit: KitPin | None = None  # None: not pinned; provisioning then refuses to install the kit
 
 
 # Ranges of the [export] settings. They are not policy: every value inside them is the project's
@@ -109,6 +137,15 @@ _DIGEST = "sha256:[0-9a-f]{64}"
 _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
 _ENTRY_ARG = "[\\x20-\\x7e]{1,4096}"
+_IMAGE_NAME = "[a-z0-9][a-z0-9._-]{0,63}"
+# https only, a plain lower-case host name, no user part, no query, no fragment and no %
+# (a printed download line must mean the same in cmd.exe and PowerShell).
+_IMAGE_URL = (
+    "https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._~/+-]{1,1000}"
+)
+_HEX64 = "[0-9a-f]{64}"
+# A pure-Python wheel of this kit, as built by `uv build`; no path part.
+_WHEEL = "agent_airlock-[0-9][0-9A-Za-z.+]{0,40}-py3-none-any[.]whl"
 
 
 def _table(data: dict[str, Any], key: str, *, required: bool) -> dict[str, Any] | None:
@@ -299,29 +336,26 @@ def parse_config(text: str) -> Config:
         digests = _str_list(image, "image", "digests", _DIGEST, non_empty=False, unique=True)
 
     windows = WindowsHost()
+    linux = LinuxHost()
+    kit: KitPin | None = None
     hosts = _table(data, "hosts", required=False)
     if hosts is not None:
-        if set(hosts) - {"windows"}:
+        if set(hosts) - {"windows", "linux", "kit"}:
             raise ConfigError("unknown table in [hosts]")
-        win = _table(hosts, "windows", required=True)
-        assert win is not None
-        where = "hosts.windows"
-        _keys(
-            win,
-            where,
-            {"agent_distribution", "runner_distribution", "agent_user", "runner_user"},
-        )
-        windows = WindowsHost(
-            agent_distribution=_str(win, where, "agent_distribution", _DISTRIBUTION),
-            runner_distribution=_str(win, where, "runner_distribution", _DISTRIBUTION),
-            agent_user=_str(win, where, "agent_user", _USER),
-            runner_user=_str(win, where, "runner_user", _USER),
-        )
-        # WSL compares distribution names without regard to case.
-        if windows.agent_distribution.lower() == windows.runner_distribution.lower():
-            raise ConfigError("hosts.windows: the two distributions must differ")
-        if "root" in (windows.agent_user, windows.runner_user):
-            raise ConfigError("hosts.windows: a user must not be root")
+        windows = _windows_host(hosts)
+        linux_table = _table(hosts, "linux", required=False)
+        if linux_table is not None:
+            _keys(linux_table, "hosts.linux", {"user"})
+            linux = LinuxHost(user=_str(linux_table, "hosts.linux", "user", _USER))
+            if linux.user == "root":
+                raise ConfigError("hosts.linux: the user must not be root")
+        kit_table = _table(hosts, "kit", required=False)
+        if kit_table is not None:
+            _keys(kit_table, "hosts.kit", {"wheel", "sha256"})
+            kit = KitPin(
+                wheel=_str(kit_table, "hosts.kit", "wheel", _WHEEL),
+                sha256=_str(kit_table, "hosts.kit", "sha256", _HEX64),
+            )
 
     return Config(
         name=name,
@@ -330,7 +364,45 @@ def parse_config(text: str) -> Config:
         run=settings,
         image_digests=digests,
         windows=windows,
+        linux=linux,
+        kit=kit,
     )
+
+
+def _windows_host(hosts: dict[str, Any]) -> WindowsHost:
+    win = _table(hosts, "windows", required=False)
+    if win is None:
+        return WindowsHost()
+    where = "hosts.windows"
+    names = {k: v for k, v in win.items() if k != "image"}
+    _keys(
+        names,
+        where,
+        {"agent_distribution", "runner_distribution", "agent_user", "runner_user"},
+    )
+    pinned: WindowsImage | None = None
+    image_table = _table(win, "image", required=False)
+    if image_table is not None:
+        where_image = "hosts.windows.image"
+        _keys(image_table, where_image, {"name", "url", "sha256"})
+        pinned = WindowsImage(
+            name=_str(image_table, where_image, "name", _IMAGE_NAME),
+            url=_str(image_table, where_image, "url", _IMAGE_URL),
+            sha256=_str(image_table, where_image, "sha256", _HEX64),
+        )
+    windows = WindowsHost(
+        agent_distribution=_str(names, where, "agent_distribution", _DISTRIBUTION),
+        runner_distribution=_str(names, where, "runner_distribution", _DISTRIBUTION),
+        agent_user=_str(names, where, "agent_user", _USER),
+        runner_user=_str(names, where, "runner_user", _USER),
+        image=pinned,
+    )
+    # WSL compares distribution names without regard to case.
+    if windows.agent_distribution.lower() == windows.runner_distribution.lower():
+        raise ConfigError("hosts.windows: the two distributions must differ")
+    if "root" in (windows.agent_user, windows.runner_user):
+        raise ConfigError("hosts.windows: a user must not be root")
+    return windows
 
 
 def settings_text(rules: ExportRules) -> str:
