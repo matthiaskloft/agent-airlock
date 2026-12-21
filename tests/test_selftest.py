@@ -39,7 +39,7 @@ from wslprobe import (
 
 from agent_airlock import selftest as st
 from agent_airlock.config import Config, ExportRules, RunSettings, WindowsHost
-from agent_airlock.hosts import agent_room, linux
+from agent_airlock.hosts import agent_room, linux, windows
 from agent_airlock.hosts import windows_selftest as ws
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 from agent_airlock.hosts.windows_probe import RECORD_PATH
@@ -1140,13 +1140,48 @@ def test_an_address_without_a_listener_makes_the_windows_host_check_not_run() ->
     assert all(m.closed for m in room.listeners.values())
 
 
-def test_a_newer_wsl_than_the_probe_was_confirmed_on_is_noted() -> None:
-    """The probe's facts still decide; the owner sees that its reasoning is unconfirmed here."""
+def test_a_newer_wsl_keeps_the_verdict_and_says_it_is_unconfirmed() -> None:
+    """The probe's facts still decide; the result line itself names both versions."""
 
     def newer(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
         return ok(u16("WSL-Version: 9.1.0\r\n")) if argv == ("wsl.exe", "--version") else None
 
     notes: list[str] = []
-    statuses = run_windows(newer, notes=notes)
-    assert statuses["agent_no_windows_programs"] == "ok"
-    assert any("9.1.0: newer than 3.0.5" in n for n in notes)
+    reasons: dict[str, str] = {}
+    statuses = run_windows(newer, notes=notes, reasons=reasons)
+    for name in ("agent_no_windows_programs", "runner_no_windows_programs"):
+        assert statuses[name] == "ok"
+        assert reasons[name].endswith(
+            "(installed WSL 9.1.0; this check was last confirmed on 3.0.5 and has not been"
+            " confirmed on 9.1.0 yet)"
+        )
+    assert "WSL version 9.1.0 (the launch probe was last confirmed on 3.0.5)" in notes
+
+
+def test_the_confirmed_or_an_older_wsl_adds_nothing_to_the_reason() -> None:
+    reasons: dict[str, str] = {}
+    run_windows(reasons=reasons)
+    assert "confirmed" not in reasons["agent_no_windows_programs"]
+
+
+def test_an_unreadable_wsl_version_leaves_the_launch_checks_not_run() -> None:
+    def unreadable(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return CommandResult(1, b"", b"") if argv == ("wsl.exe", "--version") else None
+
+    reasons: dict[str, str] = {}
+    statuses = run_windows(unreadable, reasons=reasons)
+    for name in ("agent_no_windows_programs", "runner_no_windows_programs"):
+        assert statuses[name] == "not_run"  # doctor stops first here; the check's own guard below
+    # With doctor's answer given, the launch checks' own guard: no version, no verdict.
+    host = FakeHost(
+        responders=[unreadable, windows_responder(installed_probe(), room=Room())],
+        files={PROBE_SRC: PROBE_DATA},
+    )
+    found = ws.programs_checks(host, "lab-agents", "alice", windows.OK, ENVIRON, [].append)
+    assert (found[0].name, found[0].status, found[0].reason) == (
+        "agent_no_windows_programs",
+        "not_run",
+        "the WSL version cannot be read",
+    )
+    runner = ws.runner_programs_checks(host, "lab-runner", "bob", windows.OK, ENVIRON, [].append)
+    assert (runner[0].status, runner[0].reason) == ("not_run", "the WSL version cannot be read")

@@ -444,13 +444,22 @@ throwaway instance in three states: interop on; `wsl.conf` switching it off but 
 restarted; and after the restart. It must say `started` (or `interop_live`) in the first two and
 `refused_silent` only in the third. Install itself restarts the agent instance right after
 writing `wsl.conf` (`wsl --terminate`), so the second state arises only from a hand edit.
-The self-test notes the WSL version against the one the probe was last confirmed on (`3.0.5`).
+On a WSL newer than the one the probe was last confirmed on (`3.0.5`), the launch checks keep
+their verdict, and an `ok` reason ends with both versions and the words "has not been confirmed
+on <version> yet": information, not a fault (decided for the owner: a `not_run` after every WSL
+update would teach ignoring `not_run`). If the installed version cannot be read, the launch
+checks are `not_run`. The version is also shown as an `info` line.
 
 Nobody has to watch for WSL changing under the kit. The Windows job runs weekly on GitHub's
 current WSL, live test included, and `wsl-drift` checks WSL's source weekly. A failure of
 either weekly run opens an issue (or comments on the open one). So does a live test that
 passes on a WSL newer than the recorded one: that is the evidence to record it
 (`windows_probe.CONFIRMED_WSL` and `.github/wsl_source.json`).
+
+The self-test cannot know about such an issue: it reads only this machine. While an issue from
+the weekly Windows run or from `wsl-drift` is open in the repository, do not rely on the launch
+checks (`agent_no_windows_programs`, `runner_no_windows_programs`) until it is closed, whatever
+they say; the other checks are not affected.
 
 Before the checks the self-test prints `info` lines, which are not checks: the agent
 instance's mounts that are not on the allow-list, the drive script's answer, the `/mnt/wsl`
@@ -675,12 +684,11 @@ Not tested:
 
 Known limits:
 
-- The launch probe's refusal is the silent end after `/init`'s 10 s wait. Two cases would end
-  the same way although a Windows program could start: interop on in `/init` while a session's
-  own interop flag is off, and a Windows side that takes longer than 10 s to start the program.
-  The counter-test at install (interop on: `started`) and the live test in CI are the checks
-  against that. On a WSL newer than the one the probe was confirmed on, the self-test says so in
-  a note; the weekly `wsl-drift` job reports changes to the WSL code the reasoning rests on.
+- The launch probe could report a refusal although a Windows program can start if WSL kept
+  interop live but ended the probe silently after its 10 s wait without `WSL_INTEROP`, as it
+  would if `/init` had interop on but the session's flag were off, or if Windows took
+  longer than 10 s. On a WSL newer than the confirmed one this is checked only by the weekly
+  live test, so an open issue from it means the launch checks are not to be relied on.
 
 - The agent instance's closing of WSL's channels (section 4) holds only while no root undoes
   it: root in **any** WSL instance (the runner's, the owner's own distributions) can delete the

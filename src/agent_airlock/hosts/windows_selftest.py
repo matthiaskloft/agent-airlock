@@ -528,23 +528,37 @@ def mounts_note(host: Host, name: str, user: str) -> str:
     return "mounts not on the list: " + ("; ".join(found) if found else "none")
 
 
-def wsl_version_note(host: Host) -> str:
-    """The WSL version here against the one the launch probe was last confirmed on (a note: the
-    probe's facts still decide; on a newer WSL its reasoning has not been checked again)."""
+def wsl_version(host: Host) -> tuple[int, int, int] | None:
+    """The installed WSL version, None if it cannot be read (the launch checks are then not_run:
+    which version the probe's reasoning is judged on must be known)."""
     from agent_airlock.hosts.windows_install import parse_wsl_version
 
-    confirmed = "{}.{}.{}".format(*windows_probe.CONFIRMED_WSL)
     done = host.run(["wsl.exe", "--version"])
-    found = parse_wsl_version(done.stdout) if done.returncode == 0 else None
+    return parse_wsl_version(done.stdout) if done.returncode == 0 else None
+
+
+def _dotted(version: tuple[int, int, int]) -> str:
+    return "{}.{}.{}".format(*version)
+
+
+def wsl_version_note(found: tuple[int, int, int] | None) -> str:
+    confirmed = _dotted(windows_probe.CONFIRMED_WSL)
     if found is None:
-        return f"WSL version: cannot be read (the launch probe was confirmed on {confirmed})"
-    here = "{}.{}.{}".format(*found)
-    if found > windows_probe.CONFIRMED_WSL:
-        return (
-            f"WSL version {here}: newer than {confirmed}, on which the launch probe was last"
-            " confirmed; its reasoning has not been checked on this version yet"
-        )
-    return f"WSL version {here} (the launch probe was last confirmed on {confirmed})"
+        return f"WSL version: cannot be read (the launch probe was last confirmed on {confirmed})"
+    return f"WSL version {_dotted(found)} (the launch probe was last confirmed on {confirmed})"
+
+
+def unconfirmed(found: tuple[int, int, int]) -> str:
+    """Added to a launch check's ok reason on a WSL newer than the one the probe was last
+    confirmed on: information, not a fault (the probe's facts still decide; the weekly live
+    test confirms a new version)."""
+    if found <= windows_probe.CONFIRMED_WSL:
+        return ""
+    return (
+        f" (installed WSL {_dotted(found)}; this check was last confirmed on"
+        f" {_dotted(windows_probe.CONFIRMED_WSL)} and has not been confirmed on"
+        f" {_dotted(found)} yet)"
+    )
 
 
 def binfmt_note(host: Host, name: str, user: str) -> str:
@@ -578,7 +592,8 @@ def programs_checks(
     install showed that the same probe starts where interop is on, and the probe is gone."""
     check, counter, cleanup = AGENT_NAMES[2], AGENT_NAMES[3], AGENT_NAMES[4]
     note(binfmt_note(host, name, user))
-    note(wsl_version_note(host))
+    version = wsl_version(host)
+    note(wsl_version_note(version))
     probe = windows_probe.load_probe(host, environ)
     if isinstance(probe, str):
         reason = "no verified probe: " + probe
@@ -590,7 +605,10 @@ def programs_checks(
     if interop_conf != windows.OK:
         results.insert(0, failed(check, "wsl.conf does not switch interop off"))
         return [*results, ok(cleanup, "nothing placed")]
-    main, done = launch_check(host, name, user, probe, check, cleanup, note)
+    if version is None:
+        results.insert(0, not_run(check, "the WSL version cannot be read"))
+        return [*results, ok(cleanup, "nothing placed")]
+    main, done = launch_check(host, name, user, probe, check, cleanup, note, version)
     return [main, *results, done]
 
 
@@ -602,6 +620,7 @@ def launch_check(
     check: str,
     cleanup: str,
     note: Note,
+    version: tuple[int, int, int],
 ) -> tuple[Result, Result]:
     """`user` in instance `name` tries to start the probe: ok only on the observed refusal."""
     who = "the agent user" if check.startswith("agent_") else "the runner user"
@@ -612,7 +631,8 @@ def launch_check(
     if found.verdict in windows_probe.FAILED:
         main = failed(check, f"{who} can start Windows programs: " + found.reason)
     elif found.verdict in windows_probe.REFUSED:
-        main = ok(check, f"{who}'s start of whoami.exe is refused: " + found.reason)
+        reason = f"{who}'s start of whoami.exe is refused: " + found.reason
+        main = ok(check, reason + unconfirmed(version))
     else:
         main = not_run(check, found.reason)
     done = (
@@ -635,7 +655,10 @@ def runner_programs_checks(
     probe = windows_probe.load_probe(host, environ)
     if isinstance(probe, str):
         return [not_run(check, "no verified probe: " + probe), ok(cleanup, "nothing placed")]
-    return list(launch_check(host, name, user, probe, check, cleanup, note))
+    version = wsl_version(host)
+    if version is None:
+        return [not_run(check, "the WSL version cannot be read"), ok(cleanup, "nothing placed")]
+    return list(launch_check(host, name, user, probe, check, cleanup, note, version))
 
 
 def _counter_check(host: Host, name: str, user: str, probe: windows_probe.Probe) -> Result:
