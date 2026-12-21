@@ -176,7 +176,9 @@ python -m uv run decision-bench compare --mode backend $chip $quant
 The backend comparison is refused unless the first run is shown to use the graphics chip (the
 pinned Vulkan program and `--gpu-layers` above 0) and the second the processor (the pinned
 processor program, or `--gpu-layers 0`). Either is refused if any of its own checks failed.
-Comparisons are written to `reports\comparisons\`, so they are never mistaken for check results.
+Comparisons are written to the `comparisons` folder inside the reports folder (`--out`, by
+default `reports`), so they are never mistaken for check results. If `--out` already names a
+folder called `comparisons`, they go there directly.
 
 How many layers the server really put on the chip is only in its log. The tool starts the server
 with `-lv 4`, the log level at which llama.cpp writes the library's own load messages (at the
@@ -186,11 +188,15 @@ default level 3 they are hidden, which is why the first laptop logs had none). T
 Select-String -Path reports\logs\*-vulkan\server-cache-on.log -Pattern "buffer size"
 ```
 
-Only a line that names the Vulkan device (for example `Vulkan0 model buffer size = ... MiB`) shows
-that model weights were put on the chip. The line `offloaded N/M layers to GPU` alone does not:
-on CI the processor-only Linux build wrote `offloaded 29/29 layers to GPU` while its buffers were
-`AMX` and `CPU_Mapped`, both in main memory. The Vulkan lines have not been seen yet (CI has no
-graphics chip); if no buffer line names Vulkan, the use of the chip is not confirmed.
+Trust a line that names the Vulkan device (`Vulkan0 model buffer size = ... MiB`, also
+`using device Vulkan0 (...)`): it shows the model weights were put on the chip. The line
+`offloaded N/M layers to GPU` alone is not enough. On CI the processor-only **Linux** build, started
+without `--gpu-layers`, wrote `offloaded 29/29 layers to GPU` while its buffers were `AMX` and
+`CPU_Mapped`, both in main memory. On the laptop (second run, Windows builds) it did match: the
+Vulkan runs with `--gpu-layers 99` wrote `offloaded 13/13` (vllm-d3-edge) and `29/29` (Qwen3 0.6B)
+with `Vulkan0 model buffer size` lines, and the processor runs with `--gpu-layers 0` wrote
+`offloaded 0/13` and `0/29` with `CPU_Mapped` buffers only. If no buffer line names Vulkan, the use
+of the chip is not confirmed.
 
 ## How to read a report
 

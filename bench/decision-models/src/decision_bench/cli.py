@@ -159,7 +159,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
         f"-{a['facts']['label']}" if a["facts"].get("label") else ""
     )
     stem = run_stem(f"compare-{args.mode}", first)
-    md, js = report.write(args.out / "comparisons", stem, report.render_compare(cmp), cmp)
+    folder = args.out if args.out.name == "comparisons" else args.out / "comparisons"
+    md, js = report.write(folder, stem, report.render_compare(cmp), cmp)
     _say(f"Result: {report.WORD[cmp['status']]}")
     _say(f"Report: {md}")
     _say(f"Data:   {js}")
@@ -285,7 +286,12 @@ def parser() -> argparse.ArgumentParser:
     )
     m.add_argument("first", type=Path)
     m.add_argument("second", type=Path)
-    m.add_argument("--out", type=Path, default=Path("reports"))
+    m.add_argument(
+        "--out",
+        type=Path,
+        default=Path("reports"),
+        help="the reports folder; comparisons go to its comparisons folder (default: reports)",
+    )
     m.set_defaults(func=cmd_compare)
     return p
 

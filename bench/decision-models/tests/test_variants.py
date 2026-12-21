@@ -89,6 +89,13 @@ def test_comparisons_get_their_own_folder(tmp_path: Path) -> None:
     made = list((out / "comparisons").glob("*-compare-quant-m.json"))
     assert len(made) == 1
     assert json.loads(made[0].read_text())["kind"] == "decision-bench compare"
+    # an --out that already names the comparisons folder is not nested again
+    target = out / "comparisons"
+    assert (
+        cli.main(["compare", "--mode", "quant", str(first), str(second), "--out", str(target)]) == 0
+    )
+    assert not (target / "comparisons").exists()
+    assert list(target.glob("*-compare-quant-m.json"))  # same second: may replace the first
     assert report.WORD["pass"] == "PASS"
 
 
