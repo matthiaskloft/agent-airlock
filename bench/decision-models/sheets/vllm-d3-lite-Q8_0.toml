@@ -1,0 +1,40 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "vllm-d3-lite-Q8_0"
+repository = "ggml-org/vllm-d3-lite-GGUF"
+commit = "0d544132bc35075d6346013f56454ea6dc19e640"
+file = "vllm-d3-lite-Q8_0.gguf"
+size = 1082017408
+sha256 = "14e1d3ad398bdc245b5afe42e4e2a90e12b17fac699d3ab28c3b7632aaacc827"
+quantisation = "Q8_0"
+licence = "Apache-2.0"
+licence_source = "LICENSE text (Apache License 2.0) and NOTICE of the source model vllm-sr/d3-lite (commit 6c01fba14e74f63b70e1ef442b0b6d1b934339d5); the GGUF card says the same; built on Qwen3.5-0.8B (Apache-2.0)"
+licence_use = "permissive"
+kind = "native"
+test_only = false
+note = "vllm-d3 lite, second smallest of the five sizes."
+
+[protocol]
+# As stored in the file's metadata, key <architecture>.decision.type (checked on CI by
+# verify-header; the pinned build lists it in common/common.cpp, COMMON_DECISION_TYPE_NAMES).
+decision_type = "vllm-d3"
+# The publisher's protocol version as stored in the file, "" when the file stores none.
+stored_version = ""
+# The version the pinned build implements for this type, "" when it states none.
+implemented_version = ""
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 4096
+ubatch = 4096
+flags = []
+
+[verified_with]
+# Every check passed on the owner's laptop, on the processor and on the graphics chip
+# (tool at commit 1b98885).
+build = "b13559-6a72ead81"
+date = "2026-12-21"

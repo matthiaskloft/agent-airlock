@@ -1,0 +1,40 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "vllm-d3-mini-Q8_0"
+repository = "ggml-org/vllm-d3-mini-GGUF"
+commit = "8b29fd3b87373ea85fa59cc2f26251c1591d771a"
+file = "vllm-d3-mini-Q8_0.gguf"
+size = 5157835264
+sha256 = "a4639297e407dd58d28dd2d23d112f853d0a78d13cbe86cdb644d23c8a84e62f"
+quantisation = "Q8_0"
+licence = "Apache-2.0"
+licence_source = "LICENSE text (Apache License 2.0) and NOTICE of the source model vllm-sr/d3-mini (commit df99bf4ca4418bc6908ee68e9b7479af1f3b8800); the GGUF card says the same; built on Qwen3.5-4B (Apache-2.0)"
+licence_use = "permissive"
+kind = "native"
+test_only = false
+note = "vllm-d3 mini. Its BF16 file (9.7 GB) is above the 9 GB limit for BF16 sheets: no BF16 sheet."
+
+[protocol]
+# As stored in the file's metadata, key <architecture>.decision.type (checked on CI by
+# verify-header; the pinned build lists it in common/common.cpp, COMMON_DECISION_TYPE_NAMES).
+decision_type = "vllm-d3"
+# The publisher's protocol version as stored in the file, "" when the file stores none.
+stored_version = ""
+# The version the pinned build implements for this type, "" when it states none.
+implemented_version = ""
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 4096
+ubatch = 4096
+flags = []
+
+[verified_with]
+# Every check passed on the owner's laptop, on the processor and on the graphics chip
+# (tool at commit 1b98885).
+build = "b13559-6a72ead81"
+date = "2026-12-21"

@@ -1,0 +1,40 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "bespoke-nimble-9b-v3-Q8_0"
+repository = "ggml-org/Bespoke-Nimble-9B-v3-GGUF"
+commit = "679d9dee38a9f8e2dea7c0db2d638bb75e90ecf5"
+file = "Bespoke-Nimble-9B-v3-Q8_0.gguf"
+size = 9527503392
+sha256 = "ad484077ad28c1ba0644509b81e80268f8fd39e9d218415638a988caf3c6e66c"
+quantisation = "Q8_0"
+licence = "CC-BY-NC-4.0"
+licence_source = "card only: neither this repository nor the source model bespokelabs/Bespoke-Nimble-9B-v3 (commit 8e927b9b4afdbb14479fac10a7364d1a695be208) has a licence file; the source card says CC BY-NC 4.0 and that it may not be used for commercial purposes"
+licence_use = "comparison"
+kind = "native"
+test_only = false
+note = "Bespoke-Nimble-9B-v3. COMPARISON ONLY: non-commercial licence. Its BF16 file (17.9 GB) does not fit on the laptop: no BF16 sheet."
+
+[protocol]
+# As stored in the file's metadata, key <architecture>.decision.type (checked on CI by
+# verify-header; the pinned build lists it in common/common.cpp, COMMON_DECISION_TYPE_NAMES).
+decision_type = "nimble"
+# The publisher's protocol version as stored in the file, "" when the file stores none.
+stored_version = ""
+# The version the pinned build implements for this type, "" when it states none.
+implemented_version = ""
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 4096
+ubatch = 4096
+flags = []
+
+[verified_with]
+# Every check passed on the owner's laptop, on the processor and on the graphics chip
+# (tool at commit 1b98885).
+build = "b13559-6a72ead81"
+date = "2026-12-21"

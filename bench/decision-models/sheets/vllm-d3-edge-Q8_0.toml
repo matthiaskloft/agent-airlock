@@ -1,0 +1,38 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "vllm-d3-edge-Q8_0"
+repository = "ggml-org/vllm-d3-edge-GGUF"
+commit = "e59a4bd76e00c243e08f01182f55fd1893142d95"
+file = "vllm-d3-edge-Q8_0.gguf"
+size = 806232480
+sha256 = "bdffd3a44a2535d8672d3ca7cf110c61bf1fe95788a3d249f18b3310cc0f85cd"
+quantisation = "Q8_0"
+licence = "Apache-2.0"
+licence_source = "LICENSE text of the source model vllm-sr/d3-edge (commit bee5e872f75b9c5d1405767bf244a6948b95c0af) and the GGUF card"
+kind = "native"
+test_only = false
+licence_use = "permissive"
+note = "Smallest native decision model of section 9.6. The whole prompt must fit in one physical batch (ubatch)."
+
+[protocol]
+# As stored in the file's metadata, key <architecture>.decision.type.
+decision_type = "vllm-d3"
+# The publisher's protocol version as stored in the file, "" when the file stores none.
+stored_version = ""
+# The version the pinned build implements for this type, "" when it states none.
+implemented_version = ""
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 4096
+ubatch = 4096
+flags = []
+
+[verified_with]
+# Filled in by the owner after a run in which every check passed on the pinned build.
+build = ""
+date = ""

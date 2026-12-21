@@ -1,0 +1,30 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "qwen3-0.6b-Q8_0"
+repository = "ggml-org/Qwen3-0.6B-GGUF"
+commit = "afe8ad3577aa22500b3cd1c880f153b3b0e1cae8"
+file = "Qwen3-0.6B-Q8_0.gguf"
+size = 804753632
+sha256 = "361cc68159042c36ebff7715dc5a2e4612153e88f3e9c9c234820849d6dc9e1d"
+quantisation = "Q8_0"
+licence = "Apache-2.0"
+licence_source = "LICENSE text of the source model Qwen/Qwen3-0.6B (commit c1899de289a04d12100db370d81485cdf75e47ca) and the GGUF card"
+kind = "ordinary"
+test_only = false
+licence_use = "permissive"
+note = "Small ordinary instruct model with a thinking mode; adapter b turns thinking off."
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 2048
+ubatch = 512
+flags = []
+
+[verified_with]
+# Filled in by the owner after a run in which every check passed on the pinned build.
+build = ""
+date = ""

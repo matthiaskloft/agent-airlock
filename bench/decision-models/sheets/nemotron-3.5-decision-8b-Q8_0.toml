@@ -1,0 +1,40 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "nemotron-3.5-decision-8b-Q8_0"
+repository = "ggml-org/NVIDIA-Nemotron-3.5-Decision-8B-GGUF"
+commit = "be8a762f2ec4572a4e1498fd080c122e4cdbda04"
+file = "NVIDIA-Nemotron-3.5-Decision-8B-Q8_0.gguf"
+size = 9028879648
+sha256 = "610d8cde5ddcd3f9440e69b332f6312fc96ae50e1d1b03da2874979a6b8b99d2"
+quantisation = "Q8_0"
+licence = "not established"
+licence_source = "Three candidate licences, none shown to govern this file. (1) OpenMDW-1.1: LICENSE text of the source model nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 (commit cb83b363e8cbef0b2345a5f656eee0c5fc820146), read; its NOTICE names the origin model nvidia/Nemotron-Labs-Diffusion-8B under the NVIDIA Nemotron Open Model License. (2) Apache-2.0: only the tag of this GGUF repository's card, which has no LICENSE or NOTICE file. (3) On nvidia.com: the NVIDIA Open Model License Agreement (last modified 2025-10-24, read in full on 2026-12-21: commercial use allowed, no claim on outputs, ends on litigation and on bypassing guardrails) and the NVIDIA Nemotron Open Model License (last modified 2025-12-15, only a summary read). Nothing read says which governs this model"
+licence_use = "unread"
+kind = "native"
+test_only = false
+note = "Nemotron-3.5-Decision 8B (architecture mistral3). Not to be recommended until its governing licence is established and read. Its BF16 file (17.0 GB) is above the 9 GB limit for BF16 sheets: no BF16 sheet."
+
+[protocol]
+# As stored in the file's metadata, key <architecture>.decision.type (checked on CI by
+# verify-header; the pinned build lists it in common/common.cpp, COMMON_DECISION_TYPE_NAMES).
+decision_type = "nvidia-nemotron-decision"
+# The publisher's protocol version as stored in the file, "" when the file stores none.
+stored_version = ""
+# The version the pinned build implements for this type, "" when it states none.
+implemented_version = ""
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 4096
+ubatch = 4096
+flags = []
+
+[verified_with]
+# Every check passed on the owner's laptop, on the processor and on the graphics chip
+# (tool at commit 1b98885).
+build = "b13559-6a72ead81"
+date = "2026-12-21"

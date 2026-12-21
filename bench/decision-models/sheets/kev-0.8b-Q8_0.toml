@@ -1,0 +1,39 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "kev-0.8b-Q8_0"
+repository = "ggml-org/Kev-0.8B-GGUF"
+commit = "9231cb757e3320120077e42e52371971968f008d"
+file = "Kev-0.8B-Q8_0.gguf"
+size = 812406304
+sha256 = "27278f34eb3273bceea4c053dc50dd61a5161da21a718c4aacdf8fd5830771d0"
+quantisation = "Q8_0"
+licence = "Apache-2.0"
+licence_source = "card only: neither this repository nor its source model (commit bf75a6a8848ea6960ff2ed108d9ed44c2941174f) has a licence file; its card says Apache-2.0 for adapter and head and Apache-2.0 for the base model"
+licence_use = "unread"
+kind = "native"
+test_only = false
+note = "Kev 0.8B. Reads the embeddings output (llama.cpp turns on embedding mode for kev), so the whole prompt must fit in one physical batch (ubatch)."
+
+[protocol]
+# As stored in the file's metadata, key <architecture>.decision.type (checked on CI by
+# verify-header; the pinned build lists it in common/common.cpp, COMMON_DECISION_TYPE_NAMES).
+decision_type = "kev"
+# The publisher's protocol version as stored in the file, "" when the file stores none.
+stored_version = ""
+# The version the pinned build implements for this type, "" when it states none.
+implemented_version = ""
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 4096
+ubatch = 4096
+flags = []
+
+[verified_with]
+# Filled in by the owner after a run in which every check passed on the pinned build.
+build = ""
+date = ""

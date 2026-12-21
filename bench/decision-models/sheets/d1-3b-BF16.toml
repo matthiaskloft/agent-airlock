@@ -1,0 +1,39 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "d1-3b-BF16"
+repository = "LiquidAI/d1-3B-GGUF"
+commit = "bb1e436ea78eb96a3f1acb6da865f70c2fbeb563"
+file = "d1-3B-BF16.gguf"
+size = 5403160160
+sha256 = "a03fdd5b13a93e0c5340ffdded985fbf59fb8d8f1b59ecc367986bb9a8ff2af6"
+quantisation = "BF16"
+licence = "LFM-Open-1.0"
+licence_source = "LICENSE text (LFM Open License v1.0) in this repository and in the source model LiquidAI/d1-3B (commit 05b80faf55536582ad5ffb2da7456f6a653acf71); it allows use and redistribution, but commercial use only by an entity with annual revenue under 10 million US dollars, so it is not permissive"
+licence_use = "comparison"
+kind = "native"
+test_only = false
+note = "The unquantised reference for d1-3b-Q8_0. LiquidAI d1 3B (architecture lfm2). COMPARISON ONLY: its licence limits commercial use by revenue. Measuring is allowed by the licence."
+
+[protocol]
+# As stored in the file's metadata, key <architecture>.decision.type (checked on CI by
+# verify-header; the pinned build lists it in common/common.cpp, COMMON_DECISION_TYPE_NAMES).
+decision_type = "lfm2-d1"
+# The publisher's protocol version as stored in the file, "" when the file stores none.
+stored_version = ""
+# The version the pinned build implements for this type, "" when it states none.
+implemented_version = ""
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 4096
+ubatch = 4096
+flags = []
+
+[verified_with]
+# Filled in by the owner after a run in which every check passed on the pinned build.
+build = ""
+date = ""
