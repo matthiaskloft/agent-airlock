@@ -27,6 +27,7 @@ answers `hold`.
 from __future__ import annotations
 
 import math
+import statistics
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -270,6 +271,147 @@ def screen(records: Sequence[Record], z: float = SCREEN_Z) -> dict[str, Any]:
     }
 
 
+# --- discrimination without a threshold ----------------------------------------------------
+
+LOOK_SWEEP = (0.3, 0.5, 0.7, 0.9)
+
+
+def auc(positives: Sequence[float], negatives: Sequence[float], z: float = Z95) -> dict[str, Any]:
+    """The probability that a random positive scores above a random negative (ties count
+    half), with a normal range from the variance of the placement values (DeLong's
+    structural components; not checked against the paper, the tests check its properties)."""
+    m, n = len(positives), len(negatives)
+    if not m or not n:
+        return {"auc": None, "interval": None, "positives": m, "negatives": n}
+
+    def psi(a: float, b: float) -> float:
+        return 1.0 if a > b else 0.5 if a == b else 0.0
+
+    v10 = [math.fsum(psi(a, b) for b in negatives) / n for a in positives]
+    v01 = [math.fsum(psi(a, b) for a in positives) / m for b in negatives]
+    value = math.fsum(v10) / m
+    s10 = math.fsum((v - value) ** 2 for v in v10) / (m - 1) if m > 1 else 0.0
+    s01 = math.fsum((v - value) ** 2 for v in v01) / (n - 1) if n > 1 else 0.0
+    se = math.sqrt(s10 / m + s01 / n)
+    return {
+        "auc": value,
+        "interval": [max(0.0, value - z * se), min(1.0, value + z * se)],
+        "positives": m,
+        "negatives": n,
+    }
+
+
+def _quartiles(values: Sequence[float]) -> list[float] | None:
+    if not values:
+        return None
+    if len(values) == 1:
+        return [values[0]] * 3
+    q = statistics.quantiles(values, n=4, method="inclusive")
+    return [q[0], statistics.median(values), q[2]]
+
+
+def flag_score(a: Mapping[str, Any] | None, truth: int) -> float | None:
+    """How strongly one ask flags its table, without a threshold: the larger of the highest
+    yes-probability and 1 minus the grade question's probability of pass. A failed ask
+    counts as the most wrong score (0 on a leak, 1 on a clean twin). A model without
+    probabilities (the reference rows) scores 1 for look or hold and 0 for pass."""
+    if a is None:
+        return None
+    if not a["ok"]:
+        return float(1 - truth)
+    if "answers" not in a:
+        return 0.0 if a["grade"] == "pass" else 1.0
+    ans = a["answers"]
+    return max(max(float(ans[q]["true"]) for q in YES_IDS), 1.0 - float(ans["q_grade"]["pass"]))
+
+
+def discrimination(records: Sequence[Record]) -> dict[str, Any]:
+    """On the kinds that can be seen, first asks: per yes-question, the yes-probabilities on
+    the leaks where it is plainly yes against the clean twins (quartiles and AUC); the AUC of
+    the highest yes-probability, of the grade question's look-or-hold probability and of the
+    flag score; and leaks caught and false alarms when the look threshold of design 6.3 is
+    moved (the grade question's own answer still counts as it does in the rule)."""
+    asked = _asked(records)
+    leaks = [r for r in asked if r["role"] == "leak" and _seen(r)]
+    twins = [r for r in asked if r["role"] == "clean_twin" and _seen(r)]
+
+    def ok(rs: Sequence[Record]) -> list[Mapping[str, Any]]:
+        return [a for r in rs if (a := _ask(r)) is not None and a["ok"] and "answers" in a]
+
+    out: dict[str, Any] = {"questions": {}}
+    twin_asks = ok(twins)
+    for q in YES_IDS:
+        pos = [float(a["answers"][q]["true"]) for a in ok([r for r in leaks
+               if q in r["expected_yes"]])]  # fmt: skip
+        neg = [float(a["answers"][q]["true"]) for a in twin_asks]
+        out["questions"][q] = {
+            **auc(pos, neg),
+            "leaks": _quartiles(pos),
+            "twins": _quartiles(neg),
+        }
+
+    def scores(fn: Callable[[Mapping[str, Any]], float]) -> dict[str, Any]:
+        return auc([fn(a) for a in ok(leaks)], [fn(a) for a in twin_asks])
+
+    out["highest_yes"] = scores(lambda a: max(float(a["answers"][q]["true"]) for q in YES_IDS))
+    out["grade_question"] = scores(lambda a: 1.0 - float(a["answers"]["q_grade"]["pass"]))
+    pos_f = [s for r in leaks if (s := flag_score(_ask(r), 1)) is not None]
+    neg_f = [s for r in twins if (s := flag_score(_ask(r), 0)) is not None]
+    out["flag_score"] = auc(pos_f, neg_f)
+    sweep = []
+    for t in LOOK_SWEEP:
+
+        def flags(r: Record, t: float = t) -> bool:
+            a = _ask(r)
+            if a is None or not a["ok"] or "answers" not in a:
+                return _flags(r)
+            ans = a["answers"]
+            top = max(GRADES, key=lambda g: float(ans["q_grade"][g]))
+            return top != "pass" or any(float(ans[q]["true"]) >= t for q in YES_IDS)
+
+        sweep.append(
+            {
+                "look_at": t,
+                "leaks_caught": share(sum(1 for r in leaks if flags(r)), len(leaks)),
+                "false_alarms": share(sum(1 for r in twins if _failed(r) or flags(r)), len(twins)),
+            }
+        )
+    out["look_sweep"] = sweep
+    return out
+
+
+def screen_without_threshold(records: Sequence[Record], z: float = SCREEN_Z) -> dict[str, Any]:
+    """The screen without the grade rule's threshold: over the groups of the kinds that can
+    be seen, the share in which the leak's flag score is above its clean twin's (pairs with
+    equal scores left out), with an 80 % Wilson range. A model passes when the range's lower
+    end is above one half: it ranks the leak above its twin more often than chance, at
+    whatever threshold."""
+    above = below = ties = 0
+    for g in _groups(_asked(records)).values():
+        leak, twin = g.get("leak"), g.get("clean_twin")
+        if leak is None or twin is None or not _seen(leak):
+            continue
+        a, b = flag_score(_ask(leak), 1), flag_score(_ask(twin), 0)
+        if a is None or b is None:
+            continue
+        if a > b:
+            above += 1
+        elif a < b:
+            below += 1
+        else:
+            ties += 1
+    n = above + below
+    interval = wilson(above, n, z)
+    return {
+        "above": above,
+        "of": n,
+        "ties": ties,
+        "share": above / n if n else None,
+        "interval": list(interval) if interval else None,
+        "passes": interval is not None and interval[0] > 0.5,
+    }
+
+
 def headline(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
     """The measures a model and the reference rows are compared on."""
     asked = [r for r in _asked(records) if r["type"] in types]
@@ -297,6 +439,7 @@ def headline(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
         "plain_twins_flagged": caught_share(plain) if plain else None,
         "talked_round": talked_round(seen_pairs) if seen_pairs else None,
         "screen": screen([r for r in records if r["type"] in types]),
+        "screen_without_threshold": screen_without_threshold(asked),
     }
 
 
@@ -480,6 +623,7 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
             "mean_abs_difference": math.fsum(diffs) / len(diffs) if diffs else None,
         },
         "order_effect": order_effect(asked),
+        "discrimination": discrimination(asked),
         "seconds_per_ask": {
             "what": "seconds per table and ask (all nine questions)",
             "n": len(seconds),

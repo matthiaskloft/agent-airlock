@@ -544,6 +544,30 @@ So run in two stages:
    screen; the full run then shows it. Five groups per kind (115 asks) lowers the misses only
    a little (60 / 30 kept 96 %, 50 / 30 79 %).
 
+   **A second screen, without a threshold.** The kit's rule (design 6.3) flags a table when
+   any of the eight yes-questions reaches 0.3. A small model whose probabilities hover around
+   0.3 on every table is flagged everywhere, whatever it saw: the first three models screened
+   caught 40 of 40 leaks with 40 of 40 false alarms. So the report also asks whether the model
+   ranks a leak above its own clean twin, at any threshold. It uses each table's *flag score*:
+   the larger of the highest yes-probability and the grade question's probability of look or
+   hold. **It passes** when the leak scores higher than its twin in clearly more than half of
+   the pairs (the low end of the 80 % range above one half; pairs with equal scores are left
+   out). A useless model passes it 8 % of the time; one that ranks the leak first in 60 % of
+   the pairs 44 %, in 70 % 88 %, in 80 % 100 %.
+
+   **Which models go on.** A model that passes the first screen goes to the full run. A model
+   that passes only the second sees leaks but is badly placed by the design's thresholds: it
+   is worth the full run only if the owner may change design 6.3. A model that passes
+   neither is dropped. The report's section "Telling leaks from twins, without a threshold"
+   gives what that decision needs:
+   - for every yes-question, the AUC on the leaks where it is plainly yes against the clean
+     twins, and the spread of the probabilities on both;
+   - the AUC of the highest yes-probability, of the grade question, and of the flag score;
+   - leaks caught and false alarms with the look threshold at 0.3, 0.5, 0.7 and 0.9.
+
+   The second screen uses the flag score, not the best single question: picking the question
+   that did best after the run would flatter every model.
+
    **What the screen cannot show.** It cannot tell a model good at a few kinds from one good
    at all: a model perfect on two kinds and tossing a coin on the other eight passes 68 % of
    the time, because it does tell leaks from twins better than chance. The per-type table and

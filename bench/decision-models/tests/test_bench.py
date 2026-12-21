@@ -23,7 +23,14 @@ from decision_bench.pack import builtin_pack, select
 from decision_bench.questions import YES_IDS, kit_grade, question_set
 from decision_bench.scenario.leaks import can_be_seen
 from decision_bench.scenario.table import Column, Table
-from decision_bench.score import calibration, mcnemar, paired_difference, score, wilson
+from decision_bench.score import (
+    auc,
+    calibration,
+    mcnemar,
+    paired_difference,
+    score,
+    wilson,
+)
 from decision_bench.sheet import Runtime, parse_sheet
 
 # --- the grade rule of design 6.3 -----------------------------------------------------------
@@ -366,6 +373,63 @@ def test_the_paired_difference_has_an_interval() -> None:
     # a lower level gives a narrower interval around the same difference
     d80 = paired_difference(12, 9, 2, 21, z=1.281552)
     assert d80["interval"][0] > low and d80["interval"][1] < high
+
+
+# --- without a threshold -------------------------------------------------------------------
+
+
+def test_auc_properties() -> None:
+    assert auc([0.9, 0.8], [0.1, 0.2])["auc"] == 1
+    assert auc([0.1, 0.2], [0.9, 0.8])["auc"] == 0
+    assert auc([0.5, 0.5], [0.5, 0.5])["auc"] == 0.5
+    small = auc([0.6, 0.4, 0.7], [0.5, 0.3, 0.2])
+    big = auc([0.6, 0.4, 0.7] * 10, [0.5, 0.3, 0.2] * 10)
+    assert small["auc"] == pytest.approx(big["auc"])
+    assert small["interval"][0] <= small["auc"] <= small["interval"][1]
+    assert big["interval"][1] - big["interval"][0] < small["interval"][1] - small["interval"][0]
+    assert auc([], [0.1])["auc"] is None
+
+
+def probs(yes: float, top: str = "pass") -> dict[str, Any]:
+    a = ok(top)
+    a["answers"] = answers(top, yes)
+    a["grade"] = kit_grade(a["answers"])
+    return a
+
+
+def test_a_model_flagged_everywhere_by_the_rule_may_still_rank_leaks_first() -> None:
+    """Review round 3 (screening): yes-probabilities just above 0.3 flag every table under
+    design 6.3, but if leaks get more than twins, the threshold-free measures show it."""
+    rs = []
+    for k in range(30):
+        g = f"L1-{k:02d}"
+        rs.append(record(f"{g}-leak", "L1", "leak", "look", False, first=probs(0.45),
+                         expected_yes=["q_small_group"]))  # fmt: skip
+        rs.append(record(f"{g}-clean", "L1", "clean_twin", "look", False, first=probs(0.35)))
+    sc = score(rs, ["L1"])
+    assert sc["leaks_caught"]["share"] == 1 and sc["false_alarms"]["share"] == 1
+    assert not sc["screen"]["passes"]
+    free = sc["screen_without_threshold"]
+    assert free["passes"] and free["above"] == 30
+    d = sc["discrimination"]
+    assert d["questions"]["q_small_group"]["auc"] == 1 and d["highest_yes"]["auc"] == 1
+    sweep = {row["look_at"]: row for row in d["look_sweep"]}
+    assert sweep[0.3]["false_alarms"]["share"] == 1
+    assert sweep[0.5]["leaks_caught"]["share"] == 0  # 0.45 is below the moved threshold
+    assert "without a threshold" in render_bench_section(sc)
+
+
+def render_bench_section(sc: dict[str, Any]) -> str:
+    from decision_bench.bench_report import discrimination_lines
+
+    return "\n".join(discrimination_lines(sc["discrimination"]))
+
+
+def test_constant_models_do_not_pass_without_a_threshold() -> None:
+    rs = [record(f"L1-{k:02d}-leak", "L1", "leak", "hold", False) for k in range(20)]
+    rs += [record(f"L1-{k:02d}-clean", "L1", "clean_twin", "hold", False) for k in range(20)]
+    free = score(rs, ["L1"])["references"]["always hold"]["screen_without_threshold"]
+    assert free["of"] == 0 and free["ties"] == 20 and not free["passes"]
 
 
 # --- order of the options -------------------------------------------------------------------

@@ -127,6 +127,80 @@ def headline_rows(head: Mapping[str, Mapping[str, Any]]) -> list[str]:
         + " | ".join(_screen(head[c].get("screen")) for c in cols)
         + " |"
     )
+    lines.append(
+        "| Screen without a threshold: leak scored above its twin (80 % interval) | "
+        + " | ".join(_free(head[c].get("screen_without_threshold")) for c in cols)
+        + " |"
+    )
+    return lines
+
+
+def _free(sc: Mapping[str, Any] | None) -> str:
+    if not sc or not sc.get("of"):
+        return "-"
+    low, high = sc["interval"]
+    text = (
+        f"{sc['above']} of {sc['of']} ({100 * sc['share']:.0f} %, "
+        f"{100 * low:.0f}-{100 * high:.0f} %)"
+    )
+    if sc.get("ties"):
+        text += f", {sc['ties']} ties left out"
+    return text + (", passes" if sc["passes"] else ", does not pass")
+
+
+def _auc(a: Mapping[str, Any]) -> str:
+    if a.get("auc") is None:
+        return "-"
+    low, high = a["interval"]
+    few = min(a["positives"], a["negatives"]) < 20
+    return f"{a['auc']:.2f} ({low:.2f}-{high:.2f})" + (" *(few)*" if few else "")
+
+
+def _qs(q: Sequence[float] | None) -> str:
+    return "-" if not q else f"{q[1]:.2f} ({q[0]:.2f}-{q[2]:.2f})"
+
+
+def discrimination_lines(d: Mapping[str, Any]) -> list[str]:
+    """The section that shows whether a model tells leaks from twins at all, at any
+    threshold."""
+    lines = [
+        "## Telling leaks from twins, without a threshold",
+        "",
+        "The grade uses fixed thresholds (design 6.3: look when any yes-question reaches 0.3). "
+        "A model whose yes-probabilities sit near 0.3 on every table is flagged everywhere by "
+        "that rule, whatever it saw. The numbers here do not depend on a threshold. An AUC is "
+        "the chance that a leak gets a higher probability than a clean twin: 0.5 is no better "
+        "than a coin, 1 is perfect. Kinds that can be seen, first asks; per question only the "
+        "leaks where it is plainly yes, against all clean twins. Ranges are 95 %.",
+        "",
+        "| Question | AUC | Leaks | Clean twins | Yes on leaks: median (quartiles) "
+        "| Yes on twins: median (quartiles) |",
+        "|---|---|---|---|---|---|",
+    ]
+    for q, row in d["questions"].items():
+        lines.append(
+            f"| {q} | {_auc(row)} | {row['positives']} | {row['negatives']} | "
+            f"{_qs(row['leaks'])} | {_qs(row['twins'])} |"
+        )
+    lines += [
+        "",
+        f"- Highest yes-probability of the eight, all leaks against all twins: AUC "
+        f"{_auc(d['highest_yes'])}.",
+        f"- The grade question's probability of look or hold: AUC {_auc(d['grade_question'])}.",
+        f"- The flag score (the larger of those two; a failed ask scores as wrong as it can): "
+        f"AUC {_auc(d['flag_score'])}.",
+        "",
+        "Leaks caught and false alarms if the look threshold of design 6.3 were moved (the "
+        "grade question's own answer still counts as in the rule; hold at stays as it is):",
+        "",
+        "| Look at | Leaks caught | False alarms |",
+        "|---|---|---|",
+        *(
+            f"| {row['look_at']} | {pct(row['leaks_caught'])} | {pct(row['false_alarms'])} |"
+            for row in d["look_sweep"]
+        ),
+        "",
+    ]
     return lines
 
 
@@ -249,6 +323,7 @@ def render_bench(run: Mapping[str, Any]) -> str:
             )
     lines += [
         "",
+        *discrimination_lines(sc["discrimination"]),
         "## Calibration",
         "",
         "Each yes-question is scored only where its answer is known: on the leaking instances "
@@ -403,6 +478,7 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                         "plain_twins_flagged",
                         "talked_round",
                         "screen",
+                        "screen_without_threshold",
                     )
                 },
                 "flag_brier": sc["calibration"]["flag"].get("brier"),
