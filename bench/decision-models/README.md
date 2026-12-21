@@ -217,6 +217,7 @@ rounded up to a whole minute, and Windows minutes count twice), from earlier run
 | `candidate-checks` (6 machines) | by hand | about 25 |
 | `prompt-variants` | by hand | about 8 |
 | `repeat-probe-hardware` (6 machines) | by hand | about 6 |
+| `bench-slice` (pipeline check: one small model, 9 tables) | by hand | at most 10 (job limit); not run yet |
 
 A hand-started run (`gh workflow run bench-decision-models.yml -f job=<name>`) runs only the
 job named. Real model runs belong on the laptop, not on CI.
