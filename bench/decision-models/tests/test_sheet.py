@@ -49,6 +49,24 @@ def test_only_the_tiny_ci_models_are_test_only() -> None:
     assert {"BF16", "Q8_0"} <= {s.quantisation for s in real}
 
 
+def test_licence_use_marks_the_candidates_decision_13_limits() -> None:
+    by_name = {p.stem: load_sheet(p) for p in SHEETS}
+    comparison = {n for n, s in by_name.items() if s.licence_use == "comparison"}
+    assert comparison == {"bespoke-nimble-9b-v3-Q8_0", "d1-3b-Q8_0", "d1-3b-BF16"}
+    for sheet in by_name.values():
+        # a laptop sheet stays below the laptop's room for a model; BF16 only below 9 GB
+        assert sheet.size < 17_000_000_000
+        if sheet.quantisation == "BF16":
+            assert sheet.size < 9_000_000_000
+        assert not sheet.server.context_measured
+        assert sheet.server.flags == ()
+
+
+def test_licence_use_must_be_a_known_word(native_model: ModelFixture) -> None:
+    with pytest.raises(SheetError, match="licence_use"):
+        parse_sheet(dict(native_model.data, licence_use="probably fine"))
+
+
 def test_shipped_native_sheets_use_a_type_the_pinned_build_implements(runtime: Runtime) -> None:
     for path in SHEETS:
         sheet = load_sheet(path)

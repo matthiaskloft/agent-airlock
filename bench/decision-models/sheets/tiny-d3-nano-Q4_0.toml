@@ -13,6 +13,7 @@ licence = "Apache-2.0"
 licence_source = "card and LICENSE file of the repository"
 kind = "native"
 test_only = true
+licence_use = "permissive"
 note = "A damaged, random copy made by llama.cpp to test software (its card says the output is gibberish). CI only."
 
 [protocol]

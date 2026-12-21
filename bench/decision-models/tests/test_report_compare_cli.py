@@ -252,6 +252,37 @@ def test_verify_file_command(
     assert "REFUSED (size_differs)" in capsys.readouterr().out
 
 
+def test_verify_header_reads_only_the_start_of_a_file(
+    native_model: ModelFixture, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CI reads the first part of a large file: the metadata is checked, size and hash are not."""
+    data = dict(native_model.data, size=native_model.data["size"] + 10_000_000)
+    sheet = tmp_path / "sheet.toml"
+    sheet.write_text(_toml(data), encoding="utf-8")
+    args = ["verify-header", "--sheet", str(sheet), "--file", str(native_model.path)]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert "qwen35.decision.type = vllm-d3" in out
+    assert "size and hash are not checked" in out
+    other = dict(data, protocol=dict(data["protocol"], decision_type="kev"))
+    sheet.write_text(_toml(other), encoding="utf-8")
+    assert cli.main(args) == 1
+    assert "REFUSED (protocol_differs)" in capsys.readouterr().out
+    native_model.path.write_bytes(b"not a model")
+    assert cli.main(args) == 1
+    assert "REFUSED (not_gguf)" in capsys.readouterr().out
+
+
+def test_licence_use_is_shown_where_it_limits_the_model() -> None:
+    for use, words in (("comparison", "Comparison only"), ("unread", "Licence text not read")):
+        run = run_json()
+        run["facts"]["sheet"]["licence_use"] = use
+        text = report.render_check(run)
+        assert words in text
+        assert f"use: {use}" in text
+    assert "Comparison only" not in report.render_check(run_json())
+
+
 def test_verify_runtime_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     archive = tmp_path / "llama-b13559-bin-ubuntu-x64.tar.gz"
     archive.write_bytes(b"not the archive")

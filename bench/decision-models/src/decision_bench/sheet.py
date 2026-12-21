@@ -108,6 +108,8 @@ class ModelSheet:
     licence_source: str
     kind: Kind
     test_only: bool
+    # what the licence allows (decision 13): see LICENCE_USES
+    licence_use: str
     note: str
     protocol: Protocol | None
     server: ServerSpec
@@ -237,6 +239,7 @@ _SHEET_FIELDS = {
     "licence_source",
     "kind",
     "test_only",
+    "licence_use",
     "note",
     "protocol",
     "server",
@@ -296,12 +299,29 @@ def parse_sheet(data: Mapping[str, Any], where: str = "sheet") -> ModelSheet:
         licence_source=_str(data, "licence_source", where),
         kind="native" if kind == "native" else "ordinary",
         test_only=_bool(data, "test_only", where),
+        licence_use=_licence_use(data, where),
         note=_str(data, "note", where, empty=True),
         protocol=protocol,
         server=spec,
         verified_build=_str(verified, "build", f"{where} [verified_with]", empty=True),
         verified_date=_str(verified, "date", f"{where} [verified_with]", empty=True),
     )
+
+
+# Design decision 13: every model with a stated licence may be measured; only one whose licence
+# text was read and is permissive may be recommended.
+LICENCE_USES = {
+    "permissive": "the licence text was read and is permissive; it may be recommended",
+    "comparison": "its licence does not allow recommending it; measured for comparison only",
+    "unread": "no licence text could be read; measured, not recommended until it is read",
+}
+
+
+def _licence_use(data: Mapping[str, Any], where: str) -> str:
+    value = _str(data, "licence_use", where)
+    if value not in LICENCE_USES:
+        raise SheetError(f"{where}: licence_use must be one of {', '.join(LICENCE_USES)}")
+    return value
 
 
 def load_sheet(path: Path) -> ModelSheet:
@@ -407,6 +427,15 @@ def verify_model_file(sheet: ModelSheet, path: Path, runtime: Runtime) -> FileCh
             "name_differs", f"the file is named {path.name}, the sheet says {sheet.file}"
         )
     check_size_and_hash(path, sheet.size, sheet.sha256)
+    return check_metadata(sheet, path, runtime, path.stat().st_size)
+
+
+def check_metadata(sheet: ModelSheet, path: Path, runtime: Runtime, size: int) -> FileCheck:
+    """Refuse unless the file's stored metadata matches the sheet and the pinned build.
+
+    Reads only the metadata at the start of the file, so the first part of a file is enough
+    (`verify-header`). Size and hash are checked by verify_model_file, not here.
+    """
     try:
         meta = gguf.read_metadata(path)
     except gguf.GGUFError as err:
@@ -430,7 +459,7 @@ def verify_model_file(sheet: ModelSheet, path: Path, runtime: Runtime) -> FileCh
                 f"{path.name} is a native decision model "
                 f"({decision_type}); the sheet says ordinary",
             )
-        return FileCheck(path.stat().st_size, sheet.sha256, arch, "", version_keys)
+        return FileCheck(size, sheet.sha256, arch, "", version_keys)
 
     protocol = sheet.protocol
     assert protocol is not None  # parse_sheet guarantees it for a native sheet
@@ -464,7 +493,7 @@ def verify_model_file(sheet: ModelSheet, path: Path, runtime: Runtime) -> FileCh
                 f"{path.name} stores {key} = {value}; the "
                 f"sheet says {protocol.stored_version or '(none)'}",
             )
-    return FileCheck(path.stat().st_size, sheet.sha256, arch, decision_type, version_keys)
+    return FileCheck(size, sheet.sha256, arch, decision_type, version_keys)
 
 
 # The files of a build that decide what it runs: the program and the shared libraries next to

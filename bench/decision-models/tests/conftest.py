@@ -43,6 +43,7 @@ def sheet_data(
         "licence_source": "invented for a test",
         "kind": kind,
         "test_only": test_only,
+        "licence_use": "permissive",
         "note": "",
         "server": {
             "context": 1024,

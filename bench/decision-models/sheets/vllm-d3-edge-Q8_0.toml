@@ -13,6 +13,7 @@ licence = "Apache-2.0"
 licence_source = "LICENSE text of the source model vllm-sr/d3-edge (commit bee5e872f75b9c5d1405767bf244a6948b95c0af) and the GGUF card"
 kind = "native"
 test_only = false
+licence_use = "permissive"
 note = "Smallest native decision model of section 9.6. The whole prompt must fit in one physical batch (ubatch)."
 
 [protocol]

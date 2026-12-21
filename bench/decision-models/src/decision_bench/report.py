@@ -105,6 +105,18 @@ def render_check(run: dict[str, Any]) -> str:
             "known-answer and validity checks do not apply to it and apply to every real "
             "model.",
         ]
+    if sheet.get("licence_use") == "comparison":
+        lines += [
+            "",
+            f"**Comparison only.** Its licence ({sheet['licence']}) does not allow recommending "
+            "this model (design decision 13); it is measured to compare, not to be used.",
+        ]
+    elif sheet.get("licence_use") == "unread":
+        lines += [
+            "",
+            "**Licence text not read.** This model is measured but may not be recommended "
+            "until its licence text has been read (design decision 13).",
+        ]
     lines += [
         "",
         "## What was tested",
@@ -116,7 +128,9 @@ def render_check(run: dict[str, Any]) -> str:
         f"| SHA-256 | `{sheet['sha256']}` |",
         f"| Kind | {sheet['kind']} (adapter {'a' if sheet['kind'] == 'native' else 'b'}) |",
         f"| Quantisation | {sheet['quantisation']} |",
-        f"| Licence | {sheet['licence']} ({_escape(sheet['licence_source'])}) |",
+        f"| Licence | {sheet['licence']} ({_escape(sheet['licence_source'])})"
+        + (f"; use: {sheet['licence_use']}" if sheet.get("licence_use") else "")
+        + " |",
         f"| Pinned build | {facts['pinned_build']['tag']} (`{facts['pinned_build']['commit']}`) |",
         f"| Build the server reported | {_fmt(facts.get('build_reported'))} |",
         f"| Backend | {_backend(facts.get('backend'))} |",

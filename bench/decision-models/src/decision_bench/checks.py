@@ -760,6 +760,7 @@ def run_checks(s: Settings) -> RunResult:
             "licence_source": sheet.licence_source,
             "kind": sheet.kind,
             "test_only": sheet.test_only,
+            "licence_use": sheet.licence_use,
             "protocol": asdict(sheet.protocol) if sheet.protocol else None,
             "server": asdict(sheet.server),
             "verified_with": {"build": sheet.verified_build, "date": sheet.verified_date},

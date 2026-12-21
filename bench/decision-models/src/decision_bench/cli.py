@@ -12,15 +12,17 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from decision_bench import report, variants
+from decision_bench import gguf, report, variants
 from decision_bench.checks import Settings, run_checks, run_stem, server_settings
 from decision_bench.compare import CompareError, compare_runs
 from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import (
+    LICENCE_USES,
     SheetError,
     VerifyError,
     build_files_in_archive,
     build_fingerprint_of,
+    check_metadata,
     check_size_and_hash,
     load_runtime,
     load_sheet,
@@ -59,6 +61,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         return 2
     sheet = load_sheet(args.sheet)
     _say(f"model:   {sheet.name} ({sheet.kind}, {sheet.quantisation}, licence {sheet.licence})")
+    _say(f"licence: {sheet.licence_use}: {LICENCE_USES[sheet.licence_use]}")
     _say(f"address: {sheet.download_url}")
     _say(f"size:    {sheet.size} bytes")
     _say(f"sha256:  {sheet.sha256}")
@@ -80,6 +83,38 @@ def cmd_verify_file(args: argparse.Namespace) -> int:
         + ")"
     )
     return 0
+
+
+def cmd_verify_header(args: argparse.Namespace) -> int:
+    """Check only the stored metadata: the first part of a file is enough (CI reads 64 MB)."""
+    sheet = load_sheet(args.sheet)
+    runtime = load_runtime(args.runtime)
+    try:
+        meta = gguf.read_metadata(args.file)
+    except gguf.GGUFError as err:
+        _say(f"REFUSED (not_gguf): {args.file.name}: {err}")
+        return 1
+    arch = meta.get("general.architecture")
+    for key in sorted(meta):
+        value = meta[key]
+        shown = isinstance(value, (str, int, float, bool)) and len(str(value)) <= 200
+        if shown and (key.startswith(f"{arch}.decision.") or key in _HEADER_KEYS):
+            _say(f"  {key} = {value}")
+    try:
+        result = check_metadata(sheet, args.file, runtime, sheet.size)
+    except VerifyError as err:
+        _say(f"REFUSED ({err.code}): {err}")
+        return 1
+    _say(
+        f"OK: the stored metadata matches sheet {sheet.name} (architecture "
+        f"{result.architecture}"
+        + (f", decision type {result.decision_type}" if result.decision_type else "")
+        + "); size and hash are not checked here"
+    )
+    return 0
+
+
+_HEADER_KEYS = frozenset({"general.architecture", "general.license", "general.file_type"})
 
 
 def cmd_verify_runtime(args: argparse.Namespace) -> int:
@@ -233,6 +268,14 @@ def parser() -> argparse.ArgumentParser:
     v.add_argument("--sheet", type=Path, required=True)
     v.add_argument("--file", type=Path, required=True)
     v.set_defaults(func=cmd_verify_file)
+
+    vh = sub.add_parser(
+        "verify-header",
+        help="check only the stored metadata of a model file (its first part is enough)",
+    )
+    vh.add_argument("--sheet", type=Path, required=True)
+    vh.add_argument("--file", type=Path, required=True)
+    vh.set_defaults(func=cmd_verify_header)
 
     r = sub.add_parser("verify-runtime", help="check a downloaded llama.cpp archive")
     r.add_argument("--archive", type=Path, required=True)

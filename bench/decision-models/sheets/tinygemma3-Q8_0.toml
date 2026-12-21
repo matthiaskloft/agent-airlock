@@ -13,6 +13,7 @@ licence = "WTFPL"
 licence_source = "card only (the repository has no licence file)"
 kind = "ordinary"
 test_only = true
+licence_use = "unread"
 note = "A tiny chat model used by the llama.cpp test suite, not a useful model. CI only."
 
 [server]

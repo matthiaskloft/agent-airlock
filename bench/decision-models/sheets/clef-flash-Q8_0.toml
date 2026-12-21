@@ -1,0 +1,39 @@
+# Model sheet (docs/review-layer-design.md, section 6.11). Facts read from the Hugging Face
+# model API on 2026-12-21: commit, file size and the Hub's stored SHA-256 of the file.
+
+schema = 1
+name = "clef-flash-Q8_0"
+repository = "ggml-org/Clef-Flash-GGUF"
+commit = "c3d925454595d792d5333da8b35f3c09911f7568"
+file = "Clef-Flash-Q8_0.gguf"
+size = 9657260288
+sha256 = "25f801e2a27610b0ccc0cb1558d7eda3d7a304e34e2c4a04e3079357ff7d906e"
+quantisation = "Q8_0"
+licence = "Apache-2.0"
+licence_source = "LICENSE text (Apache License 2.0) of the source model Cloudflare/clef-flash (commit 22b75507981345858dd152fbd9a6f8c0c4068b0a); the GGUF card says the same"
+licence_use = "permissive"
+kind = "native"
+test_only = false
+note = "Clef-Flash 9B. Embedding mode: the whole prompt in one ubatch. Known problem: llama.cpp issue 30064 (Clef, not Clef-Flash) found Q8_0 probabilities near uniform where BF16 was right; the cause was a Metal-only fault in the decision head, fixed by pull request 30100 (2026-10-07), which build b13559 contains. Not seen on the processor or Vulkan. Its BF16 file (18.2 GB) does not fit on the laptop, so Q8_0 cannot be compared with BF16 there."
+
+[protocol]
+# As stored in the file's metadata, key <architecture>.decision.type (checked on CI by
+# verify-header; the pinned build lists it in common/common.cpp, COMMON_DECISION_TYPE_NAMES).
+decision_type = "clef"
+# The publisher's protocol version as stored in the file, "" when the file stores none.
+stored_version = ""
+# The version the pinned build implements for this type, "" when it states none.
+implemented_version = ""
+
+[server]
+# Working context used by the checks. Not yet measured (the context check of 9.7 is not built).
+context = 4096
+context_measured = false
+batch = 4096
+ubatch = 4096
+flags = []
+
+[verified_with]
+# Filled in by the owner after a run in which every check passed on the pinned build.
+build = ""
+date = ""
