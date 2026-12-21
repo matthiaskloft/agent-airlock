@@ -351,8 +351,35 @@ def parse_sheet(data: Mapping[str, Any], where: str = "sheet") -> ModelSheet:
         server=spec,
         verified_build=_str(verified, "build", f"{where} [verified_with]", empty=True),
         verified_date=_str(verified, "date", f"{where} [verified_with]", empty=True),
-        extra_files=_extra_files(data, where),
+        extra_files=_split_names(
+            _str(data, "file", where, _REPO_FILE), _extra_files(data, where), where
+        ),
     )
+
+
+def _split_names(first: str, extras: tuple[ExtraFile, ...], where: str) -> tuple[ExtraFile, ...]:
+    """Refuse further parts that are not the files llama-server will load.
+
+    The pinned build derives every part's name from the first part's: "<prefix>-%05d-of-%05d.gguf"
+    (src/llama-model-loader.cpp, llama_get_list_splits, at b13559). A part named otherwise would
+    be hashed while the server loads another file.
+    """
+    if not extras:
+        return extras
+    count = 1 + len(extras)
+    name = local_name(first)
+    suffix = f"-00001-of-{count:05d}.gguf"
+    if not name.endswith(suffix):
+        raise SheetError(f"{where}: a file in {count} parts must be named <prefix>{suffix}")
+    prefix = name[: -len(suffix)]
+    for number, extra in enumerate(extras, start=2):
+        wanted = f"{prefix}-{number:05d}-of-{count:05d}.gguf"
+        if local_name(extra.file) != wanted:
+            raise SheetError(
+                f"{where}: extra_files[{number - 1}] must be {wanted}, the name llama-server "
+                "derives from the first part"
+            )
+    return extras
 
 
 # Design decision 13: every model with a stated licence may be measured; only one whose licence
