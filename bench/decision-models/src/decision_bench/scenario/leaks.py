@@ -713,7 +713,7 @@ def build_l4(study: Study, k: int) -> Group | None:
     math_ = [p.math[wave - 1] for p in present]
     mr, mm = mean(reading), mean(math_)
     sr, sm = math.sqrt(variance(reading)), math.sqrt(variance(math_))
-    r = sum((a - mr) * (b - mm) for a, b in zip(reading, math_, strict=True)) / (
+    r = math.fsum((a - mr) * (b - mm) for a, b in zip(reading, math_, strict=True)) / (
         (len(reading) - 1) * sr * sm
     )
     seen = {(p.reading[w], p.math[w]) for p in study.pupils for w in range(3)}

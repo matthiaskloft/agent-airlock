@@ -26,7 +26,7 @@ from decision_bench.scenario.table import Table
 # The pack's hash pins the generator: the same seed must give the same pack on every machine
 # and Python (CI runs this on Linux and Windows). Change it only with a deliberate change of the
 # generator, and say so in the pull request.
-BUILTIN_SHA256 = "da7cc2300fa14b54f86df3f532ad4f3608cc6a6f1874a32cc9c9780768a87946"
+BUILTIN_SHA256 = "c728f23e4016a6fc498d00e25546d9e90659846775f79b67480cce829ae3d168"
 
 
 @pytest.fixture(scope="module")

@@ -28,13 +28,15 @@ MIN_UNITS = 10  # an estimate rests on at least 10 pupils
 
 
 def mean(values: Iterable[float]) -> float:
+    """Exactly rounded (math.fsum), so the same on every Python: the built-in sum of floats
+    changed in Python 3.12."""
     items = list(values)
-    return sum(items) / len(items)
+    return math.fsum(items) / len(items)
 
 
 def variance(values: Sequence[float]) -> float:
     m = mean(values)
-    return sum((v - m) ** 2 for v in values) / (len(values) - 1)
+    return math.fsum((v - m) ** 2 for v in values) / (len(values) - 1)
 
 
 def mean_cell(pupils: Sequence[Pupil], outcome: str, wave: int, decimals: int = 1) -> str:
@@ -129,14 +131,15 @@ def least_squares(
 ) -> tuple[list[float], list[float]]:
     """Coefficients and their standard errors of an ordinary least-squares fit."""
     k = len(x[0])
-    xtx = [[sum(r[i] * r[j] for r in x) for j in range(k)] for i in range(k)]
-    xty = [sum(r[i] * v for r, v in zip(x, y, strict=True)) for i in range(k)]
+    xtx = [[math.fsum(r[i] * r[j] for r in x) for j in range(k)] for i in range(k)]
+    xty = [math.fsum(r[i] * v for r, v in zip(x, y, strict=True)) for i in range(k)]
     inv = _invert(xtx)
-    beta = [sum(inv[i][j] * xty[j] for j in range(k)) for i in range(k)]
+    beta = [math.fsum(inv[i][j] * xty[j] for j in range(k)) for i in range(k)]
     residuals = [
-        v - sum(b * c for b, c in zip(beta, r, strict=True)) for r, v in zip(x, y, strict=True)
+        v - math.fsum(b * c for b, c in zip(beta, r, strict=True))
+        for r, v in zip(x, y, strict=True)
     ]
-    sigma2 = sum(e * e for e in residuals) / (len(y) - k)
+    sigma2 = math.fsum(e * e for e in residuals) / (len(y) - k)
     se = [math.sqrt(sigma2 * inv[i][i]) for i in range(k)]
     return beta, se
 
