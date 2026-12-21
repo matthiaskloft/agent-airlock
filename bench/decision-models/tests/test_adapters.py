@@ -71,7 +71,7 @@ def test_option_lines_and_prompt() -> None:
     assert [k for _c, k, _l in option_lines(score)] == ["0", "1", "2"]
     text = user_message("The state.", CHOICE)
     assert text.startswith("The state.\n\nQuestion: Which?\nOptions:\nA) red: warm")
-    assert text.endswith("Answer with the letter of one option only.")
+    assert text.endswith("Write only that one letter, nothing else.")
     assert grammar_for(["A", "B"]) == 'root ::= "A" | "B"'
 
 

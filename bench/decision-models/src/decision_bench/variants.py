@@ -15,6 +15,7 @@ from typing import Any
 
 from decision_bench.adapter_ordinary import (
     CODES,
+    EARLIER_INSTRUCTION,
     INSTRUCTION,
     OrdinaryAdapter,
     PromptStyle,
@@ -24,14 +25,12 @@ from decision_bench.adapter_ordinary import (
 from decision_bench.cases import CASES, KnownCase
 from decision_bench.server import RunningServer
 
-LETTER_ONLY = "Reply with the letter of one option. Write only that one letter, nothing else."
-
 STYLES: tuple[PromptStyle, ...] = (
-    PromptStyle("default"),
-    PromptStyle("letter-only", instruction=LETTER_ONLY),
-    PromptStyle("system", instruction=LETTER_ONLY, system=LETTER_ONLY),
-    PromptStyle("prefill", prefill="Answer:"),
-    PromptStyle("letter-only+prefill", instruction=LETTER_ONLY, prefill="Answer:"),
+    PromptStyle("default"),  # the letter-only instruction, also as a system message
+    PromptStyle("earlier", instruction=EARLIER_INSTRUCTION, system=None),
+    PromptStyle("letter-only, no system message", system=None),
+    PromptStyle("earlier+prefill", instruction=EARLIER_INSTRUCTION, system=None, prefill="Answer:"),
+    PromptStyle("default+prefill", prefill="Answer:"),
 )
 
 

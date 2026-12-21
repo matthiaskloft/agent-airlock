@@ -183,12 +183,14 @@ with `-lv 4`, the log level at which llama.cpp writes the library's own load mes
 default level 3 they are hidden, which is why the first laptop logs had none). To see them:
 
 ```powershell
-Select-String -Path reports\logs\*-vulkan\server-cache-on.log -Pattern "offloaded", "buffer size"
+Select-String -Path reports\logs\*-vulkan\server-cache-on.log -Pattern "buffer size"
 ```
 
-A line like `offloaded 29/29 layers to GPU` and buffer sizes for a Vulkan device show that the
-chip was used. These lines have not yet been seen on a Vulkan build (CI has no graphics chip);
-if they are missing, the use of the chip is not confirmed.
+Only a line that names the Vulkan device (for example `Vulkan0 model buffer size = ... MiB`) shows
+that model weights were put on the chip. The line `offloaded N/M layers to GPU` alone does not:
+on CI the processor-only Linux build wrote `offloaded 29/29 layers to GPU` while its buffers were
+`AMX` and `CPU_Mapped`, both in main memory. The Vulkan lines have not been seen yet (CI has no
+graphics chip); if no buffer line names Vulkan, the use of the chip is not confirmed.
 
 ## How to read a report
 

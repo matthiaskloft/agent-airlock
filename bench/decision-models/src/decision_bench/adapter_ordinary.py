@@ -28,7 +28,12 @@ from decision_bench.interface import (
 from decision_bench.server import Client
 
 CODES = string.ascii_uppercase
-INSTRUCTION = "Answer with the letter of one option only."
+# The wording, in the user message and as a system message. Chosen by validity (the share of
+# probability on the letters) on Qwen3 0.6B in CI's prompt-variant run: the earlier wording,
+# "Answer with the letter of one option only." in the user message alone, put a mean of 0.49
+# on the letters (lowest 0.00016); this one 1.000 (lowest 0.999).
+INSTRUCTION = "Reply with the letter of one option. Write only that one letter, nothing else."
+EARLIER_INSTRUCTION = "Answer with the letter of one option only."
 START_N_PROBS = 64
 # Below this share of probability on the allowed codes an answer is refused: the renormalised
 # numbers would rest on too little. The checks set it to 0 and grade the share themselves.
@@ -60,7 +65,7 @@ class PromptStyle:
 
     name: str = "default"
     instruction: str = INSTRUCTION
-    system: str | None = None  # a system message, if any
+    system: str | None = INSTRUCTION  # a system message, or None for none
     # text put after the rendered prompt, as the start of the model's answer; the code is then
     # read at the token after it (the letter after a space counts too)
     prefill: str = ""

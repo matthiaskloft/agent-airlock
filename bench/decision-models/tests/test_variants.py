@@ -35,7 +35,7 @@ def test_every_wording_is_tried_and_recorded(
         assert set(row["per_case"]) == {c.id for c in CASES}
     text = variants.render_variants(data, "m")
     assert "An investigation, not a check" in text
-    assert "| letter-only+prefill |" in text
+    assert "| earlier+prefill |" in text
 
 
 def test_a_style_reaches_the_prompt(
