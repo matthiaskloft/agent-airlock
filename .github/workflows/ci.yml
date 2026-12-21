@@ -232,7 +232,6 @@ jobs:
     env:
       LLAMA_ARCHIVE: llama-b13559-bin-ubuntu-x64.tar.gz
       LLAMA_URL: https://github.com/ggml-org/llama.cpp/releases/download/b13559/llama-b13559-bin-ubuntu-x64.tar.gz
-      OUT: ${{ runner.temp }}/candidates
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -250,6 +249,7 @@ jobs:
           echo "DECISION_BENCH_SERVER=$server" >> "$GITHUB_ENV"
       - name: check the files of the sheets
         run: |
+          OUT="$RUNNER_TEMP/candidates"
           mkdir -p "$RUNNER_TEMP/models" "$OUT"
           quants="Q8_0"
           if [ "${{ matrix.bf16 }}" = "true" ]; then quants="Q8_0 BF16"; fi
