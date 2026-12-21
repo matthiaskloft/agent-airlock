@@ -191,7 +191,9 @@ def counter_test(name: str, user: str, probe: windows_probe.Probe) -> Step:
             f"copies {probe.source} ({len(probe.data)} bytes, SHA-256 {probe.sha256}, signed"
             " by Microsoft Corporation) through standard input into a new folder"
             " /tmp/airlock-probe.<random> (mktemp -d, dd conv=excl, sha256sum must agree)",
-            f"starts: {display([WSL, '-d', name, '-u', user, '--exec', '<folder>/whoami.exe'])}",
+            f"starts, as {user}: {display(windows_probe.launch_argv(name, user, '-')[:-4])}"
+            " -I -c <the probe's wrapper, windows_probe.WRAPPER> <folder>/whoami.exe (the wrapper"
+            " starts it with execve and prints one JSON line of what happened)",
             "removes the folder (rm -rf), then writes"
             f" {windows_probe.RECORD_PATH} in {name} (dd conv=excl, then chown root:root and"
             f" chmod 0644): counter_test <result> sha256={probe.sha256}",

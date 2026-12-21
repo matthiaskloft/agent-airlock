@@ -170,6 +170,12 @@ jobs:
           uv run python .github/runner_ci.py expect - windows-selftest --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
           --image (uv run python .github/runner_ci.py image-id id)
+      - name: The launch probe in both states (interop on; switched off but not restarted; restarted)
+        if: always()
+        shell: pwsh
+        # Must say started where interop is on in the running instance and refused only after
+        # the restart; a refusal in either of the first two is the false ok this guards against.
+        run: uv run python .github/probe_states.py "$env:RUNNER_TEMP\ubuntu.tar.gz" "$env:RUNNER_TEMP\probe-states"
       - name: Other instances' traffic is untouched by the agent's rules (round 9)
         # Packets without a socket (a TCP reset, an ICMP reply) match no uid and must pass: a
         # closed localhost port refuses at once, ping answers, from inside and from Windows.

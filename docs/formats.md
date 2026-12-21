@@ -1109,7 +1109,7 @@ class Probe:
 
 @dataclass(frozen=True)
 class Launch:
-    verdict: str     # started, refused_vsock or not_run
+    verdict: str     # started, interop_live, refused_silent, refused_noexec or not_run
     reason: str; returncode: int | None; seconds: float; stderr_tail: tuple[str, ...]
 
 def load_probe(host: Host, environ: Mapping[str, str]) -> Probe | str: ...  # str: why not

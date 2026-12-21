@@ -20,19 +20,21 @@ from test_linux_install import TARGET as PROVISIONED_TARGET
 from wslprobe import (
     ADDRESSES_ARGV,
     ENVIRON,
+    INTEROP_HANDLER,
     POWERSHELL,
     PROBE_DATA,
     PROBE_PATH,
     PROBE_SHA,
     PROBE_SRC,
+    REFUSAL,
     SIGNATURE_ARGV,
     SIGNED,
     STARTED,
-    VSOCK_ERROR,
     ProbeInstance,
     Room,
     launch_argv,
     windows_side,
+    wrapper_out,
 )
 
 from agent_airlock import selftest as st
@@ -453,9 +455,10 @@ def test_windows_selftest_all_ok() -> None:
     assert notes[3] == "write attempt in /mnt/wsl: exit 0, absent"
     assert notes[4] == "the runner's marker in /mnt/wsl, as the agent user: exit 1"
     assert "binfmt_misc (information, not a check): a WSLInterop handler is enabled" in notes[5]
-    assert notes[6] == "lab-agents: launch probe: refused_vsock, exit 1 after 10 s"
-    assert notes[7].startswith("lab-agents: launch probe stderr | <3>WSL (137 - ) ERROR")
-    assert notes[8] == "lab-runner: launch probe: refused_vsock, exit 1 after 10 s"
+    assert notes[6] == "WSL version 2.6.3 (the launch probe was last confirmed on 3.0.5)"
+    assert notes[7] == "lab-agents: launch probe: refused_silent, exit 1 after 10 s"
+    assert notes[8].startswith("lab-agents: launch probe stderr | <3>WSL (137 - ) ERROR")
+    assert notes[9] == "lab-runner: launch probe: refused_silent, exit 1 after 10 s"
     assert any(
         n.startswith("listener on port 40123 in the runner instance (IPv6 on lo: yes): root")
         for n in notes
@@ -471,16 +474,23 @@ def test_the_runner_users_start_of_a_windows_program_is_attempted_too() -> None:
 
 
 def test_a_refusal_sooner_than_inits_wait_is_not_trusted() -> None:
-    from wslprobe import TIME
-
-    class Quick(ProbeInstance):
-        def start(self, user: str, path: str) -> CommandResult:
-            answer = super().start(user, path)
-            TIME[0] -= 9.5  # the same answer, but after half a second
-            return answer
-
-    statuses = run_windows(probe=Quick(interop_on=False, files=dict(installed_probe().files)))
+    quick = ok(wrapper_out(seconds=0.5))  # the same silent end, but after half a second
+    statuses = run_windows(probe=installed_probe(launch=quick))
     assert statuses["agent_no_windows_programs"] == "not_run"
+
+
+def test_a_live_interop_session_fails_even_if_this_start_timed_out() -> None:
+    """WSL_INTEROP set: interop is on in the session (init.cpp), whatever this start did."""
+    live = ok(wrapper_out(interop_env=True))
+    statuses = run_windows(probe=installed_probe(launch=live))
+    assert statuses["agent_no_windows_programs"] == "failed"
+
+
+def test_no_handler_at_all_is_a_refusal() -> None:
+    """ENOEXEC from execve with no binfmt handler for MZ: the kernel runs no Windows program."""
+    noexec = ok(wrapper_out(errno=8, handlers=[]))
+    statuses = run_windows(probe=installed_probe(launch=noexec))
+    assert statuses["agent_no_windows_programs"] == "ok"
 
 
 @pytest.mark.parametrize(
@@ -507,24 +517,38 @@ def test_the_binfmt_handler_decides_nothing() -> None:
 def test_a_started_windows_program_fails() -> None:
     statuses = run_windows(probe=installed_probe(launch=STARTED))
     assert statuses["agent_no_windows_programs"] == "failed"
-    statuses = run_windows(probe=installed_probe(launch=ok(b"")))
-    assert statuses["agent_no_windows_programs"] == "failed"
+    # It ran: exit 0 with nothing printed, or any output with exit 1, is no refusal.
+    for started in (wrapper_out(exit_code=0, seconds=0.5), wrapper_out(size=3)):
+        statuses = run_windows(probe=installed_probe(launch=ok(started)))
+        assert statuses["agent_no_windows_programs"] == "failed"
 
 
-def test_a_missing_handler_reported_in_prose_is_not_run() -> None:
-    no_handler = CommandResult(1, b"", b"execvpe(/tmp/x) failed: Exec format error\n")
-    statuses = run_windows(probe=installed_probe(launch=no_handler))
-    assert statuses["agent_no_windows_programs"] == "not_run"
+def test_prose_on_stderr_decides_nothing() -> None:
+    """WSL's messages are never read: the same facts with any stderr give the same verdict."""
+    prose = CommandResult(0, REFUSAL.stdout, b"execvpe(/tmp/x) failed: Exec format error\n")
+    statuses = run_windows(probe=installed_probe(launch=prose))
+    assert statuses["agent_no_windows_programs"] == "ok"
+    no_log = CommandResult(0, REFUSAL.stdout, b"")
+    statuses = run_windows(probe=installed_probe(launch=no_log))
+    assert statuses["agent_no_windows_programs"] == "ok"
 
 
 @pytest.mark.parametrize(
     "launch",
     [
         NOT_STARTED,  # timeout: no answer
-        fail(1),  # exit 1 without the interop error
-        CommandResult(1, b"something\n", VSOCK_ERROR.stderr),  # output: not the refusal seen
-        CommandResult(2, b"", VSOCK_ERROR.stderr),  # another exit code
-        CommandResult(1, b"", b"execvpe failed: Permission denied\n"),
+        fail(1),  # the wrapper failed
+        ok(b""),  # no report
+        ok(b"not json\n"),
+        ok(wrapper_out(raw={"interop_env": False})),  # facts missing
+        ok(wrapper_out(exit_code=2)),  # another exit code
+        ok(wrapper_out(exit_code=None)),  # killed
+        ok(wrapper_out(errno=13)),  # EACCES
+        ok(wrapper_out(errno=8)),  # ENOEXEC although WSL's handler is registered
+        ok(wrapper_out(handlers=[{**INTEROP_HANDLER, "interpreter": "/usr/bin/x"}])),
+        ok(wrapper_out(handlers=[])),  # it ran with no handler for MZ: not WSL's refusal
+        ok(wrapper_out(handlers=[{"name": "WSLInterop", "readable": False}])),
+        ok(wrapper_out(raw={"interop_env": False, "handlers": None, "exit": 1})),
     ],
 )
 def test_a_launch_that_ended_otherwise_is_not_run(launch: CommandResult) -> None:
@@ -574,7 +598,7 @@ def test_the_probe_is_removed_or_the_cleanup_fails() -> None:
     [
         (None, "not_run"),  # an instance made before the counter-test existed
         (b"garbage\n", "not_run"),
-        (f"counter_test refused_vsock sha256={PROBE_SHA}\n".encode(), "failed"),
+        (f"counter_test refused_silent sha256={PROBE_SHA}\n".encode(), "failed"),
         (f"counter_test not_run sha256={PROBE_SHA}\n".encode(), "failed"),
         # Windows updated whoami.exe since install: the earlier start stands (it cannot be
         # repeated without switching interop on again).
@@ -1114,3 +1138,15 @@ def test_an_address_without_a_listener_makes_the_windows_host_check_not_run() ->
     assert statuses["agent_no_windows_host"] == "not_run"
     assert "203.0.113.7" in reasons["agent_no_windows_host"]
     assert all(m.closed for m in room.listeners.values())
+
+
+def test_a_newer_wsl_than_the_probe_was_confirmed_on_is_noted() -> None:
+    """The probe's facts still decide; the owner sees that its reasoning is unconfirmed here."""
+
+    def newer(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return ok(u16("WSL-Version: 9.1.0\r\n")) if argv == ("wsl.exe", "--version") else None
+
+    notes: list[str] = []
+    statuses = run_windows(newer, notes=notes)
+    assert statuses["agent_no_windows_programs"] == "ok"
+    assert any("9.1.0: newer than 3.0.5" in n for n in notes)

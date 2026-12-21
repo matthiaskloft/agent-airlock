@@ -1,0 +1,73 @@
+{
+  "repo": "microsoft/WSL",
+  "branch": "master",
+  "confirmed_commit": "36f874dfc8f52c4f9c95875a6e09f0f6bd5e7d3c",
+  "confirmed_wsl_version": "3.0.5",
+  "constructs": [
+    {
+      "file": "src/linux/init/binfmt.h",
+      "kind": "line",
+      "text": "#define BINFMT_INTEROP_REGISTRATION_STRING_VM(Name) \":\" Name \":M::MZ::\" LX_INIT_PATH \":FP\"",
+      "means": "WSL's handler: magic MZ at offset 0, interpreter /init (the wrapper's handler facts)"
+    },
+    {
+      "file": "src/linux/init/main.cpp",
+      "kind": "line",
+      "text": "if (WriteToFile(BINFMT_PATH \"/register\", BINFMT_REGISTER_STRING) < 0)",
+      "means": "mini_init registers the handler for the whole VM, whatever wsl.conf says, so execve of a Windows program runs /init"
+    },
+    {
+      "file": "src/linux/init/binfmt.cpp",
+      "kind": "line",
+      "text": "#define ACCEPT_TIMEOUT (10 * 1000)",
+      "means": "/init waits 10 s for Windows to connect back (MIN_REFUSAL_SECONDS = 9)"
+    },
+    {
+      "file": "src/linux/init/binfmt.cpp",
+      "kind": "block",
+      "start": "int CreateNtProcessUtilityVm(int Argc, char* Argv[])",
+      "means": "how /init starts a Windows program: connect to an interop server, send the request, wait ACCEPT_TIMEOUT, exit 1 on failure",
+      "sha256": "871370a05871bde693d65390f95e4671cc311db91eec88850795c2c0d8415697"
+    },
+    {
+      "file": "src/linux/init/util.cpp",
+      "kind": "block",
+      "start": "int UtilAcceptVsock(int SocketFd, sockaddr_vm SocketAddress, int Timeout, int SocketFlags)",
+      "means": "the wait ends after the timeout with ETIMEDOUT (and the log line shown to the owner)",
+      "sha256": "af63d07276c971733be85f625649d34f2026db881a23743afd2ec557f35a94fe"
+    },
+    {
+      "file": "src/linux/init/util.cpp",
+      "kind": "block",
+      "start": "wil::unique_fd UtilConnectToInteropServer(std::optional<pid_t> Pid)",
+      "means": "/init finds an interop server through WSL_INTEROP or up the parent processes, so WSL_INTEROP's absence alone proves nothing",
+      "sha256": "9cb677935d00209fbc4352ccc0528b0b8b2a363897d9de51d57c1789a94d76d3"
+    },
+    {
+      "file": "src/linux/init/config.cpp",
+      "kind": "line",
+      "text": "if (UtilIsUtilityVm() && Config.InteropEnabled)",
+      "means": "an instance's /init opens its channel to Windows only with interop on in wsl.conf"
+    },
+    {
+      "file": "src/linux/init/config.cpp",
+      "kind": "block",
+      "start": "case LxInitMessageCreateProcessUtilityVm:",
+      "end": "break;",
+      "means": "without that channel a start request is dropped without an answer: the silent end after the wait",
+      "sha256": "d572f0f0bc5e2501f7648a1db5c92e2ed22535305a2b3b2515ab5fe6cebdf8ce"
+    },
+    {
+      "file": "src/linux/init/init.cpp",
+      "kind": "line",
+      "text": "InteropEnabled = WI_IsFlagSet(CreateProcess.Flags, LxInitCreateProcessFlagsInteropEnabled) && Config.InteropEnabled;",
+      "means": "a session gets its own interop server only with interop on"
+    },
+    {
+      "file": "src/linux/init/init.cpp",
+      "kind": "line",
+      "text": "Result = Parsed.Environment.AddVariableNoThrow(WSL_INTEROP_ENV, InteropServer.Path());",
+      "means": "WSL_INTEROP is set in a session only then: present means interop is live (INTEROP_LIVE)"
+    }
+  ]
+}

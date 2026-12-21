@@ -120,7 +120,7 @@ is still on (a new instance starts with the image's defaults; `wsl.conf` applies
 next start). Install starts the launch probe there as the agent user, exactly as the self-test
 does later (see section 5), and expects it to start. It writes the result to
 `/etc/agent-airlock-probe` in the agent instance (`dd conv=excl`, root's, readable by all):
-`counter_test <started|refused_vsock|not_run> sha256=<probe's SHA-256>`,
+`counter_test <started|interop_live|refused_silent|refused_noexec|not_run> sha256=<probe's SHA-256>`,
 then sets it to `root:root 0644` explicitly.
 The step never stops install, whatever it finds, so the instance is locked down exactly as
 before: `wsl.conf` and the restart follow. Without a verified probe (section 5) install is
@@ -408,28 +408,43 @@ signature (embedded or catalog) is `Valid` and from Microsoft Corporation, check
 both reads must agree. `SystemRoot` must be a plain `X:\folder`. The bytes reach the agent
 instance only through standard input, no drive is mounted for it: as root, `mktemp -d
 /tmp/airlock-probe.XXXXXXXXXX`, `dd of=<folder>/whoami.exe conv=excl`, `chmod 0755` on folder
-and file, and `sha256sum` must show the same SHA-256. The agent user then starts it with
-`wsl.exe -d <agent> -u <agent user> --exec <folder>/whoami.exe` (120 s at most; no `env` in
-between, because glibc's `execvp` would run a file without a binfmt handler as a shell
-script). Last, root removes the folder.
+and file, and `sha256sum` must show the same SHA-256. Then a fixed wrapper is started as the
+agent user, `wsl.exe -d <agent> -u <agent user> --exec /usr/bin/env PATH=<fixed> python3 -I -c
+<windows_probe.WRAPPER> <folder>/whoami.exe` (120 s at most). The wrapper starts the probe itself
+with `execve` (no shell, no `PATH` search) and prints one JSON line of facts: whether
+`WSL_INTEROP` is set in the session; the `binfmt_misc` handlers for `MZ`; and either the errno of
+a failed `execve`, or the probe's exit status, the bytes it printed and the seconds from fork to
+exit. Last, root removes the folder.
 
-How a launch is judged, from what real WSL 2 showed (WSL 3.0.5, kernel 6.18):
+How a launch is judged. Only those facts decide: no message of WSL's is read (its log record is
+shown to the owner as a note). Why each fact means what it does comes from WSL's own source
+(`github.com/microsoft/WSL`, `src/linux/init`, read at `36f874d`; `.github/wsl_source.json`
+names each construct, and a weekly job reports when one changes):
 
-- **refused, interop off** (observed): exit 1, nothing on standard output, and on standard
-  error `<3>WSL (<pid> - ) ERROR: UtilAcceptVsock:<line>: accept4 failed 110`. The kernel's
-  `WSLInterop` handler is still enabled, so WSL's `/init` runs as the interpreter and waits
-  for the Windows side, which never connects (110 is ETIMEDOUT); it took 10 s. Only this exact
-  form counts, and only if it took at least 5 s: a refusal sooner than `/init`'s wait was never
-  observed and is `not_run`.
-- The whole standard error must be that one record. It is a log record of WSL's own `/init`
-  (ASCII, never translated, not `wsl.exe`'s UTF-16 output), read only for its fixed shape and
-  the errno 110 in it. A kernel with no handler at all would fail with ENOEXEC, which WSL
-  reports only as prose (`Exec format error`) that depends on the language: it is not read,
-  and such a launch is `not_run`.
-- **started**: exit 0; `whoami.exe` prints `<machine>\<user>` (observed in the counter-test:
-  1 s).
-- anything else, a timeout or stall included, and `Exec format error` with any exit code:
-  `not_run`. Only the two outcomes above were observed on real WSL.
+- `mini_init` registers the `WSLInterop` handler (interpreter `/init`, magic `MZ`) once for the
+  whole VM, whatever an instance's `wsl.conf` says, so `execve` of a Windows program runs
+  `/init`. `/init` sends the start request to an interop server and waits 10 s for Windows to
+  connect back; then it exits 1. An instance's `/init` opens its channel to Windows only with
+  interop on in `wsl.conf` (read at the instance's start), and without it drops a start request
+  without an answer. A session gets `WSL_INTEROP` only with interop on.
+- **refused_silent**: the only enabled handler for `MZ` is WSL's (`/init`), `WSL_INTEROP` is
+  absent, and the probe ended with exit 1, printed nothing, after at least 9 s (`/init`'s wait).
+  `WSL_INTEROP`'s absence alone proves nothing: `/init` also finds a server up the parent
+  processes. The silent end after the wait is the evidence that Windows never answered.
+- **refused_noexec**: `execve` gave ENOEXEC and no handler for `MZ` is enabled: the kernel runs
+  no Windows program at all.
+- **started**: the probe exited 0 or printed anything (`whoami.exe` prints `<machine>\<user>`;
+  observed in the counter-test: 1 s). **interop_live**: `WSL_INTEROP` is set, even if this start
+  timed out. Both fail the check.
+- anything else, a timeout, another errno or handler, a silent end sooner than 9 s, or a wrapper
+  that does not report included: `not_run`.
+
+The live test in CI (`.github/probe_states.py`, the Windows job) runs the same probe in a
+throwaway instance in three states: interop on; `wsl.conf` switching it off but the instance not
+restarted; and after the restart. It must say `started` (or `interop_live`) in the first two and
+`refused_silent` only in the third. Install itself restarts the agent instance right after
+writing `wsl.conf` (`wsl --terminate`), so the second state arises only from a hand edit.
+The self-test notes the WSL version against the one the probe was last confirmed on (`3.0.5`).
 
 Before the checks the self-test prints `info` lines, which are not checks: the agent
 instance's mounts that are not on the allow-list, the drive script's answer, the `/mnt/wsl`
@@ -653,6 +668,13 @@ Not tested:
 - Upgrading the kit in place (refused today).
 
 Known limits:
+
+- The launch probe's refusal is the silent end after `/init`'s 10 s wait. Two cases would end
+  the same way although a Windows program could start: interop on in `/init` while a session's
+  own interop flag is off, and a Windows side that takes longer than 10 s to start the program.
+  The counter-test at install (interop on: `started`) and the live test in CI are the checks
+  against that. On a WSL newer than the one the probe was confirmed on, the self-test says so in
+  a note; the weekly `wsl-drift` job reports changes to the WSL code the reasoning rests on.
 
 - The agent instance's closing of WSL's channels (section 4) holds only while no root undoes
   it: root in **any** WSL instance (the runner's, the owner's own distributions) can delete the

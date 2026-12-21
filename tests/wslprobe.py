@@ -5,6 +5,7 @@ and the probe's part of one instance. Invented data only."""
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 from dataclasses import dataclass, field
 
@@ -24,16 +25,49 @@ PROBE_SHA = hashlib.sha256(PROBE_DATA).hexdigest()
 SIGNED = ok(b"Valid|CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, C=US\r\n")
 FOLDER = "/tmp/airlock-probe.AbCdEfGhIj"
 PROBE_PATH = f"{FOLDER}/{wp.PROBE_NAME}"
-# Observed with interop off: exit 1, nothing on stdout, this on stderr.
-VSOCK_ERROR = CommandResult(
-    1, b"", b"<3>WSL (137 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\n"
-)
-STARTED = ok(b"lab-pc\\alice\r\n")
+# WSL's handler as mini_init registers it, as /proc/sys/fs/binfmt_misc/WSLInterop shows it.
+INTEROP_HANDLER = {
+    "name": "WSLInterop",
+    "readable": True,
+    "enabled": True,
+    "interpreter": "/init",
+    "flags": "PF",
+    "magic": "4d5a",
+}
+
+
+def wrapper_out(
+    *,
+    interop_env: bool = False,
+    handlers: list[dict[str, object]] | None = None,
+    exit_code: int | None = 1,
+    size: int = 0,
+    named: bool = False,
+    seconds: float = 10.031,
+    errno: int | None = None,
+    raw: dict[str, object] | None = None,
+) -> bytes:
+    """What the probe's wrapper (windows_probe.WRAPPER) prints: one JSON line."""
+    if raw is not None:
+        return json.dumps(raw).encode() + b"\n"
+    found: dict[str, object] = {
+        "interop_env": interop_env,
+        "handlers": [INTEROP_HANDLER] if handlers is None else handlers,
+    }
+    if errno is not None:
+        found["exec_errno"] = errno
+    else:
+        found.update(exit=exit_code, stdout_bytes=size, named=named, seconds=seconds)
+    return json.dumps(found, sort_keys=True).encode() + b"\n"
+
+
+# Interop off: /init runs, waits 10 s for Windows, ends with exit 1, and logs this on stderr
+# (shown to the owner, never judged).
+VSOCK_LOG = b"<3>WSL (137 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\n"
+REFUSAL = CommandResult(0, wrapper_out(), VSOCK_LOG)
+# Interop on: whoami.exe prints `<machine>\\<user>` and exits 0; WSL_INTEROP is set.
+STARTED = ok(wrapper_out(interop_env=True, exit_code=0, size=14, named=True, seconds=0.84))
 SIGNATURE_ARGV = tuple(wp.signature_argv(POWERSHELL, PROBE_SRC))
-# How long a launch takes, as observed: a start 1 s, the refusal 10 s (/init's wait for the
-# Windows side). The kit's clock follows the simulated launches.
-TIME = [0.0]
-wp.CLOCK = lambda: TIME[0]
 
 
 @dataclass
@@ -102,13 +136,10 @@ class ProbeInstance:
     def start(self, user: str, path: str) -> CommandResult:
         self.log.append((user, ("launch", path)))
         if self.launch is not None:
-            answer = self.launch
-        elif self.files.get(path) != PROBE_DATA:
-            answer = CommandResult(1, b"", b"execvpe failed: No such file or directory\n")
-        else:
-            answer = STARTED if self.interop_on else VSOCK_ERROR
-        TIME[0] += 10.0 if answer == VSOCK_ERROR else 1.0
-        return answer
+            return self.launch
+        if self.files.get(path) != PROBE_DATA:
+            return ok(wrapper_out(errno=2))  # ENOENT
+        return STARTED if self.interop_on else REFUSAL
 
 
 # The Windows host's IPv4 addresses (Get-NetIPAddress): its address in WSL's network, a public
@@ -127,9 +158,10 @@ def windows_side(argv: tuple[str, ...], _stdin: bytes | None) -> CommandResult |
 
 
 def launch_argv(argv: tuple[str, ...]) -> tuple[str, str, str] | None:
-    """(instance, user, path) of a launch: wsl.exe --exec <file>, with no env in between."""
-    if len(argv) == 7 and argv[:2] == ("wsl.exe", "-d") and argv[3] == "-u" and argv[5] == "--exec":
-        return argv[2], argv[4], argv[6]
+    """(instance, user, path) of a launch: the probe's wrapper, started as the user."""
+    if len(argv) == 13 and argv[8:12] == ("python3", "-I", "-c", wp.WRAPPER):
+        assert tuple(wp.launch_argv(argv[2], argv[4], argv[12])) == argv
+        return argv[2], argv[4], argv[12]
     return None
 
 

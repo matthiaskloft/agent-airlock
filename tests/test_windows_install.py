@@ -17,9 +17,9 @@ from wslprobe import (
     PROBE_PATH,
     PROBE_SHA,
     PROBE_SRC,
+    REFUSAL,
     SIGNATURE_ARGV,
     SIGNED,
-    VSOCK_ERROR,
     ProbeInstance,
     Room,
     launch_argv,
@@ -363,7 +363,10 @@ def test_dry_run_prints_every_step_in_order_and_changes_nothing() -> None:
     # The counter-test is an action of install, described rather than shown as commands.
     commands = [c for c in WINDOWS_STEPS[1:] if not is_counter(c)]
     assert any(line.startswith("step 7: counter-test: start whoami.exe as alice") for line in lines)
-    assert any(line.startswith("  starts: wsl.exe -d lab-agents -u alice --exec") for line in lines)
+    assert any(
+        line.startswith("  starts, as alice: wsl.exe -d lab-agents -u alice --exec")
+        for line in lines
+    )
     assert any(
         line.startswith(f"checked: {PROBE_SRC} is a Windows program signed") for line in lines
     )
@@ -680,7 +683,7 @@ def test_commands_are_lists_and_no_shell_is_used() -> None:
             continue  # the probe's signature, read by PowerShell (a fixed script of the kit)
         assert argv[0] == "wsl.exe"
         if launch_argv(argv) is not None:
-            assert argv[6] == PROBE_PATH  # the counter-test: the probe itself, no env, no shell
+            assert argv[12] == PROBE_PATH  # the counter-test: the wrapper starts the probe itself
             continue
         if argv[3:] == ("--exec", "/usr/bin/id", "-u"):
             continue  # doctor: who a plain session runs as (no -u on purpose)
@@ -835,7 +838,7 @@ def test_counter_test_starts_the_probe_before_lockdown_and_records_it() -> None:
 
 def test_a_counter_test_that_does_not_start_never_stops_install() -> None:
     world = World()
-    world.new_instance = _with_probe(world, ProbeInstance(launch=VSOCK_ERROR))  # type: ignore[method-assign]
+    world.new_instance = _with_probe(world, ProbeInstance(launch=REFUSAL))  # type: ignore[method-assign]
     host = make(world)
     code, lines, _ = run_install(host, apply=True)
     assert code == 0, lines
@@ -844,7 +847,7 @@ def test_a_counter_test_that_does_not_start_never_stops_install() -> None:
         AGENT_U, boot_command=agent_room.BOOT_PATH
     )  # locked down as before
     record = world.probes[AGENT_D].files[wp.RECORD_PATH]
-    assert record == f"counter_test refused_vsock sha256={PROBE_SHA}\n".encode()
+    assert record == f"counter_test refused_silent sha256={PROBE_SHA}\n".encode()
     statuses = agent_results(world, host)
     assert statuses["agent_programs_counter_test"] == "failed"  # a refusal proved nothing
 

@@ -528,6 +528,25 @@ def mounts_note(host: Host, name: str, user: str) -> str:
     return "mounts not on the list: " + ("; ".join(found) if found else "none")
 
 
+def wsl_version_note(host: Host) -> str:
+    """The WSL version here against the one the launch probe was last confirmed on (a note: the
+    probe's facts still decide; on a newer WSL its reasoning has not been checked again)."""
+    from agent_airlock.hosts.windows_install import parse_wsl_version
+
+    confirmed = "{}.{}.{}".format(*windows_probe.CONFIRMED_WSL)
+    done = host.run(["wsl.exe", "--version"])
+    found = parse_wsl_version(done.stdout) if done.returncode == 0 else None
+    if found is None:
+        return f"WSL version: cannot be read (the launch probe was confirmed on {confirmed})"
+    here = "{}.{}.{}".format(*found)
+    if found > windows_probe.CONFIRMED_WSL:
+        return (
+            f"WSL version {here}: newer than {confirmed}, on which the launch probe was last"
+            " confirmed; its reasoning has not been checked on this version yet"
+        )
+    return f"WSL version {here} (the launch probe was last confirmed on {confirmed})"
+
+
 def binfmt_note(host: Host, name: str, user: str) -> str:
     """The kernel's WSLInterop binfmt_misc handler, for information only: it is kernel-wide
     and stays enabled with interop off (observed), so it decides nothing."""
@@ -559,6 +578,7 @@ def programs_checks(
     install showed that the same probe starts where interop is on, and the probe is gone."""
     check, counter, cleanup = AGENT_NAMES[2], AGENT_NAMES[3], AGENT_NAMES[4]
     note(binfmt_note(host, name, user))
+    note(wsl_version_note(host))
     probe = windows_probe.load_probe(host, environ)
     if isinstance(probe, str):
         reason = "no verified probe: " + probe
@@ -589,8 +609,8 @@ def launch_check(
     note(f"{name}: " + windows_probe.describe(found))
     for line in found.stderr_tail:
         note(f"{name}: launch probe stderr | {line}")
-    if found.verdict == windows_probe.STARTED:
-        main = failed(check, f"{who} started a Windows program: " + found.reason)
+    if found.verdict in windows_probe.FAILED:
+        main = failed(check, f"{who} can start Windows programs: " + found.reason)
     elif found.verdict in windows_probe.REFUSED:
         main = ok(check, f"{who}'s start of whoami.exe is refused: " + found.reason)
     else:
