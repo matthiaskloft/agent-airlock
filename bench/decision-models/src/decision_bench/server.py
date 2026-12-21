@@ -61,6 +61,9 @@ class Endpoint:
         return "Unix socket" if self.socket_path is not None else "127.0.0.1 (TCP)"
 
 
+LOG_VERBOSITY = 4
+
+
 def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endpoint) -> list[str]:
     argv = [
         *command,
@@ -80,6 +83,11 @@ def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endp
         "--offline",
         "--no-webui",
         "--metrics",
+        # llama.cpp writes the library's own messages (among them "offloaded N/M layers to
+        # GPU" and the buffer size per device) at its trace level 4; the default 3 hides them
+        # (common/log.cpp maps the library's INFO to TRACE). Only for the person reading the log.
+        "-lv",
+        str(LOG_VERBOSITY),
     ]
     if settings.gpu_layers is not None:
         argv += ["-ngl", str(settings.gpu_layers)]

@@ -55,6 +55,21 @@ class CodeTokens:
 
 
 @dataclass(frozen=True)
+class PromptStyle:
+    """How adapter b words the request. The default is the one the checks use."""
+
+    name: str = "default"
+    instruction: str = INSTRUCTION
+    system: str | None = None  # a system message, if any
+    # text put after the rendered prompt, as the start of the model's answer; the code is then
+    # read at the token after it (the letter after a space counts too)
+    prefill: str = ""
+
+
+DEFAULT_STYLE = PromptStyle()
+
+
+@dataclass(frozen=True)
 class Scoring:
     grammar: bool = False
     cache_prompt: bool = False
@@ -86,10 +101,10 @@ def option_lines(question: Question) -> list[tuple[str, str, str]]:
     return [(CODES[i], key, f"{CODES[i]}) {text}") for i, (key, text) in enumerate(labels)]
 
 
-def user_message(state: str, question: Question) -> str:
+def user_message(state: str, question: Question, style: PromptStyle = DEFAULT_STYLE) -> str:
     lines = [state, "", f"Question: {question.instructions}", "Options:"]
     lines += [line for _code, _key, line in option_lines(question)]
-    lines += ["", INSTRUCTION]
+    lines += ["", style.instruction]
     return "\n".join(lines)
 
 
@@ -135,7 +150,9 @@ class OrdinaryAdapter:
         seed: int = 42,
         default: Scoring | None = None,
         min_validity: float = MIN_VALIDITY,
+        style: PromptStyle = DEFAULT_STYLE,
     ) -> None:
+        self.style = style
         self.client = client
         self.min_validity = min_validity
         self.n_vocab = n_vocab
@@ -160,17 +177,18 @@ class OrdinaryAdapter:
         return self._tokens[code]
 
     def render(self, state: str, question: Question, *, thinking: bool = False) -> str:
+        messages = []
+        if self.style.system is not None:
+            messages.append({"role": "system", "content": self.style.system})
+        messages.append({"role": "user", "content": user_message(state, question, self.style)})
         data = self.client.post(
             "/apply-template",
-            {
-                "messages": [{"role": "user", "content": user_message(state, question)}],
-                "chat_template_kwargs": {"enable_thinking": thinking},
-            },
+            {"messages": messages, "chat_template_kwargs": {"enable_thinking": thinking}},
         )
         prompt = data.get("prompt") if isinstance(data, dict) else None
         if not isinstance(prompt, str) or not prompt:
             raise ProtocolError("/apply-template: no prompt in the answer")
-        return prompt
+        return prompt + self.style.prefill
 
     def token_probs(
         self,

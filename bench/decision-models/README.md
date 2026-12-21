@@ -8,7 +8,7 @@ gives answers the review tool can read correctly, under one pinned build of `lla
 The tool never downloads anything. You download the program and the model files yourself, from
 the addresses this guide gives, and check their hashes. Then one command starts the server for one
 model file, runs the checks, stops the server and writes a report. (`uv` itself, on the first
-`uv run` in this folder, downloads the tool's few Python packages, and a Python if none fits; see
+`python -m uv run` in this folder, downloads the tool's few Python packages, and a Python if none fits; see
 `pyproject.toml` and `uv.lock`. After that it works offline.)
 
 ## What a run shows, and what it does not
@@ -41,7 +41,9 @@ and report it.
 ## On the Windows laptop: step by step
 
 You need `uv` (as for the rest of the kit) and about 6 GB of free disk space for the first three
-models. Nothing is installed: you unpack two zip files into a folder of your choice.
+models. The commands below call it as `python -m uv`, which works when `uv` was installed with
+Python's `pip` and is not on the PATH (as on the laptop). Where a plain `uv` command works, it is
+the same: drop `python -m`. Nothing is installed: you unpack two zip files into a folder of your choice.
 
 Run every command of this guide in this folder (`bench\decision-models` of the repository), for
 example after:
@@ -63,17 +65,17 @@ Two archives of release **b13559** (commit `6a72ead8115d17ffe8d37bd32d49cd113554
 The tool prints the same list, with the full download addresses:
 
 ```powershell
-uv run decision-bench fetch --dry-run --runtime-assets
+python -m uv run decision-bench fetch --dry-run --runtime-assets
 ```
 
 Check each archive before unpacking it (the tool compares size and SHA-256 with the list):
 
 ```powershell
-uv run decision-bench verify-runtime --archive "$HOME\Downloads\llama-b13559-bin-win-vulkan-x64.zip"
+python -m uv run decision-bench verify-runtime --archive "$HOME\Downloads\llama-b13559-bin-win-vulkan-x64.zip"
 ```
 
 ```powershell
-uv run decision-bench verify-runtime --archive "$HOME\Downloads\llama-b13559-bin-win-cpu-x64.zip"
+python -m uv run decision-bench verify-runtime --archive "$HOME\Downloads\llama-b13559-bin-win-cpu-x64.zip"
 ```
 
 Unpack them into two separate folders, for example `llama-vulkan` and `llama-cpu`. Each holds a
@@ -102,14 +104,14 @@ The licences were read from the licence texts of the source models (`vllm-sr/d3-
 Print the commit-pinned address, the size and the hash of one model:
 
 ```powershell
-uv run decision-bench fetch --dry-run --sheet sheets\vllm-d3-edge-Q8_0.toml
+python -m uv run decision-bench fetch --dry-run --sheet sheets\vllm-d3-edge-Q8_0.toml
 ```
 
 Open the printed address in the browser to download the file, put it in a folder for models (for
 example `models`), then check it:
 
 ```powershell
-uv run decision-bench verify-file --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf
+python -m uv run decision-bench verify-file --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf
 ```
 
 `OK` means the file is exactly the one the sheet names. `REFUSED` names the reason (for example
@@ -122,13 +124,13 @@ One run per model and backend; each takes a few minutes for these small models.
 On the graphics chip (all layers on the chip):
 
 ```powershell
-uv run decision-bench check --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf --gpu-layers 99 --label vulkan
+python -m uv run decision-bench check --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf --gpu-layers 99 --label vulkan
 ```
 
 On the processor alone:
 
 ```powershell
-uv run decision-bench check --server llama-cpu\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf --gpu-layers 0 --label cpu
+python -m uv run decision-bench check --server llama-cpu\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file models\vllm-d3-edge-Q8_0.gguf --gpu-layers 0 --label cpu
 ```
 
 Then the same two commands for `vllm-d3-edge-BF16` and `qwen3-0.6b-Q8_0` (change the sheet and
@@ -158,7 +160,7 @@ $bf16 = (Get-ChildItem reports\*-vllm-d3-edge-BF16-cpu.json | Sort-Object Name |
 ```
 
 ```powershell
-uv run decision-bench compare --mode quant $quant $bf16
+python -m uv run decision-bench compare --mode quant $quant $bf16
 ```
 
 Graphics chip against processor, same file (first the chip, then the processor):
@@ -168,23 +170,31 @@ $chip = (Get-ChildItem reports\*-vllm-d3-edge-Q8_0-vulkan.json | Sort-Object Nam
 ```
 
 ```powershell
-uv run decision-bench compare --mode backend $chip $quant
+python -m uv run decision-bench compare --mode backend $chip $quant
 ```
 
 The backend comparison is refused unless the first run is shown to use the graphics chip (the
 pinned Vulkan program and `--gpu-layers` above 0) and the second the processor (the pinned
-processor program, or `--gpu-layers 0`). Either is refused if any of its own checks failed. How
-many layers the server really put on the chip is only in its log; to see it:
+processor program, or `--gpu-layers 0`). Either is refused if any of its own checks failed.
+Comparisons are written to `reports\comparisons\`, so they are never mistaken for check results.
+
+How many layers the server really put on the chip is only in its log. The tool starts the server
+with `-lv 4`, the log level at which llama.cpp writes the library's own load messages (at the
+default level 3 they are hidden, which is why the first laptop logs had none). To see them:
 
 ```powershell
-Select-String -Path reports\logs\*-vulkan\server-cache-on.log -Pattern "offloaded"
+Select-String -Path reports\logs\*-vulkan\server-cache-on.log -Pattern "offloaded", "buffer size"
 ```
+
+A line like `offloaded 29/29 layers to GPU` and buffer sizes for a Vulkan device show that the
+chip was used. These lines have not yet been seen on a Vulkan build (CI has no graphics chip);
+if they are missing, the use of the chip is not confirmed.
 
 ## How to read a report
 
 Each run writes two files into `reports\`: a Markdown file to read and a JSON file with the same
 facts (the comparison command reads the JSON), and the two server logs into its own folder under
-`reports\logs\`. The report starts with one line:
+`reports\logs\` (the folder has the same name as the report). The report starts with one line:
 
 - **PASS**: every check that applies passed.
 - **LOOK**: nothing failed, but some numbers need your look; the report says which and why.
@@ -229,11 +239,11 @@ not apply, so a PASS never hides what was not tested.
 ## For developers
 
 ```powershell
-uv sync --locked
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy
-uv run pytest -q -m "not needs_llama"
+python -m uv sync --locked
+python -m uv run ruff check .
+python -m uv run ruff format --check .
+python -m uv run mypy
+python -m uv run pytest -q -m "not needs_llama"
 ```
 
 The unit tests use a fake server (`tests/fake_llama_server.py`) on every platform. The product

@@ -7,16 +7,15 @@ was used wrongly.
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
-import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from decision_bench import report
-from decision_bench.checks import Settings, run_checks
+from decision_bench import report, variants
+from decision_bench.checks import Settings, run_checks, run_stem, server_settings
 from decision_bench.compare import CompareError, compare_runs
+from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import (
     SheetError,
     VerifyError,
@@ -119,13 +118,6 @@ def cmd_server_hash(args: argparse.Namespace) -> int:
     return 0
 
 
-def _stem(name: str, label: str) -> str:
-    """A report name that a second run on the same day does not overwrite."""
-    now = dt.datetime.now().strftime("%Y-%m-%d-%H%M%S")
-    text = f"{now}-{name}" + (f"-{label}" if label else "")
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", text)
-
-
 def cmd_check(args: argparse.Namespace) -> int:
     sheet = load_sheet(args.sheet)
     runtime = load_runtime(args.runtime)
@@ -138,12 +130,13 @@ def cmd_check(args: argparse.Namespace) -> int:
         gpu_layers=args.gpu_layers,
         threads=args.threads,
         label=args.label,
+        run_name=run_stem(sheet.name, args.label),
         use_socket=False if args.tcp else None,
     )
     _say(f"Checking {sheet.name}; this starts llama-server twice and stops it each time.")
     result = run_checks(settings)
     data = result.to_json()
-    md, js = report.write(args.out, _stem(sheet.name, args.label), report.render_check(data), data)
+    md, js = report.write(args.out, settings.run_name, report.render_check(data), data)
     _say(f"Result: {report.WORD[result.overall]}")
     _say(f"Report: {md}")
     _say(f"Data:   {js}")
@@ -161,12 +154,58 @@ def cmd_compare(args: argparse.Namespace) -> int:
     except CompareError as err:
         _say(f"REFUSED: {err}")
         return 1
-    stem = _stem(f"compare-{args.mode}", args.first.stem)
-    md, js = report.write(args.out, stem, report.render_compare(cmp), cmp)
+    # comparisons go to their own folder, so they are never taken for check results
+    first = a["facts"]["sheet"]["name"] + (
+        f"-{a['facts']['label']}" if a["facts"].get("label") else ""
+    )
+    stem = run_stem(f"compare-{args.mode}", first)
+    md, js = report.write(args.out / "comparisons", stem, report.render_compare(cmp), cmp)
     _say(f"Result: {report.WORD[cmp['status']]}")
     _say(f"Report: {md}")
     _say(f"Data:   {js}")
     return EXIT[cmp["status"]]
+
+
+def cmd_prompt_variants(args: argparse.Namespace) -> int:
+    sheet = load_sheet(args.sheet)
+    runtime = load_runtime(args.runtime)
+    if sheet.kind != "ordinary":
+        _say("REFUSED: prompt variants are for ordinary models (adapter b) only")
+        return 1
+    try:
+        verify_model_file(sheet, args.file, runtime)
+    except VerifyError as err:
+        _say(f"REFUSED ({err.code}): {err}")
+        return 1
+    stem = run_stem(f"prompt-variants-{sheet.name}")
+    settings = Settings(
+        command=[str(args.server)],
+        sheet=sheet,
+        runtime=runtime,
+        model=args.file,
+        out_dir=args.out,
+        gpu_layers=args.gpu_layers,
+        use_socket=False if args.tcp else None,
+    )
+    _say(f"Trying {len(variants.STYLES)} wordings on {sheet.name}; this starts llama-server once.")
+    try:
+        with running_server(
+            settings.command,
+            server_settings(settings, cache_prompt=False),
+            args.out / "logs" / stem / "server.log",
+            use_socket=settings.use_socket,
+        ) as server:
+            data = variants.run_variants(server)
+    except ServerError as err:
+        _say(f"FAILED: {err}")
+        return 1
+    data["sheet"] = sheet.name
+    md, js = report.write(
+        args.out / "investigations", stem, variants.render_variants(data, sheet.name), data
+    )
+    _say(f"Report: {md}")
+    _say(f"Data:   {js}")
+    return 0
 
 
 def parser() -> argparse.ArgumentParser:
@@ -223,6 +262,18 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--label", default="", help="a short word for the report's name")
     c.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
     c.set_defaults(func=cmd_check)
+
+    pv = sub.add_parser(
+        "prompt-variants",
+        help="adapter b under several wordings: validity and known answers (an investigation)",
+    )
+    pv.add_argument("--server", type=Path, required=True, help="the llama-server program")
+    pv.add_argument("--sheet", type=Path, required=True)
+    pv.add_argument("--file", type=Path, required=True, help="the model file")
+    pv.add_argument("--out", type=Path, default=Path("reports"))
+    pv.add_argument("--gpu-layers", type=int, default=None)
+    pv.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
+    pv.set_defaults(func=cmd_prompt_variants)
 
     m = sub.add_parser("compare", help="compare two check results")
     m.add_argument(

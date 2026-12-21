@@ -193,6 +193,7 @@ class Settings:
     threads: int | None = None
     seed: int = 42
     label: str = ""
+    run_name: str = ""  # names the log folder; the command line uses it for the report too
     use_socket: bool | None = None
     start_timeout: float = 300.0
     cases: tuple[KnownCase, ...] = CASES
@@ -696,6 +697,13 @@ def _attempt(
     return result
 
 
+def run_stem(name: str, label: str = "") -> str:
+    """A name for one run's files, by local time to the second, safe as a file name."""
+    now = dt.datetime.now().strftime("%Y-%m-%d-%H%M%S")
+    text = f"{now}-{name}" + (f"-{label}" if label else "")
+    return "".join(c if c.isalnum() or c in "._-" else "-" for c in text)
+
+
 def backend_facts(s: Settings, identity: dict[str, Any]) -> dict[str, Any]:
     """Where the model runs, as far as it is shown.
 
@@ -803,7 +811,7 @@ def run_checks(s: Settings) -> RunResult:
     )
 
     # one folder per run, so a second run on the same day keeps the first run's logs
-    run_name = f"{started:%Y-%m-%d-%H%M%S}-{sheet.name}" + (f"-{s.label}" if s.label else "")
+    run_name = s.run_name or run_stem(sheet.name, s.label)
     safe_name = "".join(c if c.isalnum() or c in "._-" else "-" for c in run_name)
     log_dir = s.out_dir / "logs" / safe_name
     facts["log_folder"] = str(log_dir.relative_to(s.out_dir))

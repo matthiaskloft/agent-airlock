@@ -44,6 +44,7 @@ def test_argv_fixes_every_setting(tmp_path: Path) -> None:
         "--offline",
         "--no-webui",
         "--metrics",
+        "-lv 4",  # the library's load messages (layers offloaded) reach the log
         "--host 127.0.0.1 --port 4321",
         "-ngl 0",
         "-t 2",

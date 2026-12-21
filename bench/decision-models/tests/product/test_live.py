@@ -100,6 +100,10 @@ def test_live_checks_on_a_tiny_model(
         assert measured["server"]["program_from_pinned_archive"] == (
             "llama-b13559-bin-ubuntu-x64.tar.gz"
         )
+    # -lv 4 lets the library's own load messages reach the log (README step 4 relies on it);
+    # here only that they appear at all is checked, the log is not read as data
+    log = out / f"{name}-{run}" / result.facts["log_folder"] / "server-cache-on.log"
+    assert "load_tensors" in log.read_text(encoding="utf-8", errors="replace")
     listening = next(c for c in result.checks if c.id == "server").measured["listening_on"]
     assert listening == ("127.0.0.1 (TCP)" if tcp else "Unix socket")
 
