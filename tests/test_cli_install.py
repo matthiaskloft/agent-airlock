@@ -203,25 +203,85 @@ def launch(monkeypatch: pytest.MonkeyPatch, argv: list[str], code: int = 0) -> t
     return cli.entry(), recorder
 
 
-def test_launcher_forwards_into_the_runner_instance(
-    config: Path, monkeypatch: pytest.MonkeyPatch
+HEX = "5a" * 32
+BOUND = "6b" * 32
+APPROVE = ["approve", HEX, "--binding-hash", BOUND, "--commit", "7c" * 20, "--by", "alice"]
+LEDGER = "/var/lib/airlock/ledger.jsonl"
+KEPT = f"/var/lib/airlock/shapes/{HEX}.shape"
+
+
+@pytest.mark.parametrize(
+    ("given", "inside"),
+    [
+        (["ledger-verify"], ["ledger-verify", LEDGER]),
+        (["clear"], ["clear"]),
+        (["shape", "/srv/x.tsv"], ["shape", "/srv/x.tsv", "--keep"]),
+        (["check", "/srv/x.tsv"], ["check", "/srv/x.tsv", "--ledger", LEDGER]),
+        (
+            ["check", "/srv/x.tsv", "--shape", HEX],
+            ["check", "/srv/x.tsv", "--ledger", LEDGER, "--shape", KEPT],
+        ),
+        (
+            APPROVE,
+            ["approve", KEPT, *APPROVE[2:6], "--ledger", LEDGER, "--by", "alice"],
+        ),
+    ],
+)
+def test_launcher_forwards_with_the_fixed_ledger_and_folder(
+    config: Path, monkeypatch: pytest.MonkeyPatch, given: list[str], inside: list[str]
 ) -> None:
-    code, rec = launch(
-        monkeypatch, ["--config", str(config), "ledger-verify", "/var/lib/airlock/l"]
-    )
+    code, rec = launch(monkeypatch, ["--config", str(config), *given])
     assert code == 0
     assert rec.argv == [
         "wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec",
-        "/usr/bin/env", f"PATH={windows.FIXED_PATH}",
-        linux.LAUNCHER, "ledger-verify", "/var/lib/airlock/l",
+        "/usr/bin/env", f"PATH={windows.FIXED_PATH}", linux.LAUNCHER, *inside,
     ]  # fmt: skip
+
+
+def test_the_kit_inside_understands_what_the_launcher_sends() -> None:
+    """The launcher's form and the full form of the command line agree."""
+    for given in (["ledger-verify"], ["clear"], ["shape", "/x"], ["check", "/x"], APPROVE):
+        command = cli.forwarded_command(cli.build_parser(launcher=True).parse_args(given))
+        assert isinstance(command, list)
+        cli.build_parser().parse_args(command)  # argparse would exit
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        [*APPROVE, "--ledger", "/tmp/mine.jsonl"],
+        ["check", "/srv/x.tsv", "--ledger", "/tmp/mine.jsonl"],
+        ["ledger-verify", "/tmp/mine.jsonl"],
+        ["shape", "/srv/x.tsv", "--out", "/tmp/x.shape"],
+        ["shape", "/srv/x.tsv", "--keep"],
+        ["shape", "--", "--out=/tmp/x.shape"],  # an option in the export's place
+        ["check", "--", "--ledger=/tmp/mine.jsonl"],
+        ["check", "/srv/x.tsv", "--shape", "/tmp/x.shape"],
+        ["check", "/srv/x.tsv", "--shape", "../" + HEX],
+        ["approve", "/tmp/x.shape", *APPROVE[2:]],
+        ["approve", HEX.upper(), *APPROVE[2:]],
+        ["approve", HEX, "--binding-hash", "x", *APPROVE[4:]],
+        [*APPROVE[:-1], "Alice Example"],
+    ],
+)
+def test_launcher_takes_no_ledger_no_folder_and_no_shape_path(
+    config: Path, monkeypatch: pytest.MonkeyPatch, given: list[str]
+) -> None:
+    recorder = Recorder(0)
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli.subprocess, "run", recorder)
+    try:
+        code = cli._entry(["--config", str(config), *given])
+    except SystemExit as stop:  # argparse: an option the launcher does not have
+        code = int(stop.code or 0)
+    assert code == 2 and recorder.argv is None
 
 
 @pytest.mark.parametrize(("inner", "outer"), [(0, 0), (1, 1), (2, 2), (4294967295, 2), (127, 2)])
 def test_launcher_maps_exit_codes(
     config: Path, monkeypatch: pytest.MonkeyPatch, inner: int, outer: int
 ) -> None:
-    code, _ = launch(monkeypatch, ["--config", str(config), "ledger-verify", "/x"], inner)
+    code, _ = launch(monkeypatch, ["--config", str(config), "ledger-verify"], inner)
     assert code == outer
 
 
@@ -229,7 +289,7 @@ def test_launcher_maps_exit_codes(
 def test_launcher_refuses_arguments_it_does_not_pass_on(
     config: Path, monkeypatch: pytest.MonkeyPatch, arg: str
 ) -> None:
-    code, rec = launch(monkeypatch, ["--config", str(config), "ledger-verify", arg])
+    code, rec = launch(monkeypatch, ["--config", str(config), "shape", arg])
     assert code == 2 and rec.argv is None
 
 
@@ -249,7 +309,7 @@ def test_launcher_finds_the_subcommand_after_a_config_of_the_same_name(
     path.write_text(CONFIG, encoding="utf-8")
     code, rec = launch(monkeypatch, ["--config", str(path), "shape", "/srv/x.tsv"])
     assert code == 0
-    assert rec.argv is not None and rec.argv[-2:] == ["shape", "/srv/x.tsv"]
+    assert rec.argv is not None and rec.argv[-3:] == ["shape", "/srv/x.tsv", "--keep"]
 
 
 def test_doctor_inside_the_runner_instance_checks_the_windows_runner_user(

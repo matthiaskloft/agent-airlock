@@ -324,6 +324,10 @@ class LinuxWorld:
             return ok("".join(f"{n}:!:19000:0:99999:7:::\n" for n in cmd[2:]).encode())
         if cmd[:4] == ("python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT):
             left = b"privileged 0o4755 /usr/bin/sudo\n" if self.setid_left else b""
+            if cmd[5:6] == ("system",):  # the runner instance: what podman needs is listed
+                kept = agent_room.RUNNER_PRIVILEGED_ALLOWED
+                assert cmd[4] == "list" or cmd[6:] == tuple(kept), cmd
+                left += "".join(f"privileged {m} {p}\n" for p, m in kept.items()).encode()
             if cmd[4] == "strip":
                 self.setid_left = False
             return ok(left + b"scanned 48211\n")

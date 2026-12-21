@@ -309,14 +309,21 @@ SHELL_SCRIPT = (
 
 # --- scripts run by doctor (as root in the agent instance) ---------------------------------
 
-# Run as root (python3 -I -c PRIVILEGED_SCRIPT <strip|list>) on the root file system (other
+# Run as root (python3 -I -c PRIVILEGED_SCRIPT <strip|list> [system [<kept path>...]]) on the
+# root file system (other
 # file systems are not entered): every regular file with a set-uid or set-gid bit or a file
 # capability. "strip" removes them (install, once, after the upgrade); "list" only reports.
 # Prints "privileged <mode> <path>" for each, then "scanned <n>" (n: regular files looked at),
-# so that an empty listing is told apart from a scan that did not run.
+# so that an empty listing is told apart from a scan that did not run. With "system" (the runner
+# instance) a file of an ordinary account and group (ids of 1000 and more) is passed over, and a
+# capability that holds only in a user namespace: container images in the runner user's store
+# hold such files, which raise nobody to a system account. "strip" leaves the kept paths alone;
+# they are still listed.
 PRIVILEGED_SCRIPT = """\
 import errno, os, stat, sys
 strip = sys.argv[1] == "strip"
+system = sys.argv[2:3] == ["system"]
+kept = sys.argv[3:]
 root = os.stat("/").st_dev
 scanned = 0
 # Only a path that vanished meanwhile is passed over; any other error stops the scan (exit 1,
@@ -344,16 +351,20 @@ for top, dirs, files in os.walk("/", onerror=unread):
             continue
         scanned += 1
         try:
-            os.getxattr(path, "security.capability", follow_symlinks=False)
-            caps = True
+            value = os.getxattr(path, "security.capability", follow_symlinks=False)
+            # Version 3 names the namespace's root (last 4 bytes): 0 is the system's own.
+            caps = not (system and value[3:4] == bytes([3]) and any(value[20:24]))
         except OSError as error:
             # No such attribute, or a file system without extended attributes: no capability.
             if error.errno not in (errno.ENODATA, errno.ENOTSUP):
                 unread(error)
             caps = False
-        if st.st_mode & (stat.S_ISUID | stat.S_ISGID) or caps:
+        bits = st.st_mode & (stat.S_ISUID | stat.S_ISGID)
+        if system and st.st_uid >= 1000 and st.st_gid >= 1000:
+            bits = 0
+        if bits or caps:
             print("privileged", oct(stat.S_IMODE(st.st_mode)), path)
-            if strip:
+            if strip and path not in kept:
                 if caps:
                     os.removexattr(path, "security.capability", follow_symlinks=False)
                 os.chmod(path, stat.S_IMODE(st.st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
@@ -362,8 +373,14 @@ print("scanned", scanned)
 # Set-uid, set-gid or file-capability programs allowed in the agent instance: none. The agent
 # needs none, and each is a way to root if it has a flaw (sudo, su, mount, fusermount3,
 # snap-confine, polkit's helper, ...). A scan of fewer files than this did not cover the system.
-PRIVILEGED_ALLOWED: tuple[str, ...] = ()
+PRIVILEGED_ALLOWED: dict[str, str] = {}
 PRIVILEGED_MIN_SCANNED = 1000
+# The runner instance keeps two, with exactly this mode: rootless podman maps its user's
+# subordinate ids through them and cannot start a container without them.
+RUNNER_PRIVILEGED_ALLOWED: dict[str, str] = {
+    "/usr/bin/newuidmap": "0o4755",
+    "/usr/bin/newgidmap": "0o4755",
+}
 
 # --- scripts run by the self-test -----------------------------------------------------------
 

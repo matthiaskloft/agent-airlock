@@ -52,6 +52,10 @@ NFT_LISTING = (
 SHADOW = b"root:*:19000:0:99999:7:::\nalice:!:19000:0:99999:7:::\n"
 # agent_room.PRIVILEGED_SCRIPT's listing after install removed every set-uid bit.
 SETID = b"scanned 48211\n"
+# In the runner instance: the two programs rootless podman needs are left.
+RUNNER_SETID = (
+    b"privileged 0o4755 /usr/bin/newgidmap\nprivileged 0o4755 /usr/bin/newuidmap\n" + SETID
+)
 # `ss -H -l -n -p -t -u -x` in the runner instance: systemd-resolved's stub only.
 LISTENERS = (
     b'udp UNCONN 0 0 127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=80,fd=19))\n'
@@ -117,6 +121,7 @@ def fail(code: int = 1, out: bytes = b"") -> CommandResult:
 
 
 PRIVILEGED_LIST = ["python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "list"]
+RUNNER_PRIVILEGED_LIST = [*PRIVILEGED_LIST, "system"]
 VAULT_PROBE = ["find", agent_room.VAULT_PATH, "-maxdepth", "0", "-type", "d", "-user", "root",
                "-group", "root", "-perm", "0700", "-print"]  # fmt: skip
 DATA_PROBE = ["find", agent_room.DATA_PATH, "-maxdepth", "0", "-type", "d", "-user", AGENT_U,
@@ -162,6 +167,7 @@ class Fake:
     uid_taken: CommandResult = field(default_factory=lambda: fail(2))
     shadow: CommandResult = field(default_factory=lambda: ok(SHADOW))
     setid: CommandResult = field(default_factory=lambda: ok(SETID))
+    runner_setid: CommandResult = field(default_factory=lambda: ok(RUNNER_SETID))
     listeners: CommandResult = field(default_factory=lambda: ok(LISTENERS))
     subuid: CommandResult = field(default_factory=lambda: ok(b"bob:100000:65536\n"))
     ready: CommandResult = field(default_factory=ok)
@@ -247,8 +253,10 @@ class Fake:
             return self.uid_taken
         if cmd[:2] == ["getent", "shadow"]:
             return self.shadow
-        if cmd == PRIVILEGED_LIST:
+        if cmd == PRIVILEGED_LIST and agent:
             return self.setid
+        if cmd == RUNNER_PRIVILEGED_LIST and not agent:
+            return self.runner_setid
         if cmd == ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"]:
             return self.listeners
         if cmd in (["cat", "/etc/subuid"], ["cat", "/etc/subgid"]):
@@ -297,7 +305,7 @@ def test_all_ok() -> None:
 
 
 def test_check_names_fixed() -> None:
-    assert len(CHECK_NAMES) == 30
+    assert len(CHECK_NAMES) == 31
     assert CHECK_NAMES[0] == "wsl_installed"
     assert CHECK_NAMES[-1] == "runner_no_listeners"
     assert SHARE_CHECKS == ("runner_no_shared_mounts",)
@@ -460,7 +468,11 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
     ("agent_uid_unique", Fake(uid_taken=ok(b"bob:x:47000:47000::/var/lib/bob:/bin/sh\n")), set()),
     ("agent_boot_files_exact", Fake(boot=ok(agent_room.BOOT_SCRIPT + b"true\n")), set()),
     ("agent_net_rules_loaded", Fake(loaded=fail(1)), set()),
-    ("agent_no_route_to_root", Fake(shadow=ok(b"root::1:0:99999:7:::\nalice:!:1::::::\n")), set()),
+    (
+        "agent_no_route_to_root",
+        Fake(shadow=ok(b"root::1:0:99999:7:::\nalice:!:1::::::\n")),
+        {"runner_no_route_to_root"},  # the fake answers both instances alike
+    ),
     (
         "runner_distribution_exists",
         Fake(rows=[(AGENT_D, "Running", "2")]),
@@ -489,9 +501,10 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
     (
         "runner_user_exists",
         Fake(runner_id=fail(1)),
-        {"runner_user_no_sudo", "runner_default_user"},
+        {"runner_user_no_sudo", "runner_no_route_to_root", "runner_default_user"},
     ),
     ("runner_user_no_sudo", Fake(runner_sudo=ok()), set()),
+    ("runner_no_route_to_root", Fake(runner_setid=ok(SETID[:-1])), set()),
     ("runner_drives_not_mounted", Fake(runner_mnt=ok(b"c\n"), runner_drive=ok(b"x\n")), set()),
     ("runner_wsl_conf_exact", Fake(runner_conf=ok(GOOD_CONF.encode())), {"runner_systemd_on"}),
     ("runner_default_user", Fake(runner_default=ok(b"1000\n")), set()),
@@ -798,6 +811,7 @@ ALLOWED_INSIDE = [
     ["getent", "passwd", str(AGENT_UID)],
     ["getent", "shadow", "root", "{user}"],
     PRIVILEGED_LIST,
+    RUNNER_PRIVILEGED_LIST,
     ["ss", "-H", "-l", "-n", "-p", "-t", "-u", "-x"],
     ["cat", "/etc/subuid"],
     ["cat", "/etc/subgid"],
@@ -939,7 +953,7 @@ def test_route_to_root_by_privileged_files(listing: bytes) -> None:
 
 def test_route_to_root_with_locked_passwords_and_no_privileged_file_is_ok() -> None:
     assert statuses(Fake())["agent_no_route_to_root"] == "ok"
-    assert agent_room.PRIVILEGED_ALLOWED == ()
+    assert agent_room.PRIVILEGED_ALLOWED == {}
 
 
 @pytest.mark.parametrize(
@@ -951,6 +965,34 @@ def test_route_to_root_with_locked_passwords_and_no_privileged_file_is_ok() -> N
 )
 def test_route_to_root_other_faults(fake: Fake) -> None:
     assert statuses(fake)["agent_no_route_to_root"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        b"privileged 0o4755 /usr/bin/sudo\n",
+        b"privileged 0o755 /usr/bin/ping\n",  # a file capability
+        b"privileged 0o4777 /usr/bin/newuidmap\n",  # allowed by name, but anyone may change it
+        b"privileged 0o6755 /usr/bin/newgidmap\n",
+        b"privileged 0o4755 /opt/newuidmap\n",  # the name elsewhere
+    ],
+)
+def test_the_runner_keeps_only_the_two_programs_podman_needs(extra: bytes) -> None:
+    s = statuses(Fake(runner_setid=ok(extra + SETID)))
+    assert s["runner_no_route_to_root"] == "wrong" and s["agent_no_route_to_root"] == "ok"
+
+
+def test_the_agent_instance_is_not_allowed_what_the_runner_keeps() -> None:
+    assert statuses(Fake(setid=ok(RUNNER_SETID)))["agent_no_route_to_root"] == "wrong"
+    assert statuses(Fake())["runner_no_route_to_root"] == "ok"
+
+
+def test_a_runner_not_yet_stripped_may_be_installed_again() -> None:
+    """The Linux half strips it, on every run: a run stopped before that can be repeated."""
+    from agent_airlock.hosts import windows
+
+    assert "runner_no_route_to_root" in CHECK_NAMES
+    assert "runner_no_route_to_root" not in windows.WINDOWS_RUNNER_CHECKS
 
 
 def test_agent_uid_must_be_the_fixed_one() -> None:
@@ -1310,3 +1352,71 @@ def test_an_unreadable_capability_stops_the_privileged_scan(
     assert "scanned" not in out
     out, raised = _scan(monkeypatch, getattr(errno, "ENODATA", 61))
     assert raised is None and out == "scanned 1\n"
+
+
+SUID = 0o104755
+CAP_SYSTEM = bytes([1, 0, 0, 3]) + bytes(16) + bytes(4)  # version 3, the system's own root
+CAP_V2 = bytes([1, 0, 0, 2]) + bytes(16)
+CAP_CONTAINER = bytes([1, 0, 0, 3]) + bytes(16) + (100000).to_bytes(4, "little")
+
+
+@pytest.mark.parametrize(
+    ("mode", "uid", "gid", "cap", "args", "listed", "changed"),
+    [
+        (SUID, 0, 0, None, ["strip"], True, True),
+        (SUID, 0, 0, None, ["list"], True, False),
+        (SUID, 0, 0, None, ["strip", "system"], True, True),
+        (SUID, 0, 0, None, ["strip", "system", "/prog"], True, False),  # kept, but still listed
+        (SUID, 0, 0, None, ["strip", "system", "/other"], True, True),
+        (SUID, 100000, 100000, None, ["strip", "system"], False, False),  # a container image's
+        (SUID, 1000, 1000, None, ["strip"], True, True),  # the agent instance: every one
+        (SUID, 1000, 42, None, ["strip", "system"], True, True),  # a system group
+        (SUID, 42, 1000, None, ["strip", "system"], True, True),
+        (0o100755, 1000, 1000, CAP_CONTAINER, ["strip", "system"], False, False),
+        (0o100755, 1000, 1000, CAP_CONTAINER, ["strip"], True, True),
+        (0o100755, 1000, 1000, CAP_SYSTEM, ["strip", "system"], True, True),
+        (0o100755, 1000, 1000, CAP_V2, ["strip", "system"], True, True),
+        (0o100755, 0, 0, None, ["strip"], False, False),
+    ],
+)
+def test_what_the_privileged_scan_lists_and_strips(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: int,
+    uid: int,
+    gid: int,
+    cap: bytes | None,
+    args: list[str],
+    listed: bool,
+    changed: bool,
+) -> None:
+    import contextlib
+    import errno
+    import io
+    import os
+
+    changes: list[str] = []
+
+    def getxattr(*_: object, **__: object) -> bytes:
+        if cap is None:
+            raise OSError(getattr(errno, "ENODATA", 61), "none")
+        return cap
+
+    found = os.stat_result((mode, 0, 1, 1, uid, gid, 0, 0, 0, 0))
+    monkeypatch.setattr(os, "stat", lambda _p: found)
+    monkeypatch.setattr(os, "lstat", lambda _p: found)
+    monkeypatch.setattr(os.path, "join", lambda top, name: top + name)
+    monkeypatch.setattr(os, "walk", lambda _top, onerror=None: iter([("/", [], ["prog"])]))
+    monkeypatch.setattr(os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(
+        os, "removexattr", lambda *a, **k: changes.append("capability"), raising=False
+    )
+    monkeypatch.setattr(os, "chmod", lambda _p, new: changes.append(oct(new)))
+    monkeypatch.setattr(errno, "ENODATA", getattr(errno, "ENODATA", 61), raising=False)
+    monkeypatch.setattr("sys.argv", ["-c", *args])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(agent_room.PRIVILEGED_SCRIPT, {"__name__": "__main__"})
+    lines = out.getvalue().splitlines()
+    assert lines[-1] == "scanned 1"
+    assert lines[:-1] == ([f"privileged {oct(mode & 0o7777)} /prog"] if listed else [])
+    assert changes == ((["capability"] if cap else []) + ["0o755"] if changed else [])

@@ -14,8 +14,8 @@ the output area, the kit, its configuration and the launcher there
 | agent zone | `airlock-agents-nodata` | the agent's work; no data, no Windows drives, no Windows programs, no kit |
 | runner | `airlock-runner-offline` | the kit, the ledger, the output area and rootless Podman; systemd runs; the run container has no network, the instance has network during install and between runs |
 
-On Windows itself only `install`, `doctor` and the launcher remain. `airlock shape`, `check` and
-`ledger-verify` run inside the runner instance ([install-linux.md](install-linux.md#4-the-launcher-on-windows)).
+On Windows itself only `install`, `doctor` and the launcher remain. `airlock shape`, `approve`,
+`check` and `ledger-verify` run inside the runner instance ([install-linux.md](install-linux.md#4-the-launcher-on-windows)).
 The names and the two users come from `[hosts.windows]` in the project's `airlock.toml`. The
 image and the kit's wheel are pinned in **your pins file**, which only an administrator may
 write (section 1); `airlock.toml` only names which entries to use.
@@ -176,6 +176,7 @@ the instance's default shell, which would expand `$`, quotes and globs.)
 | 2a | the counter-test of the launch probe (below); never stops install | agent |
 | 2b | `env DEBIAN_FRONTEND=noninteractive apt-get update`, then `... apt-get upgrade --yes` (once, at creation: the image is a snapshot and install upgrades nothing later), then `... apt-get install --yes --no-install-recommends nftables python3` (skipped when `dpkg-query` shows both `ii`) | agent |
 | 2c | `python3 -I -c <script> strip`: removes every set-uid and set-gid bit and every file capability on the root file system (`sudo`, `su`, `mount`, `fusermount3`, `snap-confine`, polkit's helper, `passwd`, ... become ordinary programs) | agent |
+| 2b' | `env DEBIAN_FRONTEND=noninteractive apt-get update`, then `... apt-get upgrade --yes` (once, at creation). Its set-uid programs are removed later, by the Linux half, after Podman is installed ([install-linux.md](install-linux.md#phase-a), step 11) | runner |
 | 2c | `tee /etc/airlock-agent.nft` (the rules below), `chown root:root`, `chmod 0644`; `tee /usr/local/sbin/airlock-agent-boot` (the script below) and `tee /usr/local/sbin/airlock-agent-shell` (the agent user's shell), each `chown root:root`, `chmod 0755` | agent |
 | 3 | `wsl.exe -d <name> -u root --exec tee /etc/wsl.conf` (file below on standard input) | both |
 | 4 | `wsl.exe -d <name> -u root --exec tee /etc/agent-airlock-instance` (marker below) | both |
@@ -403,6 +404,7 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot`, `/etc/airlock-agent.nft` and `/usr/local/sbin/airlock-agent-shell` are byte for byte what install writes, `root:root`, modes `0755`, `0644` and `0755`, and the agent user's shell (`getent passwd`) is that waiting shell |
 | `agent_net_rules_loaded` | the boot script's marker is there (doctor waits up to 20 s for it first), and `nft list table inet airlock_agent` shows the `output` chain with its one jump for uid 47000 (`meta skuid 47000 jump agent`), the `agent` chain, its loopback refusal, its IPv6 refusal and its refusal of the blocked set, each as nft lists it (observed: `reject with icmpv6 port-unreachable`; nft leaves out the implied `meta nfproto ipv6`). Read from configuration: the self-test's connection attempts are the proof |
 | `agent_home_gated` | the agent's home sits behind the boot script: `getent passwd <user>` gives `/srv/airlock-agent`; `/var/lib/airlock-agent` is `root:root 0700` and `/var/lib/airlock-agent/home` is `<user>:<user> 0700` (directories, not links); beneath its mount, `/srv/airlock-agent` is `root:root 0755` and empty (seen in a private mount namespace that ends with the command, `unshare --mount --propagation private`, which changes nothing outside it); once the marker is there, `findmnt` shows the data mounted on it. `wrong` without the marker |
+| `runner_no_route_to_root` | the same for the runner instance, but exactly `newuidmap` and `newgidmap` in `/usr/bin` with mode `4755` are allowed, and files of ordinary accounts (container images in the runner user's store) are not counted ([formats.md](formats.md), section 8) |
 | `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), and a scan of every regular file on the root file system (run as root, `python3 -I -c <script> list`) finds no set-uid or set-gid bit and no file capability at all: the list of allowed ones is empty, so `sudo` (or anything else) with such a bit is `wrong` by name. The scan must report how many files it looked at (at least 1000), so an empty answer is not taken for a clean system. Install removed them all. **Not covered:** a flaw in the kernel, which all instances share; a polkit or D-Bus service that runs actions as root on request (none is installed in the agent instance by the kit, and there is no systemd there); anything root in another instance does |
 | `runner_no_listeners` | no process of the runner instance listens on TCP or UDP, or on an abstract Unix socket (`ss -H -l -n -p -t -u -x`, the lines with a process), except systemd-resolved's stub on `127.0.0.53`/`127.0.0.54` port 53 (which the agent user's rules refuse); and at least one line names a process (systemd's own sockets always do), so a listing that saw no process is not `ok`. A socket in the runner's file system is not reachable from the agent instance's mount namespace; an abstract socket is, and no rule can narrow it |
 | `*_no_shared_mounts` | **every** line of `/proc/mounts` is on an allow-list of expected mounts by mount point and type (the root file system, `/proc`, `/sys` and its parts, `/dev` and its parts, `/run`, `/run/user/<uid>`, cgroup2, `binfmt_misc`, WSL's kernel modules and headers, the runner's `/srv/airlock/out` tmpfs in the runner only). Anything else is reported by name: a 9p of any `aname`, virtiofs, drvfs, CIFS or NFS; `/mnt/wsl` (a tmpfs shared by every instance, writable by all); `/mnt/wslg` and `/tmp/.X11-unix` (WSLg); `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (folders of Windows) |
@@ -662,9 +664,9 @@ It does not show:
   `su`, privileged groups and every set-uid, set-gid and file-capability program (there is
   none), not a flaw in the kernel, which all instances share. Root in any instance can reach
   the other instances' disks and undo every measure above.
-- That the ledger and configuration an owner uses are out of the agent's reach, that `approve`
-  is run only by a person, or that a `run` happened (there is no `run` command; the self-test
-  records one through the library). It used a temporary ledger, not `/var/lib/airlock`.
+- That `approve` is run only by a person, or that a `run` happened (there is no `run` command;
+  the self-test records one through the library). It used a temporary ledger, not the fixed one
+  in `/var/lib/airlock`; CI uses that one ("What was tested").
 - That the project's `airlock.toml` is the installed one (see `project_config_is_installed`).
 - That the pins are the right ones. `pins_owner_only` shows that only an administrator could
   have written the file. It does not show that its hashes are the vendor's (you compare
@@ -729,6 +731,17 @@ Real hosts (CI):
   (CI has none; a unit test on a developer's machine showed `not_elevated` and nothing
   written), the elevation prompt itself, a machine joined to a domain, and a program-data
   folder that an administrator has changed.
+- **Approve and the set-uid cleanup** (`.github/approve_ci.py`, in the Windows half's job,
+  after the self-test has run containers in the cleaned runner instance): with the owner's
+  commands on Windows, `approve` records nothing for `no`, an empty answer or `y`, and records
+  the approval in the fixed ledger for a typed `yes`; `check` accepts the export only once a run
+  is recorded. A ledger, an output or a shape path of the caller's is refused. An ordinary
+  account in the runner instance can neither read nor write the ledger or a kept shape.
+  Counter-tests: with the folder opened to all, that account writes into it and replaces the
+  ledger, and `approve`, `check` and `ledger-verify` refuse, each time by name; the same for a
+  ledger opened to all. After the cleanup only `newuidmap` and `newgidmap` are set-uid. With a
+  set-uid copy of `id` put back, the ordinary account is root through it, and doctor finds it
+  (`runner_no_route_to_root`).
 - **Windows trial** (`wsl-trial`, GitHub's Windows machine, WSL 3.0.5, kernel 6.18): WSL 2
   works there. Observed: `--import` makes the instance's own folder but needs its parent (exit
   4294967295, `Wsl/ERROR_PATH_NOT_FOUND`). `--exec` passes every argument unchanged, while `--`
@@ -840,12 +853,18 @@ Known limits:
 - The installed configuration is not updated by install: a changed `airlock.toml` makes install
   refuse, and `doctor` shows `project_config_is_installed` as `wrong`. How to apply a change is
   an owner decision.
-- `approve` is refused on Windows: a ledger written there would never be read by `check` in the
-  runner instance. Where approvals are made from is an owner decision.
-- Package versions installed by `apt-get` are not pinned; the image and the kit are. The
-  agent instance is upgraded once, at its creation; nothing upgrades it later (a later security
-  fix needs a new instance or an upgrade by hand). The runner instance is neither upgraded nor
-  stripped of set-uid programs by install: its user's way to root is checked by its own
-  `*_user_no_sudo`, and its hardening is a separate step.
+- **An approval proves that someone at the owner's account answered `yes`, not that it was the
+  owner.** Nothing stops an agent running under the owner's Windows account from typing the
+  `yes` itself, or from entering the runner instance as root and rewriting the ledger. Only the
+  agent instance is walled off from both. Do not run an agent on Windows itself while approvals
+  matter. A separate signing identity for the approver is planned, not built
+  ([formats.md](formats.md), section 9.1).
+- Package versions installed by `apt-get` are not pinned; the image and the kit are. Both
+  instances are upgraded once, at their creation; nothing upgrades them later (a later security
+  fix needs a new instance or an upgrade by hand).
+- The runner instance keeps two set-uid programs, `newuidmap` and `newgidmap`, because rootless
+  Podman needs them: a flaw in one of them would be a way to root there. Installing or upgrading
+  packages by hand can bring others back; `doctor` finds them (`runner_no_route_to_root`), and
+  running install again removes them.
 - Between the last hash check and `wsl.exe --import` the file could in principle be swapped by
   something else running as you.

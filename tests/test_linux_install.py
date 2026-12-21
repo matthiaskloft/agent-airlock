@@ -476,7 +476,7 @@ def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
         assert any(c[0] == "chmod" and c[-1] == path for c in later), path
     assert statuses(host)["install_files_owned"] == "ok"
     for path, _kind, mode in linux.owned_files(WHEEL):
-        owner = USER if path == linux.LEDGER_DIR else "root"
+        owner = USER if path in linux.USER_DIRS else "root"
         assert world.meta[path] == (owner, int(mode, 8)), path
 
 
@@ -487,6 +487,8 @@ def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
         (linux.OUTPUT_UNIT_PATH, ("root", 0o664)),
         (linux.LAUNCHER, ("root", 0o775)),
         (linux.LEDGER_DIR, ("root", 0o700)),  # not the runner user's
+        (linux.SHAPES_DIR, ("root", 0o700)),
+        (linux.SHAPES_DIR, (USER, 0o755)),
         (linux.KIT_DIR, ("root", 0o777)),
     ],
 )
@@ -588,3 +590,12 @@ def test_a_kit_without_its_entry_point_is_wrong_and_refused() -> None:
     code, out, _ = provision(host, apply=True)
     assert code == 1 and "incomplete" in "\n".join(out)
     assert host.changing_calls() == before
+
+
+def test_a_plain_linux_machine_keeps_its_set_uid_programs() -> None:
+    """Stripping is for the kit's own WSL instance: a person's machine needs its sudo."""
+    world = LinuxWorld(setid_left=True)
+    host = make(world)
+    assert provision(host, apply=True)[0] == 0
+    assert world.setid_left
+    assert not any("strip" in argv for argv, _ in host.calls)
