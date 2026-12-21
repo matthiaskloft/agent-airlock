@@ -34,9 +34,14 @@ def _missing(message: str) -> None:
     pytest.skip(message)
 
 
-@pytest.mark.parametrize("threads", [None, 1], ids=["threads-default", "threads-1"])
+# The laptop listens on 127.0.0.1 (no Unix sockets on Windows): the second run uses TCP.
+@pytest.mark.parametrize(
+    ("threads", "tcp"), [(None, False), (1, True)], ids=["socket-threads-default", "tcp-threads-1"]
+)
 @pytest.mark.parametrize("name", sorted(TINY))
-def test_live_checks_on_a_tiny_model(name: str, threads: int | None, tmp_path: Path) -> None:
+def test_live_checks_on_a_tiny_model(
+    name: str, threads: int | None, tcp: bool, tmp_path: Path
+) -> None:
     server = os.environ.get("DECISION_BENCH_SERVER", "")
     models = os.environ.get("DECISION_BENCH_MODELS", "")
     if not server or not Path(server).is_file():
@@ -46,7 +51,7 @@ def test_live_checks_on_a_tiny_model(name: str, threads: int | None, tmp_path: P
     if not models or not model.is_file():
         _missing(f"model file {sheet.file} not found in DECISION_BENCH_MODELS")
     out = Path(os.environ.get("DECISION_BENCH_REPORTS") or tmp_path)
-    run = "threads-default" if threads is None else f"threads-{threads}"
+    run = "tcp-threads-1" if tcp else "socket-threads-default"
 
     result = run_checks(
         Settings(
@@ -57,6 +62,7 @@ def test_live_checks_on_a_tiny_model(name: str, threads: int | None, tmp_path: P
             out_dir=out / f"{name}-{run}",
             label=f"ci-{run}",
             threads=threads,
+            use_socket=False if tcp else None,
         )
     )
     data = result.to_json()
@@ -82,3 +88,5 @@ def test_live_checks_on_a_tiny_model(name: str, threads: int | None, tmp_path: P
         else:
             assert value == "pass", (check_id, value, data["checks"])
     assert result.facts["build_reported"].startswith("b13559-")
+    listening = next(c for c in result.checks if c.id == "server").measured["listening_on"]
+    assert listening == ("127.0.0.1 (TCP)" if tcp else "Unix socket")
