@@ -58,6 +58,12 @@ consumer accepts it.
 - A change to a format, the writer, the command or the doctor comes with its product check.
 - CI runs the first two on every push; a missing R or Podman fails there instead of skipping.
 - Say in the pull request which product checks ran and which did not.
+- The real Windows install (`windows-install` in `.github/workflows/wsl-trial.yml`, about 15
+  minutes) does not run on pull requests, only on merge into `main`, weekly and by hand. A change
+  that touches the WSL side on Windows (`hosts/windows*.py`, `hosts/agent_room.py`,
+  `hosts/plan.py`, `hosts/command.py`, the Windows parts of `selftest.py` and `cli.py`, or that
+  workflow) is run by hand on its branch before merging (Actions, wsl-trial, "Run workflow"), and
+  the pull request says that run passed.
 
 ## Layout
 
