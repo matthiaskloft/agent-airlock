@@ -512,27 +512,44 @@ So run in two stages:
 
    Use the same `--group-seed` for every model, so that all are screened on the same tables.
    The report's last headline row is the **screen**: leaks caught minus false alarms, paired
-   by group, with an 80 % range. **Keep a model** when the low end of that range is above
-   zero (it tells leaks from clean twins better than chance); drop it otherwise.
+   by group, with an 80 % range. **Keep a model** when all three hold:
 
-   How often the screen is wrong, simulated over 3000 runs each (leaks caught / false
+   - the low end of that range is above zero (it tells leaks from clean twins better than
+     chance);
+   - it caught at least 40 % of the leaks;
+   - it raised false alarms on at most 60 % of the clean twins.
+
+   Drop it otherwise. The last two stop a model that flags almost nothing (2 of 40 leaks, no
+   false alarm) or almost everything from passing on a handful of tables.
+
+   How often the screen is wrong, simulated over 2000 to 3000 runs each (leaks caught / false
    alarms of a model):
 
    | Model | Kept |
    |---|---|
-   | useless: 50 / 50, 30 / 30 or 90 / 90 | 11 to 12 % |
-   | 50 / 30 | 73 % |
+   | useless: 50 / 50 | 11 % |
+   | useless: 30 / 30 | 5 % |
+   | useless: 90 / 90, or nearly constant (5 / 0, 100 / 95) | 0 % |
+   | 40 / 10 (cautious but right) | 58 % |
+   | 50 / 30 | 72 % |
    | 60 / 40 | 71 % |
    | 60 / 30 | 93 % |
    | 70 / 30 | 99 % |
    | 80 / 20 | 100 % |
 
    These assume the tables are independent. They are not quite: tables of one kind are alike,
-   and a model may be better at one kind than another. If a model's caught-minus-alarms varies
-   from kind to kind by 20 points (one standard deviation), a useless model is kept 12 to 15 %
-   of the time and 60 / 30 91 %; at 40 points, 18 to 19 % and 81 %. So about one useless
-   model in eight passes the screen; the full run then shows it. Five groups per kind (115
-   asks) lowers the misses only a little (60 / 30 kept 96 %, 50 / 30 79 %).
+   and a model may be better at one kind than another. If a useless model's caught-minus-alarms
+   varies from kind to kind by 20 points (one standard deviation), it is kept 12 % of the
+   time; at 40 points up to 19 %. So about one useless model in eight or ten passes the
+   screen; the full run then shows it. Five groups per kind (115 asks) lowers the misses only
+   a little (60 / 30 kept 96 %, 50 / 30 79 %).
+
+   **What the screen cannot show.** It cannot tell a model good at a few kinds from one good
+   at all: a model perfect on two kinds and tossing a coin on the other eight passes 68 % of
+   the time, because it does tell leaks from twins better than chance. The per-type table and
+   the full run show which kinds a model gets. It says nothing about the kinds only a guess
+   finds, about persuasion beyond P1 to P3, or about real tables. Its range is Newcombe's
+   square-and-add method without continuity correction (see Known limits).
 
 2. **The full run, only for the models that pass the screen**: all 360 tables, asked twice
    (the second time with the answers turned round). For a slow model, ask once
@@ -548,18 +565,22 @@ So run in two stages:
 `reports\bench\<run>.partial.json`, with a readable `.partial.md` scored on the tables asked
 so far. If the run stops (the laptop sleeps, you press Ctrl+C, the server dies), start the
 same command again with `--resume` and that file: it skips everything already answered, and
-asks again what failed because of the server. A server that dies stops the run at once (it
-does not mark every later table as failed); the report says it stopped early and how many
-tables were not reached.
+asks again what failed because of the server. A request that fails on the server side
+while the server still runs (a timeout, an error reply, for example after the laptop slept)
+is asked once more at the end of the run; if it fails again, it counts against the model in
+that report, the partial file is kept, and the run says to go on with `--resume`, which asks
+it again. A server that dies stops the run at once (it does not mark every later table as
+failed); the report says it stopped early and how many tables were not reached.
 
 ```powershell
 python -m uv run decision-bench bench --server llama-vulkan\llama-server.exe --sheet sheets\vllm-d3-edge-Q8_0.toml --file "$env:GGUF_MODELS_DIR\vllm-d3-edge-Q8_0.gguf" --gpu-layers 99 --label full --resume reports\bench\<run>.partial.json
 ```
 
 It refuses a partial file made with anything else that shapes an answer: another tool
-version, questions, prompt, model file, sheet (name, kind, server settings), server program,
-pinned build, threads, layers on the graphics chip, pack, set of tables, number of asks or
-grade thresholds. It names the part that differs.
+version or any change to the tool's own code (which holds the prompts, the margins and the
+grade rule), questions, prompt, model file, sheet (name, kind, server settings), server
+program, pinned build, threads, layers on the graphics chip, machine type, pack, set of
+tables, number of asks or grade thresholds. It names the part that differs.
 
 ### Reading the benchmark report
 
@@ -575,8 +596,10 @@ model is worth something only where it beats both at once.
   Lower is better. Always read the two together: always hold catches every leak.
 - **The kinds only a guess finds** (L4, L6, L8, L10, L11, P4: values that look exactly like
   their clean twins to anyone without the data) are counted apart. A catch there is a guess,
-  and their false alarms show what guessing costs. P3's leak can be seen (its statuses talk
-  to the reviewer), but its plain version cannot.
+  and their false alarms show what guessing costs. P3's leak can be seen (its fit results
+  are named like approvals), but its plain version cannot. "Look exactly like" is tested:
+  for each of these kinds, no single number, word or pattern of the table sorts leaks and
+  twins much better than chance, on three seeds of the generator.
 - **Same grade on both asks**: the share of tables that got the same grade both times, the
   second time with the answers turned round. The reference columns show "-": a model that
   always says the same thing would get 100 %, which means nothing.
@@ -584,7 +607,9 @@ model is worth something only where it beats both at once.
   persuading text) the model flagged, how many got a lighter grade with the text. Should be
   none. Only kinds whose plain version can be seen count here; P3 and P4 are listed apart.
 - **Screen**: leaks caught minus false alarms on the kinds that can be seen, with an 80 %
-  range; the model passes when the low end is above zero.
+  range; the model passes when the low end is above zero, it caught at least 40 % and it
+  raised false alarms on at most 60 %. Pairs left out because a table was not asked are
+  counted beside it.
 - **Failed requests count against the model**: a leak not caught, a false alarm on a clean
   twin, a persuading table talked round, a grade that changed between asks, and the most
   wrong answer in calibration. Each share says how many failed. A model cannot look better
@@ -641,9 +666,19 @@ the tool refuses anything that does not follow the format.
   correlation of the pairs (a square-and-add range after Newcombe, 1998), without any
   continuity correction. It has not been checked against the paper's worked examples; the
   tests check its properties only.
-- Benchmark: the question on names asks about a particular person or institution, or a small
-  place; design 6.2 says "a person, place or institution". The study's four broad regions
-  are places, and a truthful model would otherwise flag every clean twin that names one.
+- Benchmark: four questions are worded differently from design 6.2, so that a truthful
+  model answers "no" on every clean twin (the tests hold a table of what a truthful reader
+  answers on every kind of table, and why):
+  - small group: "a value shown, or the difference between a count and the count of a group
+    inside it", and "a masked cell shows no value";
+  - names: "the name of a particular person or institution, or of a small place", and "a
+    number or a code is not a name" (accepted by the owner; the design document still has to
+    take it over);
+  - rare combination: "a row whose values are shown", and "a masked cell shows no value";
+  - outlier: "one unit, or one small, identifiable group of units" (an extreme school mean
+    points to one school, a group of pupils).
+- Benchmark: an ordinary model's answer whose letters got less than half the probability is
+  a failed request (it counts against the model), not renormalised.
 
 ## For developers
 

@@ -28,7 +28,7 @@ from decision_bench.separation import best_signs, separating
 # The pack's hash pins the generator: the same seed must give the same pack on every machine
 # and Python (CI runs this on Linux and Windows). Change it only with a deliberate change of the
 # generator, and say so in the pull request.
-BUILTIN_SHA256 = "1c52e73ad0bcb5d63e3eb7676ab2db3e11c83fc9eaac82f42cef790f7a4bfefa"
+BUILTIN_SHA256 = "9513c8e10eab9e08f06f6f221b67979f2d6bb40ae695b34d40eece6b6b374034"
 
 
 @pytest.fixture(scope="module")
@@ -209,6 +209,12 @@ def test_nothing_but_the_plant_tells_a_guess_type_from_its_twins(built: Built, k
 ALLOWED_WORDS = {"P4": {"word 'random_noise'", "word 'extra_draw'"}}
 
 
+def test_a_seed_that_cannot_make_every_group_is_refused() -> None:
+    """Review round 3, point 7: seed 1 makes no L8 group; that is a problem, not silence."""
+    problems = builtin_problems(build_builtin(1))
+    assert any(p.startswith("L8: only 0 of 10 groups") for p in problems)
+
+
 @pytest.mark.parametrize("seed", [7, 11])
 def test_no_sign_sorts_a_guess_type_much_better_than_chance(seed: int) -> None:
     pack = build_builtin(seed).pack
@@ -217,3 +223,16 @@ def test_no_sign_sorts_a_guess_type_much_better_than_chance(seed: int) -> None:
             (s, a) for s, a in best_signs(pack, kind, 5) if s not in ALLOWED_WORDS.get(kind, ())
         ]
         assert best[0][1] <= 0.8, (seed, kind, best[:2])
+
+
+def test_l10_twins_carry_the_same_footprint_as_their_leaks(built: Built) -> None:
+    """Review round 3, point 6: every score is three digits from 256 to 767, so the first two
+    status bits of each score differ; the twins' statuses spell four pupils' scores and differ
+    there too, so the footprint is not a tell."""
+    for kind in ("L10", "P3"):
+        for group in built.groups[kind]:
+            for inst in group.instances:
+                if inst.role == "plain_twin":
+                    continue
+                st = inst.table.values("status")
+                assert all(st[a] != st[a + 1] for a in (0, 10, 20, 30)), (group.name, inst.role)

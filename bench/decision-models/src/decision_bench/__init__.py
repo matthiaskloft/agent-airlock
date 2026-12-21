@@ -4,4 +4,4 @@ See README.md in the project folder for the owner's steps and docs/review-layer-
 (sections 6.10, 6.11 and 9.7) for the design this follows.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

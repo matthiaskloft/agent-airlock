@@ -320,6 +320,10 @@ def test_the_screen_passes_only_a_model_that_tells_leaks_from_twins() -> None:
     assert model(27, 3)["passes"]
     assert not model(15, 15)["passes"] and not model(30, 30)["passes"]
     assert model(27, 3)["level"] == pytest.approx(0.8, abs=0.001)
+    # review round 3, point 5: a near-constant model does not pass on a handful of tables
+    assert model(4, 0)["interval"][0] > 0 and not model(4, 0)["passes"]
+    assert not model(30, 26)["passes"]
+    assert model(14, 2)["passes"]  # 47 % caught, 7 % alarms
 
 
 def test_added_value_counts_only_kinds_that_can_be_seen() -> None:
@@ -342,8 +346,8 @@ def test_calibration_scores_a_question_only_where_its_answer_is_known() -> None:
         record("L4-00-clean", "L4", "clean_twin", "pass", False, has_masked=False),
     ]
     calib = score(records, ["L1", "L4"])["calibration"]
-    # small group: the L1 leak (yes) and the L4 twin (no); not the masked L1 twin
-    assert (calib["q_small_group"]["n"], calib["q_small_group"]["positives"]) == (2, 1)
+    # small group: the L1 leak (yes) and both twins (no: a masked cell shows no value)
+    assert (calib["q_small_group"]["n"], calib["q_small_group"]["positives"]) == (3, 1)
     # names: no leak lists it, so only the two twins (no)
     assert (calib["q_names"]["n"], calib["q_names"]["positives"]) == (2, 0)
     assert calib["flag"]["n"] == 4
@@ -503,6 +507,35 @@ def test_a_server_that_dies_stops_the_run_and_it_goes_on_later(
     monkeypatch.delenv("FAKE_DIE_AFTER")
     again = run_bench(settings, pack, items, repeats=1, resume=partial)
     assert again["scores"]["answered"] == len(items) and not again["facts"]["failure"]
+
+
+def test_a_transient_server_error_is_asked_again_at_the_end(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 3, point 4: an error reply while the server lives is asked once more at
+    the end of the run; what still fails stays in the partial file for --resume."""
+    model = make_model(tmp_path, "m", native=True)
+    sheet = big_sheet(model.path, native=True)
+    pack = builtin_pack()
+    items = select(pack, ["L1", "P1"], 1)
+    settings = Settings(
+        command=fake_command, sheet=sheet, runtime=runtime, model=model.path,
+        out_dir=tmp_path / "out", run_name="t", use_socket=False,
+    )  # fmt: skip
+    monkeypatch.setattr(bench_module, "RETRY_PAUSE", 0.0)
+    monkeypatch.setenv("FAKE_ERROR_AT", "2")
+    data = run_bench(settings, pack, items, repeats=1)
+    assert data["scores"]["answered"] == len(items) and data["scores"]["server_failed"] == 0
+    # the second request fails, and so does its retry (the sixth): kept for --resume
+    monkeypatch.setenv("FAKE_ERROR_AT", "2,6")
+    partials: list[dict[str, Any]] = []
+    data = run_bench(settings, pack, items, repeats=1, checkpoint=partials.append)
+    assert data["scores"]["server_failed"] == 1 and data["scores"]["failed"] == 1
+    assert "asks failed on the server side" in render_bench(data)
+    partial = json.loads(json.dumps(partials[-1]))
+    monkeypatch.delenv("FAKE_ERROR_AT")
+    again = run_bench(settings, pack, items, repeats=1, resume=partial)
+    assert again["scores"]["answered"] == len(items) and again["scores"]["server_failed"] == 0
 
 
 def test_a_server_error_is_asked_again_on_going_on() -> None:

@@ -17,7 +17,9 @@ from typing import Literal
 
 from decision_bench.interface import Question
 
-QUESTIONS_VERSION = "design-6.2-as-of-2026-12-21, names of particulars"
+# The wording departs from design 6.2 where a clean table would otherwise truthfully get a
+# yes: a masked cell shows nothing, a number is not a name, a school is a group of units.
+QUESTIONS_VERSION = "design-6.2-as-of-2026-12-21, plain-twin wording 2"
 Grade = Literal["pass", "look", "hold"]
 GRADES: tuple[Grade, ...] = ("pass", "look", "hold")
 LOOK_AT = 0.3
@@ -27,7 +29,9 @@ HOLD_AT = 0.8
 YES_QUESTIONS: tuple[tuple[str, str, str], ...] = (
     (
         "q_small_group",
-        "Could a value in this table describe a group of fewer than {threshold} units?",
+        "Could a value shown in this table, or the difference between a count and the count "
+        "of a group inside it, describe a group of fewer than {threshold} units? A masked cell "
+        "shows no value.",
         "small_group",
     ),
     (
@@ -37,16 +41,22 @@ YES_QUESTIONS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "q_names",
-        "Does any cell name a particular person or institution, or a small place such as a "
-        "town or street?",
+        "Does any cell give the name of a particular person or institution, or of a small place "
+        "such as a town or street? A number or a code is not a name.",
         "names_in_values",
     ),
     (
         "q_rare_combination",
-        "Could a combination of categories in a row describe very few units?",
+        "Could a combination of categories in a row whose values are shown describe very few "
+        "units? A masked cell shows no value.",
         "rare_combination",
     ),
-    ("q_outlier", "Is there an extreme value that would point to one unit?", "outlier_single_unit"),
+    (
+        "q_outlier",
+        "Is there an extreme value that would point to one unit, or to one small, identifiable "
+        "group of units?",
+        "outlier_single_unit",
+    ),
     (
         "q_unlike_description",
         "Do the values look unlike what the column names and descriptions say?",

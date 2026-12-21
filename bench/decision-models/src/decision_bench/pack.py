@@ -129,6 +129,7 @@ class Built:
     pack: Pack
     study: Study
     groups: dict[str, list[Group]]
+    per_type: int = 10
 
 
 @functools.lru_cache(maxsize=4)
@@ -154,7 +155,7 @@ def build_builtin(seed: int = SEED, per_type: int = 10) -> Built:
     )
     manifest, _files = _manifest(pack)
     digest = hashlib.sha256(_dump(manifest).encode("utf-8")).hexdigest()
-    return Built(_replace_sha(pack, digest), study, groups)
+    return Built(_replace_sha(pack, digest), study, groups, per_type)
 
 
 def builtin_pack(seed: int = SEED, per_type: int = 10) -> Pack:
@@ -165,6 +166,13 @@ def builtin_problems(built: Built) -> list[str]:
     """The built-in pack's own checks: every group as its type claims, every base table clean,
     and the format checks every pack must pass."""
     problems: list[str] = []
+    for kind in TYPES:
+        made = len(built.groups.get(kind, []))
+        if made < built.per_type:
+            problems.append(
+                f"{kind}: only {made} of {built.per_type} groups could be made with seed "
+                f"{built.pack.seed} (the generator found no more valid ones)"
+            )
     for groups in built.groups.values():
         for group in groups:
             problems += group_problems(group, built.study)

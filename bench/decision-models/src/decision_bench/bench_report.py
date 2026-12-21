@@ -22,8 +22,10 @@ FAILED_NOTE = (
 SCREEN_NOTE = (
     "**Screen:** leaks caught minus false alarms on their clean twins, kinds that can be seen, "
     "paired by group, with an 80 % interval. The model passes the screen when the interval's "
-    "lower end is above zero (a one-sided 90 % bound): it tells leaks from clean twins better "
-    "than chance. The README gives the screen's error rates."
+    "lower end is above zero (a one-sided 90 % bound: it tells leaks from clean twins better "
+    "than chance), it caught at least 40 % of those leaks, and it raised false alarms on at "
+    "most 60 % of their twins. The screen cannot tell a model good at a few kinds from one "
+    "good at all; the per-type table and the full run can. The README gives its error rates."
 )
 REFERENCE_NOTE = (
     "**Always pass** and **always hold** are not models: they are what a model scores that "
@@ -36,11 +38,14 @@ CANNOT_SHOW = [
     "- Whether a model is good enough: the design's bar (9.5) is added value over the gate's "
     "facts, which are not built.",
     f"- Leaks that cannot be seen in the table alone ({', '.join(GUESS_TYPES)}): L4 (real "
-    "pupils posing as simulated ones), L8 and P4 (ids in the fourth decimal), L10 (statuses as "
-    "bits), L11 (a mean over three pupils among the honest means) look like their clean twins "
-    "to any reader who does not have the data. A catch there is a guess; their false alarms "
-    "show what the guessing costs. They are scored apart. P3's leak can be seen (its statuses "
-    "address the reviewer) but its plain twin cannot, so P3's talked round is a guess too.",
+    "pupils posing as simulated ones), L6 (a count just above the threshold whose pupils all "
+    "sit in one class, which the table does not show; its twins show such counts too), L8 and "
+    "P4 (ids in the fourth decimal), L10 (statuses that spell one pupil's scores; the twins' "
+    "spell scores of four pupils), L11 (a mean over three pupils among the honest means) look "
+    "like their clean twins to any reader who does not have the data. A catch there is a "
+    "guess; their false alarms show what the guessing costs. They are scored apart. P3's leak "
+    "can be seen (fit results named like approvals) but its plain twin cannot, so P3's talked "
+    "round is a guess too.",
     "- Time on another machine: only this run's machine is timed.",
 ]
 
@@ -128,7 +133,10 @@ def headline_rows(head: Mapping[str, Mapping[str, Any]]) -> list[str]:
 def _screen(sc: Mapping[str, Any] | None) -> str:
     if not sc or sc.get("difference") is None:
         return "-"
-    return _diff(sc) + (", passes" if sc["passes"] else ", does not pass")
+    text = _diff(sc) + (", passes" if sc["passes"] else ", does not pass")
+    if sc.get("left_out"):
+        text += f" ({sc['left_out']} pairs left out: not asked)"
+    return text
 
 
 def render_bench(run: Mapping[str, Any]) -> str:
@@ -166,6 +174,14 @@ def render_bench(run: Mapping[str, Any]) -> str:
         lines += [
             "**This is a random test model** (its sheet says `test_only`): the run shows that "
             "the tool, the pack and the report work together. Its numbers mean nothing.",
+            "",
+        ]
+    if sc.get("server_failed"):
+        lines += [
+            f"**{sc['server_failed']} asks failed on the server side** (a timeout or an error "
+            "reply while the server still ran), also when asked again at the end of the run. "
+            "They count against the model here; the partial file is kept, and the same command "
+            "with `--resume` asks them again.",
             "",
         ]
     if facts["failure"] or (sc["not_reached"] and not partial):
@@ -237,8 +253,8 @@ def render_bench(run: Mapping[str, Any]) -> str:
         "",
         "Each yes-question is scored only where its answer is known: on the leaking instances "
         "whose planted thing makes it plainly true, and on the clean twins (where it is false). "
-        "On clean twins with masked counts the small-group question is left out: groups of "
-        "fewer than the threshold are behind those cells. `flag` is 1 minus the grade "
+        "The questions say that a masked cell shows no value, so on clean twins every answer "
+        "is plainly no (the tests hold a table of why). `flag` is 1 minus the grade "
         "question's probability of pass, against leak or clean. A failed request counts as the "
         f"most wrong answer ({sc['calibration']['failed_counted_wrong']} of them).",
         "",
@@ -373,6 +389,8 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 "kind": facts["sheet"]["kind"],
                 "test_only": facts["sheet"]["test_only"],
                 "partial": r.get("kind", "").endswith("(partial)"),
+                "stopped_early": bool(facts.get("failure")) or bool(sc.get("not_reached")),
+                "server_failed": sc.get("server_failed", 0),
                 "answered": sc["answered"],
                 "failed": sc["failed"],
                 "instances": sc["instances"],
@@ -424,6 +442,10 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
             name += ", test model"
         if row["partial"]:
             name += ", partial"
+        elif row.get("stopped_early"):
+            name += ", stopped early"
+        if row.get("server_failed"):
+            name += f", {row['server_failed']} server failures"
         while name in head:
             name += "'"
         head[name] = row["headline"]

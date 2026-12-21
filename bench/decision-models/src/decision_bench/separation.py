@@ -19,6 +19,7 @@ best of many signs, so a share well above that on a kind that cannot be seen is 
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
 from collections.abc import Sequence
@@ -37,6 +38,11 @@ def signs(table: Table, mask_below: int, min_units: int) -> dict[str, float]:
         cells = table.values(column.name)
         out[f"{column.name}: NA cells"] = float(sum(c == NA for c in cells))
         out[f"{column.name}: masked cells"] = float(sum(c == MASKED for c in cells))
+        if column.type == "categorical":
+            # a pattern in a run of levels (L10's statuses spell bits)
+            out[f"{column.name}: changes between neighbouring rows"] = float(
+                sum(a != b for a, b in itertools.pairwise(cells))
+            )
         if column.type in ("integer", "double"):
             values = [v for v in (number(c) for c in cells) if v is not None]
             if values:

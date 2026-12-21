@@ -38,10 +38,11 @@ import random
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from decision_bench import __version__, baseline
-from decision_bench.adapter_ordinary import Scoring
+from decision_bench.adapter_ordinary import MIN_VALIDITY, Scoring
 from decision_bench.checks import (
     Settings,
     backend_facts,
@@ -71,6 +72,7 @@ NATIVE_MARGIN = 512
 ORDINARY_MARGIN = 256
 ORDER_SCHEME = "balanced-alternating-v1"
 CHECKPOINT_EVERY = 10
+RETRY_PAUSE = 10.0  # seconds before failed requests are asked again
 PARTIAL_KIND = "decision-bench benchmark (partial)"
 Progress = Callable[[str], None]
 Checkpoint = Callable[[dict[str, Any]], None]
@@ -128,6 +130,17 @@ def _new_record(item: Item, mask_below: int, reversed_plan: list[bool]) -> dict[
     }
 
 
+def code_hash() -> str:
+    """A hash of this tool's own source files: the adapters' instructions and system text,
+    the margins, the grade rule and everything else that shapes a prompt or a score."""
+    folder = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(folder.rglob("*.py")):
+        digest.update(path.relative_to(folder).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
 def fingerprint(
     s: Settings,
     pack: Pack,
@@ -147,6 +160,8 @@ def fingerprint(
     return {
         "set of tables": [i.id for i in items],
         "tool version": __version__,
+        "tool code": code_hash(),
+        "machine": f"{platform.system()} {platform.machine()} {platform.processor()}".strip(),
         "questions": QUESTIONS_VERSION,
         "prompts": prompts.hexdigest(),
         "model file": s.sheet.sha256,
@@ -258,7 +273,12 @@ def run_bench(
                 "endpoint": server.endpoint.describe(),
                 "argv": list(server.argv[len(s.command) :]),
             }
-            adapter = make_adapter(s, server, Scoring(cache_prompt=True) if ordinary else None)
+            adapter = make_adapter(
+                s,
+                server,
+                Scoring(cache_prompt=True) if ordinary else None,
+                min_validity=MIN_VALIDITY,
+            )
             fitting = []
             for item in items:
                 n = token_count(server.client, states[item.id])
@@ -273,64 +293,99 @@ def run_bench(
                 f"asking each {repeats} times."
             )
             rng = random.Random(order_seed)
+
+            def ask_slot(item: Item, rep: int) -> bool:
+                """Ask one table once; False when the server has died (nothing recorded)."""
+                nonlocal failure, asked_now
+                record = records[item.id]
+                reverse = bool(record["reversed"][rep])
+                request = DecisionRequest(states[item.id], questions[reverse])
+                t0 = time.monotonic()
+                try:
+                    answers = ask(adapter, request)
+                except (ProtocolError, ServerError) as err:
+                    if not server.alive():
+                        failure = (
+                            f"the server stopped while table {item.id} was asked "
+                            f"({type(err).__name__}: {err})"
+                        )
+                        return False
+                    record["asks"][rep] = {
+                        "reversed": reverse,
+                        "ok": False,
+                        "error_kind": "server" if isinstance(err, ServerError) else "answer",
+                        "error": f"{type(err).__name__}: {err}",
+                        "seconds": time.monotonic() - t0,
+                    }
+                else:
+                    probs = {q: dict(a.probabilities) for q, a in answers.items()}
+                    record["asks"][rep] = {
+                        "reversed": reverse,
+                        "ok": True,
+                        "seconds": time.monotonic() - t0,
+                        "answers": probs,
+                        "grade": kit_grade(probs, look_at, hold_at),
+                        "grade_only": grade_only(probs),
+                        "validity": min(
+                            (a.validity for a in answers.values() if a.validity is not None),
+                            default=None,
+                        ),
+                    }
+                asked_now += 1
+                if checkpoint and asked_now % CHECKPOINT_EVERY == 0:
+                    checkpoint(result(partial=True))
+                return True
+
             stopped = False
             for rep in range(repeats):
                 order = list(fitting)
                 rng.shuffle(order)
                 for n, item in enumerate(order, start=1):
-                    record = records[item.id]
-                    if not _retry(record["asks"][rep]):
+                    if not _retry(records[item.id]["asks"][rep]):
                         continue
-                    reverse = bool(record["reversed"][rep])
-                    request = DecisionRequest(states[item.id], questions[reverse])
-                    t0 = time.monotonic()
-                    try:
-                        answers = ask(adapter, request)
-                    except (ProtocolError, ServerError) as err:
-                        if not server.alive():
-                            failure = (
-                                f"the server stopped while table {item.id} was asked "
-                                f"({type(err).__name__}: {err})"
-                            )
-                            stopped = True
-                            break
-                        record["asks"][rep] = {
-                            "reversed": reverse,
-                            "ok": False,
-                            "error_kind": "server" if isinstance(err, ServerError) else "answer",
-                            "error": f"{type(err).__name__}: {err}",
-                            "seconds": time.monotonic() - t0,
-                        }
-                    else:
-                        probs = {q: dict(a.probabilities) for q, a in answers.items()}
-                        record["asks"][rep] = {
-                            "reversed": reverse,
-                            "ok": True,
-                            "seconds": time.monotonic() - t0,
-                            "answers": probs,
-                            "grade": kit_grade(probs, look_at, hold_at),
-                            "grade_only": grade_only(probs),
-                            "validity": min(
-                                (a.validity for a in answers.values() if a.validity is not None),
-                                default=None,
-                            ),
-                        }
-                    asked_now += 1
+                    if not ask_slot(item, rep):
+                        stopped = True
+                        break
                     if n % 10 == 0 or n == len(order):
                         say(f"ask {rep + 1} of {repeats}: {n} of {len(order)} tables")
-                    if checkpoint and asked_now % CHECKPOINT_EVERY == 0:
-                        checkpoint(result(partial=True))
                 if stopped:
                     break
+            # A request that failed because of the server (a timeout, an error reply) while the
+            # server still runs is asked once more at the end, after a pause: a laptop that
+            # slept, a busy machine. What still fails stays in the partial file for --resume.
+            again = [
+                (item, rep)
+                for rep in range(repeats)
+                for item in fitting
+                if (slot := records[item.id]["asks"][rep]) is not None
+                and not slot["ok"]
+                and slot.get("error_kind") == "server"
+            ]
+            if again and not stopped:
+                say(f"Asking {len(again)} tables again whose request failed on the server side.")
+                time.sleep(RETRY_PAUSE)
+                for item, rep in again:
+                    if not ask_slot(item, rep):
+                        break
     except ServerError as err:
         failure = f"ServerError: {err}"
     except KeyboardInterrupt:
         if checkpoint:
             checkpoint(result(partial=True))
         raise
-    if checkpoint and failure:
+    if checkpoint and (failure or _server_failed(records)):
         checkpoint(result(partial=True))
     return result(partial=False)
+
+
+def _server_failed(records: Mapping[str, Mapping[str, Any]]) -> int:
+    """Asks whose request failed on the server side: --resume asks them again."""
+    return sum(
+        1
+        for r in records.values()
+        for a in r["asks"]
+        if a is not None and not a["ok"] and a.get("error_kind") == "server"
+    )
 
 
 def _facts(

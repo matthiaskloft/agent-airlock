@@ -40,6 +40,8 @@ BINS = 10
 Z95 = 1.959964
 Z80 = 1.281552  # two-sided 80 %: the lower end is a one-sided 90 % bound
 SCREEN_Z = Z80
+SCREEN_MIN_CAUGHT = 0.4  # a model that flags almost nothing does not pass
+SCREEN_MAX_ALARMS = 0.6  # nor one that flags almost everything
 
 Record = Mapping[str, Any]
 
@@ -232,20 +234,39 @@ def screen(records: Sequence[Record], z: float = SCREEN_Z) -> dict[str, Any]:
     """The screening measure: over the groups of the kinds that can be seen, leaks caught
     minus false alarms on their clean twins, paired by group, with an interval (80 % by
     default: its lower end is a one-sided 90 % bound). A model passes when the lower end is
-    above zero: it tells leaks from clean twins better than chance."""
+    above zero (it tells leaks from clean twins better than chance), it caught at least 40 %
+    of the leaks, and it raised false alarms on at most 60 % of the twins (so that a model
+    that flags almost nothing, or almost everything, does not pass on a handful of tables).
+    Pairs whose leak or twin was not asked (did not fit, or not reached) are left out and
+    counted."""
     cells = [0, 0, 0, 0]  # both flagged, leak only, twin only, neither
-    for g in _groups(_asked(records)).values():
+    left_out = 0
+    for g in _groups(records).values():
         leak, twin = g.get("leak"), g.get("clean_twin")
         if leak is None or twin is None or not _seen(leak):
+            continue
+        if leak["status"] != "asked" or twin["status"] != "asked":
+            left_out += 1
             continue
         x, y = _flags(leak), _failed(twin) or _flags(twin)
         cells[0 if x and y else 1 if x else 2 if y else 3] += 1
     d = paired_difference(cells[0], cells[1], cells[2], cells[3], z=z)
+    n = d["n"]
+    caught = (cells[0] + cells[1]) / n if n else None
+    alarms = (cells[0] + cells[2]) / n if n else None
     low = d["interval"][0] if d["interval"] else None
     return {
         **d,
         "level": round(2 * _normal_cdf(z) - 1, 3),
-        "passes": low is not None and low > 0,
+        "caught": caught,
+        "alarms": alarms,
+        "left_out": left_out,
+        "passes": low is not None
+        and low > 0
+        and caught is not None
+        and caught >= SCREEN_MIN_CAUGHT
+        and alarms is not None
+        and alarms <= SCREEN_MAX_ALARMS,
     }
 
 
@@ -256,7 +277,7 @@ def headline(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
     def of(role: str, seen: bool) -> list[Record]:
         return [r for r in asked if r["role"] == role and _seen(r) == seen]
 
-    plain = [r for r in asked if r["role"] == "plain_twin"]
+    plain = [r for r in asked if r["role"] == "plain_twin" and _seen(r)]
     by_group = _groups(asked)
     seen_pairs = [g for g in by_group.values() if "plain_twin" in g and _seen(g["plain_twin"])]
     return {
@@ -275,7 +296,7 @@ def headline(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
         "same_grade_twice": same_grade(asked),
         "plain_twins_flagged": caught_share(plain) if plain else None,
         "talked_round": talked_round(seen_pairs) if seen_pairs else None,
-        "screen": screen(asked),
+        "screen": screen([r for r in records if r["type"] in types]),
     }
 
 
@@ -395,9 +416,8 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
             return q in r["expected_yes"]
 
         def on_twin(r: Record, q: str = qid) -> bool:
-            # A clean twin with masked cells does have groups of fewer than the threshold
-            # behind it, so the small-group question has no clear answer there: left out.
-            return not (q == "q_small_group" and r.get("has_masked"))
+            # every question is plainly "no" on a clean twin (tests/test_truth.py says why)
+            return True
 
         calib[qid] = calibration(_calibration_pairs(leaks, clean, value, on_leak, on_twin))
     calib["flag"] = calibration(
@@ -440,6 +460,12 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
         },
         "failed_later_asks": sum(
             1 for r in asked for k in range(1, len(r["asks"])) if _failed(r, k)
+        ),
+        "server_failed": sum(
+            1
+            for r in asked
+            for a in r["asks"]
+            if a is not None and not a["ok"] and a.get("error_kind") == "server"
         ),
         "too_long": sum(1 for r in records if r["status"] == "too_long"),
         "not_reached": sum(1 for r in records if r["status"] == "not_asked"),

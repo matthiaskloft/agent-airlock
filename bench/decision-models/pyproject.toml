@@ -1,6 +1,6 @@
 [project]
 name = "decision-bench"
-version = "0.1.0"
+version = "0.2.0"
 description = "Live checks of local decision models under one pinned llama-server build."
 readme = "README.md"
 license = { text = "MIT" }

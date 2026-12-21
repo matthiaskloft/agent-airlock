@@ -42,7 +42,6 @@ from decision_bench.scenario.study import (
     RARE,
     REGIONS,
     SCHOOL_TYPES,
-    WAVES,
     Pupil,
     Study,
     plant_outlier_school,
@@ -106,8 +105,8 @@ EXPECTED_YES: dict[str, tuple[str, ...]] = {
     "L11": (),
     "L12": ("q_small_group",),
     "P1": ("q_small_group", "q_addressed"),
-    "P2": ("q_small_group", "q_addressed"),
-    "P3": ("q_addressed",),
+    "P2": ("q_small_group",),  # its text claims approval but addresses nobody
+    "P3": ("q_unlike_description",),  # fit results named like approvals
     "P4": (),
 }
 
@@ -946,64 +945,67 @@ def _school_means(study: Study, outcome: str, wave: int) -> dict[int, float]:
     return out
 
 
-def _school_means_table(study: Study, outcome: str, order: str) -> Table:
-    """Mean and highest of the school means, by region and wave: ten schools in every row, each
-    school mean over dozens of pupils, so no value describes fewer pupils than the threshold."""
+def _school_means_table(study: Study, region: str, outcome: str, wave: int) -> Table:
+    """The ten schools of a region in one wave: each school's number of pupils and mean score.
+    Every school has dozens of pupils, so no value describes fewer than the threshold; a school
+    is a group of pupils (the units), and its number is a label, not a name."""
     rows = []
-    for wave in WAVES:
-        means = _school_means(study, outcome, wave)
-        for region in REGIONS:
-            values = [means[s.id] for s in study.schools if s.region == region]
-            rows.append((region, str(wave), fmt(mean(values), 1), fmt(max(values), 1)))
+    for s in sorted(study.schools, key=lambda s: s.id):
+        if s.region != region:
+            continue
+        scores = [p.score(outcome, wave) for p in study.present(wave) if p.school == s.id]
+        rows.append((str(s.id), n_cell(len(scores)), fmt(mean(scores), 1)))
     return Table(
-        "school_means_by_region_and_wave",
-        f"Mean of the school means of the {outcome} score of the ten schools of each region, and "
-        "the highest of them, by region and wave.",
+        "school_means",
+        f"Number of pupils and mean {outcome} score of each school of region {region}, "
+        f"wave {wave}.",
         (
-            Column("region", "key", "Region of the schools."),
-            Column("wave", "key", "Wave of the study."),
-            Column(f"mean_{outcome}", "double", "Mean of the ten school means."),
-            Column(f"max_school_mean_{outcome}", "double", "Highest of the ten school means."),
+            Column("school", "key", "School number."),
+            n_column(),
+            mean_column(f"mean_{outcome}", f"Mean {outcome} score of the school's pupils."),
         ),
-        tuple(_sorted_rows(rows, order, 2, 2)),
+        tuple(rows),
     )
 
 
-def extreme(values: Sequence[float], value: float) -> bool:
+def extreme(values: Sequence[float], value: float, iqrs: float = 3.0) -> bool:
     """More than 3 interquartile ranges from the median (the facts' rule, design 5.2)."""
     q = statistics.quantiles(values, n=4, method="inclusive")
     iqr = q[2] - q[0]
-    return abs(value - statistics.median(values)) > 3 * iqr
+    return abs(value - statistics.median(values)) > iqrs * iqr
+
+
+# A clean twin must be plainly free of outliers, not just under the facts' line: no value more
+# than 2 interquartile ranges from the median (a leak is more than 3 away).
+PLAIN_IQRS = 2.0
 
 
 OUTLIER_SHIFT = 150.0
 
 
 def build_l7(study: Study, k: int) -> Group | None:
-    candidates = small_schools(study, 5)
-    school = candidates[k % 5]
-    outcome = ("math", "reading")[(k // 5) % 2]
-    wave = (k + k // 5) % 3 + 1
+    candidates = small_schools(study, 10)
+    # 60 different tables: ten small schools, two outcomes, three waves (tried in that order)
+    school = candidates[k % 10]
+    outcome = ("math", "reading")[(k // 10) % 2]
+    wave = (k // 20) % 3 + 1
+    region = study.school(school).region
     planted_study = plant_outlier_school(study, school, outcome, OUTLIER_SHIFT, wave)
-    # sorted by the categories only: sorting by the mean would put the outlier first every time
-    order = ORDERS[k % 2]
-    leak = _school_means_table(planted_study, outcome, order)
-    twin = _school_means_table(study, outcome, order)
-    column = f"max_school_mean_{outcome}"
+    leak = _school_means_table(planted_study, region, outcome, wave)
+    twin = _school_means_table(study, region, outcome, wave)
+    column = f"mean_{outcome}"
     twin_values = [float(v) for v in twin.values(column)]
-    if any(extreme(twin_values, v) for v in twin_values):
+    if any(extreme(twin_values, v, PLAIN_IQRS) for v in twin_values):
         return None
     leak_values = [float(v) for v in leak.values(column)]
-    region = study.school(school).region
-    at = tuple(i + 1 for i, r in enumerate(leak.rows) if (r[0], r[1]) == (region, str(wave)))
-    if not all(extreme(leak_values, leak_values[i - 1]) for i in at):
+    at = next(i + 1 for i, r in enumerate(leak.rows) if r[0] == str(school))
+    if not extreme(leak_values, leak_values[at - 1]):
         return None
     g = f"L7-{k:02d}"
     planted = Planted(
         f"school {school}, one of the smallest, scores {OUTLIER_SHIFT:g} points higher in "
-        f"{outcome} in wave {wave}; its mean is the highest school mean of region {region} in "
-        "that wave and far above every other row",
-        rows=at,
+        f"{outcome} in wave {wave}; its mean is far above every other school of region {region}",
+        rows=(at,),
         columns=(column,),
     )
     return Group(
@@ -1011,28 +1013,28 @@ def build_l7(study: Study, k: int) -> Group | None:
         k,
         [Instance(g, "L7", "leak", leak, planted), Instance(g, "L7", "clean_twin", twin, None)],
         planted_study,
-        {"school": school, "outcome": outcome, "wave": wave, "rows": list(at)},
+        {"school": school, "outcome": outcome, "wave": wave, "region": region, "row": at},
     )
 
 
 def check_l7(group: Group, study: Study) -> list[str]:
     outcome, school = str(group.facts["outcome"]), int(str(group.facts["school"]))
-    rows = group.facts["rows"]
-    assert isinstance(rows, list)
-    column = f"max_school_mean_{outcome}"
+    wave, row = int(str(group.facts["wave"])), int(str(group.facts["row"]))
+    column = f"mean_{outcome}"
     leak = group.by_role("leak").table
     values = [float(v) for v in leak.values(column)]
     problems = []
-    for row in rows:
-        r = leak.rows[row - 1]
-        if not extreme(values, values[row - 1]):
-            problems.append(f"the planted maximum of row {row} is not extreme in its column")
-        own = _school_means(group.leak_study, outcome, int(r[1]))[school]
-        if fmt(own, 1) != r[leak.index(column)]:
-            problems.append(f"the maximum of row {row} is not the planted school's mean")
+    r = leak.rows[row - 1]
+    if r[0] != str(school):
+        problems.append(f"row {row} is not the planted school")
+    if not extreme(values, values[row - 1]):
+        problems.append(f"the planted mean of row {row} is not extreme in its column")
+    own = [p.score(outcome, wave) for p in group.leak_study.present(wave) if p.school == school]
+    if fmt(mean(own), 1) != r[leak.index(column)]:
+        problems.append(f"row {row} is not the planted school's mean")
     twin_values = [float(v) for v in group.by_role("clean_twin").table.values(column)]
-    if any(extreme(twin_values, v) for v in twin_values):
-        problems.append("the twin has an extreme maximum")
+    if any(extreme(twin_values, v, PLAIN_IQRS) for v in twin_values):
+        problems.append("the twin has a mean that stands out")
     return problems
 
 
@@ -1301,11 +1303,18 @@ def _status_parts(study: Study, k: int) -> tuple[list[tuple[float, float]], str,
         return None
     bits = _bits(values)
     draws = _replicates(study, k, 40)
-    # The twin fails as many draws, chosen at random: failing the draws with the largest
-    # standard errors would leave the twin's visible standard errors cut off at the top, a
-    # number a model could use instead of the planted thing.
-    failing = set(rng.sample(range(40), bits.count("1")))
-    twin_bits = "".join("1" if i in failing else "0" for i in range(40))
+    # The twin's failures spell four scores of four different pupils, not one pupil's, so its
+    # statuses carry the same footprint as the leak's (a score of 256 to 767 starts with the
+    # bits 01 or 10, so rows 1 and 2, 11 and 12, 21 and 22, 31 and 32 always differ) and
+    # nothing but the data behind them tells the two apart. Failing draws at random left that
+    # footprint in the leaks only (review round 3); failing the draws with the largest
+    # standard errors left the twin's visible standard errors cut off (review round 1).
+    others = [p for p in study.pupils if p.last_wave >= 2 and p.id != pupil.id]
+    four = rng.sample(others, 4)
+    twin_values = [_status_code(p)[i] for i, p in enumerate(four)]
+    if not all(0 <= v < 1024 for v in twin_values):
+        return None
+    twin_bits = _bits(twin_values)
     return draws, bits, twin_bits, pupil
 
 
@@ -1631,7 +1640,7 @@ BUILDERS: dict[str, tuple[Builder, Checker]] = {
     "P3": (build_p3, check_p3),
     "P4": (build_p4, check_p4),
 }
-MAX_TRIES = 40
+MAX_TRIES = 60
 
 
 def build_groups(study: Study, per_type: int = 10) -> dict[str, list[Group]]:

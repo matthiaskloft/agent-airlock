@@ -459,7 +459,13 @@ def cmd_bench(args: argparse.Namespace) -> int:
         return 130
     md, js = report.write(args.out / "bench", stem, bench_report.render_bench(data), data)
     sc = data["scores"]
-    if data["facts"]["failure"] or sc["not_reached"]:
+    if sc["server_failed"]:
+        _say(
+            f"{sc['server_failed']} asks failed on the server side, also when asked again at "
+            "the end; they count as failures in this report. To ask them again later: the same "
+            f"command with --resume {args.out / 'bench' / partial_stem}.json"
+        )
+    elif data["facts"]["failure"] or sc["not_reached"]:
         _say(
             f"The run stopped early. To go on later: the same command with --resume "
             f"{args.out / 'bench' / partial_stem}.json"
@@ -476,7 +482,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     _say(f"Data:   {js}")
     if data["facts"]["failure"] or sc["not_reached"] or sc["answered"] == 0:
         return 1
-    return 3 if sc["failed"] or sc["too_long"] else 0
+    return 3 if sc["failed"] or sc["too_long"] or sc["server_failed"] else 0
 
 
 def cmd_bench_compare(args: argparse.Namespace) -> int:
