@@ -18,15 +18,16 @@ the same probabilities.
 **What it does not show.** How good the model is at finding problems in tables (that is the
 benchmark, design section 9), how fast it is, or how it behaves on another machine, build or
 backend. Whether the context size in the sheet is enough for real requests (the sheet says
-`context_measured`; the invented cases are short). How many layers really ran on a graphics
-chip: llama-server writes that only to its log. The known-answer cases are invented and easy;
-getting them right shows that the setup works, not that the model is a good reviewer.
+`context_measured`; the invented cases are short). How many layers ran on a graphics chip:
+the servers report only how much of the model's weights each device held (the backend row).
+The known-answer cases are invented and easy; getting them right shows that the setup works,
+not that the model is a good reviewer.
 
-**Open problem: repeatability.** In one test run on CI the tiny native test model gave
-different probabilities for the same request on the same server (up to 0.011) and between two
-servers (up to 0.128); other runs of the same build and file gave exactly the same numbers. The
-cause is not known. If a repeat check in this report is not PASS, do not use the model's
-numbers: run the check again with `--threads 1`, keep both reports, and report it."""
+**Repeatability.** Every server is started with weight repacking off (`--no-repack`). With it
+on, the pinned build gave probabilities that drifted between requests on processors with Intel
+AMX (measured on CI; one thread did not help); with it off, repeats were exactly equal on every
+machine tried. If a repeat check in this report is not PASS anyway, do not use the model's
+numbers: keep the report and its server logs, and report it."""
 
 
 def _fmt(value: Any) -> str:
@@ -46,9 +47,27 @@ def _fmt(value: Any) -> str:
 def _backend(value: Any) -> str:
     if not isinstance(value, dict):
         return _fmt(value)
+    asked = (
+        f"layers asked for the graphics chip: {value.get('gpu_layers_asked')}; graphics build: "
+        f"{_fmt(value.get('graphics_build'))}"
+    )
+    shown = value.get("shown")
+    if shown == "graphics chip":
+        devices = ", ".join(
+            f"{d.get('name')} ({d.get('description')}) {d.get('model_mib')} MiB"
+            for d in value.get("devices", [])
+        )
+        share = value.get("share_on_devices")
+        where = (
+            f"weights on the chip: {devices}; in main memory {value.get('host_model_mib')} MiB"
+            + (f" ({share:.0%} on the chip)" if isinstance(share, float) else "")
+        )
+        return f"graphics chip ({where}; {asked})"
+    if shown == "processor":
+        return f"processor (no weights on a graphics chip; {asked})"
+    reason = value.get("reason")
     return (
-        f"{value.get('shown')} (layers asked for the graphics chip: "
-        f"{value.get('gpu_layers_asked')}; graphics build: {_fmt(value.get('graphics_build'))})"
+        f"{_escape(str(shown))}" + (f": {_escape(str(reason))}" if reason else "") + f" ({asked})"
     )
 
 
@@ -87,6 +106,12 @@ def render_check(run: dict[str, Any]) -> str:
                 + "; ".join(not_applicable)
                 + "."
                 if not_applicable
+                else ""
+            )
+            + (
+                " Not tested either: whether the context size of the sheet is enough for real "
+                "requests (context_measured = false)."
+                if not (sheet.get("server") or {}).get("context_measured", False)
                 else ""
             )
         )

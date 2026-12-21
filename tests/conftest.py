@@ -19,3 +19,11 @@ def _no_outer_git() -> Iterator[None]:
             if name.startswith("GIT_"):
                 patch.delenv(name)
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_ready_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wait for the agent instance's boot script does not sleep in tests."""
+    from agent_airlock.hosts import windows
+
+    monkeypatch.setattr(windows, "PAUSE", lambda _seconds: None)

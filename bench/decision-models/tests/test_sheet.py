@@ -14,6 +14,7 @@ from conftest import PROJECT, ModelFixture, make_model
 from decision_bench import gguf
 from decision_bench.sheet import (
     Asset,
+    ModelSheet,
     Runtime,
     SheetError,
     VerifyError,
@@ -24,6 +25,7 @@ from decision_bench.sheet import (
     load_sheet,
     parse_runtime,
     parse_sheet,
+    require_verified,
     verify_model_file,
 )
 
@@ -66,35 +68,70 @@ def test_licence_use_marks_the_candidates_decision_13_limits() -> None:
         assert sheet.server.flags == ()
 
 
-def test_every_part_of_a_split_file_is_checked(
-    native_model: ModelFixture, tmp_path: Path, runtime: Runtime
-) -> None:
-    part = native_model.path.parent / "native-model-00002-of-00002.gguf"
-    part.write_bytes(b"second part")
-    data = dict(
-        native_model.data,
-        extra_files=[
-            {
-                "file": "folder/" + part.name,
-                "size": part.stat().st_size,
-                "sha256": hashlib.sha256(part.read_bytes()).hexdigest(),
-            }
-        ],
+def test_every_part_of_a_split_file_is_checked(tmp_path: Path, runtime: Runtime) -> None:
+    model = make_model(
+        tmp_path, "native-model-00001-of-00002", native=True, extra={"split.count": 2}
     )
-    sheet = parse_sheet(data)
-    assert sheet.total_size == native_model.data["size"] + part.stat().st_size
+    part = tmp_path / "native-model-00002-of-00002.gguf"
+
+    def write_part(**split: int) -> ModelSheet:
+        gguf.write_metadata(part, {"general.architecture": "qwen35", **split})
+        return parse_sheet(
+            dict(
+                model.data,
+                extra_files=[
+                    {
+                        "file": "folder/" + part.name,
+                        "size": part.stat().st_size,
+                        "sha256": hashlib.sha256(part.read_bytes()).hexdigest(),
+                    }
+                ],
+            )
+        )
+
+    sheet = write_part(**{"split.no": 1, "split.count": 2})
+    assert sheet.total_size == model.data["size"] + part.stat().st_size
     assert sheet.url_of(sheet.extra_files[0].file).endswith("/folder/" + part.name)
-    verify_model_file(sheet, native_model.path, runtime)
+    verify_model_file(sheet, model.path, runtime)
+    # the first part says it has two parts: a sheet that names only one is refused, so a
+    # second part can never be loaded without its hash checked
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(model.sheet, model.path, runtime)
+    assert err.value.code == "parts_differ"
+    # a further part that says it belongs elsewhere is refused, even with the sheet's hash
+    with pytest.raises(VerifyError) as err:
+        verify_model_file(write_part(**{"split.no": 1, "split.count": 3}), model.path, runtime)
+    assert err.value.code == "parts_differ"
     part.write_bytes(b"another part")
     with pytest.raises(VerifyError) as err:
-        verify_model_file(sheet, native_model.path, runtime)
+        verify_model_file(sheet, model.path, runtime)
     assert err.value.code == "size_differs"
     part.unlink()
     with pytest.raises(VerifyError) as err:
-        verify_model_file(sheet, native_model.path, runtime)
+        verify_model_file(sheet, model.path, runtime)
     assert err.value.code == "file_missing"
     with pytest.raises(SheetError, match="extra_files"):
-        parse_sheet(dict(native_model.data, extra_files=[{"file": "x.gguf"}]))
+        parse_sheet(dict(model.data, extra_files=[{"file": "x.gguf"}]))
+
+
+def test_a_use_beyond_the_checks_needs_verified_with_for_the_pinned_build(
+    native_model: ModelFixture, runtime: Runtime
+) -> None:
+    with pytest.raises(VerifyError) as err:
+        require_verified(native_model.sheet, runtime)  # empty, as a new sheet has it
+    assert err.value.code == "not_verified"
+    ok = dict(
+        native_model.data, verified_with={"build": f"b13559-{runtime.commit[:8]}", "date": "d"}
+    )
+    require_verified(parse_sheet(ok), runtime)
+    other = dict(ok, verified_with={"build": "b13000-1234567", "date": "d"})
+    with pytest.raises(VerifyError):
+        require_verified(parse_sheet(other), runtime)
+    # the sheets that passed every check on the laptop say so for the pinned build
+    verified = [s for s in map(load_sheet, SHEETS) if s.verified_build]
+    assert len(verified) == 11
+    for sheet in verified:
+        require_verified(sheet, load_runtime(PROJECT / "runtime.toml"))
 
 
 def test_tensor_names_are_read_without_the_weights(tmp_path: Path) -> None:

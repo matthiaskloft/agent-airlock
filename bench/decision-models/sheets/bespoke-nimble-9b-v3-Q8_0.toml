@@ -34,6 +34,7 @@ ubatch = 4096
 flags = []
 
 [verified_with]
-# Filled in by the owner after a run in which every check passed on the pinned build.
-build = ""
-date = ""
+# Every check passed on the owner's laptop, on the processor and on the graphics chip
+# (tool at commit 1b98885).
+build = "b13559-6a72ead81"
+date = "2026-12-21"

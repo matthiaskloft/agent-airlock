@@ -7,8 +7,10 @@ again with `fstat` on the open handle, and read up to the limit plus one byte.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 
 _FLAGS = (
@@ -27,8 +29,8 @@ class ReadError(Exception):
 READ_CODES = ("absent", "unreadable", "not_regular", "too_large")
 
 
-def read_limited(path: Path, limit: int) -> bytes:
-    """The bytes of a regular file of at most `limit` bytes. Raises ReadError."""
+def _open_regular(path: Path, limit: int) -> int:
+    """Open a regular file of at most `limit` bytes as `read_limited` does; return the fd."""
     try:
         before = os.lstat(path)
     except FileNotFoundError:
@@ -53,18 +55,54 @@ def read_limited(path: Path, limit: int) -> bytes:
             raise ReadError("unreadable")  # the path was swapped between lstat and open
         if after.st_size > limit:
             raise ReadError("too_large")
-        chunks: list[bytes] = []
-        total = 0
-        while total <= limit:
-            chunk = os.read(fd, min(_CHUNK, limit + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
+    except OSError:
+        os.close(fd)
+        raise ReadError("unreadable") from None
+    except ReadError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _chunks(fd: int, limit: int) -> Iterator[bytes]:
+    """The file's bytes in chunks, at most `limit` plus one byte in all."""
+    total = 0
+    while total <= limit:
+        chunk = os.read(fd, min(_CHUNK, limit + 1 - total))
+        if not chunk:
+            return
+        total += len(chunk)
+        yield chunk
+
+
+def read_limited(path: Path, limit: int) -> bytes:
+    """The bytes of a regular file of at most `limit` bytes. Raises ReadError."""
+    fd = _open_regular(path, limit)
+    try:
+        data = b"".join(_chunks(fd, limit))
+    except OSError:
+        raise ReadError("unreadable") from None
+    finally:
+        os.close(fd)
+    if len(data) > limit:  # the file grew after fstat
+        raise ReadError("too_large")
+    return data
+
+
+def sha256_limited(path: Path, limit: int) -> str:
+    """SHA-256 (lower-case hex) of a regular file of at most `limit` bytes, read in chunks with
+    the same checks as `read_limited`. Raises ReadError."""
+    fd = _open_regular(path, limit)
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        for chunk in _chunks(fd, limit):
+            digest.update(chunk)
             total += len(chunk)
     except OSError:
         raise ReadError("unreadable") from None
     finally:
         os.close(fd)
-    if total > limit:  # the file grew after fstat
+    if total > limit:
         raise ReadError("too_large")
-    return b"".join(chunks)
+    return digest.hexdigest()

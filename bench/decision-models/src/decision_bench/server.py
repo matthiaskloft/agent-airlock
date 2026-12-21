@@ -11,6 +11,7 @@ import contextlib
 import http.client
 import json
 import os
+import signal
 import socket
 import subprocess
 import tempfile
@@ -68,7 +69,7 @@ def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endp
     argv = [
         *command,
         "-m",
-        str(settings.model),
+        str(settings.model.resolve()),  # absolute: the server runs in its own folder
         *endpoint.host_args(),
         "-c",
         str(settings.context),
@@ -93,6 +94,12 @@ def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endp
         # (common/log.cpp maps the library's INFO to TRACE). Only for the person reading the log.
         "-lv",
         str(LOG_VERBOSITY),
+        # The log as JSON lines. Besides the messages (kept for the person reading the log), the
+        # server then writes typed events; at a clean stop, the event "fit_memory_breakdown"
+        # gives the memory each device holds for the model (common/fit.cpp,
+        # common_memory_breakdown_print, called last in tools/server/server.cpp at b13559). That
+        # is where the model ran, read as structured output, never from message text.
+        "--log-jsonl",
     ]
     if settings.gpu_layers is not None:
         argv += ["-ngl", str(settings.gpu_layers)]
@@ -106,6 +113,18 @@ def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endp
         argv += ["--reasoning", "off"]
     argv += list(settings.extra_flags)
     return argv
+
+
+# Environment variables the pinned build reads besides its command line: LLAMA_ARG_* fill in
+# every argument not given (common/arg.cpp, set_env), and GGML_BACKEND_PATH loads one more
+# backend library from anywhere (ggml/src/ggml-backend-reg.cpp). None of them reaches the server.
+_DROPPED_ENV_PREFIXES = ("LLAMA_", "GGML_")
+
+
+def server_environment(environ: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment the server starts with: this one, without LLAMA_* and GGML_* variables."""
+    source = dict(os.environ) if environ is None else environ
+    return {k: v for k, v in source.items() if not k.upper().startswith(_DROPPED_ENV_PREFIXES)}
 
 
 def free_port() -> int:
@@ -255,6 +274,11 @@ class RunningServer:
             return False
         return status == 200
 
+    # Set when the server has stopped: where the model's weights were, or why that is not known.
+    placement: dict[str, Any] = field(
+        default_factory=lambda: {"shown": False, "reason": "the server has not stopped yet"}
+    )
+
     @property
     def output_modalities(self) -> list[str]:
         arch = self.model_info.get("architecture")
@@ -281,15 +305,91 @@ def _log_tail(path: Path, lines: int = 15) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
-def _stop(process: subprocess.Popen[bytes]) -> None:
+# On Windows the server is started in a process group of its own, so that CTRL_BREAK reaches it
+# alone; llama-server treats it as an interrupt and stops cleanly (tools/server/server.cpp).
+_NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+
+def _stop(process: subprocess.Popen[bytes]) -> bool:
+    """Stop the server; True only if it stopped cleanly on our request (exit code 0).
+
+    A clean stop is what makes llama-server write its final memory breakdown. If the
+    interrupt cannot be sent or is not obeyed in time, the server is killed and the stop is
+    not clean.
+    """
     if process.poll() is not None:
-        return
-    process.terminate()
+        return False  # it stopped by itself: whatever it wrote last is not a clean stop
     try:
-        process.wait(timeout=15)
-    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            process.send_signal(getattr(signal, "CTRL_BREAK_EVENT"))  # noqa: B009 - Windows only
+        else:
+            process.terminate()  # SIGTERM, an interrupt for llama-server
+        process.wait(timeout=30)
+        return process.returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    if process.poll() is None:
         process.kill()
         process.wait(timeout=15)
+    return False
+
+
+def read_placement(log_path: Path, clean_stop: bool, after: int = 0) -> dict[str, Any]:
+    """Where the model's weights were, from the server's last "fit_memory_breakdown" event.
+
+    Only after a clean stop, and only events written after byte `after` of the log (where the
+    log ended when the server first answered /health): the same event is also written while
+    the server sizes the model at its start, as a plan, and that plan must never count. Sizes
+    are in MiB, as the server gives them.
+    """
+    if not clean_stop:
+        return {"shown": False, "reason": "the server did not stop cleanly on request"}
+    last: Any = None
+    try:
+        with log_path.open("rb") as log:
+            log.seek(after)
+            for raw in log:
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("type") == "fit_memory_breakdown":
+                    last = event.get("data")
+    except OSError as err:
+        return {"shown": False, "reason": f"the server log could not be read ({err.strerror})"}
+    rows = last.get("rows") if isinstance(last, dict) else None
+    if not isinstance(rows, list) or last.get("unit") != "MiB":
+        return {
+            "shown": False,
+            "reason": "the server wrote no memory breakdown after it started answering",
+        }
+    devices: list[dict[str, Any]] = []
+    host_model = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            return {"shown": False, "reason": "the memory breakdown has a malformed row"}
+        model = row.get("model")
+        if isinstance(model, bool) or not isinstance(model, int) or model < 0:
+            return {"shown": False, "reason": "the memory breakdown has a malformed row"}
+        if row.get("kind") == "device":
+            devices.append(
+                {
+                    "name": str(row.get("name", "")),
+                    "description": str(row.get("description", "")),
+                    "model_mib": model,
+                }
+            )
+        else:  # "host" and other buffer types live in the computer's main memory
+            host_model += model
+    device_model = sum(d["model_mib"] for d in devices)
+    total = device_model + host_model
+    return {
+        "shown": True,
+        "devices": devices,
+        "device_model_mib": device_model,
+        "host_model_mib": host_model,
+        "share_on_devices": device_model / total if total else 0.0,
+    }
 
 
 @contextlib.contextmanager
@@ -316,11 +416,31 @@ def running_server(
         log = stack.enter_context(log_path.open("wb"))
         try:
             process = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                creationflags=_NEW_GROUP,
+                # The program's own folder: the build loads backend libraries from its folder and
+                # from the current one (ggml-backend-reg.cpp at b13559), and only the files in its
+                # folder are fingerprinted.
+                cwd=Path(command[-1]).resolve().parent,
+                env=server_environment(),
             )
         except OSError as err:
             raise ServerError(f"the server program could not be started ({err.strerror})") from err
-        stack.callback(_stop, process)
+        holder: list[RunningServer] = []
+        healthy_at: list[int] = []
+
+        def stop() -> None:
+            clean = _stop(process)
+            log.flush()
+            if holder and healthy_at:
+                # the dataclass is frozen; its placement dict is filled in place
+                holder[0].placement.clear()
+                holder[0].placement.update(read_placement(log_path, clean, healthy_at[0]))
+
+        stack.callback(stop)
 
         client = Client(endpoint)
         deadline = time.monotonic() + start_timeout
@@ -334,6 +454,7 @@ def running_server(
             try:
                 status, _ = client.call("GET", "/health", timeout=5)
                 if status == 200:
+                    healthy_at.append(log_path.stat().st_size)
                     break
             except ServerError:
                 pass
@@ -350,7 +471,9 @@ def running_server(
             raise ServerError("the server does not report its build (/props build_info)")
         models = client.get("/v1/models")
         model_info = _first_model(models)
-        yield RunningServer(client, tuple(argv), endpoint, build, model_info, log_path, process)
+        running = RunningServer(client, tuple(argv), endpoint, build, model_info, log_path, process)
+        holder.append(running)
+        yield running
 
 
 def _first_model(models: Any) -> dict[str, Any]:

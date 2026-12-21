@@ -16,7 +16,14 @@ from decision_bench import bench_report, gguf, report, variants
 from decision_bench import pack as packs
 from decision_bench.baseline import evaluate as baseline_of
 from decision_bench.bench import ResumeError, run_bench
-from decision_bench.checks import Settings, run_checks, run_stem, server_settings
+from decision_bench.checks import (
+    Settings,
+    executable_identity,
+    run_checks,
+    run_stem,
+    server_settings,
+    unpinned_refusal,
+)
 from decision_bench.compare import CompareError, compare_runs
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, TYPES
 from decision_bench.scenario.study import SEED
@@ -206,6 +213,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         label=args.label,
         run_name=run_stem(sheet.name, args.label),
         use_socket=False if args.tcp else None,
+        allow_unpinned=args.allow_unpinned_program,
     )
     _say(f"Checking {sheet.name}; this starts llama-server twice and stops it each time.")
     result = run_checks(settings)
@@ -262,6 +270,14 @@ def cmd_prompt_variants(args: argparse.Namespace) -> int:
         gpu_layers=args.gpu_layers,
         use_socket=False if args.tcp else None,
     )
+    try:
+        refusal = unpinned_refusal(executable_identity(settings), args.allow_unpinned_program)
+    except VerifyError as err:
+        _say(f"REFUSED ({err.code}): {err}")
+        return 1
+    if refusal:
+        _say(f"REFUSED: {refusal}")
+        return 1
     _say(f"Trying {len(variants.STYLES)} wordings on {sheet.name}; this starts llama-server once.")
     try:
         with running_server(
@@ -573,6 +589,11 @@ def parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--label", default="", help="a short word for the report's name")
     c.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
+    c.add_argument(
+        "--allow-unpinned-program",
+        action="store_true",
+        help="start a program that matches no pinned archive (its server check is LOOK)",
+    )
     c.set_defaults(func=cmd_check)
 
     pv = sub.add_parser(
@@ -585,6 +606,11 @@ def parser() -> argparse.ArgumentParser:
     pv.add_argument("--out", type=Path, default=Path("reports"))
     pv.add_argument("--gpu-layers", type=int, default=None)
     pv.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
+    pv.add_argument(
+        "--allow-unpinned-program",
+        action="store_true",
+        help="start a program that matches no pinned archive",
+    )
     pv.set_defaults(func=cmd_prompt_variants)
 
     m = sub.add_parser("compare", help="compare two check results")

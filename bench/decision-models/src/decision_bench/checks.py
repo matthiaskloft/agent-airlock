@@ -197,6 +197,8 @@ class Settings:
     use_socket: bool | None = None
     start_timeout: float = 300.0
     cases: tuple[KnownCase, ...] = CASES
+    # start a program that matches no pinned archive (its server check is then LOOK at best)
+    allow_unpinned: bool = False
 
 
 def server_settings(s: Settings, *, cache_prompt: bool) -> ServerSettings:
@@ -243,7 +245,7 @@ def probabilities(answers: dict[str, Answer]) -> dict[str, float]:
 def executable_identity(s: Settings) -> dict[str, Any]:
     """The program, the libraries next to it, their fingerprint and the pinned archive it
     matches, if any."""
-    program = Path(s.command[-1])
+    program = Path(s.command[-1]).resolve()  # a link to the program: its real folder counts
     files = folder_build_files(program)
     fingerprint = build_fingerprint_of(files)
     asset = s.runtime.asset_for_build(fingerprint)
@@ -256,6 +258,22 @@ def executable_identity(s: Settings) -> dict[str, Any]:
         "graphics_build": asset.graphics if asset else None,
         "pinned_values_exist": s.runtime.builds_pinned,
     }
+
+
+def unpinned_refusal(identity: dict[str, Any], allow: bool) -> str:
+    """Why a program must not be started, or "" if it may.
+
+    A program that matches none of the pinned archives is not started unless asked for
+    (`--allow-unpinned-program`): it may be any build, and its answers would be read before
+    the report could say so.
+    """
+    if identity["pinned_archive"] or not identity["pinned_values_exist"] or allow:
+        return ""
+    return (
+        "the program and the libraries next to it match none of the pinned archives "
+        "(runtime.toml), so it was not started; use a program unpacked from a pinned archive, "
+        "or give --allow-unpinned-program to run it anyway"
+    )
 
 
 def check_server(s: Settings, server: RunningServer, identity: dict[str, Any]) -> CheckResult:
@@ -726,34 +744,64 @@ def run_stem(name: str, label: str = "") -> str:
     return "".join(c if c.isalnum() or c in "._-" else "-" for c in text)
 
 
-def backend_facts(s: Settings, identity: dict[str, Any]) -> dict[str, Any]:
-    """Where the model runs, as far as it is shown.
+def backend_facts(
+    s: Settings, identity: dict[str, Any], placements: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Where the model ran, as far as it is shown.
 
-    The server reports the number of layers it put on a graphics chip only in its log text,
-    which this tool does not read as data. What is shown: the layers asked for, and whether
-    the program is a pinned build that can use a graphics chip at all.
+    Shown by the servers themselves: when each server stops cleanly it writes, as a typed JSON
+    event, the memory every device held for the model (server.read_placement). "graphics chip"
+    means some of the model's weights were on a device; "processor" means none were. Both
+    servers of a run must agree. The number of layers placed is in message text only and is
+    not read; the share of the weights on the devices is given instead, so a partial offload
+    shows as a share below 1.
     """
-    graphics_build = identity["graphics_build"]
-    if s.gpu_layers == 0 or graphics_build is False:
-        shown = "processor"  # no layer asked for the chip, or a build without chip support
-    elif graphics_build and s.gpu_layers is not None and s.gpu_layers > 0:
-        shown = "graphics chip asked"
-    else:
+    placements = placements or []
+    shown_all = bool(placements) and all(p.get("shown") for p in placements)
+    if not shown_all:
+        reasons = sorted({str(p.get("reason")) for p in placements if not p.get("shown")})
         shown = "not shown"
+        reason = "; ".join(reasons) or "no server ran"
+    else:
+        on_device = {p["device_model_mib"] > 0 for p in placements}
+        if on_device == {True}:
+            shown, reason = "graphics chip", ""
+        elif on_device == {False}:
+            shown, reason = "processor", ""
+        else:
+            shown, reason = "not shown", "the two servers placed the model differently"
+    first = placements[0] if shown_all else {}
     return {
         "gpu_layers_asked": "build default" if s.gpu_layers is None else s.gpu_layers,
         "program_from_pinned_archive": identity["pinned_archive"],
-        "graphics_build": graphics_build,
+        "graphics_build": identity["graphics_build"],
         "shown": shown,
-        "note": "The layers actually placed on the graphics chip are not read: llama-server "
-        "writes them only to its log (see the log files).",
+        "reason": reason,
+        "devices": first.get("devices", []),
+        "device_model_mib": first.get("device_model_mib"),
+        "host_model_mib": first.get("host_model_mib"),
+        "share_on_devices": first.get("share_on_devices"),
+        "placements": placements,
     }
 
 
 def run_checks(s: Settings) -> RunResult:
     started = dt.datetime.now(dt.UTC)
     sheet = s.sheet
-    identity = executable_identity(s)
+    try:
+        identity = executable_identity(s)
+        refusal = unpinned_refusal(identity, s.allow_unpinned)
+    except VerifyError as err:  # a library link out of the program's folder
+        refusal = str(err)
+        identity = {
+            "program": Path(s.command[-1]).name,
+            "sha256": "",
+            "build_files": {},
+            "build_fingerprint": "",
+            "pinned_archive": None,
+            "graphics_build": None,
+            "pinned_values_exist": s.runtime.builds_pinned,
+        }
     facts: dict[str, Any] = {
         "tool_version": __version__,
         "label": s.label,
@@ -778,7 +826,7 @@ def run_checks(s: Settings) -> RunResult:
         },
         "pinned_build": {"tag": s.runtime.tag, "commit": s.runtime.commit},
         "server_executable": identity,
-        "backend": backend_facts(s, identity),
+        "backend": backend_facts(s, identity),  # filled in again when the servers stop
         "weight_repacking": "off",
         "threads": "build default" if s.threads is None else s.threads,
         "seed": s.seed,
@@ -788,8 +836,11 @@ def run_checks(s: Settings) -> RunResult:
     results: list[CheckResult] = []
     answers: dict[str, dict[str, float]] = {}
     validity: dict[str, float] = {}
+    servers: list[RunningServer] = []
 
     def finish() -> RunResult:
+        # the servers have stopped by now, so each knows where it held the model
+        facts["backend"] = backend_facts(s, identity, [sv.placement for sv in servers])
         done = {r.id for r in results}
         for check_id in CHECK_IDS:
             if check_id not in done:
@@ -840,6 +891,11 @@ def run_checks(s: Settings) -> RunResult:
     log_dir = s.out_dir / "logs" / safe_name
     facts["log_folder"] = str(log_dir.relative_to(s.out_dir))
     ordinary_only = "This check is for adapter b (ordinary models) only."
+    if refusal:
+        results.append(
+            failed("server", "Did not start llama-server.", VerifyError("refused", refusal))
+        )
+        return finish()
     try:
         with running_server(
             s.command,
@@ -848,6 +904,7 @@ def run_checks(s: Settings) -> RunResult:
             use_socket=s.use_socket,
             start_timeout=s.start_timeout,
         ) as server:
+            servers.append(server)
             facts["build_reported"] = server.build_info
             facts["server_argv"] = [
                 Path(a).name if i == 0 else a for i, a in enumerate(server.argv)
@@ -965,6 +1022,7 @@ def run_checks(s: Settings) -> RunResult:
             use_socket=s.use_socket,
             start_timeout=s.start_timeout,
         ) as server:
+            servers.append(server)
 
             def uncached() -> CheckResult:
                 before = server.client.prompt_tokens()

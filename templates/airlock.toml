@@ -1,7 +1,9 @@
 # Guidance on choosing these values: docs/disclosure-settings.md
 #
-# A complete configuration to copy and adapt. Every value in [export] is the data owner's
-# decision; the values below are suggestions, not defaults. The kit refuses values that would
+# A configuration of the rules to copy and adapt. Not complete for install: `install` and
+# `provision` also need [hosts.kit] (the pinned wheel), [hosts.windows] or [hosts.linux], and on
+# Windows [hosts.windows.image]; see docs/install-windows.md and docs/install-linux.md.
+# Every value in [export] is the data owner's decision; the values below are suggestions, not defaults. The kit refuses values that would
 # switch a protection off, and nothing else.
 
 [project]

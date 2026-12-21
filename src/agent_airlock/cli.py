@@ -4,16 +4,27 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from agent_airlock import binding, export, ledger, render, shape
-from agent_airlock.config import Config, ConfigError, load_config, settings_hash, settings_text
+from agent_airlock import binding, export, ledger, render, runner, shape
+from agent_airlock import selftest as selftest_checks
+from agent_airlock.config import (
+    MAX_CONFIG_BYTES,
+    Config,
+    ConfigError,
+    load_config,
+    settings_hash,
+    settings_text,
+)
 from agent_airlock.export import Finding
 from agent_airlock.files import READ_CODES, ReadError, read_limited
-from agent_airlock.hosts import windows
+from agent_airlock.hosts import linux, linux_install, windows, windows_install, windows_selftest
+from agent_airlock.hosts.command import RealHost
 
 EXIT_OK = 0
 EXIT_REFUSED = 1  # the input was read and refused
@@ -68,14 +79,270 @@ def _read(path: Path, limit: int, what: str) -> bytes | int:
         return EXIT_USAGE
 
 
-def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
-    if sys.platform != "win32":
-        print("doctor: only the Windows host is implemented", file=sys.stderr)
-        return EXIT_USAGE
-    checks = windows.doctor(config.windows, windows.real_runner)
+# The kit's wheel is refused above this size, before it is read.
+MAX_WHEEL_BYTES = 16 * 1024 * 1024
+# Subcommands the launcher on Windows runs inside the runner instance, where the kit lives.
+FORWARDED = frozenset({"shape", "check", "ledger-verify", "clear"})
+# Arguments the launcher passes on: no space, no quote, nothing a shell would read (none does:
+# they go through `wsl.exe --exec` as an argument list).
+_FORWARD_ARG = re.compile(r"[A-Za-z0-9._/:=+-]{1,4096}", re.ASCII)
+
+
+def _caller() -> str | None:
+    """The name of the user running this command, on Linux."""
+    if sys.platform == "win32":
+        return None
+    import pwd
+
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return None
+
+
+def _is_root() -> bool:
+    return sys.platform != "win32" and os.geteuid() == 0
+
+
+def _expected(config: Config) -> linux.Expected:
+    """What doctor compares the runner host against. Without a pin the kit check cannot be ok."""
+    limits = linux_install.run_limits(config.run)
+    kit = config.kit
+    return linux.Expected(
+        limits[0], limits[1], kit.wheel if kit else "", kit.sha256 if kit else "0" * 64
+    )
+
+
+def _linux_settings(config: Config, args: argparse.Namespace) -> linux_install.Settings | int:
+    if config.kit is None:
+        print("refused: no kit is pinned: [hosts.kit] with wheel and sha256 is required")
+        return EXIT_REFUSED
+    limits = linux_install.run_limits(config.run)
+    wheel: bytes | None = None
+    if args.wheel is not None:
+        data = _read(args.wheel, MAX_WHEEL_BYTES, "wheel")
+        if isinstance(data, int):
+            return data
+        wheel = data
+    text = _read(args.config, MAX_CONFIG_BYTES, "configuration")
+    if isinstance(text, int):
+        return text
+    return linux_install.Settings(
+        output_size=limits[0],
+        output_entries=limits[1],
+        wheel=config.kit.wheel,
+        wheel_sha256=config.kit.sha256,
+        wheel_data=wheel,
+        config_text=text,
+    )
+
+
+def cmd_doctor(config: Config, args: argparse.Namespace) -> int:
+    if sys.platform == "win32":
+        checks = windows.doctor(config.windows, windows.real_runner, _expected(config))
+    else:
+        caller = _caller()
+        if caller is None:
+            print("doctor: the calling user cannot be named", file=sys.stderr)
+            return EXIT_USAGE
+        # Inside a Windows host's runner instance: its runner user, as for the self-test.
+        target = linux.caller_target(runner_user(config, caller), caller, is_root=_is_root())
+        checks = linux.doctor(target, windows.real_runner, _expected(config))
     for check in checks:
         print(f"{check.status:<8}{check.name}")
-    return EXIT_OK if all(c.status == "ok" for c in checks) else EXIT_REFUSED
+    drift = config_drift(config, args.config)
+    print(f"{drift:<8}project_config_is_installed")
+    if drift != "ok":
+        print(DRIFT_TEXT.format(path=args.config, installed=linux.CONFIG_PATH))
+    ok = drift == "ok" and all(c.status == "ok" for c in checks)
+    return EXIT_OK if ok else EXIT_REFUSED
+
+
+DRIFT_TEXT = (
+    "note    the project's configuration ({path}) is not the installed one ({installed}):"
+    " `check`, `shape`, `ledger-verify` and the self-test's runner part use the installed one."
+    " A changed configuration is not applied by install yet (an owner decision is pending);"
+    " until then, put back the installed version or see docs/install-windows.md, Known limits."
+)
+
+
+def installed_config(config: Config) -> bytes | None:
+    """The bytes of the runner's installed configuration, or None if they cannot be read."""
+    if sys.platform != "win32":
+        try:
+            return Path(linux.CONFIG_PATH).read_bytes()
+        except OSError:
+            return None
+    win = config.windows
+    done = RealHost().run(
+        [*windows.wsl_exec(win.runner_distribution, win.runner_user), "cat", linux.CONFIG_PATH],
+        timeout=60,
+    )
+    return done.stdout if done.returncode == 0 else None
+
+
+def config_drift(config: Config, path: Path) -> str:
+    """ok when the project's airlock.toml is byte for byte the installed one; wrong when it
+    differs; missing when either cannot be read."""
+    try:
+        project = Path(path).read_bytes()
+    except OSError:
+        return "missing"
+    installed = installed_config(config)
+    if installed is None:
+        return "missing"
+    return "ok" if installed == project else "wrong"
+
+
+def default_instances_dir() -> str | None:
+    """`%LOCALAPPDATA%\\agent-airlock\\wsl`, or None if LOCALAPPDATA is not set."""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        return None
+    return base.rstrip("\\") + "\\agent-airlock\\wsl"
+
+
+def cmd_install(config: Config, args: argparse.Namespace) -> int:
+    """Owner only. A dry run unless --apply; --apply changes the host after a typed confirmation.
+
+    The Windows half; it calls the Linux half (`provision`) inside the runner instance.
+    """
+    if sys.platform != "win32":
+        print("install: the Windows half; on Linux use `airlock provision`", file=sys.stderr)
+        return EXIT_USAGE
+    settings = _linux_settings(config, args)  # the configuration first: refusals do not
+    if isinstance(settings, int):  # depend on the environment
+        return settings
+    instances_dir = args.instances_dir or default_instances_dir()
+    if instances_dir is None:
+        print("install: LOCALAPPDATA is not set; pass --instances-dir", file=sys.stderr)
+        return EXIT_USAGE
+    return windows_install.install(
+        config.windows,
+        RealHost(),
+        print,
+        input,
+        apply=args.apply,
+        image_file=args.image_file,
+        instances_dir=instances_dir,
+        settings=settings,
+    )
+
+
+def cmd_provision(config: Config, args: argparse.Namespace) -> int:
+    """Owner only. The Linux half on a plain Linux machine: a dry run unless --apply."""
+    if sys.platform == "win32":
+        print("provision: Linux only; on Windows `airlock install` runs it", file=sys.stderr)
+        return EXIT_USAGE
+    settings = _linux_settings(config, args)
+    if isinstance(settings, int):
+        return settings
+    target = linux.local_target(config.linux.user, is_root=_is_root())
+    return linux_install.provision(target, RealHost(), settings, print, input, apply=args.apply)
+
+
+def _forward(config: Config, command: Sequence[str]) -> int:
+    """Run `airlock <command>` inside the runner instance, as the runner user, through the
+    launcher there. Its output goes straight to this console. Exit codes other than 0, 1 and
+    2 (wsl.exe's own failures) become 2."""
+    if any(_FORWARD_ARG.fullmatch(a) is None for a in command[1:]):
+        print("refused: an argument holds a character the launcher does not pass on")
+        return EXIT_USAGE
+    win = config.windows
+    argv = [*windows.wsl_exec(win.runner_distribution, win.runner_user), linux.LAUNCHER, *command]
+    try:
+        code = subprocess.run(argv, check=False).returncode
+    except OSError:
+        return EXIT_USAGE
+    return code if code in (EXIT_OK, EXIT_REFUSED, EXIT_USAGE) else EXIT_USAGE
+
+
+def cmd_clear(config: Config, _args: argparse.Namespace) -> int:
+    """Clear a stuck run: remove the containers of runs and empty the output area. Runs on the
+    runner host (forwarded there on Windows); never while a run is going (the run lock)."""
+    try:
+        removed = runner.clear_stuck(Path(linux.OUTPUT_AREA), config.run.output_entries)
+    except runner.RunnerError as err:
+        print(f"refused: {err}")
+        return EXIT_REFUSED
+    print(f"cleared: {removed} container(s) of runs removed; the output area is empty")
+    return EXIT_OK
+
+
+def _session(argv: list[str]) -> int:
+    """An interactive session: this console's input and output, its exit code."""
+    try:
+        return subprocess.run(argv, check=False).returncode
+    except OSError:
+        return EXIT_USAGE
+
+
+def cmd_agent(config: Config, args: argparse.Namespace) -> int:
+    """The one supported start of an agent session on Windows: waits until the agent instance
+    is closed off (its boot script's marker), refuses otherwise."""
+    if sys.platform != "win32":
+        print("agent: Windows only (it starts the agent instance)", file=sys.stderr)
+        return EXIT_USAGE
+    given = list(args.agent_command)
+    command = given[1:] if given[:1] == ["--"] else given
+    # The kit's own lines go to stderr: stdout is the session's alone.
+    return windows.start_agent(config.windows, windows.real_runner, _session, _to_stderr, command)
+
+
+def _to_stderr(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+def runner_user(config: Config, caller: str) -> str:
+    """The runner user whose host doctor and the self-test check: [hosts.linux] user, or inside
+    the runner instance of a Windows host (WSL's kernel, where the launcher runs as
+    [hosts.windows] runner_user) that user."""
+    if caller == config.windows.runner_user and caller != config.linux.user and _in_wsl():
+        return config.windows.runner_user
+    return config.linux.user
+
+
+def _in_wsl() -> bool:
+    """Running under WSL 2's kernel (inside a Windows host's instance), not on a Linux machine
+    where a login of the same name may exist (GitHub's Ubuntu runner logs in as `runner`)."""
+    try:
+        release = Path("/proc/sys/kernel/osrelease").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+    return "microsoft" in release.lower()
+
+
+def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
+    if type(args.image) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", args.image) is None:
+        print("refused: --image is not sha256:<64 lower-case hex digits>")
+        return EXIT_USAGE
+    if sys.platform == "win32":
+        results = windows_selftest.agent_selftest(
+            config, RealHost(), note=lambda line: print(f"info    {line}")
+        )
+        for result in results:
+            print(f"{result.status:<8}{result.name}: {result.reason}")
+        print(f"then, inside {config.windows.runner_distribution}: airlock selftest")
+        inner = _forward(config, ["selftest", "--image", args.image])
+        outer = selftest_checks.exit_code(results)
+        if EXIT_REFUSED in (outer, inner):
+            return EXIT_REFUSED
+        return EXIT_OK if outer == inner == EXIT_OK else EXIT_USAGE
+    caller = _caller()
+    if caller is None:
+        print("selftest: the calling user cannot be named", file=sys.stderr)
+        return EXIT_USAGE
+    results = selftest_checks.runner_selftest(
+        config,
+        RealHost(),
+        args.image,
+        selftest_checks.invented_secret(),
+        linux.caller_target(runner_user(config, caller), caller, is_root=_is_root()),
+        _expected(config),
+    )
+    for result in results:
+        print(f"{result.status:<8}{result.name}: {result.reason}")
+    return selftest_checks.exit_code(results)
 
 
 def cmd_shape(config: Config, args: argparse.Namespace) -> int:
@@ -163,6 +430,13 @@ def _confirmed() -> bool:
     except (OSError, ValueError):
         return False
     return answer.strip() == "yes"
+
+
+APPROVE_ON_WINDOWS = (
+    "refused: on Windows, approve would write a ledger on Windows that `check` inside the runner"
+    " instance never reads. Where approvals are made from on Windows is an owner decision not"
+    " yet taken; nothing was written."
+)
 
 
 def cmd_approve(config: Config, args: argparse.Namespace) -> int:
@@ -284,7 +558,95 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ledger-verify", help="verify the chain of a ledger")
     p.add_argument("ledger", type=Path)
     p.set_defaults(func=cmd_ledger_verify)
+
+    p = sub.add_parser(
+        "install",
+        help="set up the two WSL instances; a dry run unless --apply (run by the owner only)",
+    )
+    p.add_argument(
+        "--apply", action="store_true", help="make the changes, after a typed confirmation"
+    )
+    p.add_argument("--image-file", help="the downloaded image; must have the pinned SHA-256")
+    p.add_argument("--instances-dir", help="where the instances live (default under LOCALAPPDATA)")
+    p.add_argument("--wheel", type=Path, help="the kit's wheel; must have the pinned SHA-256")
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser(
+        "provision",
+        help="set up this Linux machine as the runner host; a dry run unless --apply (owner only)",
+    )
+    p.add_argument(
+        "--apply", action="store_true", help="make the changes, after a typed confirmation"
+    )
+    p.add_argument("--wheel", type=Path, help="the kit's wheel; must have the pinned SHA-256")
+    p.set_defaults(func=cmd_provision)
+
+    p = sub.add_parser(
+        "selftest", help="prove the installed rooms behave, with invented data (owner only)"
+    )
+    p.add_argument("--image", required=True, help="approved image digest, sha256:<64 hex>")
+    p.set_defaults(func=cmd_selftest)
+
+    p = sub.add_parser(
+        "agent",
+        help="start an agent session in the agent instance, once it is closed off (Windows)",
+    )
+    p.add_argument(
+        "agent_command",
+        nargs=argparse.REMAINDER,
+        help="a command to run in the session instead of the shell, after --",
+    )
+    p.set_defaults(func=cmd_agent)
+
+    p = sub.add_parser(
+        "clear",
+        help="after an interrupted run: remove its containers and empty the output area",
+    )
+    p.set_defaults(func=cmd_clear)
     return parser
+
+
+INTERRUPTED = (
+    "interrupted: stopped by Ctrl-C; nothing more is changed, and what ran stays as it is."
+    " Run `airlock doctor` to see the state. install and provision may simply be run again"
+    " (they change only what is missing); after an interrupted run or self-test, `airlock clear`"
+    " removes its containers and empties the output area."
+)
+
+
+def entry() -> int:
+    """The `airlock` command. On Windows it is the launcher: FORWARDED subcommands run inside
+    the runner instance, where the kit, the ledger and the output area are; `install`, `doctor`
+    and `selftest` run here (selftest forwards its runner part itself)."""
+    try:
+        return _entry(sys.argv[1:])
+    except KeyboardInterrupt:
+        print(INTERRUPTED, file=sys.stderr)
+        return EXIT_USAGE
+
+
+def _entry(argv: list[str]) -> int:
+    if sys.platform == "win32":
+        args = build_parser().parse_args(argv)  # bad arguments end here, with exit code 2
+        if args.command == "approve":
+            print(APPROVE_ON_WINDOWS)
+            return EXIT_REFUSED
+        if args.command in FORWARDED:
+            try:
+                config = load_config(args.config)
+            except ConfigError as err:
+                print(f"configuration: {err}", file=sys.stderr)
+                return EXIT_USAGE
+            # The subcommand's own word: the first one not given as the value of --config.
+            at = next(
+                i
+                for i, a in enumerate(argv)
+                if a == args.command and argv[i - 1 : i] != ["--config"]
+            )
+            if config_drift(config, args.config) == "wrong":
+                print(DRIFT_TEXT.format(path=args.config, installed=linux.CONFIG_PATH))
+            return _forward(config, argv[at:])
+    return main(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -294,9 +656,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as err:
         print(f"configuration: {err}", file=sys.stderr)
         return EXIT_USAGE
-    result: int = args.func(config, args)
+    try:
+        result: int = args.func(config, args)
+    except KeyboardInterrupt:
+        print(INTERRUPTED, file=sys.stderr)
+        return EXIT_USAGE
     return result
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(entry())

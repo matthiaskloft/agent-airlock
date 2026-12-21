@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer commit on a pull request cancels the older run (runs on main and weekly are kept).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   checks:
     name: checks (${{ matrix.os }})
@@ -72,3 +77,111 @@ jobs:
       - run: uv run pytest -q -m needs_podman
         env:
           AIRLOCK_REQUIRE: "1"
+
+  runner-host-linux:
+    # The Linux half of install for real, on GitHub's disposable Ubuntu machine (apply mode is
+    # allowed here only), then doctor, the boundaries of the runner user, and the self-test as
+    # the runner user. Ubuntu 24.04 runs systemd with cgroup v2, as the runner host needs.
+    name: runner host, Linux half for real (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUNNER_USER: airlock
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: Build the kit's wheel and pin it in a configuration
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+          wheel=$(ls "$RUNNER_TEMP"/dist/*.whl)
+          echo "WHEEL=$wheel" >> "$GITHUB_ENV"
+          uv run python .github/runner_ci.py write-config "$wheel" "$RUNNER_TEMP/airlock.toml"
+      - name: How long useradd takes on this machine (for the record)
+        # Provisioning's useradd ran into its 60 second timeout in some runs. This times one of
+        # a throwaway user and shows, after 20 seconds, what it is waiting for.
+        continue-on-error: true
+        run: |
+          ( sleep 20; echo "-- processes after 20 seconds"; ps -eo pid,ppid,stat,etime,wchan:32,args \
+              | grep -E "useradd|sss|nscd|userdb|passwd|apt|dpkg|cloud-init|unattended" | grep -v grep ) &
+          start=$(date +%s)
+          code=0; sudo -n timeout 120 useradd --create-home --user-group --shell /bin/sh airlock-probe || code=$?
+          echo "useradd exit $code after $(( $(date +%s) - start )) seconds"
+          wait
+          sudo -n userdel -r airlock-probe || true
+      - name: Provision (the Linux half, apply)
+        # The owner's command; the typed confirmation is the runner user's name.
+        run: echo "$RUNNER_USER" | uv run airlock --config "$RUNNER_TEMP/airlock.toml" provision --apply --wheel "$WHEEL"
+      - name: Provision again changes nothing that exists
+        run: echo "$RUNNER_USER" | uv run airlock --config "$RUNNER_TEMP/airlock.toml" provision --apply --wheel "$WHEEL"
+      - name: Podman's view of cgroups, as the runner user (for the record)
+        if: always()
+        continue-on-error: true
+        run: |
+          uid=$(id -u "$RUNNER_USER")
+          cd /  # the checkout is not readable by the runner user
+          sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/bin:/bin HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" XDG_RUNTIME_DIR="/run/user/$uid" podman info \
+            --format 'rootless={{.Host.Security.Rootless}} cgroup={{.Host.CgroupsVersion}} manager={{.Host.CgroupManager}} controllers={{.Host.CgroupControllers}}'
+          sudo -n -H -u "$RUNNER_USER" -- cat /proc/self/cgroup
+          cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
+      - name: Doctor
+        run: uv run airlock --config "$RUNNER_TEMP/airlock.toml" doctor
+      - name: Boundaries of the runner user
+        run: |
+          set -u
+          as_runner() { sudo -n -H -u "$RUNNER_USER" -- "$@"; }
+          cd /  # the checkout is not readable by the runner user
+          for path in /opt/airlock/venv/bin/airlock /opt/airlock/wheels /etc/airlock/airlock.toml \
+                      /etc/airlock/kit.sha256 /usr/local/bin/airlock; do
+            if as_runner test -w "$path"; then echo "runner can write $path"; ls -ld "$path"; exit 1; fi
+          done
+          as_runner test -w /srv/airlock/out || { echo "output area not writable"; exit 1; }
+          as_runner test -w /var/lib/airlock || { echo "ledger folder not writable"; exit 1; }
+          stat --file-system --format='%T %b %S %c' /srv/airlock/out
+          findmnt /srv/airlock/out
+          # The launcher keeps its configuration: no option may come before the subcommand.
+          code=0; as_runner /usr/local/bin/airlock --config /tmp/x.toml doctor || code=$?
+          test "$code" = 2 || { echo "launcher took a --config: exit $code"; exit 1; }
+          # It runs the installed kit with the fixed configuration: a configuration that does
+          # not load gives 2; a ledger that does not exist yet verifies as empty.
+          out=$(as_runner /usr/local/bin/airlock ledger-verify /var/lib/airlock/none.jsonl)
+          echo "$out"
+          case "$out" in "0 entries;"*) ;; *) echo "launcher did not run the kit"; exit 1 ;; esac
+      - name: Self-test as the runner user
+        run: |
+          set -u
+          uid=$(id -u "$RUNNER_USER")
+          # A clean environment: GitHub's runner sets XDG_CONFIG_HOME, which sudo passes on.
+          as_runner() {
+            sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+              HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" "$@"
+          }
+          ci() { "$GITHUB_WORKSPACE/.venv/bin/python" "$GITHUB_WORKSPACE/.github/runner_ci.py" "$@"; }
+          ref=$(ci image-id ref); pinned=$(ci image-id id)
+          cd /tmp  # the checkout is not readable by the runner user
+          # The owner's step after provision: the pinned image into the runner user's store.
+          as_runner podman pull "$ref"
+          got="sha256:$(as_runner podman image inspect --format '{{.Id}}' "$ref")"
+          test "$got" = "$pinned" || { echo "image ID $got, pinned $pinned"; exit 1; }
+          # Exactly the owner's command, as the runner user, through the installed launcher.
+          ci expect - linux-selftest -- sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+            HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
+            /usr/local/bin/airlock selftest --image "$pinned"
+      - name: Owner and mode of what provision wrote (doctor checks them; for the record)
+        if: always()
+        run: |
+          sudo -n stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount \
+            /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf \
+            /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 \
+            /usr/local/bin/airlock /var/lib/airlock
+          echo "root's umask: $(sudo -n sh -c umask)"
+      - name: Doctor checks owner and mode (a loose drop-in must be found)
+        run: |
+          drop=/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf
+          sudo -n chmod 0666 "$drop"
+          code=0; uv run airlock --config "$RUNNER_TEMP/airlock.toml" doctor > "$RUNNER_TEMP/d.txt" || code=$?
+          sudo -n chmod 0644 "$drop"
+          cat "$RUNNER_TEMP/d.txt"
+          grep -E "^(wrong|failed) +install_files_owned" "$RUNNER_TEMP/d.txt" && test "$code" != 0

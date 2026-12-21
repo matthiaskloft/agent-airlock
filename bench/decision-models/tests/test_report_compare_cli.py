@@ -15,16 +15,50 @@ CHIP = {
     "gpu_layers_asked": 99,
     "program_from_pinned_archive": "llama-b13559-bin-win-vulkan-x64.zip",
     "graphics_build": True,
-    "shown": "graphics chip asked",
-    "note": "n",
+    "shown": "graphics chip",
+    "reason": "",
+    "devices": [{"name": "Vulkan0", "description": "Invented Chip", "model_mib": 900}],
+    "device_model_mib": 900,
+    "host_model_mib": 100,
+    "share_on_devices": 0.9,
 }
 PROCESSOR = {
     "gpu_layers_asked": 0,
     "program_from_pinned_archive": "llama-b13559-bin-win-vulkan-x64.zip",
     "graphics_build": True,
     "shown": "processor",
-    "note": "n",
+    "reason": "",
+    "devices": [],
+    "device_model_mib": 0,
+    "host_model_mib": 1000,
+    "share_on_devices": 0.0,
 }
+
+
+def test_a_chip_run_that_ran_on_the_processor_is_not_compared_as_a_chip_run() -> None:
+    """The review's case: the chip build found no usable device and loaded on the processor."""
+    asked_but_not_used = dict(PROCESSOR, gpu_layers_asked=99)
+    a, b = run_json(backend=asked_but_not_used), run_json()
+    assert a["answers"] == b["answers"]
+    with pytest.raises(CompareError, match="not shown to have used a graphics chip"):
+        compare_runs("backend", a, b)
+    # an older report, without the servers' own placement, is refused too
+    old = {
+        k: CHIP[k] for k in ("gpu_layers_asked", "program_from_pinned_archive", "graphics_build")
+    }
+    with pytest.raises(CompareError):
+        compare_runs("backend", run_json(backend=dict(old, shown="graphics chip asked")), b)
+    # a partial offload is compared and said as such
+    cmp = compare_runs("backend", run_json(backend=CHIP), b)
+    assert "900 MiB" in cmp["meaning"] and "90% on the chip" in cmp["meaning"]
+    assert "Invented Chip" in report.render_compare(cmp)
+
+
+def test_a_quantisation_comparison_needs_one_model() -> None:
+    a = run_json(name="kev-4b-Q8_0")
+    b = run_json(name="kev-9b-BF16", quant="BF16", sha="b" * 64)
+    with pytest.raises(CompareError, match="different models"):
+        compare_runs("quant", a, b)
 
 
 def run_json(
@@ -32,13 +66,14 @@ def run_json(
     quant: str = "Q8_0",
     backend: dict[str, Any] | None = None,
     answers: dict[str, dict[str, float]] | None = None,
+    name: str = "",
 ) -> dict[str, Any]:
     return {
         "kind": "decision-bench check",
         "overall": "pass",
         "facts": {
             "sheet": {
-                "name": "m",
+                "name": name or f"m-{quant}",
                 "repository": "example-org/m-GGUF",
                 "commit": "0" * 40,
                 "file": f"m-{quant}.gguf",
@@ -137,7 +172,9 @@ def test_a_changed_top_answer_is_at_least_look() -> None:
         ("backend", lambda a, b: a["facts"].update(backend="99 layers"), "older version"),
         (
             "quant",
-            lambda a, b: b["facts"]["sheet"].update(sha256="b" * 64, quantisation="BF16"),
+            lambda a, b: b["facts"]["sheet"].update(
+                sha256="b" * 64, quantisation="BF16", name="m-BF16"
+            ),
             "different backends",
         ),
     ],
@@ -332,9 +369,11 @@ def test_check_and_compare_commands(
             "--label",
             "cpu",
             "--tcp",
+            "--allow-unpinned-program",
         ]
     )
-    # the fake program is none of the pinned llama.cpp builds: LOOK, not PASS
+    # the fake program is none of the pinned llama.cpp builds: started only when asked for,
+    # and then LOOK, not PASS
     assert code == 3, capsys.readouterr().out
     jsons = sorted(out.glob("*-cpu.json"))
     assert len(jsons) == 1
