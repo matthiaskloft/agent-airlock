@@ -224,7 +224,8 @@ and anything on a graphics chip.
 
 **Third laptop run** (at 1b98885, weight repacking off; the owner's Windows laptop, processor and
 graphics chip with `--gpu-layers 99`). All 15 downloaded files verified against their sheets;
-every repeat and server-to-server difference was exactly 0 for the 14 models that ran.
+every repeat and server-to-server difference was exactly 0. Clef-Flash first failed on both
+backends because of a fault of the tool (below); it was run again at 00338f5.
 
 | Sheet | Processor / graphics chip | Known answers | Chip against processor |
 |---|---|---|---|
@@ -242,19 +243,20 @@ every repeat and server-to-server difference was exactly 0 for the 14 models tha
 | `vllm-d3-flash-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0011 |
 | `bespoke-nimble-9b-v3-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0015 |
 | `kev-9b-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.0044 |
-| `clef-flash-Q8_0` | FAIL / FAIL | did not run: a fault of the tool, fixed since | - |
+| `clef-flash-Q8_0` | PASS / PASS | 10 of 10 | PASS 0.012 |
 
 The Clef failure came from the tool: llama.cpp gives the options of a choice question back
 sorted by key for the types `clef`, `cloudflare-clef-omni` and `openbmb-minicpm-ocr-jev`
 (`tools/server/server-decision.cpp`, `choice_sorted`, at b13559), and adapter a compared the keys
 by position. It now matches them by key and still refuses a missing, extra or doubled key. Every
 other type answers in the order asked, and the ten cases ask their options in an order that is
-not sorted, so no other model passed by the luck of the order. Clef-Flash is to be run again.
+not sorted, so no other model passed by the luck of the order. Run again at 00338f5, Clef-Flash
+passed on both backends (10 of 10, repeats exactly 0, chip against processor 0.012).
 "From the runs": the difference alone passes, and the comparison is LOOK only because of a check
 inside one of the runs; comparison reports now say so.
 
 Observations, not conclusions: the ten cases no longer tell the models from about 1B upward
-apart (eight score 10 of 10), so they serve as a setup check only; the difference between chip
+apart (nine score 10 of 10), so they serve as a setup check only; the difference between chip
 and processor gets smaller as the models get larger. A whole check run took from 13 s (edge) to
 532 s (Bespoke-Nimble) on the processor and 14 s to 231 s on the chip, loading included; that is
 not a speed measurement.
