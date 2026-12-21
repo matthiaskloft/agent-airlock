@@ -42,7 +42,8 @@ an AMX machine, so not every file is affected; which are is not known. The first
 
 `--no-repack` is not on the sheets' list of allowed flags; whether to add it (for every sheet, or
 only on processors with AMX) is the owner's decision. Until then, on a processor with AMX: if a
-report shows a repeat check that is not PASS, do not use that model's numbers. The laptop's
+report shows a repeat check that is not PASS, do not use that model's numbers. On CI, the product
+check treats that drift as an expected failure, only on a processor with AMX. The laptop's
 processor has no AMX. The data room's processor should be checked for it (`amx_int8` in
 `/proc/cpuinfo`) before a model is chosen there.
 

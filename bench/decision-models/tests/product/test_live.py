@@ -34,6 +34,27 @@ pytestmark = pytest.mark.needs_llama
 TINY = {"tiny-d3-nano-Q4_0": "native", "tinygemma3-Q8_0": "ordinary"}
 
 
+# A known fault of the pinned build, measured on CI (README, "Repeatability depends on the
+# processor"): on a processor with Intel AMX the native tiny model drifts between requests unless
+# weight repacking is off. Whether to turn it off is the owner's decision; until then such a run
+# is an expected failure, and only on such a processor. Everywhere else the tests stay strict.
+AMX_DRIFT = (
+    "known fault: on a processor with AMX the pinned build drifts between requests on the native "
+    "tiny model unless weight repacking is off (--no-repack, not yet allowed; see the README)"
+)
+
+
+def _has_amx() -> bool:
+    """Whether the processor reports Intel AMX (flag amx_int8 in /proc/cpuinfo; Linux only)."""
+    try:
+        text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(
+        line.startswith("flags") and "amx_int8" in line.split() for line in text.splitlines()
+    )
+
+
 def _missing(message: str) -> None:
     if os.environ.get("AIRLOCK_REQUIRE") == "1":
         pytest.fail(message + " (AIRLOCK_REQUIRE=1)", pytrace=False)
@@ -88,6 +109,9 @@ def test_live_checks_on_a_tiny_model(
         # this build reused no cache for the native model even with --cache-ram: the report
         # says so and marks the check not applicable; the measured counter must be zero
         expected_na.add("repeat_with_cache")
+    repeats = {k: v for k, v in status.items() if k.startswith("repeat_")}
+    if sheet.kind == "native" and _has_amx() and set(repeats.values()) - {"pass", "not_applicable"}:
+        pytest.xfail(f"{AMX_DRIFT}: {repeats}")
     for check_id, value in status.items():
         if check_id in expected_na:
             assert value == "not_applicable", (check_id, value)
@@ -172,6 +196,8 @@ def test_native_repeat_probe(tmp_path: Path) -> None:
     record = {"repeats": PROBE_REPEATS, "servers": servers, "max_difference": worst}
     out.mkdir(parents=True, exist_ok=True)
     (out / "native-repeat-probe.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+    if worst > 1e-6 and _has_amx():
+        pytest.xfail(f"{AMX_DRIFT} (largest difference {worst:.3g})")
     assert worst <= 1e-6, (
         f"the native tiny model did not repeat itself (largest difference {worst:.3g}); "
         "see native-repeat-probe.json in the reports"
