@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from decision_bench import bench_report, gguf, report, variants
+from decision_bench import bench_report, exact_checks, gguf, report, variants
 from decision_bench import pack as packs
 from decision_bench.baseline import evaluate as baseline_of
 from decision_bench.bench import ResumeError, run_bench
@@ -512,18 +512,19 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 3 if sc["failed"] or sc["too_long"] or sc["server_failed"] else 0
 
 
-def _add_surface(runs: list[dict[str, Any]]) -> None:
-    """Result files of before the surface reference rows do not say how long their tables were.
-    For the built-in pack that can be made up for: the same hash means the same tables."""
-    old = [r for r in runs if any("surface" not in rec for rec in r["records"])]
-    if not old:
-        return
+def _add_table_facts(runs: list[dict[str, Any]]) -> None:
+    """How long a run's tables were and what the exact checks find in them, by this version's
+    rules. Only for the built-in pack: the same hash means the same tables. Another pack's runs
+    keep what their files say."""
     pack = packs.builtin_pack()
-    tables = {i.id: i.table for i in packs.select(pack, None, None)}
-    for run in old:
+    tables = {i.id: i.table for i in pack.items}
+    for run in runs:
         if run["facts"]["pack"]["sha256"] == pack.sha256:
             for rec in run["records"]:
-                rec["surface"] = surface(pack.state(tables[rec["id"]]))
+                table = tables[rec["id"]]
+                rec["surface"] = surface(pack.state(table))
+                found = exact_checks.evaluate(table, pack.mask_below, pack.min_units)
+                rec["exact"] = found.to_json()
 
 
 def cmd_bench_compare(args: argparse.Namespace) -> int:
@@ -544,7 +545,7 @@ def cmd_bench_compare(args: argparse.Namespace) -> int:
             )
             return 1
         runs.append(data)
-    _add_surface(runs)
+    _add_table_facts(runs)
     cmp = bench_report.compare(runs)
     folder = args.out / "bench" / "comparisons"
     md, js = report.write(folder, run_stem("bench-compare"), bench_report.render_compare(cmp), cmp)

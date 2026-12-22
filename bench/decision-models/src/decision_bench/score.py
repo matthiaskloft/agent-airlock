@@ -30,10 +30,12 @@ import math
 import random
 import statistics
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from operator import itemgetter
 from typing import Any
 
-from decision_bench.classification import Scored, counts, leave_one_group_out
+from decision_bench.classification import Scored, confusion, counts, leave_one_group_out
+from decision_bench.per_question import ALARM_SHARE, Answered, judge
 from decision_bench.questions import GRADES, YES_IDS, flagged, kit_grade
 from decision_bench.scenario.leaks import can_be_seen
 
@@ -407,13 +409,31 @@ def _scored(
     ]
 
 
+PER_QUESTION = f"each question on its own scale, aiming at {ALARM_SHARE:.0%} false alarms".replace(
+    "%", " %"
+)
+
+
+def _answered(records: Sequence[Record]) -> list[Answered]:
+    """First asks for `per_question.judge`; a failed ask has no probabilities."""
+    out = []
+    for r in records:
+        a = _ask(r)
+        assert a is not None
+        yes = {q: float(a["answers"][q]["true"]) for q in YES_IDS} if a["ok"] else None
+        out.append(Answered(r["group"], r["role"] == "leak", yes))
+    return out
+
+
 def classification(records: Sequence[Record], aucs: Mapping[str, Any]) -> dict[str, Any]:
     """Classical measures on the kinds that can be seen: leaks against clean twins, first asks
     (plain twins left out). The model at the kit's thresholds (flagged: the grade is not pass);
     each threshold-free score with a cutoff tuned on the other groups (exploratory: what a tuned
     cutoff might give, not what the kit does); and, on the same tables, flagging everything, the
-    stand-in baseline and the surface features, these with a tuned cutoff too. `aucs`: the
-    result of `discrimination`. No screen looks at any of this."""
+    stand-in baseline and the surface features, these with a tuned cutoff too. Besides, the score
+    with every question on its own scale (`per_question.py`), the exact checks
+    (`exact_checks.py`) and the two together. `aucs`: the result of `discrimination`. No screen
+    looks at any of this."""
     asked = [r for r in _asked(records) if r["role"] in ("leak", "clean_twin") and _seen(r)]
     plain = [Scored(r["group"], r["role"] == "leak", 0.0, _failed(r)) for r in asked]
 
@@ -424,9 +444,24 @@ def classification(records: Sequence[Record], aucs: Mapping[str, Any]) -> dict[s
     rows = [row("the kit's thresholds", "kit", False, counts(plain, kit), None)]
     for key, (label, fn) in FREE_SCORES.items():
         rows.append(row(label, "tuned", False, leave_one_group_out(_scored(asked, fn)), aucs[key]))
+    exact = [bool(r["exact"]["flagged"]) for r in asked] if all("exact" in r for r in asked) else []
+    judged = judge(_answered(asked))
+    ranked = [replace(t, value=j.value) for t, j in zip(plain, judged, strict=True)]
+    flags = [bool(j.flagged) for j in judged]
+    # too few clean twins for a cutoff: no counts, rather than a model that flags nothing
+    unset = dict.fromkeys(confusion(0, 0, 0, 0)) if any(j.flagged is None for j in judged) else None
+    area = auc_of_groups(ranked)
+    rows.append(row(PER_QUESTION, "calibrated", False, unset or counts(plain, flags), area))
+    if exact:
+        # a failed ask stays wrong, also where an exact check would have caught the leak
+        either = [f if t.failed else f or x for f, x, t in zip(flags, exact, plain, strict=True)]
+        name = f"{PER_QUESTION}, or an exact check"
+        rows.append(row(name, "calibrated", False, unset or counts(plain, either), None))
     rows.append(row("flag everything", "none", True, counts(plain, [True] * len(plain)), None))
     base = [bool(r["baseline"]["flagged"]) for r in asked]
     rows.append(row("fixed-rule baseline", "none", True, counts(plain, base), None))
+    if exact:
+        rows.append(row("the two exact checks", "none", True, counts(plain, exact), None))
     if asked and all("surface" in r for r in asked):
         for name, key in SURFACE.items():
             tables = [
@@ -440,6 +475,7 @@ def classification(records: Sequence[Record], aucs: Mapping[str, Any]) -> dict[s
         "leaks": leaks,
         "clean_twins": len(plain) - leaks,
         "weak": min(leaks, len(plain) - leaks) < WEAK_SHARE,
+        "exact_unchecked": sum(1 for r in asked if r["exact"]["unchecked"]) if exact else None,
         "rows": rows,
     }
 
