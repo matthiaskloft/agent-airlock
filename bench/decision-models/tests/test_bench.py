@@ -485,6 +485,27 @@ def test_the_result_says_where_the_model_ran(
     assert f"Backend: {shown};" in render_bench(data)
 
 
+def test_a_comparison_says_when_the_scored_tables_differ() -> None:
+    """The same tables chosen, but one group did not fit the second model's context."""
+
+    def run(rs: list[dict[str, Any]]) -> dict[str, Any]:
+        facts = {
+            "pack": {"sha256": "0" * 64}, "types": ["L1"], "label": "", "failure": "",
+            "sheet": {"name": "m", "kind": "native", "test_only": False},
+        }  # fmt: skip
+        return {"kind": "decision-bench benchmark", "facts": facts, "records": rs}
+
+    warning = "scored on different tables"
+    same = compare([run(ranked(2, 0, 0)), run(ranked(0, 0, 2))])
+    assert same["same_tables"] and warning not in render_compare(same)
+    short = ranked(2, 0, 0)
+    for r in short[2:]:
+        r.update(status="too_long", asks=[None, None])
+    differ = compare([run(ranked(2, 0, 0)), run(short)])
+    assert differ["same_pack"] and not differ["same_tables"]
+    assert warning in render_compare(differ)
+
+
 def render_bench_section(sc: dict[str, Any]) -> str:
     from decision_bench.bench_report import discrimination_lines
 

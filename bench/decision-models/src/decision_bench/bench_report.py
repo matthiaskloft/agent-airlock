@@ -582,7 +582,11 @@ def render_bench(run: Mapping[str, Any]) -> str:
 
 def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     packs = {r["facts"]["pack"]["sha256"] for r in runs}
-    tables = {tuple(sorted(rec["id"] for rec in r["records"])) for r in runs}
+    # the tables that are scored: one that did not fit a model's context, or that an unfinished
+    # run has not reached, counts nowhere in that run
+    tables = {
+        tuple(sorted(rec["id"] for rec in r["records"] if rec["status"] == "asked")) for r in runs
+    }
     rows = []
     references: dict[str, Any] = {}
     for r in runs:
@@ -644,7 +648,8 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
         lines += ["**The runs used different packs: their numbers are not comparable.**", ""]
     elif not cmp["same_tables"]:
         lines += [
-            "**The runs asked different tables of the pack** (other types or numbers of groups): "
+            "**The runs are scored on different tables of the pack** (other types or numbers of "
+            "groups, tables that did not fit one model's context, or a run that is not finished): "
             "their numbers, and the reference columns (from the first run), do not line up.",
             "",
         ]
