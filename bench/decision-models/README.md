@@ -294,6 +294,29 @@ When several models have run, one table across all of them:
 python -m uv run decision-bench bench-compare (Get-ChildItem reports\bench\*.json).FullName
 ```
 
+**Judging a run on tables that had no part in setting the cutoff.** The row *each question on its
+own scale* needs harmless tables to set its scale and cutoff. With `--calibrate-on` they come from
+an earlier run of the same setup, for example the screening. Every group that run asked is then left
+out of the comparison, and so is every table that looks exactly like one of its tables (harmless
+tables of different groups can be the same). So nothing is judged on tables that helped to set it:
+
+```powershell
+python -m uv run decision-bench bench-compare reports\bench\<full run>.json --calibrate-on reports\bench\<screening run>.json
+```
+
+Give one earlier run for each run compared. It must have the same model file, sheet, questions,
+pack, server program and machine settings; otherwise the command refuses. The report says how many
+tables are left and how far the answers of the two runs differ on the tables both asked; more than
+0.05 in any probability is refused as another setup.
+
+**Trying another wording of the questions.** `bench --wording reworded` splits the small-group
+question into two single checks and rewords the identifier question; `--wording reworded-facts` also
+shows the model lines computed from the table (the smallest visible count, and the pairs of counts
+that differ by less than the threshold) and asks whether two of them belong together. The default is
+the kit's wording. For the older measures the parts count as one question, answered with the highest
+yes among them; the per-question score takes each part by itself. `reworded` does not ask about
+differences between counts at all, so it is expected to miss the leaks that need them (L9, L12).
+
 To see what the benchmark asks about, without a model:
 
 ```powershell
@@ -841,6 +864,7 @@ its placement), `interface.py` (the request shape and `ask`), `adapter_native.py
 The benchmark: `scenario/` (the invented study, its clean tables and the leak instances with
 their checks), `pack.py` (scenario packs), `prompt.py` (how a table is shown),
 `questions.py` (design 6.2 and 6.3), `baseline.py` (the stand-in baseline), `exact_checks.py`,
-`per_question.py` (every question on its own scale), `bench.py` (a run), `score.py`,
+`per_question.py` (every question on its own scale), `held_out.py` (scale and cutoff from an
+earlier run), `computed.py` (the lines a trial wording shows), `bench.py` (a run), `score.py`,
 `classification.py`, `bench_report.py`. The product check `tests/product/test_bench_live.py` is
 the smoke test of design 9.8.

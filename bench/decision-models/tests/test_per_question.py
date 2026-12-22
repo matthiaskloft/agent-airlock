@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from decision_bench.per_question import NOT_SCORED, SCORED_IDS, Answered, cutoff, judge
+from decision_bench.per_question import NOT_SCORED, Answered, cutoff, judge, scored_ids
 from decision_bench.questions import YES_IDS
 
 
@@ -78,8 +78,9 @@ def test_leaks_and_the_own_twin_change_nothing() -> None:
 
 
 def test_the_digit_question_is_not_scored() -> None:
-    assert NOT_SCORED == ("q_digit_pattern",) and len(SCORED_IDS) == len(YES_IDS) - 1
     tables = pairs(12, {}, {})
+    assert NOT_SCORED == ("q_digit_pattern",)
+    assert set(scored_ids(tables)) == set(YES_IDS) - set(NOT_SCORED)
     loud = [
         Answered(t.group, t.leak, {**(t.yes or {}), "q_digit_pattern": 0.99}) if t.leak else t
         for t in tables

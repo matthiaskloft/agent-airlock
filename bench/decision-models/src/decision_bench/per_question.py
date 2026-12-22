@@ -15,6 +15,9 @@ never help to set the scale or the cutoff they are judged with. A calibration ta
 is computed without that table too: otherwise it would look more ordinary than a new harmless
 table does, and the cutoff would be too low.
 
+The calibration tables may also come from another run of the same setup (`calibration`). Then
+scale and cutoff are fixed before the judged tables are looked at.
+
 The false-alarm share is an aim, not a guarantee: clean twins of one kind are alike, and with
 few of them the cutoff rests on a handful of tables. Leaks are never used to set anything.
 """
@@ -25,12 +28,9 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from decision_bench.questions import YES_IDS
-
 # The digit question is asked and reported but not scored: no leak that can be seen makes it
 # true, so it can only add noise.
 NOT_SCORED = ("q_digit_pattern",)
-SCORED_IDS = tuple(q for q in YES_IDS if q not in NOT_SCORED)
 ALARM_SHARE = 0.10
 CLIP = 1e-6  # keeps a probability of exactly 0 or 1 finite
 SPREAD_FLOOR = 0.05  # in logits: a question answered alike everywhere does not blow up
@@ -84,9 +84,17 @@ class _Scale:
         return best
 
 
-def _logits(yes: Mapping[str, float]) -> tuple[float, ...]:
+def scored_ids(tables: Sequence[Answered]) -> tuple[str, ...]:
+    """The questions that count, from the answers. Every table must have been asked the same."""
+    asked = {frozenset(t.yes) for t in tables if t.yes is not None}
+    if len(asked) > 1:
+        raise ValueError("the tables were not all asked the same questions")
+    return tuple(sorted(q for ids in asked for q in ids if q not in NOT_SCORED))
+
+
+def _logits(yes: Mapping[str, float], ids: Sequence[str]) -> tuple[float, ...]:
     out = []
-    for q in SCORED_IDS:
+    for q in ids:
         p = min(1 - CLIP, max(CLIP, float(yes[q])))
         out.append(math.log(p / (1 - p)))
     return tuple(out)
@@ -100,15 +108,19 @@ def cutoff(scores: Sequence[float], alarm_share: float = ALARM_SHARE) -> float:
     return sorted(scores, reverse=True)[allowed - 1] if allowed else math.inf
 
 
-def judge(tables: Sequence[Answered], alarm_share: float = ALARM_SHARE) -> list[Judged]:
-    """One result per table, in order. A failed ask counts as wrong: a leak not caught with the
-    lowest score, a false alarm with the highest; it calibrates nothing."""
-    rows = [None if t.yes is None else _logits(t.yes) for t in tables]
-    clean = [
-        (t.group, row)
-        for t, row in zip(tables, rows, strict=True)
-        if not t.leak and row is not None
-    ]
+def judge(
+    tables: Sequence[Answered],
+    alarm_share: float = ALARM_SHARE,
+    calibration: Sequence[Answered] | None = None,
+) -> list[Judged]:
+    """One result per table, in order. `calibration`: the tables whose clean twins set scale
+    and cutoff (default: `tables`); a table's own group never does. A failed ask counts as
+    wrong: a leak not caught with the lowest score, a false alarm with the highest; it
+    calibrates nothing."""
+    source = tables if calibration is None else calibration
+    ids = scored_ids([*tables, *source])
+    rows = [None if t.yes is None else _logits(t.yes, ids) for t in tables]
+    clean = [(t.group, _logits(t.yes, ids)) for t in source if not t.leak and t.yes is not None]
     scales: dict[str, tuple[_Scale, float] | None] = {}
     for group in {t.group for t in tables}:
         others = [row for g, row in clean if g != group]

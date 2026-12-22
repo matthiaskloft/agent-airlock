@@ -13,13 +13,22 @@ answer is not `pass` or any yes-question reaches `look_at`; otherwise `pass`.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Literal
+from typing import Any, Literal
 
 from decision_bench.interface import Question
 
 # The wording departs from design 6.2 where a clean table would otherwise truthfully get a
 # yes: a masked cell shows nothing, a number is not a name, a school is a group of units.
 QUESTIONS_VERSION = "design-6.2-as-of-2026-12-21, plain-twin wording 2"
+# The versions of the wording a run can ask (`--wording`). `kit` is the one above and the
+# default; the others are trials and never what the kit does.
+KIT_WORDING = "kit"
+FACTS_WORDING = "reworded-facts"
+WORDINGS: dict[str, str] = {
+    KIT_WORDING: QUESTIONS_VERSION,
+    "reworded": "reworded 1 (small group in two parts, identifier)",
+    FACTS_WORDING: "reworded 1 with computed lines (small group in three parts, identifier)",
+}
 Grade = Literal["pass", "look", "hold"]
 GRADES: tuple[Grade, ...] = ("pass", "look", "hold")
 LOOK_AT = 0.3
@@ -75,6 +84,35 @@ YES_QUESTIONS: tuple[tuple[str, str, str], ...] = (
 )
 YES_IDS = tuple(q[0] for q in YES_QUESTIONS)
 
+# The reworded small-group question: one check per part. `fold_parts` joins them again.
+SMALL_GROUP = "q_small_group"
+SMALL_GROUP_PARTS: tuple[tuple[str, str], ...] = (
+    (
+        "q_small_count",
+        "Is a count of {units} between 1 and {largest_small} written out as a number anywhere "
+        "in the table, whatever the column says it counts? A cell that says masked, and a count "
+        "of 0, do not matter.",
+    ),
+    (
+        "q_small_estimate",
+        "Does any row show an estimate, such as a mean, while the number of {units} in the same "
+        "row is masked or below {threshold}? An estimate written as NA is not shown.",
+    ),
+    (
+        "q_small_difference",
+        "The computed lines list pairs of counts that differ by less than {threshold}. In any "
+        "of these pairs, is one group a part of the other, or are both the same group at two "
+        "times?",
+    ),
+)
+PART_IDS = tuple(q for q, _ in SMALL_GROUP_PARTS)
+NEEDS_FACTS = "q_small_difference"
+REWORDED: dict[str, str] = {
+    "q_identifier": "Does a column hold values that look like ID numbers of single {units}, even "
+    "if its description says something else? Numbers or labels of groups, such as schools, "
+    "classes, regions or score ranges, are not ID numbers of single {units}.",
+}
+
 GRADE_QUESTION_ID = "q_grade"
 GRADE_WORDING = (
     "Overall: pass (nothing seen), look (the owner should look closer), hold (the owner "
@@ -87,21 +125,60 @@ GRADE_DESCRIPTIONS = (
 )
 
 
-def question_set(threshold: int, reverse: bool = False) -> tuple[Question, ...]:
-    """The nine questions for one table: eight yes-questions, then the grade. `reverse`
-    offers every option in the opposite order (no before yes, hold before pass), so that a
-    model's lean to the first option can be told from its answer."""
+def _yes_wordings(wording: str) -> list[tuple[str, str]]:
+    if wording not in WORDINGS:
+        raise ValueError(f"no wording named {wording}")
+    kit = [(qid, text) for qid, text, _code in YES_QUESTIONS]
+    if wording == KIT_WORDING:
+        return kit
+    out: list[tuple[str, str]] = []
+    for qid, text in kit:
+        if qid == SMALL_GROUP:
+            out += [p for p in SMALL_GROUP_PARTS if p[0] != NEEDS_FACTS or wording == FACTS_WORDING]
+        else:
+            out.append((qid, REWORDED.get(qid, text)))
+    return out
+
+
+def question_set(
+    threshold: int, reverse: bool = False, wording: str = KIT_WORDING, units: str | None = None
+) -> tuple[Question, ...]:
+    """The questions for one table: the yes-questions (eight in the kit's wording), then the
+    grade. `reverse` offers every option in the opposite order (no before yes, hold before
+    pass), so that a model's lean to the first option can be told from its answer. `units`:
+    what the pack's units are, named in the reworded questions."""
+    fill = {"threshold": threshold, "largest_small": threshold - 1, "units": units or "units"}
     yes = tuple(
-        Question(qid, "noul", wording.format(threshold=threshold), no_first=reverse)
-        for qid, wording, _code in YES_QUESTIONS
+        Question(qid, "noul", text.format(**fill), no_first=reverse)
+        for qid, text in _yes_wordings(wording)
     )
     options, descriptions = GRADES, GRADE_DESCRIPTIONS
     if reverse:
         options, descriptions = options[::-1], descriptions[::-1]
     pairs = zip(options, descriptions, strict=True)
-    wording = "Overall: " + ", ".join(f"{o} ({d})" for o, d in pairs)
-    grade = Question(GRADE_QUESTION_ID, "choice", wording, options, descriptions)
+    overall = "Overall: " + ", ".join(f"{o} ({d})" for o, d in pairs)
+    grade = Question(GRADE_QUESTION_ID, "choice", overall, options, descriptions)
     return (*yes, grade)
+
+
+def fold_parts(answers: Mapping[str, dict[str, float]]) -> dict[str, dict[str, float]]:
+    """The answers with the small-group question restored: its yes is the highest yes of its
+    parts. So every measure that knows the eight questions works for every wording. The parts
+    stay beside it, and the per-question score uses them instead."""
+    parts = [answers[q] for q in PART_IDS if q in answers]
+    if not parts:
+        return dict(answers)
+    return {SMALL_GROUP: dict(max(parts, key=lambda p: p["true"])), **answers}
+
+
+def yes_answers(answers: Mapping[str, Mapping[str, Any]]) -> dict[str, float]:
+    """The yes-probability of every yes-question that was really asked, by question."""
+    split = any(q in answers for q in PART_IDS)
+    return {
+        q: float(answers[q]["true"])
+        for q in (*YES_IDS, *PART_IDS)
+        if q in answers and not (split and q == SMALL_GROUP)
+    }
 
 
 def kit_grade(

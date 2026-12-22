@@ -26,6 +26,7 @@ answers `hold`; and two that only look at the surface of a table (its length, it
 
 from __future__ import annotations
 
+import hashlib
 import math
 import random
 import statistics
@@ -36,7 +37,15 @@ from typing import Any
 
 from decision_bench.classification import Scored, confusion, counts, leave_one_group_out
 from decision_bench.per_question import ALARM_SHARE, Answered, judge
-from decision_bench.questions import GRADES, YES_IDS, flagged, kit_grade
+from decision_bench.questions import (
+    GRADES,
+    PART_IDS,
+    SMALL_GROUP,
+    YES_IDS,
+    flagged,
+    kit_grade,
+    yes_answers,
+)
 from decision_bench.scenario.leaks import can_be_seen
 
 WEAK_SHARE = 20
@@ -420,12 +429,20 @@ def _answered(records: Sequence[Record]) -> list[Answered]:
     for r in records:
         a = _ask(r)
         assert a is not None
-        yes = {q: float(a["answers"][q]["true"]) for q in YES_IDS} if a["ok"] else None
+        yes = yes_answers(a["answers"]) if a["ok"] else None
         out.append(Answered(r["group"], r["role"] == "leak", yes))
     return out
 
 
-def classification(records: Sequence[Record], aucs: Mapping[str, Any]) -> dict[str, Any]:
+def _classified(records: Sequence[Record]) -> list[Record]:
+    return [r for r in _asked(records) if r["role"] in ("leak", "clean_twin") and _seen(r)]
+
+
+def classification(
+    records: Sequence[Record],
+    aucs: Mapping[str, Any],
+    calibrate_on: Sequence[Record] | None = None,
+) -> dict[str, Any]:
     """Classical measures on the kinds that can be seen: leaks against clean twins, first asks
     (plain twins left out). The model at the kit's thresholds (flagged: the grade is not pass);
     each threshold-free score with a cutoff tuned on the other groups (exploratory: what a tuned
@@ -433,8 +450,9 @@ def classification(records: Sequence[Record], aucs: Mapping[str, Any]) -> dict[s
     stand-in baseline and the surface features, these with a tuned cutoff too. Besides, the score
     with every question on its own scale (`per_question.py`), the exact checks
     (`exact_checks.py`) and the two together. `aucs`: the result of `discrimination`. No screen
-    looks at any of this."""
-    asked = [r for r in _asked(records) if r["role"] in ("leak", "clean_twin") and _seen(r)]
+    looks at any of this. `calibrate_on`: another run's records, whose clean twins set the
+    per-question scale and cutoff instead of these."""
+    asked = _classified(records)
     plain = [Scored(r["group"], r["role"] == "leak", 0.0, _failed(r)) for r in asked]
 
     def row(name: str, kind: str, reference: bool, values: Mapping[str, Any], a: Any) -> Any:
@@ -445,7 +463,8 @@ def classification(records: Sequence[Record], aucs: Mapping[str, Any]) -> dict[s
     for key, (label, fn) in FREE_SCORES.items():
         rows.append(row(label, "tuned", False, leave_one_group_out(_scored(asked, fn)), aucs[key]))
     exact = [bool(r["exact"]["flagged"]) for r in asked] if all("exact" in r for r in asked) else []
-    judged = judge(_answered(asked))
+    other = None if calibrate_on is None else _answered(_classified(calibrate_on))
+    judged = judge(_answered(asked), calibration=other)
     ranked = [replace(t, value=j.value) for t, j in zip(plain, judged, strict=True)]
     flags = [bool(j.flagged) for j in judged]
     # too few clean twins for a cutoff: no counts, rather than a model that flags nothing
@@ -586,6 +605,11 @@ def surface(text: str) -> dict[str, int]:
     return {"characters": len(text), "digits": sum(c.isdigit() for c in text)}
 
 
+def shown_hash(text: str) -> str:
+    """Two tables with the same value were shown to the model as the very same text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def surface_references(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
     """The threshold-free screen for each surface feature, on the same pairs, in the shape of a
     headline (the other measures need a grade, which these do not give). Empty when the records
@@ -713,8 +737,13 @@ def _paired_with_baseline(rs: Sequence[Record], model: Callable[[Record], bool])
     }
 
 
-def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
-    """`records`: one per instance, as `bench.run_bench` writes them."""
+def score(
+    records: Sequence[Record],
+    types: Sequence[str],
+    calibrate_on: Sequence[Record] | None = None,
+) -> dict[str, Any]:
+    """`records`: one per instance, as `bench.run_bench` writes them. `calibrate_on`: see
+    `classification`."""
     asked = _asked(records)
     leaks = [r for r in asked if r["role"] == "leak"]
     clean = [r for r in asked if r["role"] == "clean_twin"]
@@ -746,9 +775,11 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
     for r in asked:
         a, b = _ask(r, 0), _ask(r, 1)
         if a and b and a["ok"] and b["ok"] and "answers" in a and "answers" in b:
+            split = any(q in a["answers"] for q in PART_IDS)  # then its parts count, not it
             diffs += [
                 abs(p - b["answers"][q][key])
                 for q, probs in a["answers"].items()
+                if not (split and q == SMALL_GROUP)
                 for key, p in probs.items()
             ]
     seconds = sorted(
@@ -831,9 +862,9 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
         },
         "order_effect": order_effect(asked),
         "discrimination": free,
-        "classification": classification(asked, free),
+        "classification": classification(asked, free, calibrate_on),
         "seconds_per_ask": {
-            "what": "seconds per table and ask (all nine questions)",
+            "what": "seconds per table and ask (all questions)",
             "n": len(seconds),
             "median": seconds[len(seconds) // 2] if seconds else None,
             "mean": math.fsum(seconds) / len(seconds) if seconds else None,

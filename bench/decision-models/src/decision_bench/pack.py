@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from decision_bench import __version__
+from decision_bench.computed import computed_lines
 from decision_bench.prompt import render_state
 from decision_bench.questions import YES_IDS
 from decision_bench.scenario import clean
@@ -87,9 +88,11 @@ class Pack:
     sha256: str  # of pack.json as read or as it would be written
     units: str | None = None  # what the study's units are, e.g. "pupils"
 
-    def state(self, table: Table) -> str:
-        """The table as a model sees it, under this pack's rules."""
-        return render_state(table, self.mask_below, self.min_units, self.units)
+    def state(self, table: Table, facts: bool = False) -> str:
+        """The table as a model sees it, under this pack's rules; `facts`: with the lines
+        computed from it (`computed.py`) below."""
+        state = render_state(table, self.mask_below, self.min_units, self.units)
+        return "\n".join([state, *computed_lines(table, self.mask_below)]) if facts else state
 
     def groups(self) -> dict[str, list[Item]]:
         out: dict[str, list[Item]] = {}
