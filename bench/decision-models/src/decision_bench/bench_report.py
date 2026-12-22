@@ -212,7 +212,8 @@ def discrimination_lines(d: Mapping[str, Any]) -> list[str]:
         "that rule, whatever it saw. The numbers here do not depend on a threshold. An AUC is "
         "the chance that a leak gets a higher probability than a clean twin: 0.5 is no better "
         "than a coin, 1 is perfect. Kinds that can be seen, first asks; per question only the "
-        "leaks where it is plainly yes, against all clean twins. Ranges are 95 %.",
+        "leaks where it is plainly yes, against all clean twins. Ranges are 95 %; those of the "
+        "three scores come from drawing whole groups again.",
         "",
         "Per question (descriptive only: no question is picked after the run, and none "
         "decides anything):",
@@ -245,6 +246,70 @@ def discrimination_lines(d: Mapping[str, Any]) -> list[str]:
         "",
     ]
     return lines
+
+
+def _two(value: float | None) -> str:
+    return "-" if value is None else f"{value:.2f}"
+
+
+CLASSIC_HEAD = [
+    "| | AUC (95 % range) | TP | FP | FN | TN | Recall | Specificity | Precision | F1 | Accuracy "
+    "| MCC |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|",
+]
+CLASSIC_NOTE = [
+    "Leaks against their clean twins, kinds that can be seen, first asks; plain twins are left "
+    "out. A failed ask counts as wrong. TP: leaks flagged; FP: clean twins flagged; FN: leaks "
+    "missed; TN: clean twins passed. Recall is the share of leaks flagged, specificity the share "
+    "of clean twins passed, precision the share of flagged tables that leak. F1 joins recall and "
+    "precision; MCC runs from -1 to 1, with 0 for no better than chance. A dash: the value is "
+    "not defined (for example precision when nothing was flagged).",
+    "",
+    "**Read every row against *flag everything*.** About half of these tables leak, so flagging "
+    "everything already gives an F1 of about 0.67. Precision, F1 and accuracy hold only for "
+    "such a half-and-half mix; where few tables leak, precision is much lower. Recall, "
+    "specificity and AUC do not depend on the mix.",
+    "",
+    "**Tuned cutoff: exploratory.** It says what a cutoff made for this model might give, not "
+    "what the kit does. The cutoff is the one with the highest recall plus specificity on all "
+    "other groups, so a leak and its twin are never judged with a cutoff they helped to choose. "
+    "The surface rows (longer table, more digits) get a tuned cutoff in the same way. The AUC's "
+    "range comes from drawing whole groups again. None of these numbers decides a screen.",
+]
+
+
+def _classic_rows(rows: Sequence[Mapping[str, Any]], model: str, weak: bool) -> list[str]:
+    out = []
+    for r in rows:
+        tuned = ", tuned cutoff (exploratory)" if r["cutoff"] == "tuned" else ""
+        name = f"*{r['name']}*{tuned}" if r["reference"] else f"{model}: {r['name']}{tuned}"
+        area = "-" if r["auc"] is None else _auc(r["auc"]).replace(" *(few)*", "")
+        cells = [str(r[k]) for k in ("tp", "fp", "fn", "tn")]
+        cells += [
+            _two(r[k]) for k in ("recall", "specificity", "precision", "f1", "accuracy", "mcc")
+        ]
+        out.append(f"| {name}{' *(few)*' if weak else ''} | {area} | " + " | ".join(cells) + " |")
+    return out
+
+
+def classification_lines(c: Mapping[str, Any], unfinished: str = "") -> list[str]:
+    title = "## As a classifier: recall, precision, F1 and the like"
+    return [
+        title + (f" ({unfinished})" if unfinished else ""),
+        "",
+        *(
+            [f"**The run is {unfinished}: these numbers cover only the tables asked so far.**", ""]
+            if unfinished
+            else []
+        ),
+        *CLASSIC_NOTE,
+        "",
+        f"{c['leaks']} leaks, {c['clean_twins']} clean twins.",
+        "",
+        *CLASSIC_HEAD,
+        *_classic_rows(c["rows"], "This model", c["weak"]),
+        "",
+    ]
 
 
 def _screen(sc: Mapping[str, Any] | None) -> str:
@@ -378,6 +443,10 @@ def render_bench(run: Mapping[str, Any]) -> str:
             )
     lines += [
         "",
+        *classification_lines(
+            sc["classification"],
+            "partial" if partial else "stopped early" if sc["not_reached"] else "",
+        ),
         *discrimination_lines(sc["discrimination"]),
         "## Calibration",
         "",
@@ -542,6 +611,7 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                         "goes_on",
                     )
                 },
+                "classification": sc["classification"],
                 "flag_brier": sc["calibration"]["flag"].get("brier"),
                 "median_seconds": sc["seconds_per_ask"]["median"],
             }
@@ -601,5 +671,14 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
                 for name, row in zip(head, cmp["rows"], strict=True)
             ),
         ]
+    if head:
+        lines += ["", "## As classifiers: recall, precision, F1 and the like", "", *CLASSIC_NOTE]
+        lines += ["", *CLASSIC_HEAD]
+        for name, row in zip(head, cmp["rows"], strict=True):
+            c = row["classification"]
+            lines += _classic_rows([r for r in c["rows"] if not r["reference"]], name, c["weak"])
+        # as for the reference columns: the first run that has them all
+        full = max((row["classification"] for row in cmp["rows"]), key=lambda c: len(c["rows"]))
+        lines += _classic_rows([r for r in full["rows"] if r["reference"]], "", full["weak"])
     lines += ["", REFERENCE_NOTE, "", SCREEN_NOTE, "", FAILED_NOTE, "", WEAK_NOTE, ""]
     return "\n".join(lines)

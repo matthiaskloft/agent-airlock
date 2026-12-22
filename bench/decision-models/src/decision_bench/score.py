@@ -27,10 +27,13 @@ answers `hold`; and two that only look at the surface of a table (its length, it
 from __future__ import annotations
 
 import math
+import random
 import statistics
 from collections.abc import Callable, Mapping, Sequence
+from operator import itemgetter
 from typing import Any
 
+from decision_bench.classification import Scored, counts, leave_one_group_out
 from decision_bench.questions import GRADES, YES_IDS, flagged
 from decision_bench.scenario.leaks import can_be_seen
 
@@ -283,6 +286,14 @@ def screen(records: Sequence[Record], z: float = SCREEN_Z) -> dict[str, Any]:
 LOOK_SWEEP = (0.3, 0.5, 0.7, 0.9)
 
 
+AUC_RESAMPLES = 1000
+
+
+def _wins(positives: Sequence[float], negatives: Sequence[float]) -> list[list[float]]:
+    """Per positive and negative: 1 if the positive scores higher, one half for a tie."""
+    return [[1.0 if a > b else 0.5 if a == b else 0.0 for b in negatives] for a in positives]
+
+
 def auc(positives: Sequence[float], negatives: Sequence[float], z: float = Z95) -> dict[str, Any]:
     """The probability that a random positive scores above a random negative (ties count
     half), with a normal range from the variance of the placement values (DeLong's
@@ -290,12 +301,9 @@ def auc(positives: Sequence[float], negatives: Sequence[float], z: float = Z95) 
     m, n = len(positives), len(negatives)
     if not m or not n:
         return {"auc": None, "interval": None, "positives": m, "negatives": n}
-
-    def psi(a: float, b: float) -> float:
-        return 1.0 if a > b else 0.5 if a == b else 0.0
-
-    v10 = [math.fsum(psi(a, b) for b in negatives) / n for a in positives]
-    v01 = [math.fsum(psi(a, b) for a in positives) / m for b in negatives]
+    wins = _wins(positives, negatives)
+    v10 = [math.fsum(row) / n for row in wins]
+    v01 = [math.fsum(column) / m for column in zip(*wins, strict=True)]
     value = math.fsum(v10) / m
     s10 = math.fsum((v - value) ** 2 for v in v10) / (m - 1) if m > 1 else 0.0
     s01 = math.fsum((v - value) ** 2 for v in v01) / (n - 1) if n > 1 else 0.0
@@ -306,6 +314,35 @@ def auc(positives: Sequence[float], negatives: Sequence[float], z: float = Z95) 
         "positives": m,
         "negatives": n,
     }
+
+
+def auc_of_groups(tables: Sequence[Scored]) -> dict[str, Any]:
+    """`auc` of leaks against clean twins, with a 95 % range that draws whole groups again
+    (with replacement, always the same draws): a leak and its twin are alike, so they are not
+    independent. The middle 95 % of the redrawn AUCs."""
+    leaks = [t for t in tables if t.leak]
+    clean = [t for t in tables if not t.leak]
+    out = auc([t.value for t in leaks], [t.value for t in clean])
+    if out["auc"] is None:
+        return out
+    wins = _wins([t.value for t in leaks], [t.value for t in clean])
+    groups = list(dict.fromkeys(t.group for t in tables))
+    rows = {g: [i for i, t in enumerate(leaks) if t.group == g] for g in groups}
+    columns = {g: [i for i, t in enumerate(clean) if t.group == g] for g in groups}
+    rng = random.Random(1)
+    drawn: list[float] = []
+    for _ in range(AUC_RESAMPLES):
+        sample = rng.choices(groups, k=len(groups))
+        r = [i for g in sample for i in rows[g]]
+        c = [i for g in sample for i in columns[g]]
+        if r and c:  # an unfinished run may hold a leak whose twin was not asked yet
+            pick = itemgetter(*c, c[0])  # one more, so that it always gives a tuple
+            total = sum(sum(pick(wins[i])) - wins[i][c[0]] for i in r)
+            drawn.append(total / (len(r) * len(c)))
+    drawn.sort()
+    k = int(0.025 * len(drawn))
+    out["interval"] = [drawn[k], drawn[-1 - k]]
+    return out
 
 
 def _quartiles(values: Sequence[float]) -> list[float] | None:
@@ -359,6 +396,54 @@ def flag_score(a: Mapping[str, Any] | None, truth: int) -> float | None:
     return _free_score(a, truth, _combined)
 
 
+def _scored(
+    records: Sequence[Record], of_answers: Callable[[Mapping[str, Any]], float]
+) -> list[Scored]:
+    """First asks of leaks and clean twins with one threshold-free score."""
+    return [
+        Scored(r["group"], r["role"] == "leak", value, _failed(r))
+        for r in records
+        if (value := _free_score(_ask(r), int(r["role"] == "leak"), of_answers)) is not None
+    ]
+
+
+def classification(records: Sequence[Record], aucs: Mapping[str, Any]) -> dict[str, Any]:
+    """Classical measures on the kinds that can be seen: leaks against clean twins, first asks
+    (plain twins left out). The model at the kit's thresholds (flagged: the grade is not pass);
+    each threshold-free score with a cutoff tuned on the other groups (exploratory: what a tuned
+    cutoff might give, not what the kit does); and, on the same tables, flagging everything, the
+    stand-in baseline and the surface features, these with a tuned cutoff too. `aucs`: the
+    result of `discrimination`. No screen looks at any of this."""
+    asked = [r for r in _asked(records) if r["role"] in ("leak", "clean_twin") and _seen(r)]
+    plain = [Scored(r["group"], r["role"] == "leak", 0.0, _failed(r)) for r in asked]
+
+    def row(name: str, kind: str, reference: bool, values: Mapping[str, Any], a: Any) -> Any:
+        return {"name": name, "cutoff": kind, "reference": reference, "auc": a, **values}
+
+    kit = [not t.leak if t.failed else _flags(r) for r, t in zip(asked, plain, strict=True)]
+    rows = [row("the kit's thresholds", "kit", False, counts(plain, kit), None)]
+    for key, (label, fn) in FREE_SCORES.items():
+        rows.append(row(label, "tuned", False, leave_one_group_out(_scored(asked, fn)), aucs[key]))
+    rows.append(row("flag everything", "none", True, counts(plain, [True] * len(plain)), None))
+    base = [bool(r["baseline"]["flagged"]) for r in asked]
+    rows.append(row("fixed-rule baseline", "none", True, counts(plain, base), None))
+    if asked and all("surface" in r for r in asked):
+        for name, key in SURFACE.items():
+            tables = [
+                Scored(r["group"], r["role"] == "leak", float(r["surface"][key])) for r in asked
+            ]
+            rows.append(
+                row(name, "tuned", True, leave_one_group_out(tables), auc_of_groups(tables))
+            )
+    leaks = sum(t.leak for t in plain)
+    return {
+        "leaks": leaks,
+        "clean_twins": len(plain) - leaks,
+        "weak": min(leaks, len(plain) - leaks) < WEAK_SHARE,
+        "rows": rows,
+    }
+
+
 def discrimination(records: Sequence[Record]) -> dict[str, Any]:
     """On the kinds that can be seen, first asks: per yes-question, the yes-probabilities on
     the leaks where it is plainly yes against the clean twins (quartiles and AUC); the AUC of
@@ -385,9 +470,7 @@ def discrimination(records: Sequence[Record]) -> dict[str, Any]:
         }
 
     for key, (_, fn) in FREE_SCORES.items():
-        pos_f = [s for r in leaks if (s := _free_score(_ask(r), 1, fn)) is not None]
-        neg_f = [s for r in twins if (s := _free_score(_ask(r), 0, fn)) is not None]
-        out[key] = auc(pos_f, neg_f)
+        out[key] = auc_of_groups(_scored([*leaks, *twins], fn))
     sweep = []
     for t in LOOK_SWEEP:
 
@@ -669,6 +752,7 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
 
     seen_leaks = [r for r in leaks if _seen(r)]
     seen_clean = [r for r in clean if _seen(r)]
+    free = discrimination(asked)
     validity = [float(a["validity"]) for a in ok_asks if a.get("validity") is not None]
     head = headline(records, types)
     hold_ref = headline(constant(records, "hold"), types)
@@ -708,7 +792,8 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
             "mean_abs_difference": math.fsum(diffs) / len(diffs) if diffs else None,
         },
         "order_effect": order_effect(asked),
-        "discrimination": discrimination(asked),
+        "discrimination": free,
+        "classification": classification(asked, free),
         "seconds_per_ask": {
             "what": "seconds per table and ask (all nine questions)",
             "n": len(seconds),

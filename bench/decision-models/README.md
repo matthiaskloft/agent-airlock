@@ -489,6 +489,20 @@ model is worth something only where it beats both at once.
   by failing on the tables it would get wrong.
 - **Order of the answers**: how often the model flagged a table when yes and pass came first,
   against when they came last. A gap means the model leans to a position, not to the table.
+- **As a classifier**: recall, specificity, precision, F1, accuracy and MCC of leaks against
+  their clean twins (kinds that can be seen, first asks; plain twins and the kinds that only a
+  guess finds are left out). Always read them next to the row *flag everything*: about half of
+  these tables leak, so flagging everything already gives an F1 of about 0.67. Precision, F1 and
+  accuracy hold only for that mix; recall, specificity and AUC do not depend on it. The table has
+  - the model at the kit's thresholds (flagged: the grade is not `pass`): what the kit does;
+  - each of the three scores without a threshold: its AUC, and the counts with a **tuned
+    cutoff**. This is exploratory: what a cutoff made for this model might give, not what the kit
+    does. Each group is judged with the cutoff that is best on all other groups, so a leak and
+    its twin never help to choose the cutoff they are judged with;
+  - for comparison: flag everything, the fixed-rule baseline, longer table and more digits.
+
+  A dash means the value is not defined, for example precision when nothing was flagged. No
+  screen looks at these numbers.
 - **Calibration**: whether a model's "80 % yes" is right about 80 % of the time (Brier score
   and expected calibration error: lower is better).
 - **The stand-in baseline** has its own section. It is the rule list of design 9.5, computed

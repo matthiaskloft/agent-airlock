@@ -17,14 +17,23 @@ from decision_bench import cli
 from decision_bench.adapter_ordinary import option_lines
 from decision_bench.baseline import evaluate, last_digit_p
 from decision_bench.bench import ResumeError, order_plan, run_bench
-from decision_bench.bench_report import compare, headline_rows, pct, render_bench, render_compare
+from decision_bench.bench_report import (
+    classification_lines,
+    compare,
+    headline_rows,
+    pct,
+    render_bench,
+    render_compare,
+)
 from decision_bench.checks import Settings
+from decision_bench.classification import Scored, best_cutoff, confusion, leave_one_group_out
 from decision_bench.pack import builtin_pack, select
 from decision_bench.questions import YES_IDS, kit_grade, question_set
 from decision_bench.scenario.leaks import can_be_seen
 from decision_bench.scenario.table import Column, Table
 from decision_bench.score import (
     auc,
+    auc_of_groups,
     calibration,
     mcnemar,
     paired_difference,
@@ -445,6 +454,75 @@ def test_constant_models_do_not_pass_without_a_threshold() -> None:
     assert ref["goes_on"] == []
 
 
+def test_the_classical_measures_by_hand() -> None:
+    m = confusion(tp=3, fp=1, fn=2, tn=4)
+    assert (m["recall"], m["specificity"], m["precision"]) == (0.6, 0.8, 0.75)
+    assert m["f1"] == pytest.approx(6 / 9) and m["accuracy"] == 0.7
+    assert m["mcc"] == pytest.approx((3 * 4 - 1 * 2) / (4 * 5 * 5 * 6) ** 0.5)
+    everything = confusion(40, 40, 0, 0)
+    assert everything["f1"] == pytest.approx(2 / 3) and everything["mcc"] is None
+    nothing = confusion(0, 0, 40, 40)
+    assert nothing["precision"] is None and nothing["mcc"] is None and nothing["f1"] == 0
+    assert set(confusion(0, 0, 0, 0).values()) == {0, None}
+
+
+def test_a_tuned_cutoff_is_never_chosen_on_the_group_it_judges() -> None:
+    def pair(group: str, leak: float, twin: float, failed: bool = False) -> list[Scored]:
+        return [Scored(group, True, leak, failed), Scored(group, False, twin, failed)]
+
+    a, b, c = pair("A", 0.9, 0.1), pair("B", 0.8, 0.15), pair("C", 0.3, 0.7)
+    # without A: 0.225 (2 leaks, 1 alarm) ties with 0.75 (1 leak, 0 alarms); the lowest wins
+    assert best_cutoff(b + c) == pytest.approx(0.225)
+    assert best_cutoff(a + c) == pytest.approx(0.2)
+    assert best_cutoff(a + b) == pytest.approx(0.475)  # C's leak missed, C's twin flagged
+    m = leave_one_group_out(a + b + c)
+    assert (m["tp"], m["fp"], m["fn"], m["tn"]) == (2, 1, 1, 2)
+    # no signal: flag everything; a failed ask is wrong even then
+    assert best_cutoff(pair("A", 0.5, 0.5)) == float("-inf")
+    m = leave_one_group_out(pair("A", 0.5, 0.5) + pair("B", 0.5, 0.5) + pair("F", 0.0, 1.0, True))
+    assert (m["tp"], m["fp"], m["fn"], m["tn"]) == (2, 3, 1, 0)
+
+
+def test_the_auc_range_draws_whole_groups() -> None:
+    tables = [
+        Scored(f"g{k}", leak, value)
+        for k in range(12)
+        for leak, value in ((True, 0.4 + 0.05 * (k % 5)), (False, 0.35 + 0.05 * (k % 6)))
+    ]
+    out = auc_of_groups(tables)
+    plain = auc([t.value for t in tables if t.leak], [t.value for t in tables if not t.leak])
+    assert out["auc"] == plain["auc"]  # one computation, another range
+    assert out["interval"][0] < out["auc"] < out["interval"][1]
+    assert auc_of_groups(tables) == out
+    assert auc_of_groups(tables[:1])["auc"] is None  # a leak without any twin yet
+    assert auc_of_groups([*tables[:2], tables[2]])["interval"] is not None
+
+
+def test_the_classifier_table_of_report_and_comparison() -> None:
+    rs = ranked(15, 0, 5)
+    rs.append(record("P1-00-plain", "P1", "plain_twin", "hold", False))  # left out
+    rs.append(record("L4-00-leak", "L4", "leak", "hold", False))  # only a guess finds it: left out
+    sc = score(rs, ["L1", "L4", "P1"])
+    c = sc["classification"]
+    assert (c["leaks"], c["clean_twins"], c["weak"]) == (20, 20, False)
+    rows = {r["name"]: r for r in c["rows"]}
+    kit = rows["the kit's thresholds"]
+    assert (kit["tp"], kit["fp"], kit["fn"], kit["tn"]) == (0, 0, 20, 20)
+    assert kit["precision"] is None
+    assert rows["flag everything"]["f1"] == pytest.approx(2 / 3)
+    assert rows["highest yes-probability"]["auc"] == sc["discrimination"]["highest_yes"]
+    assert rows["highest yes-probability"]["tp"] == 15
+    assert rows["highest yes-probability"]["fp"] == 0
+    assert "longer table" not in rows  # these records do not say what the tables looked like
+    text = "\n".join(classification_lines(c, "partial"))
+    assert "(partial)" in text and "*flag everything*" in text and "*fixed-rule baseline*" in text
+    assert "| 0 | 0 | 20 | 20 | 0.00 | 1.00 | - | 0.00 | 0.50 | - |" in text
+    few = score(ranked(3, 0, 0), ["L1"])["classification"]
+    assert "*(few)*" in "\n".join(classification_lines(few))
+    empty = score([], ["L1"])["classification"]
+    assert "| 0 | 0 | 0 | 0 | - | - | - | - | - | - |" in "\n".join(classification_lines(empty))
+
+
 def ranked(wins: int, ties: int, losses: int) -> list[dict[str, Any]]:
     """L1 pairs whose leak scores above, level with and below its clean twin."""
     rs = []
@@ -694,6 +772,7 @@ def test_a_run_through_both_adapters(
         assert all(a["validity"] is not None for r in data["records"] for a in r["asks"])
     md = render_bench(data)
     assert "stand-in baseline" in md and "## Per leak type" in md
+    assert "## As a classifier" in md and "*longer table*, tuned cutoff" in md
     cmp = compare([data, data])
     assert cmp["same_pack"] and "Benchmark comparison" in render_compare(cmp)
 
@@ -873,6 +952,7 @@ def test_the_command_line(
     assert cli.main(["bench-compare", str(older), "--out", str(tmp_path / "older")]) == 0
     text = next((tmp_path / "older").rglob("*.md")).read_text(encoding="utf-8")
     assert "| longer table | more digits |" in text
+    assert "| *more digits*, tuned cutoff (exploratory)" in text
     # a file of before the screens without a threshold is refused with a reason, no crash
     del result["scores"]["screens_without_threshold"]
     older.write_text(json.dumps(result), encoding="utf-8")
