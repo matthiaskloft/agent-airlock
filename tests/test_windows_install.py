@@ -281,10 +281,11 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
         (*inside, "install", "-d", "-m", "0700", "-o", user, "-g", user, agent_room.DATA_PATH),
         (*inside, "install", "-d", "-m", "0755", "-o", "root", "-g", "root", agent_room.HOME_PATH),
     ]
+    upgrade = [(*apt, "update"), (*apt, "upgrade", "--yes")]
     return [
         ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
         (*inside, "useradd", *home, "--user-group", *uid, "--shell", shell, user),
-        *(folders + counter + hardening if agent else []),
+        *(folders + counter + hardening if agent else upgrade),
         (*inside, "tee", "/etc/wsl.conf"),
         (*inside, "chown", "root:root", "/etc/wsl.conf"),
         (*inside, "chmod", "0644", "/etc/wsl.conf"),
@@ -570,8 +571,9 @@ def test_the_linux_half_runs_after_systemd_is_on() -> None:
     run_install(host, apply=True)
     calls = [argv for argv, _ in host.calls]
     terminate = calls.index(("wsl.exe", "--terminate", RUNNER_D))
-    first_apt = next(i for i, a in enumerate(calls) if "apt-get" in a and RUNNER_D in a)
-    assert terminate < first_apt
+    # The upgrade at the instance's creation needs no systemd; the kit's packages do.
+    podman = next(i for i, a in enumerate(calls) if "podman" in a and "install" in a)
+    assert terminate < podman
 
 
 @pytest.mark.parametrize("typed", ["", "yes", AGENT_D, f"{RUNNER_D} {AGENT_D}", None])
@@ -947,3 +949,29 @@ def test_the_agent_instance_is_upgraded_once_and_stripped() -> None:
     assert code == 0, lines
     assert not world.instances[AGENT_D].setid_left
     assert any("upgrade every package in lab-agents, once" in line for line in lines)
+
+
+def test_the_runner_instance_is_upgraded_once_and_stripped_after_its_packages() -> None:
+    world = World(setid_left=True)
+    host = make(world)
+    code, lines, _ = run_install(host, apply=True)
+    assert code == 0, lines
+    assert not world.instances[RUNNER_D].setid_left
+    calls = [argv for argv, _ in host.calls if RUNNER_D in argv]
+    assert sum("upgrade" in argv for argv in calls) == 1
+    strip = next(i for i, a in enumerate(calls) if "strip" in a)
+    packages = next(i for i, a in enumerate(calls) if "apt-get" in a and "podman" in a)
+    assert packages < strip
+    assert calls[strip][-4:] == ("strip", "system", "/usr/bin/newuidmap", "/usr/bin/newgidmap")
+
+
+def test_a_kept_runner_instance_is_stripped_again_but_not_upgraded() -> None:
+    world = World(setid_left=True)
+    world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
+    world.instances[AGENT_D].setid_left = False
+    world.made_by_kit(RUNNER_D, RUNNER_U, wi.RUNNER)  # stopped before the strip
+    host = make(world, hashes={})
+    code, lines, _ = run_install(host, apply=True, image_file=None)
+    assert code == 0, lines
+    assert not world.instances[RUNNER_D].setid_left
+    assert not any("upgrade" in argv for argv, _ in host.calls)

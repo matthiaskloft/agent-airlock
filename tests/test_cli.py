@@ -689,16 +689,6 @@ def test_clear_touches_nothing_named_otherwise(
         runner.clear_stuck(tmp_path, 10)
 
 
-def test_approve_from_the_windows_launcher_is_refused(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-    argv = ["approve", "x.shape", "--binding-hash", "0" * 64, "--commit", "0" * 40]
-    argv += ["--ledger", "l.jsonl", "--by", "alice"]
-    assert cli._entry(argv) == cli.EXIT_REFUSED
-    assert capsys.readouterr().out.startswith("refused: on Windows, approve")
-
-
 def test_agent_takes_a_command_after_double_dash() -> None:
     args = cli.build_parser().parse_args(["agent", "--", "claude", "--resume"])
     assert args.func is cli.cmd_agent

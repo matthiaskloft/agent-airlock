@@ -297,6 +297,11 @@ class LinuxWorld:
             first = sorted(self.loose | set(under) | set(leaving))[:1]
             return ok("".join(f"{p}\n" for p in first).encode())
         if name == "find" and cmd[2:5] == ("-maxdepth", "0", "-type") and "-perm" in cmd:
+            if cmd[1].startswith(linux.LEDGER_DIR + "/") and user not in (
+                "root",
+                self.meta.get(linux.LEDGER_DIR, ("root", 0))[0],
+            ):
+                return fail(1)  # the ledger folder is mode 0700: others cannot look inside
             return self._owned(cmd)
         if name == "find":
             if not self.mounted:
@@ -324,6 +329,10 @@ class LinuxWorld:
             return ok("".join(f"{n}:!:19000:0:99999:7:::\n" for n in cmd[2:]).encode())
         if cmd[:4] == ("python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT):
             left = b"privileged 0o4755 /usr/bin/sudo\n" if self.setid_left else b""
+            if cmd[5:6] == ("system",):  # the runner instance: what podman needs is listed
+                kept = agent_room.RUNNER_PRIVILEGED_ALLOWED
+                assert cmd[4] == "list" or cmd[6:] == tuple(kept), cmd
+                left += "".join(f"privileged {m} {p}\n" for p, m in kept.items()).encode()
             if cmd[4] == "strip":
                 self.setid_left = False
             return ok(left + b"scanned 48211\n")

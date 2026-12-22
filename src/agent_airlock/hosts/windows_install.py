@@ -255,6 +255,8 @@ def _instance_steps(
         steps.append(counter_test(name, user, probe))
     if role == AGENT:
         steps += hardening_steps(name)
+    else:
+        steps += upgrade_steps(name)
     steps += [
         Step(
             f"write {CONF_PATH} in {name}",
@@ -313,6 +315,28 @@ def home_steps(name: str, user: str) -> list[Step]:
     ]
 
 
+APT = ("env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
+
+
+def upgrade_steps(name: str) -> list[Step]:
+    """Both instances, once, at their creation: the image is a snapshot."""
+    return [
+        Step(
+            f"update the package lists in {name}",
+            _inside(name, "root", *APT, "update"),
+            instance=name,
+            timeout=linux_install.APT_TIMEOUT,
+        ),
+        Step(
+            f"upgrade every package in {name}, once, at its creation (the image is a"
+            " snapshot: its packages may have known flaws)",
+            _inside(name, "root", *APT, "upgrade", "--yes"),
+            instance=name,
+            timeout=linux_install.APT_TIMEOUT,
+        ),
+    ]
+
+
 def hardening_steps(name: str) -> list[Step]:
     """The agent instance's own closing of WSL's shared channels (hosts/agent_room.py): nft and
     python3, the boot script and the rule file; wsl.conf's [boot] command (written next) runs
@@ -320,32 +344,19 @@ def hardening_steps(name: str) -> list[Step]:
     still unnarrowed; the lists are updated and every package upgraded (the image is a snapshot),
     the two packages installed only if missing; then every set-uid and set-gid bit and file
     capability is removed (agent_room.PRIVILEGED_SCRIPT)."""
-    apt = ("env", "DEBIAN_FRONTEND=noninteractive", "apt-get")
     skip = {
         "unless": agent_packages_query(name),
         "unless_output": _agent_packages_installed,
         "unless_text": "every package installed (ii)",
     }
     return [
-        Step(
-            f"update the package lists in {name}",
-            _inside(name, "root", *apt, "update"),
-            instance=name,
-            timeout=linux_install.APT_TIMEOUT,
-        ),
-        Step(
-            f"upgrade every package in {name}, once, at its creation (the image is a"
-            " snapshot: its packages may have known flaws)",
-            _inside(name, "root", *apt, "upgrade", "--yes"),
-            instance=name,
-            timeout=linux_install.APT_TIMEOUT,
-        ),
+        *upgrade_steps(name),
         Step(
             f"install {' and '.join(agent_room.AGENT_PACKAGES)} in {name}",
             _inside(
                 name,
                 "root",
-                *apt,
+                *APT,
                 "install",
                 "--yes",
                 "--no-install-recommends",

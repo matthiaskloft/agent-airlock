@@ -13,7 +13,7 @@ Layout (docs/install-linux.md):
 - the output area OUTPUT_AREA: a tmpfs mounted by a systemd unit, with `size=` and `nr_inodes=`
   no larger than the project's output_size and output_entries, owned by the runner user, mode
   0700. A tmpfs reports both caps exactly; it is emptied when the host stops.
-- the ledger folder LEDGER_DIR, owned by the runner user, mode 0700.
+- the ledger folder LEDGER_DIR and in it SHAPES_DIR, owned by the runner user, mode 0700.
 - cgroup v2 controllers cpu, memory and pids delegated to the runner user's systemd manager,
   which lingers (it runs without a login, as a command started by wsl.exe has none).
 """
@@ -25,7 +25,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from agent_airlock import pins, runner
+from agent_airlock import pins, runner, zone
 from agent_airlock.hosts.windows import (
     FIXED_PATH,
     MISSING,
@@ -56,7 +56,9 @@ OUTPUT_UNIT = "srv-airlock-out.mount"
 OUTPUT_UNIT_PATH = "/etc/systemd/system/" + OUTPUT_UNIT
 DELEGATE_DIR = "/etc/systemd/system/user@.service.d"
 DELEGATE_PATH = DELEGATE_DIR + "/agent-airlock-delegate.conf"
-LEDGER_DIR = "/var/lib/airlock"
+LEDGER_DIR = zone.LEDGER_DIR
+SHAPES_DIR = zone.SHAPES_DIR  # shapes kept for approve, inside the ledger folder
+USER_DIRS = (LEDGER_DIR, SHAPES_DIR)  # the runner user's, 0700
 LINGER_DIR = "/var/lib/systemd/linger"
 
 # Debian-family packages. podman must be at least MIN_PODMAN (Ubuntu 24.04 has 4.9).
@@ -213,7 +215,7 @@ def find_loose(paths: tuple[str, ...] = KIT_PATHS) -> tuple[str, ...]:
 
 def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:
     """Every file and folder provisioning creates, with its type and exact mode; all root's
-    except the ledger folder (the runner user's). The virtual environment is checked by
+    except USER_DIRS (the runner user's). The virtual environment is checked by
     find_loose: nothing in it may be another user's or writable by group or others."""
     return (
         (DELEGATE_DIR, "d", "0755"),
@@ -229,6 +231,7 @@ def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:
         (KIT_PIN_PATH, "f", "0644"),
         (LAUNCHER, "f", "0755"),
         (LEDGER_DIR, "d", "0700"),
+        (SHAPES_DIR, "d", "0700"),
     )
 
 
@@ -529,8 +532,11 @@ class _Doctor:
             return WRONG
         statuses = []
         for path, kind, mode in owned_files(self.expected.wheel):
-            owner = self.t.user if path == LEDGER_DIR else "root"
-            done = self._ok(self.t.root(*owned_probe(path, mode, kind, owner)))
+            owner = self.t.user if path in USER_DIRS else "root"
+            # The shapes folder lies in the ledger folder, mode 0700: a caller reading without
+            # sudo (caller_target) cannot see it, so its owner is asked, as in output_area.
+            reach = self.t.as_user if path == SHAPES_DIR else self.t.root
+            done = self._ok(reach(*owned_probe(path, mode, kind, owner)))
             statuses.append(owned_status(done, path))
         if all(s == OK for s in statuses):
             return OK

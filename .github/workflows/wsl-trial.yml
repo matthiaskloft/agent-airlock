@@ -20,6 +20,8 @@ on:
       - ".github/wsl_trial.py"
       - ".github/probe_states.py"
       - ".github/pins_ci.py"
+      - "src/agent_airlock/zone.py"
+      - ".github/approve_ci.py"
   push:
     branches: [main]
   schedule:
@@ -216,6 +218,12 @@ jobs:
           uv run python .github/runner_ci.py expect - windows-selftest --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
           --image (uv run python .github/runner_ci.py image-id id)
+      - name: Approve from Windows into the fixed ledger, and the runner's set-uid cleanup, with counter-tests
+        # After the self-test, whose containers show that podman still works in the cleaned
+        # runner instance. Ends with the instance as it was; the steps below check it again.
+        if: always()
+        shell: pwsh
+        run: uv run python .github/approve_ci.py "$env:RUNNER_TEMP\airlock.toml"
       - name: The launch probe in both states (interop on; switched off but not restarted; restarted)
         id: states
         if: always()

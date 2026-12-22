@@ -47,6 +47,7 @@ CHECK_NAMES: tuple[str, ...] = (
     "runner_systemd_on",
     "runner_user_exists",
     "runner_user_no_sudo",
+    "runner_no_route_to_root",
     "runner_drives_not_mounted",
     "runner_wsl_conf_exact",
     "runner_default_user",
@@ -74,9 +75,12 @@ LINUX_CHECK_NAMES: tuple[str, ...] = (
     "install_files_owned",
 )
 # What the Windows half alone makes of the runner instance: these must be ok for install to
-# keep an existing runner instance and run the Linux half in it again.
+# keep an existing runner instance and run the Linux half in it again. The set-uid files are
+# removed by the Linux half (after the packages), which a run stopped before it does again.
 WINDOWS_RUNNER_CHECKS = tuple(
-    n for n in CHECK_NAMES if n.startswith("runner_") and n not in SHARE_CHECKS
+    n
+    for n in CHECK_NAMES
+    if n.startswith("runner_") and n not in (*SHARE_CHECKS, "runner_no_route_to_root")
 )
 ALL_CHECK_NAMES = CHECK_NAMES + tuple("runner_" + n for n in LINUX_CHECK_NAMES)
 
@@ -691,13 +695,16 @@ class _Host:
         lines = {" ".join(line.split()) for line in text.splitlines()}
         return OK if all(want in lines for want in agent_room.NFT_LOADED_LINES) else WRONG
 
-    def no_route_to_root(self) -> str:
+    def no_route_to_root(self, *, runner: bool = False) -> str:
         """Beyond sudo and groups (no_sudo): root's and the user's passwords are locked (so su
         cannot work), and no regular file on the root file system has a set-uid or set-gid bit
         or a file capability beyond PRIVILEGED_ALLOWED (none): install removed them all, so
         sudo, su, mount, fusermount3 and the like cannot raise anyone's privileges. The scan
         must report how many files it looked at, at least PRIVILEGED_MIN_SCANNED: an empty
-        answer is not taken for a clean system."""
+        answer is not taken for a clean system.
+
+        In the `runner` instance the two programs rootless podman needs are allowed, with their
+        exact mode, and files of ordinary accounts (container images) are not looked at."""
         if self.user_exists() != OK:
             return self.user_exists()
         shadow = self.run(_inside(self.dist, "root", ["getent", "shadow", "root", self.user]))
@@ -711,9 +718,11 @@ class _Host:
             self.run(
                 _inside(
                     self.dist, "root",
-                    ["python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "list"],
+                    ["python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "list",
+                     *(["system"] if runner else [])],
                 )
-            )
+            ),
+            agent_room.RUNNER_PRIVILEGED_ALLOWED if runner else agent_room.PRIVILEGED_ALLOWED,
         )  # fmt: skip
 
     def no_listeners(self) -> str:
@@ -904,8 +913,9 @@ def start_agent(
     return start(agent_session(windows, command))
 
 
-def privileged_status(done: CommandResult) -> str:
-    """OK when agent_room.PRIVILEGED_SCRIPT's listing names no file but the allowed ones and
+def privileged_status(done: CommandResult, allowed: Mapping[str, str]) -> str:
+    """OK when agent_room.PRIVILEGED_SCRIPT's listing names no file but the allowed ones (path
+    and exact mode) and
     ends with a scan of at least PRIVILEGED_MIN_SCANNED files."""
     text = _decode_utf8(done.stdout) if done.returncode == 0 else None
     if text is None or not text.endswith("\n"):
@@ -920,7 +930,7 @@ def privileged_status(done: CommandResult) -> str:
         words = line.split(" ", 2)
         if len(words) != 3 or words[0] != "privileged":
             return WRONG
-        if words[2] not in agent_room.PRIVILEGED_ALLOWED:
+        if allowed.get(words[2]) != words[1]:
             return WRONG
     return OK
 
@@ -1019,6 +1029,7 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             runner.conf_status([("boot", "systemd")], want="true"),
             runner.user_exists(),
             runner.no_sudo(),
+            runner.no_route_to_root(runner=True),
             runner.drives_not_mounted(),
             runner.conf_exact(systemd=True),
             runner.default_user(),

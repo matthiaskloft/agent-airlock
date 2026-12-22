@@ -411,7 +411,8 @@ only printable ASCII and line feeds.
 `airlock shape` and `airlock check` print at most `MAX_FINDINGS_SHOWN` (20) findings, one line
 each (`refused: line <n>: <code> (<field>)`), and then, if there are more, one line
 `and <N> more`, so that the size of a refusal does not depend on the file. `airlock shape --out`
-that cannot write its file ends with exit code 2 and one line.
+that cannot write its file ends with exit code 2 and one line. `airlock shape --keep` writes the
+shape under its hash into the fixed folder instead (section 9.1).
 
 ## 4 Number rules
 
@@ -880,6 +881,7 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 | `runner_systemd_on` | it has `[boot] systemd = true` (exactly lower-case `true`) |
 | `runner_user_exists` | as above |
 | `runner_user_no_sudo` | as above |
+| `runner_no_route_to_root` | as `agent_no_route_to_root`, but exactly `/usr/bin/newuidmap` and `/usr/bin/newgidmap` with mode `4755` are allowed (rootless Podman cannot start a container without them), and a set-uid or set-gid file whose owner and group are both ids of 1000 or more, or a capability that holds only in a user namespace, is not counted (container images in the runner user's store hold such files). Not part of what install needs to keep an existing instance: the Linux half strips it on every run |
 | `runner_drives_not_mounted` | as above, in the runner distribution |
 
 Every command inside a distribution starts with `windows.wsl_exec(name, user)`:
@@ -939,10 +941,10 @@ a two-line ledger that verifies in its own folder, with a configuration of its o
 `check --ledger <that file>` passes. The entries carry no secret and no signature. Whoever can
 write the ledger file can append an approval that verifies, rewrite the chain from any line on, or
 cut lines off the end. Cutting lines off the end also frees an approval that a run had used.
-`airlock approve` does not check who runs it. The fixed location of the ledger and of the
-configuration, who may write them, and where the ledger's head is stored are not built; they are
-the first open item below. Without the precondition, `check` shows only that the ledger it was
-given is consistent.
+`airlock approve` does not check who runs it. Section 9.1 says how far the kit establishes the
+precondition: the ledger has a fixed place, and the launcher on Windows uses no other. Who runs
+`approve`, and where the ledger's head is stored, are not solved. Without the precondition,
+`check` shows only that the ledger it was given is consistent.
 
 ### What is bound
 
@@ -1050,9 +1052,9 @@ number of runs or a time is open: the maintainer decides.
 
 ### What the binding does not establish
 
-- **That the ledger and the configuration are out of the agent's reach.** See the precondition
-  above. Until their fixed place, who may write them, and a stored head are decided and built, a
-  passing `check` does not show that a person approved.
+- **That a person approved.** See the precondition above and section 9.1: whoever can start a
+  program under the owner's account can approve, and there is no stored head. A passing `check`
+  does not show that a person, let alone the owner, typed the `yes`.
 - **The code.** The commit is recorded as typed at `approve`; only 40-digit SHA-1 ids are
   accepted. Nothing checks that the commit exists, nor that it is the code that ran: `shape` shows
   no commit, and `check` compares only the commit of the run entry with that of the approval.
@@ -1085,11 +1087,75 @@ number of runs or a time is open: the maintainer decides.
 
 ### Open items
 
-1. The fixed location of the ledger and of the configuration used by `approve` and `check`, who
-   may write them, and a stored head (the precondition above).
+1. A signing identity of the approver's own, so that an approval shows who gave it, and a stored
+   head of the ledger (section 9.1).
 2. A `run` command that fetches the code by commit, runs it, and records the run itself.
 3. Locking between writers of the ledger, and a line lost in a crash before it is on disk
    (section 6).
+
+### 9.1 The fixed ledger and the shapes to approve
+
+Module `agent_airlock.zone`. On the runner host (the runner instance of a Windows host, or a Linux
+machine) the ledger is `/var/lib/airlock/ledger.jsonl`, and shapes to approve are kept in
+`/var/lib/airlock/shapes/<shape hash>.shape`. Both folders are the runner user's, mode `0700`;
+install or provision makes them.
+
+**On Windows** the launcher forwards `shape`, `approve`, `check`, `ledger-verify` and `clear` and
+builds the forwarded command itself from the parsed arguments. It has no `--ledger` and no
+`--out`, and a shape is named by its hash, never by a path:
+
+| Typed on Windows | Run in the runner instance |
+|---|---|
+| `airlock shape <export>` | `shape <export> --keep` |
+| `airlock approve <shape hash> --binding-hash <hash> --commit <id> --by <name>` | `approve <kept shape> ... --ledger <the fixed ledger>` |
+| `airlock check <export> [--shape <shape hash>]` | `check <export> --ledger <the fixed ledger> [--shape <kept shape>]` |
+| `airlock ledger-verify` | `ledger-verify <the fixed ledger>` |
+
+The typed `yes` goes through to the question asked inside. The export's path is still the
+caller's: it is only read, and one that starts with `-` is refused. On Linux the commands keep
+`--ledger` and `--out` (the self-test uses a temporary ledger); `shape --keep` is there too.
+
+**The place is checked, not only named.** Whenever a command is given the fixed ledger, and
+whenever a shape is kept, the kit refuses (`refused: /var/lib/airlock: <code>: <reason>`, exit
+code 1) unless every folder above is root's and writable by root alone, both folders are the
+calling user's and closed to group and others, and the ledger, if there is one, is a regular file
+of the calling user's, closed to group and others:
+
+| Code | When |
+|---|---|
+| `missing`, `unreadable` | a folder does not exist, or something cannot be examined |
+| `folder_is_not_a_plain_folder`, `folder_owner_is_not_root`, `folder_others_can_write` | a folder above |
+| `own_folder_is_not_a_plain_folder`, `own_folder_is_not_yours`, `own_folder_open_to_others` | the ledger folder or the shapes folder |
+| `file_is_not_a_regular_file`, `file_is_not_yours`, `file_open_to_others` | the ledger |
+
+The check sees the state now. It does not show that nobody wrote while the place was open. A
+ledger given by another path is not checked: it is the caller's own affair.
+
+**What an approval proves.** That someone who could start programs under the owner's account
+answered `yes`. Not that it was the owner. In particular, on Windows:
+
+- **Nothing stops an agent that runs under the owner's Windows account from typing the `yes`
+  itself**, through a pipe or a terminal. It can also skip `approve` and enter the runner instance
+  as root (`wsl.exe -d <instance> -u root`), where it can rewrite the ledger. The fixed paths are
+  no wall against such an agent; they prevent a wrong ledger by mistake, and they leave a caller
+  of the launcher alone no way to name another one.
+- What does hold is the wall around the agent instance: an agent that runs there, as intended, has
+  no route into the runner instance or to Windows programs (`docs/install-windows.md`, sections 5
+  and 9), so it reaches neither `approve` nor the ledger.
+- `--by` is a name as typed. A signing identity of the approver's own, which would let `check`
+  refuse an approval the owner did not sign, is not built.
+
+```python
+LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str
+REASONS: dict[str, str]                       # code -> reason
+class ZoneError(Exception): ...               # the message is one of the codes
+def shape_path(digest: str) -> str: ...
+def problem(above, own, file, *, uid: int, root: int = 0) -> str | None: ...   # lstat results
+def check_place(path: str, *, uid: int, ...) -> None: ...                      # raises ZoneError
+def is_ledger(path: Path) -> bool: ...
+def check_ledger(path: Path) -> None: ...     # only if `path` is the fixed ledger
+def keep_shape(digest: str, data: bytes) -> None: ...   # written whole, mode 0600
+```
 
 ## 10 Install, provision and self-test
 

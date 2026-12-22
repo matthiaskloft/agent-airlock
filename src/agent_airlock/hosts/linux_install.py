@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from agent_airlock.config import RunSettings, size_bytes
-from agent_airlock.hosts import linux
+from agent_airlock.hosts import agent_room, linux
 from agent_airlock.hosts.command import Host
 from agent_airlock.hosts.linux import Target
 from agent_airlock.hosts.plan import (
@@ -303,6 +303,19 @@ def base_plan(
             unless=root("test", "-f", f"{linux.LINGER_DIR}/{user}"),
         )
     )
+    if where:
+        # A WSL instance of the kit's own, never a person's Linux machine. After the packages,
+        # which bring such files; on every run, so an install stopped before it is completed.
+        kept = agent_room.RUNNER_PRIVILEGED_ALLOWED
+        plan.steps.append(
+            Step(
+                f"remove every set-uid and set-gid bit and file capability of a system account in"
+                f" {where}, but on {' and '.join(kept)}, which rootless podman needs",
+                root("python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "strip", "system", *kept),
+                instance=where,
+                timeout=APT_TIMEOUT,
+            )
+        )
     return plan
 
 
@@ -557,24 +570,18 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         plan.steps += _write(
             target, "install the launcher", linux.LAUNCHER, linux.launcher(), "0755"
         )
-    plan.steps.append(
+    plan.steps += [
         Step(
-            f"make the ledger folder, owned by {target.user}",
-            root(
-                "install",
-                "-d",
-                "-m",
-                "0700",
-                "-o",
-                target.user,
-                "-g",
-                target.user,
-                linux.LEDGER_DIR,
-            ),
+            f"make the {what}, owned by {target.user}",
+            root("install", "-d", "-m", "0700", "-o", target.user, "-g", target.user, folder),
             where,
-            unless=root("test", "-d", linux.LEDGER_DIR),
+            unless=root("test", "-d", folder),
         )
-    )
+        for folder, what in (
+            (linux.LEDGER_DIR, "ledger folder"),
+            (linux.SHAPES_DIR, "folder of the shapes to approve"),
+        )
+    ]
     if kit_missing:
         # venv and pip create files under the umask of the calling root process (observed on
         # GitHub's Ubuntu machine: the kit's own script writable by the runner user). The

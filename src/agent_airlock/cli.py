@@ -1,5 +1,5 @@
-"""The `airlock` command. No subcommand releases anything. `shape --out` writes a file and
-`approve` appends to the ledger; nothing else writes."""
+"""The `airlock` command. No subcommand releases anything. `shape --out` and `shape --keep` write
+a file and `approve` appends to the ledger; nothing else writes."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_airlock import binding, export, ledger, render, runner, shape
+from agent_airlock import binding, export, ledger, render, runner, shape, zone
 from agent_airlock import pins as pins_file
 from agent_airlock import selftest as selftest_checks
 from agent_airlock.config import (
@@ -85,7 +85,7 @@ def _read(path: Path, limit: int, what: str) -> bytes | int:
 # The kit's wheel is refused above this size, before it is read.
 MAX_WHEEL_BYTES = 16 * 1024 * 1024
 # Subcommands the launcher on Windows runs inside the runner instance, where the kit lives.
-FORWARDED = frozenset({"shape", "check", "ledger-verify", "clear"})
+FORWARDED = frozenset({"shape", "approve", "check", "ledger-verify", "clear"})
 # Arguments the launcher passes on: no space, no quote, nothing a shell would read (none does:
 # they go through `wsl.exe --exec` as an argument list).
 _FORWARD_ARG = re.compile(r"[A-Za-z0-9._/:=+-]{1,4096}", re.ASCII)
@@ -337,6 +337,34 @@ def _forward(config: Config, command: Sequence[str]) -> int:
     return code if code in (EXIT_OK, EXIT_REFUSED, EXIT_USAGE) else EXIT_USAGE
 
 
+def forwarded_command(args: argparse.Namespace) -> list[str] | str:
+    """The command the launcher runs inside the runner instance, built from the parsed arguments
+    (never the caller's own words passed through), or why it is refused. The ledger and the
+    folder of the shapes are fixed here: the caller names an export, and a shape by its hash."""
+    name: str = args.command
+    if name == "clear":
+        return [name]
+    if name == "ledger-verify":
+        return [name, zone.LEDGER_PATH]
+    if name in ("shape", "check") and args.export.startswith("-"):
+        return "the export's path starts with -"  # inside it would be read as an option
+    if name == "shape":
+        return [name, args.export, "--keep"]
+    digest = args.shape
+    if digest is not None and _HASH.fullmatch(digest) is None:
+        return "the shape is named by its hash, 64 lower-case hex digits (`shape` shows it)"
+    if name == "check":
+        shown = [] if digest is None else ["--shape", zone.shape_path(digest)]
+        return [name, args.export, "--ledger", zone.LEDGER_PATH, *shown]
+    problem = _approval_arguments(args)
+    if problem is not None:
+        return problem
+    return [
+        name, zone.shape_path(digest), "--binding-hash", args.binding_hash,
+        "--commit", args.commit, "--ledger", zone.LEDGER_PATH, "--by", args.by,
+    ]  # fmt: skip
+
+
 def cmd_clear(config: Config, _args: argparse.Namespace) -> int:
     """Clear a stuck run: remove the containers of runs and empty the output area. Runs on the
     runner host (forwarded there on Windows); never while a run is going (the run lock)."""
@@ -463,15 +491,28 @@ def cmd_shape(config: Config, args: argparse.Namespace) -> int:
     if findings:
         _print_findings(findings)
         return EXIT_REFUSED
-    if args.out is not None:
-        try:
+    digest = shape.shape_hash(cells)
+    try:
+        if args.out is not None:
             args.out.write_bytes(shape.shape_bytes(cells))
-        except (OSError, ValueError):
-            print("cannot write the shape file", file=sys.stderr)
-            return EXIT_USAGE
+        if args.keep:
+            zone.keep_shape(digest, shape.shape_bytes(cells))
+    except zone.ZoneError as err:
+        return _place_refusal(err)
+    except (OSError, ValueError):
+        print("cannot write the shape file", file=sys.stderr)
+        return EXIT_USAGE
     _show(render.render_text(cells))
-    _print_binding(config, shape.shape_hash(cells))
+    _print_binding(config, digest)
+    if args.keep:
+        print(f"kept for approve under its hash {digest}")
     return EXIT_OK
+
+
+def _place_refusal(err: zone.ZoneError) -> int:
+    code = str(err)
+    print(f"refused: {zone.LEDGER_DIR}: {code}: {zone.REASONS[code]}")
+    return EXIT_REFUSED
 
 
 COMMIT_NOTE = (
@@ -541,24 +582,28 @@ def _confirmed() -> bool:
     return answer.strip() == "yes"
 
 
-APPROVE_ON_WINDOWS = (
-    "refused: on Windows, approve would write a ledger on Windows that `check` inside the runner"
-    " instance never reads. Where approvals are made from on Windows is an owner decision not"
-    " yet taken; nothing was written."
-)
-
-
-def cmd_approve(config: Config, args: argparse.Namespace) -> int:
-    """Record a person's approval of a shape, for one commit, under the configuration now."""
+def _approval_arguments(args: argparse.Namespace) -> str | None:
+    """Why approve cannot run with these arguments, or None."""
     for value, pattern, text in (
         (args.binding_hash, _HASH, "--binding-hash is not 64 lower-case hex digits"),
         (args.commit, _COMMIT, "--commit is not 40 lower-case hex digits"),
         (args.by, _BY, "--by is not a name of the form [a-z0-9][a-z0-9_-]{0,39}"),
     ):
         if type(value) is not str or pattern.fullmatch(value) is None:
-            # Bad arguments: the command could not run, nothing was refused (exit 2, stderr).
-            print(f"approve: {text}", file=sys.stderr)
-            return EXIT_USAGE
+            return text
+    return None
+
+
+def cmd_approve(config: Config, args: argparse.Namespace) -> int:
+    """Record a person's approval of a shape, for one commit, under the configuration now.
+
+    The typed `yes` shows that someone answered, not who: nothing here can tell the owner from
+    another program running under the same account (docs/formats.md, section 9)."""
+    problem = _approval_arguments(args)
+    if problem is not None:
+        # Bad arguments: the command could not run, nothing was refused (exit 2, stderr).
+        print(f"approve: {problem}", file=sys.stderr)
+        return EXIT_USAGE
     data = _read(args.shape, shape.MAX_SHAPE_BYTES, "shape")
     if isinstance(data, int):
         return data
@@ -567,7 +612,10 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
         print("refused: the shape file is not valid")
         return EXIT_REFUSED
     try:
+        zone.check_ledger(args.ledger)
         ledger.verify(args.ledger)  # a broken ledger is reported before the person is asked
+    except zone.ZoneError as err:
+        return _place_refusal(err)
     except ledger.LedgerError as err:
         return _ledger_refusal(err)
     # Show what would be approved, derived from the files as they are now.
@@ -608,7 +656,10 @@ def cmd_check(config: Config, args: argparse.Namespace) -> int:
         _print_findings(findings)
         return EXIT_REFUSED
     try:
+        zone.check_ledger(args.ledger)
         entries = ledger.verify(args.ledger)
+    except zone.ZoneError as err:
+        return _place_refusal(err)
     except ledger.LedgerError as err:
         return _ledger_refusal(err)
     try:
@@ -626,7 +677,10 @@ def cmd_check(config: Config, args: argparse.Namespace) -> int:
 
 def cmd_ledger_verify(_config: Config, args: argparse.Namespace) -> int:
     try:
+        zone.check_ledger(args.ledger)
         entries, head = ledger.verify_with_head(args.ledger)  # one read: both from the same bytes
+    except zone.ZoneError as err:
+        return _place_refusal(err)
     except ledger.LedgerError as err:
         return _ledger_refusal(err, prefix="")
     print(f"{len(entries)} entries; head {head}")
@@ -731,7 +785,11 @@ def cmd_pins(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
+    """The command line. `launcher` is its form on Windows: the FORWARDED subcommands take no
+    ledger and no output path (both are fixed inside the runner instance), a shape is named by
+    its hash, and paths stay text (they are paths inside the instance, not Windows ones)."""
+    inside: type = str if launcher else Path
     parser = argparse.ArgumentParser(prog="airlock")
     parser.add_argument("--config", type=Path, default=Path("airlock.toml"))
     sub = parser.add_subparsers(dest="command", required=True)
@@ -742,28 +800,43 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("shape", help="show the shape of an export made on stand-in data")
-    p.add_argument("export", type=Path)
-    p.add_argument("--out", type=Path, help="write the shape file here")
+    p.add_argument("export", type=inside)
+    if not launcher:
+        place = p.add_mutually_exclusive_group()
+        place.add_argument("--out", type=Path, help="write the shape file here")
+        place.add_argument(
+            "--keep",
+            action="store_true",
+            help=f"keep the shape for approve in {zone.SHAPES_DIR}, named by its hash",
+        )
     p.set_defaults(func=cmd_shape)
 
     p = sub.add_parser("approve", help="record the approval of a shape in the ledger")
-    p.add_argument("shape", type=Path, help="the shape file written by `shape --out`")
+    if launcher:
+        p.add_argument("shape", help="the hash of the shape, as `shape` showed it")
+    else:
+        p.add_argument("shape", type=Path, help="the shape file written by `shape --out`")
     p.add_argument(
         "--binding-hash", required=True, help="the binding hash `shape` showed, 64 hex digits"
     )
     p.add_argument("--commit", required=True, help="the commit approved, 40 hex digits")
-    p.add_argument("--ledger", type=Path, required=True)
-    p.add_argument("--by", required=True, help="who approves")
+    if not launcher:
+        p.add_argument("--ledger", type=Path, required=True)
+    p.add_argument("--by", required=True, help="who approves (a name, not a proof)")
     p.set_defaults(func=cmd_approve)
 
     p = sub.add_parser("check", help="check an export against the rules and its approval")
-    p.add_argument("export", type=Path)
-    p.add_argument("--ledger", type=Path, required=True)
-    p.add_argument("--shape", type=Path, help="the approved shape file, to list differences")
+    p.add_argument("export", type=inside)
+    if launcher:
+        p.add_argument("--shape", help="the hash of the approved shape, to list differences")
+    else:
+        p.add_argument("--ledger", type=Path, required=True)
+        p.add_argument("--shape", type=Path, help="the approved shape file, to list differences")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("ledger-verify", help="verify the chain of a ledger")
-    p.add_argument("ledger", type=Path)
+    if not launcher:
+        p.add_argument("ledger", type=Path)
     p.set_defaults(func=cmd_ledger_verify)
 
     p = sub.add_parser(
@@ -844,25 +917,21 @@ def entry() -> int:
 
 def _entry(argv: list[str]) -> int:
     if sys.platform == "win32":
-        args = build_parser().parse_args(argv)  # bad arguments end here, with exit code 2
-        if args.command == "approve":
-            print(APPROVE_ON_WINDOWS)
-            return EXIT_REFUSED
+        # Bad arguments end here, with exit code 2: also --ledger and --out, which it lacks.
+        args = build_parser(launcher=True).parse_args(argv)
         if args.command in FORWARDED:
+            command = forwarded_command(args)
+            if isinstance(command, str):
+                print(f"{args.command}: {command}", file=sys.stderr)
+                return EXIT_USAGE
             try:
                 config = load_config(args.config)
             except ConfigError as err:
                 print(f"configuration: {err}", file=sys.stderr)
                 return EXIT_USAGE
-            # The subcommand's own word: the first one not given as the value of --config.
-            at = next(
-                i
-                for i, a in enumerate(argv)
-                if a == args.command and argv[i - 1 : i] != ["--config"]
-            )
             if config_drift(config, args.config) == "wrong":
                 print(DRIFT_TEXT.format(path=args.config, installed=linux.CONFIG_PATH))
-            return _forward(config, argv[at:])
+            return _forward(config, command)
     return main(argv)
 
 

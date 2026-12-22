@@ -105,14 +105,14 @@ and all WSL 2 instances share one virtual machine.
 
 Built: `doctor`, `shape`, `approve`, `check`, `ledger-verify`. Written, run only in CI so far:
 `install` (Windows), `provision` (Linux) and `selftest`. The others are planned. On Windows
-`airlock` is a launcher: `shape`, `check`, `ledger-verify` and `clear` run inside the runner
-instance, where the kit, the ledger and the output area live; `approve` is refused there until
-it is decided where approvals are made from.
+`airlock` is a launcher: `shape`, `approve`, `check`, `ledger-verify` and `clear` run inside the
+runner instance, where the kit, the ledger and the output area live. There the ledger and the
+folder of the shapes are fixed, and a shape is named by its hash.
 
 | Command | Does |
 |---|---|
 | `airlock doctor` | Reports what the host has and lacks (Windows: both instances and the runner host; Linux: the runner host); issues only read commands (starting a command in a stopped WSL distribution starts it). |
-| `airlock approve` | Built. Shows what it is about to approve, refuses unless it matches the binding hash `shape` showed, asks for `yes`, then records the approval of a shape, for one commit (as typed, not verified), under the settings, images, `[run]` and `[limits]` in force. Does not check who runs it. |
+| `airlock approve` | Built. Shows what it is about to approve, refuses unless it matches the binding hash `shape` showed, asks for `yes`, then records the approval of a shape, for one commit (as typed, not verified), under the settings, images, `[run]` and `[limits]` in force. Does not check who runs it: an approval proves that someone at the owner's account answered, not that it was the owner. Nothing stops an agent running under that account from typing the `yes` (`docs/formats.md`, section 9.1). |
 | `airlock check` | Built. Passes an export only if the ledger holds a run that produced it and that follows from an unused approval; the binding holds only while the ledger and configuration paths are fixed outside the agent's reach and the agent cannot run `approve`. Releases nothing. |
 | `airlock pins` | Creates the owner's pins file from a draft. It holds the SHA-256 of the distribution image and of the kit's wheel, outside every project, where only an administrator (Windows) or root (Linux) may write. `install`, `provision`, `doctor` and `selftest` read pins nowhere else. They refuse a file that another account could have written: they check its owner and who may write it and its folders, not only where it lies. A dry run unless `--apply`; never overwrites. Run by a person, as administrator. Format and rules are in `docs/formats.md`, section 1.1. |
 | `airlock install` | Windows. Creates the two WSL instances from a pinned image, then runs the Linux half inside the runner instance. A dry run unless `--apply`; never removes or overwrites anything; safe to run twice. Run by a person, not by an agent. Guide: `docs/install-windows.md`. |
