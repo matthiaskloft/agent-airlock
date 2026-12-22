@@ -212,8 +212,9 @@ def discrimination_lines(d: Mapping[str, Any]) -> list[str]:
         "that rule, whatever it saw. The numbers here do not depend on a threshold. An AUC is "
         "the chance that a leak gets a higher probability than a clean twin: 0.5 is no better "
         "than a coin, 1 is perfect. Kinds that can be seen, first asks; per question only the "
-        "leaks where it is plainly yes, against all clean twins. Ranges are 95 %; those of the "
-        "three scores come from drawing whole groups again.",
+        "leaks where it is plainly yes, against all clean twins. A failed ask counts in every AUC "
+        "as wrong as it can; the quartiles describe the answers given. Ranges are 95 %; those of "
+        "the three scores come from drawing whole groups again.",
         "",
         "Per question (descriptive only: no question is picked after the run, and none "
         "decides anything):",
@@ -229,8 +230,7 @@ def discrimination_lines(d: Mapping[str, Any]) -> list[str]:
         )
     lines += [
         "",
-        "The three scores the screens use, all leaks against all clean twins (a failed ask "
-        "scores as wrong as it can):",
+        "The three scores the screens use, all leaks against all clean twins:",
         "",
         *(f"- The {label}: AUC {_auc(d[key])}." for key, (label, _) in FREE_SCORES.items()),
         "",
@@ -324,6 +324,11 @@ def _screen(sc: Mapping[str, Any] | None) -> str:
 def _unverified(facts: Mapping[str, Any]) -> bool:
     """Everything that does not say it is verified: files of before the mark existed too."""
     return (facts.get("sheet_verification") or {}).get("verified") is not True
+
+
+def _backend(backend: Mapping[str, Any]) -> str:
+    reason = backend.get("reason")
+    return f"{backend['shown']} ({reason})" if reason else str(backend["shown"])
 
 
 def render_bench(run: Mapping[str, Any]) -> str:
@@ -501,7 +506,7 @@ def render_bench(run: Mapping[str, Any]) -> str:
         "and role get each order.",
         f"- Seconds per table and ask (all nine questions): median {_num(timing['median'], 2)}, "
         f"mean {_num(timing['mean'], 2)}, longest {_num(timing['max'], 2)} ({timing['n']} asks). "
-        f"Backend: {facts['backend']['shown']}; this is the machine of the run.",
+        f"Backend: {_backend(facts['backend'])}; this is the machine of the run.",
     ]
     if sheet["kind"] == "ordinary":
         v = sc["validity"]

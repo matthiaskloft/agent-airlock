@@ -248,6 +248,7 @@ def run_bench(
         records = {i.id: _new_record(i, pack.mask_below, plan[i.id], states[i.id]) for i in items}
     limit = fit_limit(s)
     server_info: dict[str, Any] = {}
+    placements: list[dict[str, Any]] = []  # filled in by the server when it stops
     failure = ""
     asked_now = 0
 
@@ -255,6 +256,7 @@ def run_bench(
         finished = _finish(records)
         chosen = [t for t in TYPES if any(i.type == t for i in items)]
         facts = _facts(s, pack, chosen, started, identity, server_info, limit, failure, run)
+        facts["backend"] = backend_facts(s, identity, placements)
         facts["fingerprint"] = prints
         facts["sheet_verification"] = verification
         facts["selection"] = dict(selection or {})
@@ -277,6 +279,7 @@ def run_bench(
             start_timeout=s.start_timeout,
             use_socket=s.use_socket,
         ) as server:
+            placements.append(server.placement)
             server_info = {
                 "build_reported": server.build_info,
                 "endpoint": server.endpoint.describe(),
@@ -474,7 +477,6 @@ def _facts(
             k: identity[k] for k in ("program", "build_fingerprint", "pinned_archive")
         },
         "server": server_info,
-        "backend": backend_facts(s, identity),
         "threads": "build default" if s.threads is None else s.threads,
         "pack": {
             "name": pack.name,

@@ -439,6 +439,52 @@ def test_a_model_flagged_everywhere_by_the_rule_may_still_rank_leaks_first() -> 
     assert "without a threshold" in render_bench_section(sc)
 
 
+def test_failed_asks_count_against_the_auc_of_each_question() -> None:
+    """One pair ranked right and one whose asks failed: 1 of 4 comparisons is won."""
+    ask_for = {"expected_yes": ["q_small_group"]}
+    rs = [
+        record("L1-00-leak", "L1", "leak", "pass", False, first=probs(0.9), **ask_for),
+        record("L1-00-clean", "L1", "clean_twin", "pass", False, first=probs(0.1)),
+        record("L1-01-leak", "L1", "leak", "pass", False, first=bad(), second=bad(), **ask_for),
+        record("L1-01-clean", "L1", "clean_twin", "pass", False, first=bad(), second=bad()),
+    ]
+    d = score(rs, ["L1"])["discrimination"]
+    row = d["questions"]["q_small_group"]
+    assert row["auc"] == d["highest_yes"]["auc"] == 0.25
+    assert row["positives"] == row["negatives"] == 2
+
+
+def test_moving_the_look_threshold_leaves_the_hold_threshold() -> None:
+    """0.85 is below a look threshold of 0.9, but the rule still says hold from 0.8 on."""
+    rs = [
+        record("L1-00-leak", "L1", "leak", "hold", False, first=probs(0.85)),
+        record("L1-00-clean", "L1", "clean_twin", "look", False, first=probs(0.75)),
+    ]
+    sweep = {r["look_at"]: r for r in score(rs, ["L1"])["discrimination"]["look_sweep"]}
+    assert sweep[0.7]["leaks_caught"]["count"] == sweep[0.7]["false_alarms"]["count"] == 1
+    assert sweep[0.9]["leaks_caught"]["count"] == 1
+    assert sweep[0.9]["false_alarms"]["count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("placement", "shown"), [("processor", "processor"), ("chip", "graphics chip")]
+)
+def test_the_result_says_where_the_model_ran(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+    placement: str, shown: str,
+) -> None:  # fmt: skip
+    monkeypatch.setenv("FAKE_PLACEMENT", placement)
+    model = make_model(tmp_path, "m", native=True)
+    pack = builtin_pack()
+    settings = Settings(
+        command=fake_command, sheet=big_sheet(model.path, native=True), runtime=runtime,
+        model=model.path, out_dir=tmp_path / "out", run_name="t", use_socket=False,
+    )  # fmt: skip
+    data = run_bench(settings, pack, select(pack, ["L1"], 1), repeats=1)
+    assert data["facts"]["backend"]["shown"] == shown
+    assert f"Backend: {shown};" in render_bench(data)
+
+
 def render_bench_section(sc: dict[str, Any]) -> str:
     from decision_bench.bench_report import discrimination_lines
 

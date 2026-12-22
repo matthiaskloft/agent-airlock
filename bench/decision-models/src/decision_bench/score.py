@@ -34,7 +34,7 @@ from operator import itemgetter
 from typing import Any
 
 from decision_bench.classification import Scored, counts, leave_one_group_out
-from decision_bench.questions import GRADES, YES_IDS, flagged
+from decision_bench.questions import GRADES, YES_IDS, flagged, kit_grade
 from decision_bench.scenario.leaks import can_be_seen
 
 WEAK_SHARE = 20
@@ -449,7 +449,9 @@ def discrimination(records: Sequence[Record]) -> dict[str, Any]:
     the leaks where it is plainly yes against the clean twins (quartiles and AUC); the AUC of
     the highest yes-probability, of the grade question's look-or-hold probability and of the
     flag score; and leaks caught and false alarms when the look threshold of design 6.3 is
-    moved (the grade question's own answer still counts as it does in the rule)."""
+    moved (the rest of the rule stays: the grade question's own answer and the hold
+    threshold). A failed ask counts in every AUC as the most wrong probability; the quartiles
+    describe the answers there are."""
     asked = _asked(records)
     leaks = [r for r in asked if r["role"] == "leak" and _seen(r)]
     twins = [r for r in asked if r["role"] == "clean_twin" and _seen(r)]
@@ -459,12 +461,14 @@ def discrimination(records: Sequence[Record]) -> dict[str, Any]:
 
     out: dict[str, Any] = {"questions": {}}
     twin_asks = ok(twins)
+    twins_failed = sum(_failed(r) for r in twins)
     for q in YES_IDS:
-        pos = [float(a["answers"][q]["true"]) for a in ok([r for r in leaks
-               if q in r["expected_yes"]])]  # fmt: skip
+        plainly = [r for r in leaks if q in r["expected_yes"]]
+        pos = [float(a["answers"][q]["true"]) for a in ok(plainly)]
         neg = [float(a["answers"][q]["true"]) for a in twin_asks]
+        pos_failed = [0.0] * sum(_failed(r) for r in plainly)
         out["questions"][q] = {
-            **auc(pos, neg),
+            **auc([*pos, *pos_failed], [*neg, *[1.0] * twins_failed]),
             "leaks": _quartiles(pos),
             "twins": _quartiles(neg),
         }
@@ -478,9 +482,7 @@ def discrimination(records: Sequence[Record]) -> dict[str, Any]:
             a = _ask(r)
             if a is None or not a["ok"] or "answers" not in a:
                 return _flags(r)
-            ans = a["answers"]
-            top = max(GRADES, key=lambda g: float(ans["q_grade"][g]))
-            return top != "pass" or any(float(ans[q]["true"]) >= t for q in YES_IDS)
+            return flagged(kit_grade(a["answers"], look_at=t))
 
         sweep.append(
             {
