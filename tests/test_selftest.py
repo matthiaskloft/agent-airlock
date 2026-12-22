@@ -1090,6 +1090,19 @@ def test_a_broken_prerequisite_fails_the_windows_selftest() -> None:
     assert "agent_user_no_sudo" in reasons[ws.WSL_HOST_NAME]
 
 
+def test_the_windows_selftest_names_the_listener_doctor_found() -> None:
+    def listening(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        if "ss" not in argv:
+            return None
+        line = b'tcp LISTEN 0 5 127.0.0.1:80 0.0.0.0:* users:(("web",pid=9,fd=3))\n'
+        return CommandResult(0, line, b"")
+
+    notes: list[str] = []
+    assert run_windows(listening, with_host=True, notes=notes)[ws.WSL_HOST_NAME] == "failed"
+    line = 'doctor: runner_no_listeners: tcp 127.0.0.1:80 users:(("web",pid=9,fd=3))'
+    assert notes.count(line) == 1
+
+
 def test_wsl_host_is_ok_only_when_every_windows_check_is() -> None:
     from agent_airlock.hosts import windows
 

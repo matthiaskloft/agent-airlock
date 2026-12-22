@@ -667,6 +667,24 @@ def test_windows_doctor_compares_the_copy_in_the_runner_instance(
     assert host.calls[0][0][:6] == ("wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec")
 
 
+def test_doctor_prints_what_a_check_found(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """As a note behind the check's name, so that it can never pass for a check's own line."""
+    from agent_airlock.hosts import windows
+
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "runner_copy", lambda *a: "ok")
+    monkeypatch.setattr(cli, "change_status", lambda *a: "ok")
+    checks = (windows.Check("runner_no_listeners", "wrong", ("ok      wsl_host",)),)
+    monkeypatch.setattr(windows, "doctor", lambda *a, **k: checks)
+    assert cli.main(["--config", str(config), "doctor"]) == cli.EXIT_REFUSED
+    lines = capsys.readouterr().out.splitlines()
+    assert "wrong   runner_no_listeners" in lines
+    assert "note    runner_no_listeners: ok      wsl_host" in lines
+    assert not any(line.startswith("ok      wsl_host") for line in lines)
+
+
 OWNER_CODES = ["missing", "others_can_write", "owner_is_not_root", "folder_others_can_write"]
 
 
