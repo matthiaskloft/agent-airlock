@@ -1246,6 +1246,60 @@ def test_runner_listeners_need_a_line_with_a_process() -> None:
     assert statuses(Fake(listeners=ok(plain)))["runner_no_listeners"] == "wrong"
 
 
+STUB = b'u_str LISTEN 0 5 /run/x 1 * 0 users:(("systemd",pid=1,fd=3))\n'
+
+
+def listeners_check(listing: bytes) -> windows.Check:
+    return next(
+        c for c in doctor(HOST, Fake(listeners=ok(listing))) if c.name == "runner_no_listeners"
+    )
+
+
+def test_the_listeners_found_are_named() -> None:
+    assert listeners_check(LISTENERS).found == ()
+    udp = b'udp UNCONN 0 0 0.0.0.0%eth0:68 0.0.0.0:* users:(("dhcp",pid=7,fd=3))   \n'
+    abstract = b'u_str LISTEN 0 5 @/tmp/x 1 * 0 users:(("x",pid=2,fd=3))\n'
+    check = listeners_check(STUB + udp + abstract)
+    assert check.status == "wrong"
+    assert check.found == (
+        'udp 0.0.0.0:68 users:(("dhcp",pid=7,fd=3))',
+        'u_str @/tmp/x users:(("x",pid=2,fd=3))',
+    )
+
+
+@pytest.mark.parametrize(
+    ("listing", "said"),
+    [
+        (b"garbage\n", "a line of the listing of sockets could not be read"),
+        # A name with a line break breaks its line: refused, and not shown.
+        (
+            b'udp UNCONN 0 0 0.0.0.0:9 * users:(("x\rok      y",pid=2,fd=3))\n',
+            "a line of the listing of sockets could not be read",
+        ),
+        (b"\xff\n", "a line of the listing of sockets could not be read"),
+        (b"", "no line of the listing of sockets names a process"),
+    ],
+)
+def test_a_listing_that_shows_nothing_is_said(listing: bytes, said: str) -> None:
+    check = listeners_check(listing)
+    assert (check.status, check.found) == ("wrong", (said,))
+
+
+def test_names_in_the_listing_are_untrusted_text() -> None:
+    """A process names itself: no control character, no unbounded text, no endless list."""
+    tcp = 'tcp LISTEN 0 5 127.0.0.1:{} 0.0.0.0:* users:(("{}",pid=9,fd=3))\n'
+    hostile = "\x1b[2J\tok      wsl_host\u202e\u00e9"
+    (shown,) = listeners_check(STUB + tcp.format(1, hostile).encode()).found
+    assert shown == 'tcp 127.0.0.1:1 users:(("?[2J?ok      wsl_host??",pid=9,fd=3))'
+    (long,) = listeners_check(STUB + tcp.format(1, "a" * 5000).encode()).found
+    assert len(long) == windows.MAX_FOUND_CHARS and long.endswith("...")
+    many = "".join(tcp.format(n, "x") for n in range(1, 14)).encode()
+    found = listeners_check(STUB + many).found
+    assert len(found) == windows.MAX_FOUND + 1 and found[-1] == "and 3 more"
+    exact = "".join(tcp.format(n, "x") for n in range(1, 11)).encode()
+    assert len(listeners_check(STUB + exact).found) == windows.MAX_FOUND
+
+
 ROUTE = (
     "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
     "eth0\t00000000\t01D015AC\t0003\t0\t0\t0\t00000000\n"  # default via 172.21.208.1

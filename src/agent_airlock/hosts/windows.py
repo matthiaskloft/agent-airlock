@@ -254,6 +254,9 @@ Runner = Callable[[Sequence[str]], CommandResult]
 class Check:
     name: str
     status: str
+    # What was found, for a person: information, never read by the kit. Each is one line of
+    # printable ASCII (_shown), to be printed behind a prefix of the caller's.
+    found: tuple[str, ...] = ()
 
 
 def real_runner(argv: Sequence[str]) -> CommandResult:
@@ -425,6 +428,7 @@ class _Host:
         self._exists: str | None = None
         self._user_exists: str | None = None
         self.uid = 0
+        self.listeners_found: tuple[str, ...] = ()
 
     def distribution_exists(self) -> str:
         if self._exists is None:
@@ -738,10 +742,20 @@ class _Host:
             return MISSING
         text = _decode_utf8(done.stdout)
         found = None if text is None else unexpected_listeners(text)
+        if text is None or found is None:
+            self.listeners_found = ("a line of the listing of sockets could not be read",)
+            return WRONG
         # The runner's systemd always listens on Unix sockets of its own: a listing with no
         # line naming a process shows that `ss -p` did not see this instance's processes.
-        seen = text is not None and any("users:(" in line for line in text.splitlines())
-        return WRONG if found is None or found or not seen else OK
+        if not any("users:(" in line for line in text.splitlines()):
+            self.listeners_found = ("no line of the listing of sockets names a process",)
+            return WRONG
+        more = len(found) - MAX_FOUND
+        self.listeners_found = (
+            *found[:MAX_FOUND],
+            *([f"and {more} more"] if more > 0 else []),
+        )
+        return WRONG if found else OK
 
     def drives_not_mounted(self) -> str:
         if (blocked := self._usable()) is not None:
@@ -935,12 +949,24 @@ def privileged_status(done: CommandResult, allowed: Mapping[str, str]) -> str:
     return OK
 
 
+MAX_FOUND = 10
+MAX_FOUND_CHARS = 200
+
+
+def _shown(text: str) -> str:
+    """Text from inside an instance (a process may name itself and its sockets as it likes) as
+    part of one line: printable ASCII, anything else as `?`, of bounded length."""
+    clean = "".join(c if " " <= c <= "~" else "?" for c in text)
+    return clean if len(clean) <= MAX_FOUND_CHARS else clean[: MAX_FOUND_CHARS - 3] + "..."
+
+
 def unexpected_listeners(text: str) -> list[str] | None:
     """From `ss -H -l -n -p -t -u -x` in an instance: the listeners of that instance's own
     processes (the lines with `users:`; the namespace is shared, so other instances' sockets
     are listed without a process) that another instance could reach: any TCP or UDP socket but
     systemd-resolved's stub, and any abstract Unix socket (a name starting with @). Sockets on
     the instance's own file system are not reachable from another instance's mount namespace.
+    Each as kind, address and what ss says of its processes, as text for a person (_shown).
     None if a line cannot be read."""
     found = []
     for line in text.splitlines():
@@ -952,13 +978,14 @@ def unexpected_listeners(text: str) -> list[str] | None:
         if "users:(" not in line:
             continue
         kind, local = fields[0], fields[4]
+        users = line[line.index("users:(") :].rstrip()
         if kind in ("tcp", "udp"):
             address = re.sub(r"%[^:]*:", ":", local)
             if address in _RESOLVED_STUB and "systemd-resolve" in line:
                 continue
-            found.append(f"{kind} {address}")
+            found.append(_shown(f"{kind} {address} {users}"))
         elif kind.startswith("u_") and local.startswith("@"):
-            found.append(f"{kind} {local[:80]}")
+            found.append(_shown(f"{kind} {local[:80]} {users}"))
     return found
 
 
@@ -1037,4 +1064,5 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             runner.no_shared_mounts(),
             runner.no_listeners(),
         ]
-    return tuple(Check(n, s) for n, s in zip(CHECK_NAMES, statuses, strict=True))
+    found = {"runner_no_listeners": runner.listeners_found}
+    return tuple(Check(n, s, found.get(n, ())) for n, s in zip(CHECK_NAMES, statuses, strict=True))

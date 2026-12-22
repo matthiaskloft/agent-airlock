@@ -1001,11 +1001,17 @@ Runner = Callable[[Sequence[str]], CommandResult]
 class Check:
     name: str        # from CHECK_NAMES
     status: str      # "ok", "missing" or "wrong"
+    found: tuple[str, ...] = ()   # what was found, for a person; the kit never reads it
 
 def doctor(windows: WindowsHost, run: Runner,
            expected: linux.Expected | None = None) -> tuple[Check, ...]: ...
 # Without `expected`: the checks of CHECK_NAMES. With it, also the runner host's checks of
 # agent_airlock.hosts.linux (LINUX_CHECK_NAMES), prefixed runner_: ALL_CHECK_NAMES.
+# Only runner_no_listeners fills `found`: each socket's kind and address and what `ss` says of its
+# processes, or why the listing was not accepted. A process chooses its own name, so this is
+# untrusted text: printable ASCII only (anything else as `?`), at most 200 characters each and 10
+# sockets, then the number left out. `airlock doctor` prints each as a `note` line and `airlock
+# selftest` as an `info` line, behind the check's name.
 def real_runner(argv: Sequence[str]) -> CommandResult: ...   # subprocess, 30 s timeout
 def wait_ready(run: Runner, dist: str) -> bool: ...  # the agent's boot-script marker, as root
 def agent_session(windows: WindowsHost, command: Sequence[str]) -> list[str]: ...

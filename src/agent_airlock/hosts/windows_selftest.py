@@ -704,6 +704,9 @@ def agent_checks(
     channels."""
     env = os.environ if environ is None else environ
     port = random.randint(20000, 60999) if port is None else port
+    for check in checks:
+        for found in check.found:
+            note(f"doctor: {check.name}: {found}")
     attempts = _agent_attempts(config, host, checks, env, note, listen, port)
     return [wsl_host_result(checks), *attempts]
 

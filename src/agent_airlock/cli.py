@@ -262,6 +262,7 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
         print(f"{status:<8}{name}")
     if state.status != windows.OK:
         notes.append(_pins_note(state))
+    notes += [f"{check.name}: {found}" for check in checks for found in check.found]
     for note in notes:
         print("note    " + note)
     ok = all(c.status == "ok" for c in checks)
