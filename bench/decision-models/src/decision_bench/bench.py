@@ -41,7 +41,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from decision_bench import __version__, baseline
+from decision_bench import __version__, baseline, exact_checks
 from decision_bench.adapter_ordinary import MIN_VALIDITY, Scoring
 from decision_bench.checks import (
     Settings,
@@ -115,7 +115,7 @@ def order_plan(items: Sequence[Item], repeats: int) -> dict[str, list[bool]]:
 
 
 def _new_record(
-    item: Item, mask_below: int, reversed_plan: list[bool], state: str
+    item: Item, mask_below: int, min_units: int, reversed_plan: list[bool], state: str
 ) -> dict[str, Any]:
     return {
         "id": item.id,
@@ -132,6 +132,7 @@ def _new_record(
         "reversed": reversed_plan,
         "asks": [None] * len(reversed_plan),
         "baseline": baseline.evaluate(item.table, mask_below).to_json(),
+        "exact": exact_checks.evaluate(item.table, mask_below, min_units).to_json(),
     }
 
 
@@ -245,7 +246,10 @@ def run_bench(
         done = sum(1 for r in records.values() for a in r["asks"] if not _retry(a))
         say(f"Going on from a partial file: {done} asks already made.")
     else:
-        records = {i.id: _new_record(i, pack.mask_below, plan[i.id], states[i.id]) for i in items}
+        records = {
+            i.id: _new_record(i, pack.mask_below, pack.min_units, plan[i.id], states[i.id])
+            for i in items
+        }
     limit = fit_limit(s)
     server_info: dict[str, Any] = {}
     placements: list[dict[str, Any]] = []  # filled in by the server when it stops

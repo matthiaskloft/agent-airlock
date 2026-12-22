@@ -499,7 +499,20 @@ model is worth something only where it beats both at once.
     cutoff**. This is exploratory: what a cutoff made for this model might give, not what the kit
     does. Each group is judged with the cutoff that is best on all other groups, so a leak and
     its twin never help to choose the cutoff they are judged with;
-  - for comparison: flag everything, the fixed-rule baseline, longer table and more digits.
+  - **each question on its own scale**: an answer is held against the same question's answers on
+    the clean twins of the other groups, and the largest difference is the table's score. The
+    cutoff is set on clean twins alone, aiming at 10 % false alarms. It is an aim: with few twins
+    the share found can differ a lot. `q_digit_pattern` is asked but not scored, because no leak
+    that can be seen makes it true;
+  - that score **or an exact check**: what a reader would be shown with both in place. What it
+    catches beyond the exact checks alone is what the model adds;
+  - for comparison: flag everything, the fixed-rule baseline, longer table, more digits, and **the
+    two exact checks** (`exact_checks.py`, no model): a count below the threshold written as a
+    number, whatever its column was declared to count; and an estimate shown although its
+    count is masked or too small. They were written knowing the planted leaks, so what counts is
+    how rarely they flag a clean twin. Where a check cannot decide on a column (an estimate with
+    no count to go with it, a count that is not a number), the reports say in how many tables:
+    that is not a pass.
 
   A dash means the value is not defined, for example precision when nothing was flagged. No
   screen looks at these numbers.
@@ -827,6 +840,7 @@ its placement), `interface.py` (the request shape and `ask`), `adapter_native.py
 `compare.py`, `report.py`, `cli.py`.
 The benchmark: `scenario/` (the invented study, its clean tables and the leak instances with
 their checks), `pack.py` (scenario packs), `prompt.py` (how a table is shown),
-`questions.py` (design 6.2 and 6.3), `baseline.py` (the stand-in baseline), `bench.py` (a
-run), `score.py`, `bench_report.py`. The product check `tests/product/test_bench_live.py` is
+`questions.py` (design 6.2 and 6.3), `baseline.py` (the stand-in baseline), `exact_checks.py`,
+`per_question.py` (every question on its own scale), `bench.py` (a run), `score.py`,
+`classification.py`, `bench_report.py`. The product check `tests/product/test_bench_live.py` is
 the smoke test of design 9.8.

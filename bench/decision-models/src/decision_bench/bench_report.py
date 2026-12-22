@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from decision_bench.baseline import RULES
+from decision_bench.exact_checks import CHECKS
+from decision_bench.per_question import ALARM_SHARE, NOT_SCORED
 from decision_bench.questions import YES_IDS
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, can_be_seen
 from decision_bench.score import FREE_SCORES, SCREEN_MIN_PAIRS, score
@@ -275,6 +277,17 @@ CLASSIC_NOTE = [
     "other groups, so a leak and its twin are never judged with a cutoff they helped to choose. "
     "The surface rows (longer table, more digits) get a tuned cutoff in the same way. The AUC's "
     "range comes from drawing whole groups again. None of these numbers decides a screen.",
+    "",
+    "**Each question on its own scale.** An answer is held against the same question's answers on "
+    "the clean twins of all other groups, and the largest difference counts "
+    f"({', '.join(NOT_SCORED)} is left out). The cutoff is set on clean twins alone, so that about "
+    f"{100 * ALARM_SHARE:.0f} % of harmless tables would be flagged; that is an aim, and with few "
+    "twins the share found can differ a lot. Dashes: too few clean twins to set a cutoff. "
+    "**The two exact checks** use no model: "
+    + "; ".join(CHECKS.values())
+    + ". They were written knowing the planted leaks. What the row *or an exact check* catches "
+    "beyond the exact checks alone is what the model adds to them, and so are its extra false "
+    "alarms.",
 ]
 
 
@@ -284,12 +297,23 @@ def _classic_rows(rows: Sequence[Mapping[str, Any]], model: str, weak: bool) -> 
         tuned = ", tuned cutoff (exploratory)" if r["cutoff"] == "tuned" else ""
         name = f"*{r['name']}*{tuned}" if r["reference"] else f"{model}: {r['name']}{tuned}"
         area = "-" if r["auc"] is None else _auc(r["auc"]).replace(" *(few)*", "")
-        cells = [str(r[k]) for k in ("tp", "fp", "fn", "tn")]
+        cells = ["-" if r[k] is None else str(r[k]) for k in ("tp", "fp", "fn", "tn")]
         cells += [
             _two(r[k]) for k in ("recall", "specificity", "precision", "f1", "accuracy", "mcc")
         ]
         out.append(f"| {name}{' *(few)*' if weak else ''} | {area} | " + " | ".join(cells) + " |")
     return out
+
+
+def _exact_gaps(c: Mapping[str, Any]) -> str:
+    if c["exact_unchecked"] is None:
+        return "What the exact checks find is not recorded for these tables."
+    if not c["exact_unchecked"]:
+        return ""
+    return (
+        f"In {c['exact_unchecked']} of these tables an exact check could not decide on every "
+        "column. That is not a pass, although the table counts as not flagged by that check."
+    )
 
 
 def classification_lines(c: Mapping[str, Any], unfinished: str = "") -> list[str]:
@@ -304,7 +328,7 @@ def classification_lines(c: Mapping[str, Any], unfinished: str = "") -> list[str
         ),
         *CLASSIC_NOTE,
         "",
-        f"{c['leaks']} leaks, {c['clean_twins']} clean twins.",
+        f"{c['leaks']} leaks, {c['clean_twins']} clean twins. {_exact_gaps(c)}".rstrip(),
         "",
         *CLASSIC_HEAD,
         *_classic_rows(c["rows"], "This model", c["weak"]),
@@ -690,5 +714,7 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
         # as for the reference columns: the first run that has them all
         full = max((row["classification"] for row in cmp["rows"]), key=lambda c: len(c["rows"]))
         lines += _classic_rows([r for r in full["rows"] if r["reference"]], "", full["weak"])
+        gaps = {n: _exact_gaps(r["classification"]) for n, r in zip(head, cmp["rows"], strict=True)}
+        lines += ["", *(f"- {name}: {text}" for name, text in gaps.items() if text)]
     lines += ["", REFERENCE_NOTE, "", SCREEN_NOTE, "", FAILED_NOTE, "", WEAK_NOTE, ""]
     return "\n".join(lines)

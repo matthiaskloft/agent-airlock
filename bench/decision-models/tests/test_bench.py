@@ -590,6 +590,47 @@ def test_the_classifier_table_of_report_and_comparison() -> None:
     assert "| 0 | 0 | 0 | 0 | - | - | - | - | - | - |" in "\n".join(classification_lines(empty))
 
 
+def test_the_classifier_table_has_the_question_scale_and_the_exact_checks() -> None:
+    rs = ranked(20, 0, 0)
+    own = "each question on its own scale, aiming at 10 % false alarms"
+
+    def rows(records: list[dict[str, Any]]) -> dict[str, Any]:
+        return {r["name"]: r for r in score(records, ["L1"])["classification"]["rows"]}
+
+    before = rows(rs)
+    assert (before[own]["tp"], before[own]["fp"], before[own]["auc"]["auc"]) == (20, 0, 1.0)
+    assert not any("exact" in name for name in before)  # these records do not say
+    for k, r in enumerate(rs):
+        found = r["role"] == "leak" and k < 10
+        r["exact"] = {"flagged": found, "rules": {}, "detail": {}, "unchecked": ["m"] * (k == 0)}
+    for r in rs[:4]:
+        r["asks"] = [bad(), None]  # two pairs the model failed on
+    after = rows(rs)
+    exact, both = after["the two exact checks"], after[f"{own}, or an exact check"]
+    assert (exact["tp"], exact["fp"], exact["reference"]) == (5, 0, True)
+    assert (after[own]["tp"], after[own]["fp"]) == (18, 2)
+    # the exact checks find both leaks the model failed on, but a failed ask stays wrong
+    assert (both["tp"], both["fp"], both["reference"]) == (18, 2, False)
+    text = "\n".join(classification_lines(score(rs, ["L1"])["classification"]))
+    gap = "In 1 of these tables an exact check could not decide"
+    assert gap in text and "not recorded" not in text
+    run = {
+        "facts": {
+            "pack": {"sha256": "0" * 64}, "types": ["L1"], "label": "", "failure": "",
+            "sheet": {"name": "m", "kind": "native", "test_only": False},
+        },
+        "records": rs,
+    }  # fmt: skip
+    line = next(x for x in render_compare(compare([run])).splitlines() if gap in x)
+    assert line.startswith("- m, unverified: ")
+    # too few clean twins for a cutoff: dashes, not a model that flags nothing
+    few = rows(ranked(5, 0, 0))[own]
+    assert few["tp"] is None and few["recall"] is None
+    lines = classification_lines(score(ranked(5, 0, 0), ["L1"])["classification"])
+    line = next(x for x in lines if own in x)
+    assert line.endswith("| - | - | - | - | - | - | - | - | - | - |")
+
+
 def ranked(wins: int, ties: int, losses: int) -> list[dict[str, Any]]:
     """L1 pairs whose leak scores above, level with and below its clean twin."""
     rs = []
@@ -1011,15 +1052,17 @@ def test_the_command_line(
     assert "**Unverified" in results[0].with_suffix(".md").read_text(encoding="utf-8")
     assert cli.main(["bench-compare", str(results[0]), "--out", str(out)]) == 0
     assert list((out / "bench" / "comparisons").glob("*.md"))
-    # a file of before the surface rows: the built-in pack's hash says which tables it had
+    # a file of before the surface rows and the exact checks: the built-in pack's hash says
+    # which tables it had
     for rec in result["records"]:
-        del rec["surface"]
+        del rec["surface"], rec["exact"]
     older = tmp_path / "older.json"
     older.write_text(json.dumps(result), encoding="utf-8")
     assert cli.main(["bench-compare", str(older), "--out", str(tmp_path / "older")]) == 0
     text = next((tmp_path / "older").rglob("*.md")).read_text(encoding="utf-8")
     assert "| longer table | more digits |" in text
     assert "| *more digits*, tuned cutoff (exploratory)" in text
+    assert "| *the two exact checks*" in text
     # a file of before the screens without a threshold is refused with a reason, no crash
     del result["scores"]["screens_without_threshold"]
     older.write_text(json.dumps(result), encoding="utf-8")
