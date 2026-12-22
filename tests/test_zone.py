@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import settingsfiles
 from test_cli import CONFIG, PREVIEW, approve, make_shape
 
 from agent_airlock import cli, zone
@@ -55,6 +56,23 @@ def test_every_other_place_is_refused(
     assert code in zone.REASONS
 
 
+def test_a_kept_project_file_is_read_only_from_a_place_that_is_closed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    def loose(path: str, **_: object) -> None:
+        assert path == zone.project_path("5a" * 32)
+        raise zone.ZoneError("own_folder_open_to_others")
+
+    settingsfiles.write(tmp_path, CONFIG)
+    settingsfiles.trust(monkeypatch, tmp_path)
+    monkeypatch.setattr(zone, "_uid", lambda: ME)
+    monkeypatch.setattr(zone, "check_place", loose)
+    monkeypatch.setattr(cli, "read_project", lambda _path: pytest.fail("the file was read"))
+    kept = zone.project_path("5a" * 32)
+    assert cli.main(["--config", kept, "check", "x.tsv", "--ledger", "x"]) == 1
+    assert "own_folder_open_to_others" in capsys.readouterr().out
+
+
 def test_the_second_own_folder_is_checked_too() -> None:
     loose = st(stat.S_IFDIR | 0o777, ME)
     assert zone.problem([ROOTS], [MINE, loose], None, uid=ME) == "own_folder_open_to_others"
@@ -92,7 +110,7 @@ def test_the_real_file_system(tmp_path: Path) -> None:
 
 def test_a_shape_is_written_whole_and_replaces_a_damaged_one(tmp_path: Path) -> None:
     (tmp_path / "a.shape").write_bytes(b"dam")
-    zone.write_shape(str(tmp_path), "a.shape", b"whole\n")
+    zone.write_whole(str(tmp_path), "a.shape", b"whole\n")
     assert [p.name for p in tmp_path.iterdir()] == ["a.shape"]
     assert (tmp_path / "a.shape").read_bytes() == b"whole\n"
 
@@ -105,8 +123,9 @@ def test_only_the_fixed_ledger_is_checked() -> None:
 
 
 @pytest.fixture
-def project(tmp_path: Path) -> Path:
-    (tmp_path / "airlock.toml").write_text(CONFIG, encoding="utf-8")
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    settingsfiles.write(tmp_path, CONFIG)
+    settingsfiles.trust(monkeypatch, tmp_path)
     return tmp_path
 
 
@@ -176,7 +195,7 @@ def test_shape_keep_refuses_a_place_others_can_write(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     refuse(monkeypatch, "own_folder_is_not_yours")
-    monkeypatch.setattr(zone, "write_shape", lambda *a: pytest.fail("nothing must be written"))
+    monkeypatch.setattr(zone, "write_whole", lambda *a: pytest.fail("nothing must be written"))
     export = project / "x.tsv"
     export.write_bytes(PREVIEW.encode())
     assert (

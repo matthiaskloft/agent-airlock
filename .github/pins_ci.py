@@ -1,23 +1,26 @@
-"""CI only: the pins file on GitHub's disposable Windows machine, with its counter-tests. Never
-run on a person's machine: it makes a local account and writes in the program-data folder.
+"""CI only: the owner's two files (pins.toml, owner.toml) on GitHub's disposable Windows machine,
+with their counter-tests. Never run on a person's machine: it makes a local account and writes in
+the program-data folder.
 
 Usage:
-  pins_ci.py windows <config.toml> <pins draft> <instances folder>
+  pins_ci.py windows <owner draft> <pins draft> <instances folder>
 
-It runs the owner's commands (`airlock pins`, and `airlock install` as a dry run, whose first
-line says whether the pins file was trusted) and, between them, does what an account that is
-not the administrator's would do. That account is a local one made here, a member of Users only;
-the script acts as it by logging it on and taking its identity for single file operations.
+It runs the owner's commands (`airlock pins`, `airlock settings`, and `airlock install` as a dry
+run, whose first line says whether both files were trusted) and, between them, does what an
+account that is not the administrator's would do. That account is a local one made here, a member
+of Users only; the script acts as it by logging it on and taking its identity for single file
+operations.
 
 Shown, in order:
-  1. no pins file: install is refused (missing);
-  2. a folder and file made the ordinary way, at the right place with valid content: refused;
-  3. `airlock pins --apply` creates the file; install trusts it; the ordinary account is
-     refused when it tries to append to it, replace it or create a file beside it;
-  4. counter-tests, each from a freshly created file: once the ordinary account may modify the
-     file, it does write it, and install refuses; the same for the folder (it replaces the
-     file); and for a file that the account owns.
-It ends with a freshly created, trusted file in place, for the install that follows.
+  1. no file, then no pins file: install is refused (missing);
+  2. a folder and files made the ordinary way, at the right place with valid content: refused;
+  3. `airlock settings --apply` and `airlock pins --apply` create the files; install trusts them;
+     the ordinary account is refused when it tries to append to one, replace it or create a file
+     beside it; `airlock settings --apply` replaces owner.toml, which stays the administrator's;
+  4. counter-tests, for each file, from freshly created ones: once the ordinary account may
+     modify the file, it does write it, and install refuses; the same for the folder (it
+     replaces the file); and for a file that the account owns.
+It ends with freshly created, trusted files in place, for the install that follows.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from agent_airlock import pins
+from agent_airlock import owner, pins
 from agent_airlock.hosts import windows_pins
 
 ACCOUNT = "airlock-ordinary"
@@ -61,22 +64,22 @@ def airlock(*args: str, typed: str = "") -> tuple[int, str]:
 
 
 class Gate:
-    """`airlock install` as a dry run: its first line is the kit's verdict on the pins file."""
+    """`airlock install` as a dry run: its first line is the kit's verdict on the two files."""
 
-    def __init__(self, config: str, instances: str) -> None:
-        self.argv = ("--config", config, "install", "--instances-dir", instances)
+    def __init__(self, instances: str) -> None:
+        self.argv = ("install", "--instances-dir", instances)
 
-    def expect(self, *codes: str) -> None:
-        """Without codes: the file must be trusted. With codes: install must be refused with
-        one of them, and exit 1."""
+    def expect(self, *codes: str, of: str = "owner settings") -> None:
+        """Without codes: both files must be trusted. With codes: install must be refused for
+        the file `of` with one of them, and exit 1. (The owner settings are read first.)"""
         print(f"== airlock install (dry run); expected: {' or '.join(codes) or 'trusted'}")
         code, out = airlock(*self.argv)
         first = out.splitlines()[0] if out else ""
         if not codes:
             if not (first.startswith("pins: ") and TRUSTED in first):
-                fail("the pins file was not trusted")
+                fail("the owner's files were not trusted")
             return
-        if code != 1 or not any(first.startswith(f"refused: pins: {c}: ") for c in codes):
+        if code != 1 or not any(first.startswith(f"refused: {of}: {c}: ") for c in codes):
             fail(f"install was not refused with {codes}")
 
 
@@ -167,40 +170,57 @@ def icacls(*args: str) -> None:
         fail("icacls failed")
 
 
-def windows(config: str, draft: str, instances: str) -> int:
+def windows(owner_draft: str, draft: str, instances: str) -> int:
     folder = Path(windows_pins.pins_folder())
     file = folder / pins.FILE_NAME
     data = Path(draft).read_bytes()
-    gate = Gate(config, instances)
+    settings_file, settings = folder / owner.FILE_NAME, Path(owner_draft).read_bytes()
+    gate = Gate(instances)
+    make = ("settings", "--from", owner_draft, "--by", "ci")
     if folder.exists():
         fail(f"{folder} exists before the test")
 
     def fresh() -> None:
-        """Remove whatever is there (as administrator) and create the file as the owner does."""
+        """Remove whatever is there (as administrator) and create the files as the owner does."""
         if folder.exists():
             shutil.rmtree(folder)
+        print("== airlock settings --apply (the owner's command, typed confirmation owner.toml)")
+        code, _ = airlock(*make, "--apply", typed="owner.toml\n")
+        if code != 0 or settings_file.read_bytes() != settings:
+            fail("the owner settings were not created")
         print("== airlock pins --apply (the owner's command, typed confirmation pins.toml)")
         code, _ = airlock("pins", "--from", draft, "--apply", typed="pins.toml\n")
         if code != 0 or file.read_bytes() != data:
             fail("the pins file was not created")
         show(folder)
         show(file)
+        show(settings_file)
         gate.expect()
 
-    print("== 1. no pins file")
+    print("== 1. no file; then the owner settings alone")
     gate.expect("missing")
+    print("== airlock settings (dry run), then with a wrong confirmation: nothing is created")
+    if airlock(*make)[0] != 0 or folder.exists():
+        fail("the dry run changed something")
+    if airlock(*make, "--apply", typed="yes\n")[0] != 1 or folder.exists():
+        fail("a wrong confirmation created something")
+    if airlock(*make, "--apply", typed="owner.toml\n")[0] != 0:
+        fail("the owner settings were not created")
+    gate.expect("missing", of="pins")
+    shutil.rmtree(folder)
     ordinary = Ordinary()
 
     print("== 2. a folder and file made the ordinary way, at the right place, valid content")
     folder.mkdir()
     file.write_bytes(data)
+    settings_file.write_bytes(settings)
     show(folder)
     show(file)
     if not ordinary.attempt("create a file in that folder", create(folder / "beside.toml")):
         fail("the ordinary account could not write in an ordinary folder (no counter-test)")
     gate.expect("folder_others_can_write", "folder_owner_is_not_administrators")
 
-    print("== 3. the file as `airlock pins` creates it")
+    print("== 3. the files as the owner's commands create them")
     shutil.rmtree(folder)
     print("== airlock pins (dry run): nothing is created")
     code, _ = airlock("pins", "--from", draft)
@@ -220,24 +240,49 @@ def windows(config: str, draft: str, instances: str) -> int:
     code, _ = airlock("pins", "--from", str(other), "--apply", typed="pins.toml\n")
     if code != 1 or file.read_bytes() != data:
         fail("another draft was not refused")
-    ordinary.attempt("read the file", lambda: file.read_bytes()) or fail("it cannot be read")
-    for what, action in (
-        ("append to the file", append(file)),
-        ("replace the file", replace(file)),
-        ("create a file beside it", create(folder / "beside.toml")),
-    ):
-        if ordinary.attempt(what, action):
-            fail(f"the ordinary account could {what}")
-    if file.read_bytes() != data:
-        fail("the file changed")
+
+    def tries(path: Path, content: bytes) -> None:
+        ordinary.attempt("read it", lambda: path.read_bytes()) or fail("it cannot be read")
+        for what, action in (
+            (f"append to {path.name}", append(path)),
+            (f"replace {path.name}", replace(path)),
+            (f"create a file beside {path.name}", create(folder / "beside.toml")),
+        ):
+            if ordinary.attempt(what, action):
+                fail(f"the ordinary account could {what}")
+        if path.read_bytes() != content:
+            fail(f"{path.name} changed")
+
+    tries(file, data)
+    tries(settings_file, settings)
+    gate.expect()
+    print("== the owner changes the settings: replaced, and still the administrator's alone")
+    changed = settings.replace(b"runs_per_day = 2", b"runs_per_day = 3")
+    new_draft = Path(owner_draft).with_name("changed-owner-draft.toml")
+    new_draft.write_bytes(changed)
+    change = ("settings", "--from", str(new_draft), "--by", "ci")
+    code, out = airlock(*change)
+    if code != 0 or "limits.runs_per_day: 2 -> 3" not in out or changed == settings:
+        fail("the dry run did not show the change")
+    if airlock(*change, "--apply", typed="yes\n")[0] != 1 or settings_file.read_bytes() != settings:
+        fail("a wrong confirmation changed the settings")
+    if airlock(*change, "--apply", typed="owner.toml\n")[0] != 0:
+        fail("the settings were not changed")
+    show(settings_file)
+    tries(settings_file, changed)
+    if sorted(p.name for p in folder.iterdir()) != ["owner.toml", "pins.toml"]:
+        fail("something else is left in the folder")
     gate.expect()
 
-    print("== 4a. counter-test: the ordinary account may modify the file")
-    icacls(str(file), "/grant", f"{ACCOUNT}:(M)")
-    show(file)
-    if not ordinary.attempt("append to the file", append(file)) or file.read_bytes() == data:
-        fail("the ordinary account could not write the file (no counter-test)")
-    gate.expect("others_can_write")
+    for path, of in ((file, "pins"), (settings_file, "owner settings")):
+        print(f"== 4a. counter-test: the ordinary account may modify {path.name}")
+        fresh()
+        before = path.read_bytes()
+        icacls(str(path), "/grant", f"{ACCOUNT}:(M)")
+        show(path)
+        if not ordinary.attempt("append to the file", append(path)) or path.read_bytes() == before:
+            fail("the ordinary account could not write the file (no counter-test)")
+        gate.expect("others_can_write", of=of)
 
     print("== 4b. counter-test: the ordinary account has full access to the folder")
     fresh()
@@ -247,16 +292,17 @@ def windows(config: str, draft: str, instances: str) -> int:
         fail("the ordinary account could not replace the file (no counter-test)")
     gate.expect("folder_others_can_write")
 
-    print("== 4c. counter-test: the ordinary account owns the file (its access list unchanged)")
-    fresh()
-    icacls(str(file), "/setowner", ACCOUNT)
-    show(file)
-    gate.expect("owner_is_not_administrators")
+    for path, of in ((file, "pins"), (settings_file, "owner settings")):
+        print(f"== 4c. counter-test: the ordinary account owns {path.name}, access list unchanged")
+        fresh()
+        icacls(str(path), "/setowner", ACCOUNT)
+        show(path)
+        gate.expect("owner_is_not_administrators", of=of)
 
-    print("== 5. a freshly created file for the install that follows")
+    print("== 5. freshly created files for the install that follows")
     fresh()
     ordinary.remove()
-    print("== pins: every refusal and every counter-test was shown")
+    print("== owner's files: every refusal and every counter-test was shown")
     return 0
 
 

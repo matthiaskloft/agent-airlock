@@ -16,6 +16,9 @@ on:
       - "src/agent_airlock/selftest.py"
       - "src/agent_airlock/cli.py"
       - "src/agent_airlock/pins.py"
+      - "src/agent_airlock/owner.py"
+      - "src/agent_airlock/config.py"
+      - "src/agent_airlock/hosts/settings.py"
       - ".github/workflows/wsl-trial.yml"
       - ".github/wsl_trial.py"
       - ".github/probe_states.py"
@@ -117,19 +120,20 @@ jobs:
           $got = (Get-FileHash "$env:RUNNER_TEMP\ubuntu.tar.gz" -Algorithm SHA256).Hash.ToLower()
           if ($got -ne $env:IMAGE_SHA256) { "hash mismatch: $got"; exit 1 }
           "hash ok"
-      - name: Build the kit's wheel; write the configuration and the draft of the pins file
+      - name: Build the kit's wheel; write the project's file and the drafts of the owner's files
         shell: pwsh
         run: |
           uv build --wheel --out-dir "$env:RUNNER_TEMP\dist"
           $wheel = (Get-ChildItem "$env:RUNNER_TEMP\dist\*.whl").FullName
           "WHEEL=$wheel" >> $env:GITHUB_ENV
-          uv run python .github/runner_ci.py write-config $wheel "$env:RUNNER_TEMP\airlock.toml" "$env:RUNNER_TEMP\pins-draft.toml" $env:IMAGE_URL $env:IMAGE_SHA256 $env:IMAGE_SUMS
-      - name: Pins file, its refusals and counter-tests (an ordinary account writes it, the kit refuses)
-        # Before install: without a trusted pins file nothing is installed. Ends with the file
-        # created as the owner creates it (`airlock pins --apply`, in this elevated session).
+          uv run python .github/runner_ci.py write-config $wheel "$env:RUNNER_TEMP\airlock.toml" "$env:RUNNER_TEMP\owner-draft.toml" "$env:RUNNER_TEMP\pins-draft.toml" $env:IMAGE_URL $env:IMAGE_SHA256 $env:IMAGE_SUMS
+      - name: The owner's two files, their refusals and counter-tests (an ordinary account writes, the kit refuses)
+        # Before install: without both files trusted nothing is installed. Ends with the files
+        # created as the owner creates them (`airlock settings` and `airlock pins`, in this
+        # elevated session).
         shell: pwsh
         run: >-
-          uv run python .github/pins_ci.py windows "$env:RUNNER_TEMP\airlock.toml"
+          uv run python .github/pins_ci.py windows "$env:RUNNER_TEMP\owner-draft.toml"
           "$env:RUNNER_TEMP\pins-draft.toml" "$env:RUNNER_TEMP\airlock\wsl"
       - name: The launch probe's signature as the kit's check sees it (information only)
         shell: pwsh
@@ -174,20 +178,20 @@ jobs:
         run: >-
           uv run python .github/runner_ci.py expect runner_no_shared_mounts windows-doctor --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
-      - name: Doctor finds a copy of the pins file in the runner instance that differs
-        # Root in the runner instance changes the copy; doctor on Windows compares it byte for
-        # byte with this machine's pins file, and the runner's own kit check reads the changed
+      - name: Doctor finds copies of the owner's files in the runner instance that differ
+        # Root in the runner instance changes the copies; doctor on Windows compares them byte
+        # for byte with this machine's files, and the runner's own kit check reads the changed
         # file's owner and mode only. Put back afterwards.
         if: always()
         shell: pwsh
         run: |
-          $r = "airlock-runner-offline"; $f = "/etc/agent-airlock/pins.toml"
-          wsl.exe -d $r -u root --exec /bin/cp -p $f /root/pins.kept
-          wsl.exe -d $r -u root --exec /bin/sh -c "echo '# changed inside the instance' >> $f"
-          uv run python .github/runner_ci.py expect runner_no_shared_mounts,runner_pins_are_installed windows-doctor -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
+          $r = "airlock-runner-offline"; $d = "/etc/agent-airlock"
+          wsl.exe -d $r -u root --exec /bin/cp -a $d /root/kept
+          foreach ($f in "pins.toml", "owner.toml") { wsl.exe -d $r -u root --exec /bin/sh -c "echo '# changed inside the instance' >> $d/$f" }
+          uv run python .github/runner_ci.py expect runner_no_shared_mounts,runner_pins_are_installed,runner_owner_settings_are_installed windows-doctor -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" doctor
           $code = $LASTEXITCODE
-          wsl.exe -d $r -u root --exec /bin/cp -p /root/pins.kept $f
-          wsl.exe -d $r -u root --exec /bin/rm /root/pins.kept
+          foreach ($f in "pins.toml", "owner.toml") { wsl.exe -d $r -u root --exec /bin/cp -p /root/kept/$f $d/$f }
+          wsl.exe -d $r -u root --exec /bin/rm -r /root/kept
           exit $code
       - name: Owner and mode of what install wrote (the doctor checks them; for the record)
         if: always()
@@ -197,10 +201,10 @@ jobs:
             wsl.exe -d $d -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/wsl.conf /etc/agent-airlock /etc/agent-airlock-probe
           }
           wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/stat -c "%U:%G %a %n" /usr/local/sbin/airlock-agent-boot /etc/airlock-agent.nft
-          wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/airlock.toml /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock /etc/agent-airlock /etc/agent-airlock/pins.toml
+          wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock /var/lib/airlock/projects /var/lib/airlock/approved /etc/agent-airlock /etc/agent-airlock/pins.toml /etc/agent-airlock/owner.toml
       - name: The pinned test image into the runner user's store (the owner's step after install)
         shell: pwsh
-        run: uv run python .github/runner_ci.py windows-pull-image "$env:RUNNER_TEMP\airlock.toml"
+        run: uv run python .github/runner_ci.py windows-pull-image
       - name: Let WSL's network reach this machine (disposable; for agent_no_windows_host)
         # The self-test listens on the Windows host; its counter-test (root in the agent instance)
         # must get through for the agent user's refusal to show the agent's rules. GitHub's
@@ -218,12 +222,12 @@ jobs:
           uv run python .github/runner_ci.py expect - windows-selftest --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
           --image (uv run python .github/runner_ci.py image-id id)
-      - name: Approve from Windows into the fixed ledger, and the runner's set-uid cleanup, with counter-tests
+      - name: Approve from Windows, the owner's and the project's settings, and the set-uid cleanup, with counter-tests
         # After the self-test, whose containers show that podman still works in the cleaned
         # runner instance. Ends with the instance as it was; the steps below check it again.
         if: always()
         shell: pwsh
-        run: uv run python .github/approve_ci.py "$env:RUNNER_TEMP\airlock.toml"
+        run: uv run python .github/approve_ci.py "$env:RUNNER_TEMP\airlock.toml" "$env:RUNNER_TEMP\owner-draft.toml"
       - name: The launch probe in both states (interop on; switched off but not restarted; restarted)
         id: states
         if: always()

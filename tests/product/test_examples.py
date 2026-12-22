@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_airlock import binding, cli
+from agent_airlock import binding, cli, owner, pins
 from agent_airlock.config import load_config
 from agent_airlock.export import parse_export
 from agent_airlock.shape import shape_hash
@@ -19,12 +19,22 @@ EXPORT = EXAMPLES / "export.tsv"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
+OWNER = owner.parse((EXAMPLES / "owner.toml").read_bytes())
+
+
+@pytest.fixture(autouse=True)
+def owner_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The example's owner settings, as if they lay in their trusted place."""
+    data = (EXAMPLES / "owner.toml").read_bytes()
+    monkeypatch.setattr(pins, "read_trusted", lambda _name: data)
+
+
 def run(*args: str, config: Path = CONFIG) -> int:
     return cli.main(["--config", str(config), *args])
 
 
 def example_hash() -> str:
-    cells, findings = parse_export(EXPORT.read_bytes(), load_config(CONFIG).export)
+    cells, findings = parse_export(EXPORT.read_bytes(), load_config(CONFIG, OWNER).export)
     assert findings == ()
     return shape_hash(cells)
 
@@ -53,7 +63,7 @@ def approve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Path:
 
 def record(ledger_file: Path, data: bytes) -> str:
     """What the planned `airlock run` does once a run ends; returns the decision recorded."""
-    config = load_config(CONFIG)
+    config = load_config(CONFIG, OWNER)
     entry = binding.record_run(
         ledger_file,
         config,
@@ -116,7 +126,7 @@ def test_check_refuses_after_the_settings_changed(
     assert record(ledger_file, EXPORT.read_bytes()) == "approved"
     changed = tmp_path / "airlock.toml"
     shutil.copyfile(CONFIG, changed)
-    changed.write_bytes(changed.read_bytes().replace(b"max_lines = 100", b"max_lines = 200"))
+    changed.write_bytes(changed.read_bytes().replace(b"max_lines = 100", b"max_lines = 99"))
     check = ["check", str(EXPORT), "--ledger", str(ledger_file)]
     assert run(*check, config=changed) == cli.EXIT_REFUSED
     assert capsys.readouterr().out == "refused: binding: settings_differs\n"

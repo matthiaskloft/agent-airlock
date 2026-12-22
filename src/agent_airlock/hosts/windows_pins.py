@@ -47,6 +47,8 @@ _FILE_READ_ATTRIBUTES = 0x80
 _SHARE_READ = 1
 _SHARE_ALL = 7
 _CREATE_NEW = 1
+_REPLACE_EXISTING = 1
+_WRITE_THROUGH = 8
 _OPEN_EXISTING = 3
 _ATTRIBUTE_NORMAL = 0x80
 _BACKUP_SEMANTICS = 0x02000000  # needed to open a folder
@@ -147,8 +149,8 @@ def pins_folder() -> str:
     return program_data() + "\\" + FOLDER_NAME
 
 
-def pins_path() -> str:
-    return pins_folder() + "\\" + FILE_NAME
+def pins_path(name: str = FILE_NAME) -> str:
+    return pins_folder() + "\\" + name
 
 
 def _last_error() -> int:
@@ -228,10 +230,10 @@ def security_of(path: str) -> Security:
         k.CloseHandle(handle)
 
 
-def read_at(folder: str, parent: str | None) -> bytes:
-    """The bytes of `pins.toml` in `folder`, only if the file and the folder are the
-    administrator's alone and `parent` (the folder above, None in tests) lets no one else
-    replace the folder. Raises PinsError."""
+def read_at(folder: str, parent: str | None, name: str = FILE_NAME) -> bytes:
+    """The bytes of `pins.toml` (or the owner's other file, `name`) in `folder`, only if the
+    file and the folder are the administrator's alone and `parent` (the folder above, None in
+    tests) lets no one else replace the folder. Raises PinsError."""
     k, a = _libraries()
     for path, role in ((parent, "parent"), (folder, "folder")):
         if path is None:
@@ -239,7 +241,7 @@ def read_at(folder: str, parent: str | None) -> bytes:
         problem = windows_problem(security_of(path), role)
         if problem is not None:
             raise PinsError(problem)
-    handle = _open(k, folder + "\\" + FILE_NAME, _GENERIC_READ, _SHARE_READ)
+    handle = _open(k, folder + "\\" + name, _GENERIC_READ, _SHARE_READ)
     try:
         problem = windows_problem(_security(k, a, handle), "file")
         if problem is not None:
@@ -260,10 +262,11 @@ def read_at(folder: str, parent: str | None) -> bytes:
     return data
 
 
-def read() -> bytes:
-    """The bytes of this machine's pins file, only if it is trusted. Raises PinsError."""
+def read(name: str = FILE_NAME) -> bytes:
+    """The bytes of this machine's pins file, or of the owner's other file, only if it is
+    trusted. Raises PinsError."""
     parent = program_data()
-    return read_at(parent + "\\" + FOLDER_NAME, parent)
+    return read_at(parent + "\\" + FOLDER_NAME, parent, name)
 
 
 def _attributes(k: Any, a: Any, sddl: str) -> tuple[_SecurityAttributes, c_void_p]:
@@ -273,12 +276,12 @@ def _attributes(k: Any, a: Any, sddl: str) -> tuple[_SecurityAttributes, c_void_
     return _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor, 0), descriptor
 
 
-def create_at(folder: str, data: bytes) -> None:
-    """Create `folder` (if it is missing) and `pins.toml` in it, each born with its owner and
-    access list (FOLDER_SDDL, FILE_SDDL): there is no moment at which either is open to another
-    account. Never overwrites: an existing file is an error, and an existing folder is used only
-    if it is already the administrator's alone. Raises PinsError; `not_elevated` when Windows
-    refuses to make something owned by Administrators."""
+def create_at(folder: str, data: bytes, name: str = FILE_NAME) -> None:
+    """Create `folder` (if it is missing) and `pins.toml` (or `name`) in it, each born with its
+    owner and access list (FOLDER_SDDL, FILE_SDDL): there is no moment at which either is open
+    to another account. Never overwrites: an existing file is an error, and an existing folder
+    is used only if it is already the administrator's alone. Raises PinsError; `not_elevated`
+    when Windows refuses to make something owned by Administrators."""
     k, a = _libraries()
     attributes, descriptor = _attributes(k, a, FOLDER_SDDL)
     try:
@@ -296,7 +299,7 @@ def create_at(folder: str, data: bytes) -> None:
     attributes, descriptor = _attributes(k, a, FILE_SDDL)
     try:
         handle = k.CreateFileW(
-            folder + "\\" + FILE_NAME, _GENERIC_WRITE, 0, byref(attributes), _CREATE_NEW,
+            folder + "\\" + name, _GENERIC_WRITE, 0, byref(attributes), _CREATE_NEW,
             _ATTRIBUTE_NORMAL | _OPEN_REPARSE_POINT, None,
         )  # fmt: skip
         error = _last_error()
@@ -315,10 +318,57 @@ def create_at(folder: str, data: bytes) -> None:
         k.CloseHandle(handle)
 
 
-def create(data: bytes) -> None:
-    """Create this machine's pins file. Raises PinsError."""
+def _safe_folder() -> str:
     parent = program_data()
     problem = windows_problem(security_of(parent), "parent")
     if problem is not None:
         raise PinsError(problem)
-    create_at(parent + "\\" + FOLDER_NAME, data)
+    return parent + "\\" + FOLDER_NAME
+
+
+def create(data: bytes, name: str = FILE_NAME) -> None:
+    """Create this machine's pins file, or the owner's other file. Raises PinsError."""
+    create_at(_safe_folder(), data, name)
+
+
+def stage_at(folder: str, data: bytes, name: str) -> None:
+    """First half of replacing the owner's file `name`: write the new content beside it as
+    `<name>.new`, born with the owner and access list of the file itself. `name` is untouched,
+    and a window that is not elevated fails here. A `.new` left by an interrupted change is
+    removed first. Raises PinsError."""
+    k, _ = _libraries()
+    k.DeleteFileW.argtypes = (c_wchar_p,)
+    if not k.DeleteFileW(folder + "\\" + name + ".new"):
+        error = _last_error()
+        if error not in _NOT_FOUND:
+            raise PinsError("not_elevated" if error in _NOT_ELEVATED else "not_created")
+    create_at(folder, data, name + ".new")
+
+
+def commit_at(folder: str, name: str) -> None:
+    """Second half: put `<name>.new` in the place of `name` in one step. It keeps its own owner
+    and access list. Raises PinsError."""
+    k, _ = _libraries()
+    k.MoveFileExW.argtypes = (c_wchar_p, c_wchar_p, c_uint32)
+    path = folder + "\\" + name
+    if not k.MoveFileExW(path + ".new", path, _REPLACE_EXISTING | _WRITE_THROUGH):
+        raise PinsError("not_elevated" if _last_error() in _NOT_ELEVATED else "not_created")
+
+
+def discard_at(folder: str, name: str) -> None:
+    """Remove `<name>.new` after a change that was not made. Raises nothing."""
+    k, _ = _libraries()
+    k.DeleteFileW.argtypes = (c_wchar_p,)
+    k.DeleteFileW(folder + "\\" + name + ".new")
+
+
+def stage(data: bytes, name: str) -> None:
+    stage_at(_safe_folder(), data, name)
+
+
+def commit(name: str) -> None:
+    commit_at(_safe_folder(), name)
+
+
+def discard(name: str) -> None:
+    discard_at(pins_folder(), name)

@@ -8,10 +8,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import settingsfiles
 from fakehost import FakeHost, fail, ok, u16
 from wslprobe import ENVIRON, PROBE_DATA, PROBE_SRC, windows_side
 
-from agent_airlock import cli, pins
+from agent_airlock import cli, owner, pins
 from agent_airlock import selftest as st
 from agent_airlock.hosts import linux, windows
 
@@ -66,27 +67,40 @@ checksums = "https://images.example.org/SHA256SUMS"
 wheel = "{WHEEL}"
 sha256 = "{hashlib.sha256(WHEEL_DATA).hexdigest()}"
 """.encode()
-PINS_PATH = "C:\\ProgramData\\agent-airlock\\pins.toml"
+FOLDER = "C:\\ProgramData\\agent-airlock\\"
+PINS_PATH = FOLDER + "pins.toml"
 
 
 @pytest.fixture(autouse=True)
 def trusted_pins(monkeypatch: pytest.MonkeyPatch) -> None:
     """A trusted pins file with PINS, wherever the tests run."""
-    monkeypatch.setattr(pins, "trusted_path", lambda: PINS_PATH)
-    monkeypatch.setattr(pins, "read_trusted", lambda: PINS)
+    monkeypatch.setattr(pins, "trusted_path", lambda name="pins.toml": FOLDER + name)
+    trust(monkeypatch, PINS)
 
 
-def untrusted(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
-    def refuse() -> bytes:
-        raise pins.PinsError(code)
+def trust(monkeypatch: pytest.MonkeyPatch, data: bytes, owner_text: str = "") -> None:
+    """The trusted place holds these two files; without `owner_text`, that of CONFIG + KIT."""
+    settings = (owner_text or settingsfiles.split(CONFIG + KIT)[0]).encode()
+    monkeypatch.setattr(
+        pins, "read_trusted", lambda name="pins.toml": settings if name == "owner.toml" else data
+    )
 
-    monkeypatch.setattr(pins, "read_trusted", refuse)
+
+def untrusted(monkeypatch: pytest.MonkeyPatch, code: str, bad: str = "pins.toml") -> None:
+    """One of the two files is refused with `code`; the other stays trusted."""
+    trusted = pins.read_trusted
+
+    def read(name: str = "pins.toml") -> bytes:
+        if name == bad:
+            raise pins.PinsError(code)
+        return trusted(name)
+
+    monkeypatch.setattr(pins, "read_trusted", read)
 
 
 @pytest.fixture
 def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    path = tmp_path / "airlock.toml"
-    path.write_text(CONFIG + KIT, encoding="utf-8")
+    path = settingsfiles.write(tmp_path, CONFIG + KIT)
     (tmp_path / WHEEL).write_bytes(WHEEL_DATA)
     return path
 
@@ -121,7 +135,7 @@ def test_install_without_a_kit_pin_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = tmp_path / "airlock.toml"
-    path.write_text(CONFIG, encoding="utf-8")
+    trust(monkeypatch, PINS, settingsfiles.split(CONFIG)[0])
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
     assert cli.main(["--config", str(path), "install"]) == 1
@@ -195,8 +209,21 @@ class Recorder:
         return subprocess.CompletedProcess(argv, self.code)
 
 
-def launch(monkeypatch: pytest.MonkeyPatch, argv: list[str], code: int = 0) -> tuple[int, Recorder]:
+def runner_instance(argv: tuple[str, ...], stdin: bytes | None) -> object:
+    """The runner instance: the installed owner settings, and the kit keeping a project file."""
+    if argv[-2:] == ("cat", linux.OWNER_PATH):
+        return ok(pins.read_trusted("owner.toml"))
+    if argv[-2:] == (linux.LAUNCHER, "project-keep"):
+        return ok(f"project {hashlib.sha256(stdin or b'').hexdigest()}\n".encode())
+    return None
+
+
+def launch(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], code: int = 0, host: FakeHost | None = None
+) -> tuple[int, Recorder]:
     recorder = Recorder(code)
+    host = host or FakeHost(responders=[runner_instance])  # type: ignore[list-item]
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli.sys, "argv", ["airlock", *argv])
     monkeypatch.setattr(cli.subprocess, "run", recorder)
@@ -232,9 +259,13 @@ def test_launcher_forwards_with_the_fixed_ledger_and_folder(
 ) -> None:
     code, rec = launch(monkeypatch, ["--config", str(config), *given])
     assert code == 0
+    digest = hashlib.sha256(config.read_bytes()).hexdigest()
+    sent = ["--config", f"/var/lib/airlock/projects/{digest}.toml"]
+    if given[0] in ("ledger-verify", "clear"):  # not about a project: its file is not even read
+        sent = []
     assert rec.argv == [
         "wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec",
-        "/usr/bin/env", f"PATH={windows.FIXED_PATH}", linux.LAUNCHER, *inside,
+        "/usr/bin/env", f"PATH={windows.FIXED_PATH}", linux.LAUNCHER, *sent, *inside,
     ]  # fmt: skip
 
 
@@ -293,6 +324,105 @@ def test_launcher_refuses_arguments_it_does_not_pass_on(
     assert code == 2 and rec.argv is None
 
 
+MOVED = """
+[hosts.windows]
+agent_distribution = "other-agents"
+runner_distribution = "other-runner"
+agent_user = "eve"
+runner_user = "eve"
+"""
+
+
+def test_a_project_file_naming_another_instance_does_not_redirect_approve(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An agent may edit the project's file. An instance named there is refused before anything
+    is started; and the instance in the owner's file is the only one ever used."""
+    host = FakeHost(responders=[runner_instance])  # type: ignore[list-item]
+    good = config.read_bytes()
+    config.write_bytes(good + MOVED.encode())
+    code, rec = launch(monkeypatch, ["--config", str(config), *APPROVE], host=host)
+    assert code == 2 and rec.argv is None and host.calls == []
+    assert "[hosts]: set by the owner, not by the project" in capsys.readouterr().err
+    config.write_bytes(good)  # counter-test: the same command, without those lines, starts
+    code, rec = launch(monkeypatch, ["--config", str(config), *APPROVE], host=host)
+    assert code == 0 and rec.argv is not None
+    assert {argv[:5] for argv, _ in host.calls} == {("wsl.exe", "-d", "lab-runner", "-u", "bob")}
+    assert rec.argv[:5] == ["wsl.exe", "-d", "lab-runner", "-u", "bob"]
+    # The runner instance gets the project's file byte for byte.
+    assert [stdin for argv, stdin in host.calls if argv[-1] == "project-keep"] == [good]
+
+
+def test_launcher_sends_the_bytes_it_read_once(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The project's file changes right after the launcher's own check: what was checked is sent,
+    and the approval is asked for exactly the file the runner instance kept."""
+    good, later = config.read_bytes(), config.read_bytes().replace(b"pids = 64", b"pids = 63")
+    assert later != good
+    real = cli.parse_config
+
+    def then_change(text: str, settings: owner.OwnerSettings) -> object:
+        found = real(text, settings)
+        config.write_bytes(later)
+        return found
+
+    monkeypatch.setattr(cli, "parse_config", then_change)
+    host = FakeHost(responders=[runner_instance])  # type: ignore[list-item]
+    code, rec = launch(monkeypatch, ["--config", str(config), *APPROVE], host=host)
+    assert code == 0 and rec.argv is not None and config.read_bytes() == later
+    assert [stdin for argv, stdin in host.calls if argv[-1] == "project-keep"] == [good]
+    named = rec.argv[rec.argv.index("--config") + 1]
+    assert named == f"/var/lib/airlock/projects/{hashlib.sha256(good).hexdigest()}.toml"
+
+
+@pytest.mark.parametrize("code", ["missing", "others_can_write", "owner_is_not_administrators"])
+def test_launcher_starts_nothing_without_trusted_owner_settings(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], code: str
+) -> None:
+    untrusted(monkeypatch, code, "owner.toml")
+    host = FakeHost()
+    for given in (APPROVE, ["ledger-verify"], ["clear"]):
+        result, rec = launch(monkeypatch, ["--config", str(config), *given], host=host)
+        assert result == 1 and rec.argv is None and host.calls == []
+        assert capsys.readouterr().out.startswith(f"refused: owner settings: {code}: ")
+
+
+PROJECT_HASH = hashlib.sha256(settingsfiles.split(CONFIG + KIT)[1].encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        (fail(1, b"refused: something\n"), 1),
+        (fail(2), 2),
+        # Even with the right answer, a command that failed has not kept the file.
+        (fail(1, f"project {PROJECT_HASH}\n".encode()), 1),
+        (ok(b"project " + b"0" * 64 + b"\n"), 2),  # it kept something else
+        (ok(b""), 2),
+    ],
+)
+def test_launcher_stops_when_the_project_file_was_not_kept(
+    config: Path, monkeypatch: pytest.MonkeyPatch, answer: object, code: int
+) -> None:
+    host = FakeHost(responders=[lambda argv, _: answer])  # type: ignore[list-item,return-value]
+    result, rec = launch(monkeypatch, ["--config", str(config), *APPROVE], host=host)
+    assert result == code and rec.argv is None
+
+
+def test_launcher_says_when_the_runner_has_other_owner_settings(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def older(argv: tuple[str, ...], stdin: bytes | None) -> object:
+        return ok(b"# older\n") if "cat" in argv else runner_instance(argv, stdin)
+
+    host = FakeHost(responders=[older])  # type: ignore[list-item]
+    launch(monkeypatch, ["--config", str(config), "ledger-verify"], host=host)
+    assert cli.DRIFT_TEXT in capsys.readouterr().out
+    launch(monkeypatch, ["--config", str(config), "ledger-verify"])
+    assert cli.DRIFT_TEXT not in capsys.readouterr().out
+
+
 def test_launcher_runs_install_and_doctor_here(
     config: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -305,8 +435,7 @@ def test_launcher_runs_install_and_doctor_here(
 def test_launcher_finds_the_subcommand_after_a_config_of_the_same_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = tmp_path / "shape"
-    path.write_text(CONFIG, encoding="utf-8")
+    path = settingsfiles.write(tmp_path, CONFIG, "shape")
     code, rec = launch(monkeypatch, ["--config", str(path), "shape", "/srv/x.tsv"])
     assert code == 0
     assert rec.argv is not None and rec.argv[-3:] == ["shape", "/srv/x.tsv", "--keep"]
@@ -323,12 +452,12 @@ def test_doctor_inside_the_runner_instance_checks_the_windows_runner_user(
         seen.append(user)
         return object()
 
+    monkeypatch.setattr(cli, "change_status", lambda *_: "ok")
     monkeypatch.setattr(cli.sys, "platform", "linux")
     monkeypatch.setattr(cli, "_caller", lambda: "bob")
     monkeypatch.setattr(cli, "_is_root", lambda: False)
     monkeypatch.setattr(linux, "caller_target", target)
     monkeypatch.setattr(linux, "doctor", lambda *a, **k: ())
-    monkeypatch.setattr(cli, "config_drift", lambda *a: "ok")
     monkeypatch.setattr(cli, "_in_wsl", lambda: True)
     cli.main(["--config", str(config), "doctor"])
     assert seen == ["bob"]
@@ -366,7 +495,7 @@ def test_install_and_provision_refuse_pins_that_are_not_trusted(
 def test_install_refuses_a_pins_file_that_is_not_valid(
     config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(pins, "read_trusted", lambda: b"[image.invented-linux]\nurl = 1\n")
+    trust(monkeypatch, b"[image.invented-linux]\nurl = 1\n")
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
     assert cli.main(["--config", str(config), "install"]) == 1
@@ -376,20 +505,20 @@ def test_install_refuses_a_pins_file_that_is_not_valid(
 def test_install_refuses_where_the_place_of_the_pins_cannot_be_named(
     config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def no_place() -> str:
+    def no_place(_name: str = "") -> str:
         raise pins.PinsError("no_program_data")
 
     monkeypatch.setattr(pins, "trusted_path", no_place)
-    monkeypatch.setattr(pins, "read_trusted", lambda: pytest.fail("no place: nothing is read"))
+    monkeypatch.setattr(pins, "read_trusted", lambda *_: pytest.fail("no place: nothing is read"))
     monkeypatch.setattr(cli.sys, "platform", "win32")
     assert cli.main(["--config", str(config), "install"]) == 1
-    assert capsys.readouterr().out.startswith("refused: pins: no_program_data: ")
+    assert capsys.readouterr().out.startswith("refused: owner settings: no_program_data: ")
 
 
 def test_a_kit_the_pins_file_does_not_hold_is_refused(
     config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(pins, "read_trusted", lambda: PINS.replace(b"[kit.lab-kit]", b"[kit.b]"))
+    trust(monkeypatch, PINS.replace(b"[kit.lab-kit]", b"[kit.b]"))
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
     assert cli.main(["--config", str(config), "install"]) == 1
@@ -400,7 +529,7 @@ def test_an_image_the_pins_file_does_not_hold_is_refused(
     config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     other = PINS.replace(b"[image.invented-linux]", b"[image.other]")
-    monkeypatch.setattr(pins, "read_trusted", lambda: other)
+    trust(monkeypatch, other)
     host = fresh_host()
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: host)
@@ -410,17 +539,16 @@ def test_an_image_the_pins_file_does_not_hold_is_refused(
     assert host.changing_calls() == []
 
 
-def test_a_pin_in_the_project_file_is_never_used(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_a_pin_in_the_owner_settings_is_never_used(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The form before the pins moved: the command does not run at all."""
-    path = tmp_path / "airlock.toml"
     old = f'\n[hosts.kit]\nwheel = "{WHEEL}"\nsha256 = "{SHA}"\n'
-    path.write_text(CONFIG + old, encoding="utf-8")
+    trust(monkeypatch, PINS, settingsfiles.split(CONFIG)[0] + old)
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
-    assert cli.main(["--config", str(path), "install"]) == 2
-    assert "pins live in the owner's pins file" in capsys.readouterr().err
+    assert cli.main(["install"]) == 1
+    assert "pins live in the owner's pins file" in capsys.readouterr().out
 
 
 def test_dry_run_shows_the_pins_file_and_what_to_compare(
@@ -471,7 +599,7 @@ def doctor(
     monkeypatch.setattr(cli, "_is_root", lambda: False)
     monkeypatch.setattr(linux, "caller_target", lambda *a, **k: object())
     monkeypatch.setattr(linux, "doctor", checks)
-    monkeypatch.setattr(cli, "config_drift", lambda *a: "ok")
+    monkeypatch.setattr(cli, "change_status", lambda *_: "ok")
     code = cli.main(["--config", str(config), "doctor"])
     return code, capsys.readouterr().out.splitlines(), seen[0]
 
@@ -520,18 +648,103 @@ def test_windows_doctor_compares_the_copy_in_the_runner_instance(
     code: int,
 ) -> None:
     def respond(argv: tuple[str, ...], _: bytes | None) -> object:
+        if argv[-2:] == ("cat", linux.OWNER_PATH):
+            return ok(pins.read_trusted("owner.toml"))
+        if argv[-1] == "settings-open":
+            return ok(b"no change is open\n")
         return inside if argv[-2:] == ("cat", linux.PINS_PATH) else None
 
     host = FakeHost(responders=[respond])  # type: ignore[list-item]
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "RealHost", lambda: host)
     monkeypatch.setattr(windows, "doctor", lambda *a, **k: ())
-    monkeypatch.setattr(cli, "config_drift", lambda *a: "ok")
     assert cli.main(["--config", str(config), "doctor"]) == code
     lines = capsys.readouterr().out.splitlines()
     assert "ok      pins_owner_only" in lines
     assert f"{status:<8}runner_pins_are_installed" in lines
+    assert "ok      owner_settings_owner_only" in lines
+    assert "ok      runner_owner_settings_are_installed" in lines
     assert host.calls[0][0][:6] == ("wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec")
+
+
+OWNER_CODES = ["missing", "others_can_write", "owner_is_not_root", "folder_others_can_write"]
+
+
+@pytest.mark.parametrize("code", OWNER_CODES)
+@pytest.mark.parametrize("command", ["doctor", "provision", "ledger-verify x", "shape x"])
+def test_without_trusted_owner_settings_every_command_refuses(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+    command: str,
+) -> None:
+    """No built-in value takes the place of the file."""
+    untrusted(monkeypatch, code, "owner.toml")
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("the host must not be used"))
+    assert cli.main(["--config", str(config), *command.split()]) == 1
+    out = capsys.readouterr().out
+    assert f"refused: owner settings: {code}: {pins.reason(code, 'owner.toml')}" in out
+    status = "missing" if code == "missing" else "wrong"
+    assert (f"{status:<8}owner_settings_owner_only" in out) == (command == "doctor")
+
+
+def test_owner_settings_that_are_not_valid_are_refused(
+    config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trust(monkeypatch, PINS, "[export]\nn_base = 10\n")
+    assert cli.main(["--config", str(config), "shape", "x"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("refused: owner settings: not_valid: ")
+    assert "missing key in [export]" in out
+
+
+@pytest.mark.parametrize(
+    ("inside", "status", "code"), [(b"", "ok", 0), (b"\n", "wrong", 1), (None, "missing", 1)]
+)
+def test_windows_doctor_compares_the_owner_settings_in_the_runner_instance(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    inside: bytes | None,
+    status: str,
+    code: int,
+) -> None:
+    def respond(argv: tuple[str, ...], _: bytes | None) -> object:
+        if argv[-1] == linux.PINS_PATH:
+            return ok(PINS)
+        if argv[-1] == "settings-open":
+            return ok(b"no change is open\n")
+        return fail(1) if inside is None else ok(pins.read_trusted("owner.toml") + inside)
+
+    host = FakeHost(responders=[respond])  # type: ignore[list-item]
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    monkeypatch.setattr(windows, "doctor", lambda *a, **k: ())
+    assert cli.main(["--config", str(config), "doctor"]) == code
+    lines = capsys.readouterr().out.splitlines()
+    assert f"{status:<8}runner_owner_settings_are_installed" in lines
+    assert ("note    " + cli.DRIFT_TEXT in lines) == (status != "ok")
+
+
+@pytest.mark.parametrize(
+    ("status", "attempt", "expected"),
+    [
+        ("ok", "refused", st.OK),
+        ("ok", "opened", st.FAILED),
+        ("wrong", "refused", st.FAILED),
+        ("missing", "refused", st.NOT_RUN),
+    ],
+)
+def test_selftest_result_for_the_owner_settings(
+    monkeypatch: pytest.MonkeyPatch, status: str, attempt: str, expected: str
+) -> None:
+    monkeypatch.setattr(pins, "write_attempt", lambda _path: attempt)
+    data = b"x" if status == "ok" else None
+    state = owner.OwnerState(status, "others_can_write", linux.OWNER_PATH, data=data)
+    result = cli.owned_result(cli.RUNNER_OWNER_NAME, state)
+    assert (result.name, result.status) == ("runner_owner_settings_owner_only", expected)
 
 
 STATE = cli.PinsState("ok", "", PINS_PATH, pins.parse_pins(PINS), PINS)
@@ -552,7 +765,7 @@ def test_selftest_result_for_the_pins_file(
     monkeypatch: pytest.MonkeyPatch, state: cli.PinsState, attempt: str, status: str
 ) -> None:
     monkeypatch.setattr(pins, "write_attempt", lambda _path: attempt)
-    result = cli.pins_result(cli.RUNNER_PINS_NAME, state)
+    result = cli.owned_result(cli.RUNNER_PINS_NAME, state)
     assert (result.name, result.status) == (cli.RUNNER_PINS_NAME, status)
     assert PINS_PATH in result.reason
     if status == st.OK:
@@ -571,7 +784,7 @@ class Store:
         self.after = after  # a code the check answers once the file is written
         monkeypatch.setattr(pins, "read_trusted", self.read)
 
-    def read(self) -> bytes:
+    def read(self, _name: str = "pins.toml") -> bytes:
         if self.data is None:
             raise pins.PinsError("missing")
         if self.after is not None:
@@ -751,7 +964,7 @@ def test_pins_apply_on_windows_creates_through_windows_itself(
 
     store = Store(monkeypatch)
     monkeypatch.setattr(cli, "RealHost", lambda: pytest.fail("no command is run on Windows"))
-    monkeypatch.setattr(windows_pins, "create", lambda data: setattr(store, "data", data))
+    monkeypatch.setattr(windows_pins, "create", lambda data, *_: setattr(store, "data", data))
     assert run_pins(tmp_path, monkeypatch, "--apply", platform="win32") == 0
     out = capsys.readouterr().out
     assert store.data == PINS

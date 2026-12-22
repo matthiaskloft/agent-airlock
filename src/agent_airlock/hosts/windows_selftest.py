@@ -737,7 +737,7 @@ def _agent_attempts(
     listen: Callable[[str], Listener | str],
     port: int,
 ) -> list[Result]:
-    win = config.windows
+    win = config.windows_host()
     name, user = win.agent_distribution, win.agent_user
     runner = (win.runner_distribution, win.runner_user)
     interop = _status(checks, "agent_interop_off")
@@ -813,5 +813,5 @@ def agent_selftest(
     def run(argv: Sequence[str]) -> CommandResult:
         return host.run(list(argv))
 
-    checks = windows.doctor(config.windows, run)
+    checks = windows.doctor(config.windows_host(), run)
     return agent_checks(config, host, checks, environ, note, listen=listen, port=port)

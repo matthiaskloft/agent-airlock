@@ -1,5 +1,6 @@
-"""The runner host's fixed place for the ledger and the shapes to approve (docs/formats.md,
-section 9.1), and the check that only the calling user can write there.
+"""The runner host's fixed place for the ledger, the shapes to approve, the project files they
+were shown under and the settings of each approval (docs/formats.md, section 9.1),
+and the check that only the calling user can write there.
 
 The check is about ownership and mode, not only location: the folders above are root's and
 writable by root alone, the folder itself and the ledger are the calling user's and closed to
@@ -21,6 +22,9 @@ from agent_airlock.pins import Stat, folders_above, folders_problem
 LEDGER_DIR = "/var/lib/airlock"
 LEDGER_PATH = LEDGER_DIR + "/ledger.jsonl"
 SHAPES_DIR = LEDGER_DIR + "/shapes"
+PROJECTS_DIR = LEDGER_DIR + "/projects"  # project files as sent, each under its own hash
+APPROVED_DIR = LEDGER_DIR + "/approved"  # the settings of each approval, readable
+KEPT_DIRS = (SHAPES_DIR, PROJECTS_DIR, APPROVED_DIR)
 
 # Every reason the fixed place is refused, in words. The codes of the folders above it are
 # those of the pins file.
@@ -47,6 +51,16 @@ class ZoneError(Exception):
 def shape_path(digest: str) -> str:
     """Where a shape is kept: under its own hash, so that no caller chooses a name."""
     return f"{SHAPES_DIR}/{digest}.shape"
+
+
+def project_path(digest: str) -> str:
+    """Where a project's file is kept, as sent from Windows: under its own hash."""
+    return f"{PROJECTS_DIR}/{digest}.toml"
+
+
+def approved_path(digest: str) -> str:
+    """Where the settings of an approval are kept: under its binding hash."""
+    return f"{APPROVED_DIR}/{digest}.json"
 
 
 def problem(
@@ -117,9 +131,9 @@ def check_ledger(path: Path) -> None:
         check_place(LEDGER_PATH, uid=_uid())
 
 
-def write_shape(folder: str, name: str, data: bytes) -> None:
+def write_whole(folder: str, name: str, data: bytes) -> None:
     """Write `data` as `folder/name`, whole or not at all. A file of that name can only be the
-    same shape (the name is its hash) or a damaged one, so it is replaced."""
+    same (the name is a hash) or a damaged one, so it is replaced."""
     handle, part = tempfile.mkstemp(dir=folder, prefix=".part-")  # mode 0600
     try:
         with os.fdopen(handle, "wb") as stream:
@@ -132,8 +146,19 @@ def write_shape(folder: str, name: str, data: bytes) -> None:
         raise
 
 
-def keep_shape(digest: str, data: bytes) -> None:
-    """Keep a shape for `approve` in the fixed folder. Raises ZoneError or OSError."""
-    path = shape_path(digest)
+def keep(path: str, data: bytes) -> None:
+    """Keep a file at `path`, one of the paths above, for a later command. Raises ZoneError or
+    OSError."""
     check_place(path, uid=_uid())
-    write_shape(SHAPES_DIR, path.rsplit("/", 1)[1], data)
+    folder, name = path.rsplit("/", 1)
+    write_whole(folder, name, data)
+
+
+def kept_project(path: Path) -> bool:
+    """`path` is a project's file in the fixed folder, as the launcher on Windows names it."""
+    return PurePosixPath(path.as_posix()).parent == PurePosixPath(PROJECTS_DIR)
+
+
+def check_kept(path: Path) -> None:
+    """Before a kept file is read: its place must be the caller's alone. Raises ZoneError."""
+    check_place(path.as_posix(), uid=_uid())

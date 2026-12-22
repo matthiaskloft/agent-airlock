@@ -235,23 +235,28 @@ def place_problem(path: str = LINUX_PATH, *, owner: int = 0, top: str = "/") -> 
     return folders_problem(folders, owner=owner)
 
 
-def trusted_path() -> str:
-    """Where this host's pins file lies. Raises PinsError if the place cannot be named."""
+# The owner's other file in the same folder, under the same checks (agent_airlock/owner.py).
+OWNER_FILE_NAME = "owner.toml"
+
+
+def trusted_path(name: str = FILE_NAME) -> str:
+    """Where this host's pins file lies, or the owner's other file. Raises PinsError if the
+    place cannot be named."""
     if sys.platform == "win32":
         from agent_airlock.hosts import windows_pins
 
-        return windows_pins.pins_path()
-    return LINUX_PATH
+        return windows_pins.pins_path(name)
+    return LINUX_DIR + "/" + name
 
 
-def read_trusted() -> bytes:
-    """The bytes of this host's pins file, only if no account but the administrator's could
-    have written it. Raises PinsError with the reason."""
+def read_trusted(name: str = FILE_NAME) -> bytes:
+    """The bytes of that file, only if no account but the administrator's could have written
+    it. Raises PinsError with the reason."""
     if sys.platform == "win32":
         from agent_airlock.hosts import windows_pins
 
-        return windows_pins.read()
-    return read_posix()
+        return windows_pins.read(name)
+    return read_posix(LINUX_DIR + "/" + name)
 
 
 def write_attempt(path: str) -> str:
@@ -373,5 +378,19 @@ REASONS = {
 }
 
 
-def reason(code: str) -> str:
-    return REASONS.get(code, "the pins file could not be checked")
+def reason(code: str, name: str = FILE_NAME) -> str:
+    text = REASONS.get(code, "the pins file could not be checked")
+    if name == OWNER_FILE_NAME:
+        text = OWNER_REASONS.get(code, text.replace("pins file", "owner settings file"))
+        text = text.replace("pins folder", "folder of the owner's files")
+    return text
+
+
+# Where the words above would mislead for the owner settings file.
+OWNER_REASONS = {
+    "missing": (
+        "there is no owner settings file yet (`airlock settings --from <draft>` creates it);"
+        " nothing is assumed in its place"
+    ),
+    "not_valid": "the owner settings file is not valid (docs/formats.md, section 1.2)",
+}

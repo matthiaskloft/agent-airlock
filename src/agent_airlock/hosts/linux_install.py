@@ -11,7 +11,7 @@ which fails instead of overwriting if a file appeared after the plan was made.
 
 Two phases. Phase A makes the user, installs the packages, gives sub-ids, delegates the cgroup
 controllers and lets the user's systemd manager linger. Phase B needs the user's uid: it mounts
-the output area and installs the kit, the configuration and the launcher, and writes the kit pin
+the output area and installs the kit, the owner's files and the launcher, and writes the kit pin
 last. In a dry run where the user does not exist yet, phase B shows `<uid>` and `<gid>`.
 """
 
@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from agent_airlock import zone
 from agent_airlock.config import RunSettings, size_bytes
 from agent_airlock.hosts import agent_room, linux
 from agent_airlock.hosts.command import Host
@@ -50,14 +51,15 @@ _PAGE = re.compile(r"([1-9][0-9]{2,7})\n?", re.ASCII)
 
 @dataclass(frozen=True)
 class Settings:
-    """What provisioning needs from the project: its limits, the pinned kit, its config."""
+    """What provisioning needs from the owner: the limits, the pinned kit, the owner's files."""
 
     output_size: int  # bytes, from [run] output_size
     output_entries: int  # from [run] output_entries
     wheel: str  # file name of the kit's wheel, pinned in the owner's pins file
     wheel_sha256: str
     wheel_data: bytes | None  # its bytes, checked against the pin; None: not given (dry run)
-    config_text: bytes  # the project's airlock.toml, installed as the runner's fixed config
+    # The bytes of the owner's settings file, as read from its trusted place; like pins_text.
+    owner_text: bytes
     # The bytes of the owner's pins file, as read from its trusted place. On a plain Linux
     # machine that place is PINS_PATH itself, so nothing is written; in the runner instance of
     # a Windows host they are installed there, so that doctor and the self-test inside it
@@ -129,23 +131,28 @@ def _own(target: Target, path: str, mode: str, owner: str = "root") -> list[Step
 
 
 def pins_steps(target: Target, data: bytes, title: str) -> list[Step]:
-    """Create the pins file with its folder, root's and writable by root alone. The folder is
-    made only if it is missing, and the file only if nothing is at its place (dd conv=excl).
+    return trusted_steps(target, [(linux.PINS_PATH, data, title)])
 
-    While the file is written the folder is closed to everyone but root (mode 0700), so that
+
+def trusted_steps(target: Target, files: Sequence[tuple[str, bytes, str]]) -> list[Step]:
+    """Create the owner's files (the pins, the owner settings) with their folder, root's and
+    writable by root alone; `files` are path, content and title. The folder is made only if it is
+    missing, and a file only if nothing is at its place (dd conv=excl).
+
+    While a file is written the folder is closed to everyone but root (mode 0700), so that
     no other account can open the new file before its owner and mode are set: an open handle
     would outlive the chmod. dd creates the file under root's umask, which is not relied on.
     """
     folder = ("install", "-d", "-m", "0700", "-o", "root", "-g", "root", linux.PINS_DIR)
     return [
         Step(
-            "make the folder of the owner's pins file",
+            "make the folder of the owner's files",
             target.root(*folder),
             target.instance,
             unless=target.root("test", "-d", linux.PINS_DIR),
         ),
         *_own(target, linux.PINS_DIR, "0700"),
-        *_write(target, title, linux.PINS_PATH, data),
+        *(step for path, data, title in files for step in _write(target, title, path, data)),
         Step(
             f"set the mode of {linux.PINS_DIR} to 0755",
             target.root("chmod", "0755", linux.PINS_DIR),
@@ -378,7 +385,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
     uid: int | str = "<uid>"
     gid: int | str = "<gid>"
     page = ASSUMED_PAGE
-    unit_missing = config_missing = launcher_missing = pins_missing = True
+    unit_missing = owner_missing = launcher_missing = pins_missing = True
     kit_missing = wheel_missing = True
     pin = linux.kit_pin(settings.wheel, settings.wheel_sha256)
     if fresh:
@@ -415,7 +422,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                     " nothing is overwritten"
                 )
         kit_missing = _read_state(host, target, linux.KIT_PIN_PATH, pin)
-        config_missing = _read_state(host, target, linux.CONFIG_PATH, settings.config_text)
+        owner_missing = _read_state(host, target, linux.OWNER_PATH, settings.owner_text)
         pins_missing = _read_state(host, target, linux.PINS_PATH, settings.pins_text)
         launcher_missing = _read_state(host, target, linux.LAUNCHER, linux.launcher())
         wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
@@ -500,6 +507,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                     "root",
                     linux.KIT_DIR,
                     linux.WHEEL_DIR,
+                    linux.CONFIG_DIR,
                 ),
                 where,
             )
@@ -548,24 +556,17 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                 timeout=PIP_TIMEOUT,
             ),
         ]
-    if config_missing:
-        plan.steps += [
-            Step(
-                "make the configuration folder",
-                root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", linux.CONFIG_DIR),
-                where,
-            ),
-            *_write(
-                target,
-                "install the project's configuration",
-                linux.CONFIG_PATH,
-                settings.config_text,
-            ),
-        ]
-    if pins_missing:
-        plan.steps += pins_steps(target, settings.pins_text, "install a copy of the pins file")
-    else:
-        plan.notes.append(f"{linux.PINS_PATH} is in place; kept")
+    files = []
+    for missing, path, data, what in (
+        (pins_missing, linux.PINS_PATH, settings.pins_text, "pins file"),
+        (owner_missing, linux.OWNER_PATH, settings.owner_text, "owner settings"),
+    ):
+        if missing:
+            files.append((path, data, f"install a copy of the {what}"))
+        else:
+            plan.notes.append(f"{path} is in place; kept")
+    if files:
+        plan.steps += trusted_steps(target, files)
     if launcher_missing:
         plan.steps += _write(
             target, "install the launcher", linux.LAUNCHER, linux.launcher(), "0755"
@@ -579,7 +580,9 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         )
         for folder, what in (
             (linux.LEDGER_DIR, "ledger folder"),
-            (linux.SHAPES_DIR, "folder of the shapes to approve"),
+            (zone.SHAPES_DIR, "folder of the shapes to approve"),
+            (zone.PROJECTS_DIR, "folder of the project files sent with a request"),
+            (zone.APPROVED_DIR, "folder of the settings of each approval"),
         )
     ]
     if kit_missing:

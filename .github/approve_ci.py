@@ -11,21 +11,28 @@ instance) and invented data:
 4. counter-tests: once that account can write (the folder opened to all, the ledger replaced by
    its own, the ledger opened to all) the kit refuses to use the ledger;
 5. the set-uid cleanup: only podman's two programs are left; with a set-uid program put back the
-   ordinary account becomes root, and doctor finds that program.
+   ordinary account becomes root, and doctor finds that program;
+6. owner and project settings: the ordinary account and the runner user cannot change the owner's
+   settings in the runner instance (counter-test: with the file opened to all they can, and the
+   gate refuses it); a project file naming another instance or loosening a rule stops `approve`;
+   an approval no longer counts after a change of the project's file or of the owner's, which
+   the owner makes with `airlock settings` and which is recorded in the ledger.
 
-Usage: approve_ci.py <config.toml>
+Usage: approve_ci.py <config.toml> <owner draft>
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
-from agent_airlock import selftest, zone
+from agent_airlock import cli, owner, selftest, zone
 from agent_airlock.config import Config, load_config
+from agent_airlock.hosts import linux
 from agent_airlock.hosts.windows import wsl_exec
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -34,14 +41,14 @@ EXPORT = "/tmp/airlock-ci-export.tsv"
 CHOSEN = "/tmp/airlock-ci-chosen"
 KIT_PYTHON = "/opt/airlock/venv/bin/python"
 # There is no `run` command yet: the run is recorded with the kit's own library, as the self-test
-# does. Arguments: ledger, export, commit, image, approval.
+# does. Arguments: ledger, export, commit, image, approval, the project's file as kept there.
 RECORD_RUN = """\
 import sys
 from pathlib import Path
-from agent_airlock import binding
+from agent_airlock import binding, owner
 from agent_airlock.config import load_config
 binding.record_run(
-    Path(sys.argv[1]), load_config(Path('/etc/airlock/airlock.toml')),
+    Path(sys.argv[1]), load_config(Path(sys.argv[6]), owner.state().settings),
     Path(sys.argv[2]).read_bytes(), file='export.tsv', commit=sys.argv[3],
     image=sys.argv[4], approval=int(sys.argv[5]), by='ci')
 """
@@ -84,6 +91,10 @@ class Machine:
         if code != 0:
             fail("a step of root's in the runner instance failed")
         return out
+
+    def project(self) -> str:
+        """Where the launcher keeps this project's file in the runner instance."""
+        return zone.project_path(hashlib.sha256(Path(self.path).read_bytes()).hexdigest())
 
     def ledger(self) -> str | None:
         """The ledger's hash, or None while there is none."""
@@ -132,7 +143,7 @@ def workflow(m: Machine) -> None:
         fail("check accepted an export that no run produced")
     code, _ = m.inside(
         m.user, KIT_PYTHON, "-I", "-c", RECORD_RUN, zone.LEDGER_PATH, EXPORT, COMMIT,
-        m.config.image_digests[0], number[1],
+        m.config.image_digests[0], number[1], m.project(),
     )  # fmt: skip
     if code != 0:
         fail("the run could not be recorded")
@@ -144,7 +155,8 @@ def workflow(m: Machine) -> None:
         fail("the fixed ledger does not hold the approval and the run")
     m.root(
         "/usr/bin/stat", "-c", "%U %G %a %n", zone.LEDGER_DIR, zone.SHAPES_DIR,
-        zone.LEDGER_PATH, zone.shape_path(shape[1]),
+        zone.LEDGER_PATH, zone.shape_path(shape[1]), zone.PROJECTS_DIR, m.project(),
+        zone.APPROVED_DIR, zone.approved_path(bound[1]),
     )  # fmt: skip
 
 
@@ -206,11 +218,147 @@ def ordinary(m: Machine) -> None:
         fail("the ledger is not accepted after it was put back")
 
 
-def doctor(m: Machine) -> str:
-    """The status of the runner's set-uid check in the owner's doctor."""
+def doctor(m: Machine, name: str = "runner_no_route_to_root") -> str:
+    """The status of one check in the owner's doctor."""
     _, out = m.kit("doctor")
-    found = re.search(r"^(\w+) +runner_no_route_to_root$", out, re.MULTILINE)
+    found = re.search(rf"^(\w+) +{name}$", out, re.MULTILINE)
     return "" if found is None else found[1]
+
+
+def settings(m: Machine, draft: Path) -> None:
+    print("== 6a. the owner's settings in the runner instance, and who can change them")
+    place = owner.LINUX_PATH
+    folder = str(PurePosixPath(place).parent)
+    start = draft.read_bytes()
+    for user in (ORDINARY, m.user):
+        for script in (
+            f"echo '# x' >> {place}", f"echo x > {folder}/beside", f"rm -f {place}",
+            f"mv -f {place} {folder}/away",
+        ):  # fmt: skip
+            if m.inside(user, "/bin/sh", "-c", script)[0] == 0:
+                fail(f"{user} could change the owner settings: {script}")
+        if m.inside(user, "cat", place)[0] != 0:
+            fail("the owner settings cannot be read")
+    m.root("cp", "-p", place, "/root/owner.kept")
+    print("== counter-test: opened to all, the ordinary account does change it; the gate refuses")
+    m.root("chmod", "0666", place)
+    if m.inside(ORDINARY, "/bin/sh", "-c", f"echo '# x' >> {place}")[0] != 0:
+        fail("the ordinary account could not write (no counter-test)")
+    before = m.ledger()
+    for args in (["ledger-verify"], ["check", EXPORT], m.approve_args):
+        code, out = m.kit(*args, typed="yes\n")
+        if code != 1 or "refused: owner settings: others_can_write: " not in out:
+            fail(f"{args[0]} used owner settings that others can write")
+    m.root("cp", "-p", "--remove-destination", "/root/owner.kept", place)
+    m.root("rm", "/root/owner.kept")
+    if m.kit("check", EXPORT)[0] != 0 or m.ledger() != before:
+        fail("the approved export is not accepted after the file was put back")
+
+    print("== 6b. a project file that names another instance or an owner's rule")
+    win, project = m.config.windows, Path(m.path)
+    good = project.read_bytes()
+    for extra in (
+        f'\n[hosts.windows]\nrunner_distribution = "{win.agent_distribution}"\n'
+        f'runner_user = "{win.agent_user}"\n',
+        "\n[limits]\nruns_per_day = 0\n",
+        "\n[maximum]\nmax_lines = 100000\n",
+    ):
+        project.write_bytes(good + extra.encode())
+        if m.kit(*m.approve_args, typed="yes\n")[0] != 2:
+            fail("approve accepted a project file with an owner's setting")
+    project.write_bytes(good.replace(b"pids = 64", b"pids = 65"))
+    if m.kit(*m.approve_args, typed="yes\n")[0] != 2:
+        fail("approve accepted a value above the owner's maximum")
+    print("== the gate itself refuses such a file, whatever a sender checked")
+    kit = [*wsl_exec(m.runner, m.user), linux.LAUNCHER, "project-keep"]
+    if run(kit, good + b'\n[hosts.linux]\nuser = "x"\n')[0] != 2:
+        fail("the kit in the runner instance kept a project file with an owner's setting")
+    agent = wsl_exec(win.agent_distribution, "root")
+    if run([*agent, "test", "-e", zone.LEDGER_DIR])[0] != 1:
+        fail("something was made in the agent instance")
+    if m.ledger() != before:
+        fail("the ledger changed")
+
+    print("== 6c. an approval ends with a change of the project's part, then of the owner's")
+    project.write_bytes(good.replace(b"pids = 64", b"pids = 63"))
+    code, out = m.kit("check", EXPORT)
+    if code != 1 or "refused: binding: run_differs" not in out:
+        fail("check accepted the export under a changed project file")
+    _, out = m.kit("shape", EXPORT)
+    bound = re.search(r"^binding ([0-9a-f]{64})$", out, re.MULTILINE)
+    if bound is None:
+        fail("shape showed no binding hash")
+    again = [*m.approve_args[:2], "--binding-hash", bound[1], *m.approve_args[4:]]
+    code, out = m.kit(*again, typed="no\n")
+    if code != 1 or "changes since approval 1 " not in out or "  + pids 63\n" not in out:
+        fail("approve did not mark the change")
+    project.write_bytes(good)
+
+    new = draft.with_name("new-owner-draft.toml")
+
+    def apply(data: bytes, typed: str, *more: str) -> tuple[int, str]:
+        new.write_bytes(data)
+        return m.kit("settings", "--from", str(new), "--by", "ci", *more, typed=typed)
+
+    changed = start.replace(b"runs_per_day = 2", b"runs_per_day = 1")
+    if changed == start:
+        fail("the draft has no runs_per_day = 2")
+    tied = start.replace(b"output_entries = 1000", b"output_entries = 2000")
+    code, out = apply(tied, "owner.toml\n", "--apply")
+    if code != 1 or "run.output_entries: the installation was made from it" not in out:
+        fail("a setting the installation was made from could be changed")
+    code, out = apply(changed, "")
+    if code != 0 or "limits.runs_per_day: 2 -> 1" not in out:
+        fail("the dry run did not show the change")
+    if apply(changed, "yes\n", "--apply")[0] != 1 or m.kit("check", EXPORT)[0] != 0:
+        fail("a wrong confirmation changed something")
+    if m.ledger() != before:
+        fail("the ledger changed without a confirmation")
+    print("== a change that stops: first after the ledger says begun, then after the runner's copy")
+    hashes = [hashlib.sha256(x).hexdigest() for x in (changed, start)]
+    begun = [*wsl_exec(m.runner, m.user), linux.LAUNCHER, "settings-record", "--by", "ci"]
+    begun += ["--sha256", hashes[0], "--size", str(len(changed)), "--previous", hashes[1]]
+    code, _ = run(begun)
+    if code != 0 or '"state":"begun"' not in m.root("tail", "-n", "1", zone.LEDGER_PATH):
+        fail("the change was not begun in the ledger")
+    if m.kit("check", EXPORT)[0] != 0:
+        fail("the old settings are not in force after a change that was only begun")
+    if doctor(m, cli.CHANGE_NAME) != "wrong":
+        fail("doctor does not name the change left open")
+    if run([*wsl_exec(m.runner, "root"), "dd", f"of={place}", "status=none"], changed)[0] != 0:
+        fail("the runner's copy could not be written")
+    if "refused: binding: limits_differs" not in m.kit("check", EXPORT)[1]:
+        fail("the gate does not use the runner's copy")
+    if doctor(m, "runner_owner_settings_are_installed") != "wrong":
+        fail("doctor does not name the two different files")
+    print("== the same command finishes it")
+    if apply(changed, "owner.toml\n", "--apply")[0] != 0:
+        fail("the owner could not change the settings")
+    m.root("/usr/bin/stat", "-c", "%U %G %a %n", folder, place)
+    last = m.root("tail", "-n", "1", zone.LEDGER_PATH)
+    if '"state":"done"' not in last or hashlib.sha256(changed).hexdigest() not in last:
+        fail("the change is not in the ledger")
+    code, out = m.kit("check", EXPORT)
+    if code != 1 or "refused: binding: limits_differs" not in out:
+        fail("check accepted the export under changed owner settings")
+    if doctor(m, "runner_owner_settings_are_installed") != "ok":
+        fail("doctor finds two different owner settings")
+    if doctor(m, cli.CHANGE_NAME) != "ok":
+        fail("doctor finds a change that is still open")
+    if m.write_as_ordinary(place):
+        fail("the ordinary account can write the replaced file")
+    if apply(start, "owner.toml\n", "--apply")[0] != 0:
+        fail("the owner could not change the settings back")
+    print("== this machine's file is gone: the same command writes it again")
+    Path(owner.state().path).unlink()
+    code, out = apply(start, "owner.toml\n", "--apply")
+    if code != 0 or "this machine has no such file" not in out or owner.state().data != start:
+        fail("the owner's file was not written again")
+    if m.write_as_ordinary(place) or doctor(m, "runner_owner_settings_are_installed") != "ok":
+        fail("the two copies are not as they were")
+    code, out = m.kit("ledger-verify")
+    if code != 0 or "6 entries; head " not in out:
+        fail("the ledger does not hold both changes")
 
 
 def cleanup(m: Machine) -> None:
@@ -241,20 +389,22 @@ def cleanup(m: Machine) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1 or sys.platform != "win32":
+    if len(argv) != 2 or sys.platform != "win32":
         print(__doc__, file=sys.stderr)
         return 2
-    m = Machine(argv[0], load_config(Path(argv[0])))
+    now = owner.state().settings
+    if now is None:
+        fail("there are no owner settings")
+    m = Machine(argv[0], load_config(Path(argv[0]), now))
     workflow(m)
     chosen_paths(m)
     ordinary(m)
+    settings(m, Path(argv[1]))
     cleanup(m)
     # The instance as installed again, for the steps that follow.
-    m.root(
-        "rm", "-f", zone.LEDGER_PATH, zone.shape_path(m.approve_args[1]), EXPORT,
-        "/root/ledger.kept",
-    )  # fmt: skip
-    print("== approve and cleanup: every refusal and every counter-test was shown")
+    m.root("/usr/bin/find", zone.LEDGER_DIR, "-type", "f", "-delete")
+    m.root("rm", "-f", EXPORT, "/root/ledger.kept")
+    print("== approve, cleanup and settings: every refusal and every counter-test was shown")
     return 0
 
 

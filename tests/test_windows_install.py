@@ -827,7 +827,7 @@ def test_dry_run_shows_what_the_owner_compares() -> None:
 
 def agent_results(world: World, host: FakeHost) -> dict[str, str]:
     """The agent part of selftest, on the host install left."""
-    config = SimpleNamespace(windows=HOST)
+    config = SimpleNamespace(windows_host=lambda: HOST)
     results = ws.agent_selftest(
         config,  # type: ignore[arg-type]
         host,

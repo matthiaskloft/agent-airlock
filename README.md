@@ -37,7 +37,7 @@ The diagram is the design. What exists today is marked in the table; everything 
 | Part | Status | What it does or is to do |
 |---|---|---|
 | Runner | command and supervised run built | The container command is built and checked: one image, identified by its digest, no network, data read-only, one writable folder. A run is limited in memory, processes, CPU, wall-clock time, output size and kept messages, and refused before it starts on a host where podman does not report what the limits need (see [docs/formats.md](docs/formats.md), section 7). Fetching the code at a commit, a `run` command and placing the writable folder inside the vault are planned. |
-| Gate | built (core) | Checks each export against a shape that a person approved on stand-in data, and each value against rules for its kind (small counts masked, rounding). It shows what differs. No model takes part. A person's approval is recorded in the ledger with the commit (as typed, not verified), the shape, the settings, the image list, the whole `[run]` section and `[limits]`. `check` passes an export only if the ledger records a run that produced it and that matches an approval no other run used. This holds only if the ledger path and the configuration path used by `approve` and `check` are fixed outside the agent's reach and the agent cannot run `approve`; that fixed place, who may write it and a stored head are not built yet. There is no `run` command yet, so nothing records real runs: a passing `check` shows that the ledger is consistent, not that a run happened. The gate cannot look inside the images. See `docs/formats.md`, section 9. |
+| Gate | built (core) | Checks each export against a shape that a person approved on stand-in data, and each value against rules for its kind (small counts masked, rounding). It shows what differs. No model takes part. A person's approval is recorded in the ledger with the commit (as typed, not verified), the shape, the settings, the image list, the whole `[run]` section and `[limits]`. `check` passes an export only if the ledger records a run that produced it and that matches an approval no other run used. The disclosure rules, images and host names come from the owner's settings file, which only an administrator may write; the project's file cannot change them. This holds only if the ledger path used by `approve` and `check` is fixed outside the agent's reach and the agent cannot run `approve`; the installed launcher on Windows fixes the path, a stored head is not built yet. There is no `run` command yet, so nothing records real runs: a passing `check` shows that the ledger is consistent, not that a run happened. The gate cannot look inside the images. See `docs/formats.md`, section 9. |
 | Agent zone | planned | Is to be where the agent works, unable to see the vault, start programs of the host or reach the container engine. Today `doctor` only reports some of these conditions on Windows. |
 | Vault | planned | Is to be an encrypted folder, open only during a run. |
 | Ledger | built | One line per file that crosses, per approval and per run, each line carrying the hash of the one before. `approve` writes approvals; runs are to be written by the planned `run`. |
@@ -45,8 +45,8 @@ The diagram is the design. What exists today is marked in the table; everything 
 
 ## Limits of a run
 
-Every limit is set by the project in `airlock.toml`; none has a default. Each is enforced by the
-kernel or by podman. Before each run the kit refuses to start unless podman reports what the
+The owner sets the size of the output and a maximum for every other limit in `owner.toml`; the
+project may ask for less in `airlock.toml`. None has a default. Each is enforced by the kernel or by podman. Before each run the kit refuses to start unless podman reports what the
 limits need: rootless podman 4.3 or later on cgroup v2, with the `cpu`, `memory` and `pids`
 controllers delegated to the user; memory and CPUs at most three quarters of the host's
 (checked on the runner at run time, so the same config can be refused on another machine); no
@@ -112,9 +112,10 @@ folder of the shapes are fixed, and a shape is named by its hash.
 | Command | Does |
 |---|---|
 | `airlock doctor` | Reports what the host has and lacks (Windows: both instances and the runner host; Linux: the runner host); issues only read commands (starting a command in a stopped WSL distribution starts it). |
-| `airlock approve` | Built. Shows what it is about to approve, refuses unless it matches the binding hash `shape` showed, asks for `yes`, then records the approval of a shape, for one commit (as typed, not verified), under the settings, images, `[run]` and `[limits]` in force. Does not check who runs it: an approval proves that someone at the owner's account answered, not that it was the owner. Nothing stops an agent running under that account from typing the `yes` (`docs/formats.md`, section 9.1). |
-| `airlock check` | Built. Passes an export only if the ledger holds a run that produced it and that follows from an unused approval; the binding holds only while the ledger and configuration paths are fixed outside the agent's reach and the agent cannot run `approve`. Releases nothing. |
+| `airlock approve` | Built. Shows what it is about to approve, refuses unless it matches the binding hash `shape` showed, asks for `yes`, then records the approval of a shape, for one commit (as typed, not verified), under the settings, images, `[run]` and `[limits]` in force, and marks what changed since the last approval. `runs_per_day` is recorded, not enforced. Does not check who runs it: an approval proves that someone at the owner's account answered, not that it was the owner. Nothing stops an agent running under that account from typing the `yes` (`docs/formats.md`, section 9.1). |
+| `airlock check` | Built. Passes an export only if the ledger holds a run that produced it and that follows from an unused approval; the binding holds only while the ledger path is fixed outside the agent's reach and the agent cannot run `approve`. Releases nothing. |
 | `airlock pins` | Creates the owner's pins file from a draft. It holds the SHA-256 of the distribution image and of the kit's wheel, outside every project, where only an administrator (Windows) or root (Linux) may write. `install`, `provision`, `doctor` and `selftest` read pins nowhere else. They refuse a file that another account could have written: they check its owner and who may write it and its folders, not only where it lies. A dry run unless `--apply`; never overwrites. Run by a person, as administrator. Format and rules are in `docs/formats.md`, section 1.1. |
+| `airlock settings` | Creates the owner's settings file from a draft, or changes it on an installed host: the disclosure rules, approved images, host names and the maximums for projects. Shows old and new values, asks for a typed confirmation, records the change in the ledger. A dry run unless `--apply`. Run by a person, as administrator. Format, rules and migration: `docs/formats.md`, sections 1.2 to 1.4. |
 | `airlock install` | Windows. Creates the two WSL instances from a pinned image, then runs the Linux half inside the runner instance. A dry run unless `--apply`; never removes or overwrites anything; safe to run twice. Run by a person, not by an agent. Guide: `docs/install-windows.md`. |
 | `airlock provision` | Linux. The Linux half on a plain Linux machine: the runner user, rootless Podman with cgroup delegation, a capped output area, the kit from a pinned wheel. Same rules as `install`. Guide: `docs/install-linux.md`. |
 | `airlock selftest` | Checks the installation with invented marker data, one named check at a time; the runner part runs on the runner host. Run by a person. What it proves and what it does not: `docs/install-windows.md`, section 9. |
@@ -125,8 +126,8 @@ folder of the shapes are fixed, and a shape is named by its hash.
 
 ## What a project brings
 
-The kit knows nothing about a particular project. A project supplies a configuration file (entry
-command, rule values, fixed lists such as the steps of its pipeline), the definition of its image
+The kit knows nothing about a particular project. A project supplies a settings file (entry
+command, limits within the owner's maximums, the steps of its pipeline), the definition of its image
 with pinned packages, and its stand-in data.
 
 ## Licence

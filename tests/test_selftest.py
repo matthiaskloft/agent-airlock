@@ -122,7 +122,7 @@ def test_planted_export_without_the_secret_is_not_run(tmp_path: Path) -> None:
 
 def test_a_check_that_accepts_everything_fails(tmp_path: Path) -> None:
     def lenient(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
-        if argv[:2] == (linux.LAUNCHER, "check"):
+        if argv[0] == linux.LAUNCHER and argv[3] == "check":
             return ok(b"matches approval 1 (shape x); all rules passed\n")
         return None
 
@@ -1114,7 +1114,7 @@ def test_the_secret_in_ledger_verify_output_fails(tmp_path: Path) -> None:
     """Codex, round 9: ledger-verify runs before the secret is searched, so its output counts."""
 
     def leaky(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
-        if argv[:2] == (linux.LAUNCHER, "ledger-verify"):
+        if argv[0] == linux.LAUNCHER and argv[3] == "ledger-verify":
             return CommandResult(0, b"ok\n", b"debug: " + SECRET.encode() + b"\n")
         return None
 

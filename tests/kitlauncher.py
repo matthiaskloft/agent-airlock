@@ -1,7 +1,7 @@
 """The installed launcher, simulated: `/usr/local/bin/airlock <command> ...` runs the kit's real
-command line (`cli.main`) in this process with a fixed configuration file, as the launcher runs
-it with `--config /etc/airlock/airlock.toml`. Standard input goes to the command (approve's
-typed yes). Invented data only."""
+command line (`cli.main`) in this process. The caller names the project's file, as with the real
+launcher; tests/settingsfiles.py stands in for the trusted place of the owner's. Standard
+input goes to the command (approve's typed yes). Invented data only."""
 
 from __future__ import annotations
 
@@ -11,8 +11,11 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
+import settingsfiles
+
 from agent_airlock import cli
-from agent_airlock.config import Config, load_config
+from agent_airlock.config import Config
 from agent_airlock.hosts import linux
 from agent_airlock.hosts.windows import CommandResult
 
@@ -48,16 +51,14 @@ digests = ["{DIGEST}"]
 
 
 def write_config(folder: Path, text: str = CONFIG_TEXT) -> tuple[Path, Config]:
-    path = folder / "airlock.toml"
-    path.write_text(text, encoding="utf-8", newline="\n")
-    return path, load_config(path)
+    return settingsfiles.write(folder, text), settingsfiles.effective(text)
 
 
 @dataclass
 class Launcher:
     """Answers commands whose first word is the launcher's path."""
 
-    config_path: Path
+    project: Path  # beside it lies the owner's settings file the kit reads
     calls: int = 0
 
     def responder(self, argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
@@ -68,9 +69,14 @@ class Launcher:
         old_stdin = sys.stdin
         sys.stdin = io.StringIO((stdin or b"").decode("utf-8"))
         try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with (
+                pytest.MonkeyPatch.context() as patch,
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                settingsfiles.trust(patch, self.project.parent)
                 try:
-                    code = cli.main(["--config", str(self.config_path), *argv[1:]])
+                    code = cli.main(argv[1:])
                 except SystemExit as exc:  # argparse
                     code = int(exc.code or 0)
         finally:
