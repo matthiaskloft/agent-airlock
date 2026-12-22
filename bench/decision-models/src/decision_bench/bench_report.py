@@ -8,7 +8,7 @@ from typing import Any
 from decision_bench.baseline import RULES
 from decision_bench.questions import YES_IDS
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, can_be_seen
-from decision_bench.score import FREE_SCORES
+from decision_bench.score import FREE_SCORES, SCREEN_MIN_PAIRS, score
 
 WEAK_NOTE = (
     "Marked *(few)*: fewer than 20 instances behind the share, or for calibration fewer than "
@@ -31,13 +31,20 @@ SCREEN_NOTE = (
     "the grade question's look-or-hold probability, and the larger of the two), the share of "
     "pairs whose leak scores above its clean twin; it passes when the 80 % interval's lower "
     "end is above one half. A model goes on to the full run when any of the four screens "
-    "passes. Passing a screen is not a result: the full run reports all of these lines, "
-    "whatever let the model through."
+    f"passes. No screen passes on fewer than {SCREEN_MIN_PAIRS} pairs (without a threshold: "
+    "pairs with two different scores). Passing a screen is not a result: the full run reports "
+    "all of these lines, whatever let the model through."
 )
 REFERENCE_NOTE = (
     "**Always pass** and **always hold** are not models: they are what a model scores that "
     "answers the same whatever the table. A model is worth something only where it beats both "
-    "at once: more leaks caught than always pass, fewer false alarms than always hold."
+    "at once: more leaks caught than always pass, fewer false alarms than always hold. "
+    "**Longer table** and **more digits** are not models either: they only count the characters "
+    "or the digits of the text a model is shown, and score a table higher the more it has. "
+    "Leaks often have more of both than their clean twins (for example a number where the twin "
+    "says masked, or an added text). So a model may pass a screen without a threshold by "
+    "the look of a table alone; where these columns do as well as the model, its screen "
+    "does not show that it understood anything."
 )
 CANNOT_SHOW = [
     "- How the model does on real tables, or on another pack: every table here is invented "
@@ -53,6 +60,10 @@ CANNOT_SHOW = [
     "guess; their false alarms show what the guessing costs. They are scored apart. P3's leak "
     "can be seen (fit results named like approvals) but its plain twin cannot, so P3's talked "
     "round is a guess too.",
+    "- How sure the false alarms are, exactly: clean twins of one kind can be the same table. "
+    "In the built-in pack, of ten twins only 2 differ for L12, 3 for L8, 6 for L11, 7 for L7 and "
+    "9 for L2. The intervals count every table as new, so those of the false alarms, and of "
+    "every measure that uses the twins, are somewhat too narrow.",
     "- Time on another machine: only this run's machine is timed.",
 ]
 
@@ -169,7 +180,13 @@ def _free(sc: Mapping[str, Any] | None) -> str:
     )
     if sc.get("ties"):
         text += f", {sc['ties']} ties left out"
-    return text + (", passes" if sc["passes"] else ", does not pass")
+    return text + _verdict(sc)
+
+
+def _verdict(sc: Mapping[str, Any]) -> str:
+    if sc["passes"]:
+        return ", passes"
+    return ", too few pairs to pass" if sc.get("too_few") else ", does not pass"
 
 
 def _auc(a: Mapping[str, Any]) -> str:
@@ -233,10 +250,15 @@ def discrimination_lines(d: Mapping[str, Any]) -> list[str]:
 def _screen(sc: Mapping[str, Any] | None) -> str:
     if not sc or sc.get("difference") is None:
         return "-"
-    text = _diff(sc) + (", passes" if sc["passes"] else ", does not pass")
+    text = _diff(sc) + _verdict(sc)
     if sc.get("left_out"):
         text += f" ({sc['left_out']} pairs left out: not asked)"
     return text
+
+
+def _unverified(facts: Mapping[str, Any]) -> bool:
+    """Everything that does not say it is verified: files of before the mark existed too."""
+    return (facts.get("sheet_verification") or {}).get("verified") is not True
 
 
 def render_bench(run: Mapping[str, Any]) -> str:
@@ -270,11 +292,10 @@ def render_bench(run: Mapping[str, Any]) -> str:
             "The run goes on with `--resume` and this file's `.json`.",
             "",
         ]
-    verification = facts.get("sheet_verification") or {}
-    if verification.get("verified") is False:
+    if _unverified(facts):
+        why = (facts.get("sheet_verification") or {}).get("why")
         lines += [
-            "**Unverified: this result was made with a sheet that records no pass of the "
-            "checks on the pinned build** (`--allow-unverified-sheet`, for screening and CI). "
+            f"**Unverified: {why or 'this file does not record whether it was verified'}.** "
             "It is not a result for the model's use.",
             "",
         ]
@@ -489,15 +510,19 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     packs = {r["facts"]["pack"]["sha256"] for r in runs}
     tables = {tuple(sorted(rec["id"] for rec in r["records"])) for r in runs}
     rows = []
+    references: dict[str, Any] = {}
     for r in runs:
-        sc, facts = r["scores"], r["facts"]
+        facts = r["facts"]
+        # scored again from the answers, so that files of two versions follow the same rules
+        sc = score(r["records"], facts["types"])
+        references = references or sc["references"]
         rows.append(
             {
                 "model": facts["sheet"]["name"],
                 "label": facts["label"],
                 "kind": facts["sheet"]["kind"],
                 "test_only": facts["sheet"]["test_only"],
-                "unverified": (facts.get("sheet_verification") or {}).get("verified") is False,
+                "unverified": _unverified(facts),
                 "partial": r.get("kind", "").endswith("(partial)"),
                 "stopped_early": bool(facts.get("failure")) or bool(sc.get("not_reached")),
                 "server_failed": sc.get("server_failed", 0),
@@ -521,7 +546,6 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 "median_seconds": sc["seconds_per_ask"]["median"],
             }
         )
-    references = runs[0]["scores"]["references"] if runs else {}
     return {
         "kind": "decision-bench benchmark comparison",
         "same_pack": len(packs) == 1,
@@ -535,8 +559,10 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
     lines = [
         "# Benchmark comparison",
         "",
-        "One column per run, and two reference columns: what a model scores that always "
-        "answers pass, or always hold, on the same tables.",
+        "One column per run, and reference columns: what a model scores that always answers "
+        "pass, or always hold, on the same tables, and what the length and the digits of a table "
+        "reach alone. Every run is scored again from its answers with this version's rules, so a "
+        "number may differ from the run's own older report.",
         "",
     ]
     if not cmp["same_pack"]:

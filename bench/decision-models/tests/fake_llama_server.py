@@ -24,6 +24,7 @@ deterministic numbers. Environment switches simulate faults:
   FAKE_DUPLICATE_KEY=1  /v1/systemone names one probability key twice in its JSON text
   FAKE_DIE_AFTER=n      the process exits at the (n+1)-th request for answers, without replying
   FAKE_ERROR_AT=a,b     the a-th, b-th ... request for answers gets an HTTP 500 (server lives)
+  FAKE_BAD_TOKENIZE=1   /tokenize answers without a list of tokens
   FAKE_PLACEMENT=x      what the clean stop reports as memory breakdown: "processor" (default,
                         main memory only), "chip" (most weights on a device, some in main
                         memory), "none" (no breakdown written), "plan-only" (only the startup
@@ -199,6 +200,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(500, {"error": {"message": "busy"}})
                 return
         if self.path == "/tokenize":
+            if os.environ.get("FAKE_BAD_TOKENIZE"):
+                self.reply(200, {"tokens": "none"})
+                return
             self.reply(200, {"tokens": self.model.tokenize(body["content"])})
         elif self.path == "/apply-template":
             content = body["messages"][-1]["content"]

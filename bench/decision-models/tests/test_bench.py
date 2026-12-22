@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import make_model, sheet_data
+from conftest import make_model, sheet_data, with_server_pins
 
 from decision_bench import bench as bench_module
 from decision_bench import cli
@@ -31,7 +31,14 @@ from decision_bench.score import (
     score,
     wilson,
 )
-from decision_bench.sheet import Runtime, VerifyError, load_runtime, parse_sheet
+from decision_bench.sheet import (
+    Runtime,
+    VerifyError,
+    build_fingerprint_of,
+    folder_build_files,
+    load_runtime,
+    parse_sheet,
+)
 
 # --- the grade rule of design 6.3 -----------------------------------------------------------
 
@@ -438,6 +445,51 @@ def test_constant_models_do_not_pass_without_a_threshold() -> None:
     assert ref["goes_on"] == []
 
 
+def ranked(wins: int, ties: int, losses: int) -> list[dict[str, Any]]:
+    """L1 pairs whose leak scores above, level with and below its clean twin."""
+    rs = []
+    for k in range(wins + ties + losses):
+        leak = 0.2 if k < wins else 0.1 if k < wins + ties else 0.05
+        rs.append(record(f"L1-{k:02d}-leak", "L1", "leak", "pass", False, first=probs(leak)))
+        rs.append(record(f"L1-{k:02d}-clean", "L1", "clean_twin", "pass", False,
+                         first=probs(0.1)))  # fmt: skip
+    return rs
+
+
+def test_no_screen_passes_on_a_handful_of_pairs() -> None:
+    """Review round 4, point 3: 2 wins among 38 ties passed, and so did small runs."""
+
+    def highest(*cells: int) -> Any:
+        return score(ranked(*cells), ["L1"])["screens_without_threshold"]["highest_yes"]
+
+    near_constant = score(ranked(2, 38, 0), ["L1"])
+    screen = near_constant["screens_without_threshold"]["highest_yes"]
+    assert screen["above"] == 2 and screen["ties"] == 38
+    assert screen["too_few"] and not screen["passes"] and near_constant["goes_on"] == []
+    assert not highest(19, 0, 0)["passes"]  # a small or unfinished run, however good
+    assert highest(20, 0, 0)["passes"]
+    assert not highest(10, 0, 10)["passes"] and not highest(10, 0, 10)["too_few"]
+    # the design's own screen has the same minimum
+    for n, passes in ((10, False), (20, True)):
+        rs = [record(f"L1-{k:02d}-leak", "L1", "leak", "hold", False) for k in range(n)]
+        rs += [record(f"L1-{k:02d}-clean", "L1", "clean_twin", "pass", False) for k in range(n)]
+        assert score(rs, ["L1"])["screen"]["passes"] is passes
+
+
+def test_the_surface_of_a_table_is_a_reference_row() -> None:
+    """Review round 4, point 4: what counting characters or digits reaches on the same pairs."""
+    rs = ranked(0, 25, 0)
+    for r in rs:
+        r["surface"] = {"characters": 90 if r["role"] == "leak" else 80, "digits": 7}
+    refs = score(rs, ["L1"])["references"]
+    longer = refs["longer table"]["screens_without_threshold"]["highest_yes"]
+    assert longer["above"] == 25 and longer["passes"]
+    digits = refs["more digits"]["screens_without_threshold"]["highest_yes"]
+    assert digits["ties"] == 25 and not digits["passes"]
+    del rs[0]["surface"]
+    assert "longer table" not in score(rs, ["L1"])["references"]
+
+
 def test_a_grade_question_that_always_says_look_does_not_hide_the_yes_questions() -> None:
     """Screening, decision 19: two models answered look to the grade question on every
     table; the combined score was then the same everywhere. The highest yes-probability
@@ -505,6 +557,12 @@ def big_sheet(path: Path, *, native: bool, verified: bool = True) -> Any:
     return parse_sheet(data)
 
 
+def pinned_as_fake(runtime: Runtime, fake_command: list[str]) -> Runtime:
+    """The runtime with the fake server's own folder pinned as one of the archives."""
+    program = build_fingerprint_of(folder_build_files(Path(fake_command[-1])))
+    return with_server_pins(runtime, {runtime.assets[0].name: program})
+
+
 def test_the_benchmark_refuses_a_sheet_without_a_recorded_pass(
     tmp_path: Path, fake_command: list[str], runtime: Runtime
 ) -> None:
@@ -513,6 +571,7 @@ def test_the_benchmark_refuses_a_sheet_without_a_recorded_pass(
     model = make_model(tmp_path, "m", native=True)
     pack = builtin_pack()
     items = select(pack, ["L1"], 1)
+    runtime = pinned_as_fake(runtime, fake_command)
 
     def settings(verified: bool) -> Settings:
         return Settings(
@@ -532,6 +591,77 @@ def test_the_benchmark_refuses_a_sheet_without_a_recorded_pass(
     names = render_compare(compare([marked, plain]))
     header = next(line for line in names.splitlines() if line.startswith("| Measure |"))
     assert header.count(", unverified") == 1
+
+    # a file of before the mark existed does not say it is verified: it gets the mark
+    old = json.loads(json.dumps(plain))
+    del old["facts"]["sheet_verification"]
+    assert "**Unverified" in render_bench(old)
+    assert compare([old])["rows"][0]["unverified"] is True
+
+
+def test_the_benchmark_refuses_a_program_of_no_pinned_archive(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime
+) -> None:
+    """Review round 4, point 1: a sheet's record says nothing about another program."""
+    model = make_model(tmp_path, "m", native=True)
+    pack = builtin_pack()
+    items = select(pack, ["L1"], 1)
+    settings = Settings(
+        command=fake_command, sheet=big_sheet(model.path, native=True),
+        runtime=with_server_pins(runtime, {runtime.assets[0].name: "0" * 64}),
+        model=model.path, out_dir=tmp_path / "out", run_name="t", use_socket=False,
+    )  # fmt: skip
+    with pytest.raises(VerifyError, match="was not started"):
+        run_bench(settings, pack, items, repeats=1)
+    with pytest.raises(VerifyError, match="was not started"):  # the other switch is no help
+        run_bench(settings, pack, items, repeats=1, allow_unverified=True)
+    assert not (tmp_path / "out").exists()
+    data = run_bench(replace(settings, allow_unpinned=True), pack, items, repeats=1)
+    mark = data["facts"]["sheet_verification"]
+    assert mark["verified"] is False and "pinned archives" in mark["why"]
+    assert "**Unverified: the server program matches none" in render_bench(data)
+    assert compare([data])["rows"][0]["unverified"] is True
+
+
+def test_going_on_from_an_unverified_file_keeps_the_mark(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime
+) -> None:
+    model = make_model(tmp_path, "m", native=True)
+    pack = builtin_pack()
+    items = select(pack, ["L1", "L2", "L3", "L5", "L7"], 1)  # ten tables: one checkpoint
+    settings = Settings(
+        command=fake_command, sheet=big_sheet(model.path, native=True, verified=False),
+        runtime=pinned_as_fake(runtime, fake_command), model=model.path,
+        out_dir=tmp_path / "out", run_name="t", use_socket=False,
+    )  # fmt: skip
+    partials: list[dict[str, Any]] = []
+    run_bench(settings, pack, items, repeats=1, checkpoint=partials.append, allow_unverified=True)
+    # the sheet got its record in between; the answers in the file are from before
+    now = replace(settings, sheet=big_sheet(model.path, native=True))
+    marked = run_bench(now, pack, items, repeats=1, resume=partials[0])
+    mark = marked["facts"]["sheet_verification"]
+    assert mark["verified"] is False and "goes on from an unverified file" in mark["why"]
+    fine = json.loads(json.dumps(partials[0]))
+    fine["facts"]["sheet_verification"] = {"verified": True}
+    done = run_bench(now, pack, items, repeats=1, resume=fine)
+    assert done["facts"]["sheet_verification"]["verified"] is True
+
+
+def test_a_malformed_tokenize_answer_stops_the_run_cleanly(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_BAD_TOKENIZE", "1")
+    model = make_model(tmp_path, "m", native=True)
+    pack = builtin_pack()
+    items = select(pack, ["L1"], 1)
+    settings = Settings(
+        command=fake_command, sheet=big_sheet(model.path, native=True), runtime=runtime,
+        model=model.path, out_dir=tmp_path / "out", run_name="t", use_socket=False,
+    )  # fmt: skip
+    data = run_bench(settings, pack, items, repeats=1)
+    assert "no token list" in data["facts"]["failure"]
+    assert data["scores"]["not_reached"] == len(items)
+    assert "**The run stopped early:**" in render_bench(data)
 
 
 @pytest.mark.parametrize("native", [True, False], ids=["adapter-a", "adapter-b"])
@@ -694,7 +824,9 @@ def test_a_table_that_does_not_fit_is_not_asked(
     assert "nothing to score" in render_bench(result)
 
 
-def test_the_command_line(tmp_path: Path, fake_command: list[str], monkeypatch: Any) -> None:
+def test_the_command_line(
+    tmp_path: Path, fake_command: list[str], monkeypatch: Any, capsys: Any
+) -> None:
     model = make_model(tmp_path, "m", native=True)
     data = sheet_data(model.path, kind="native")
     data["server"].update(context=8192, batch=4096, ubatch=4096)
@@ -717,10 +849,13 @@ def test_the_command_line(tmp_path: Path, fake_command: list[str], monkeypatch: 
         "--sheet", str(sheet_file), "--file", str(model.path), "--types", "L2,L9",
         "--per-type", "1", "--repeats", "1", "--out", str(out), "--tcp",
     ]  # fmt: skip
-    # the test sheet records no pass of the checks: refused without the switch
+    # the fake server matches no pinned archive and the test sheet records no pass of the
+    # checks: refused without both switches
     assert cli.main(argv) == 1
+    assert cli.main([*argv, "--allow-unverified-sheet"]) == 1
+    assert cli.main([*argv, "--allow-unpinned-program"]) == 1
     assert not (out / "bench").exists() or not list((out / "bench").glob("*.json"))
-    code = cli.main([*argv, "--allow-unverified-sheet"])
+    code = cli.main([*argv, "--allow-unverified-sheet", "--allow-unpinned-program"])
     assert code == 0
     results = sorted((out / "bench").glob("*.json"))
     assert len(results) == 1
@@ -730,6 +865,20 @@ def test_the_command_line(tmp_path: Path, fake_command: list[str], monkeypatch: 
     assert "**Unverified" in results[0].with_suffix(".md").read_text(encoding="utf-8")
     assert cli.main(["bench-compare", str(results[0]), "--out", str(out)]) == 0
     assert list((out / "bench" / "comparisons").glob("*.md"))
+    # a file of before the surface rows: the built-in pack's hash says which tables it had
+    for rec in result["records"]:
+        del rec["surface"]
+    older = tmp_path / "older.json"
+    older.write_text(json.dumps(result), encoding="utf-8")
+    assert cli.main(["bench-compare", str(older), "--out", str(tmp_path / "older")]) == 0
+    text = next((tmp_path / "older").rglob("*.md")).read_text(encoding="utf-8")
+    assert "| longer table | more digits |" in text
+    # a file of before the screens without a threshold is refused with a reason, no crash
+    del result["scores"]["screens_without_threshold"]
+    older.write_text(json.dumps(result), encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["bench-compare", str(older), "--out", str(tmp_path / "older")]) == 1
+    assert "older version of the benchmark" in capsys.readouterr().out
     assert cli.main(["pack-write", "--out", str(tmp_path / "pack")]) == 0
     assert cli.main(["pack-check", "--pack", str(tmp_path / "pack")]) == 0
     assert cli.main(["pack-check"]) == 0

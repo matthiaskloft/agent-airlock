@@ -277,7 +277,12 @@ without any folder). The tool checks the file against its sheet first and refuse
 `[verified_with]` records no pass of every check on the pinned build (step 6 above). For
 screening, and on CI, add `--allow-unverified-sheet`: the run goes ahead, and the report, the
 result file (`sheet_verification` in its facts) and the comparison mark it **unverified**. Such a
-result is not a result for the model's use. The screening command below has the switch,
+result is not a result for the model's use. The server program must also come from a pinned
+archive, as for the checks; `--allow-unpinned-program` starts another one, and that marks the
+result unverified too. So does going on from an unverified partial file, and a result file that
+does not say whether it was verified (one of an older version) counts as unverified.
+`bench-compare` refuses result files from before the screens without a threshold. The screening
+command below has the first switch,
 because several of the small models' sheets record no pass.
 To try only some kinds of leak, or fewer tables, add for example `--types L1,L6,P1` or
 `--per-type 3`; `--per-type` draws that many groups of each kind at random, and
@@ -371,12 +376,24 @@ So run in two stages:
 
    Each **passes** when the leak scores higher than its twin in clearly more than half of the
    pairs (the low end of the 80 % range above one half; pairs with equal scores are left
-   out). Alone, each lets a useless model through about 8 % of the time; one that ranks the
-   leak first in 60 % of the pairs 44 %, in 70 % 88 %, in 80 % 100 %.
+   out). Alone, each lets a model that answers at random through about 8 % of the time; one
+   that ranks the leak first in 60 % of the pairs 44 %, in 70 % 88 %, in 80 % 100 %.
+
+   **No screen passes on fewer than 20 pairs**, the design's screen included; without a
+   threshold only pairs with two different scores count. So a small run (`--per-type 1`), a
+   run that has just started, or a model that gives almost every table the same score cannot
+   go on by a handful of pairs. (Counting equal scores as half a win would stop the last, but
+   not a small run that wins 4 of 4.)
 
    **Which models go on.** A model goes on to the full run when **any** of the four screens
-   passes (the design's screen or one of the three). A useless model then gets through 16 to
-   19 % of the time (simulated, 400 runs each). That is on purpose: a screen only decides
+   passes (the design's screen or one of the three). A useless model then gets through more
+   often than by one screen alone (simulated, 1500 to 2000 runs each):
+   - about 18 to 20 % of the time if its answers are pure noise;
+   - about 20 to 40 % if it leans one way or the other by the kind of table, for reasons that
+     have nothing to do with leaks. The stronger the leaning, the more often: the four pairs
+     of a kind then fall the same way together. Real models are likely to be of this sort.
+
+   That is on purpose: a screen only decides
    which models get the laptop's time, so a lenient screen costs time and flatters no model.
    **Passing a screen is not a result.** The report says which screens a model passed, and
    the full run reports all of these lines, whatever let the model through. The three scores
@@ -387,6 +404,15 @@ So run in two stages:
      twins, and the spread of the probabilities on both. These are descriptive only and
      decide nothing: the question that did best in one run would flatter every model;
    - leaks caught and false alarms with the look threshold at 0.3, 0.5, 0.7 and 0.9.
+
+   **The look of a table gives some leaks away.** In the screening tables of group seed 1,
+   the leak has more digits than its clean twin in 23 of the 27 pairs that differ in it, and
+   the longer text in 21 of 30. Part of that is the leak itself (a small count shown where the
+   twin says masked), part is only how the pair was made. A program that counts digits and
+   understands nothing passes the screens without a threshold. So the report has two more
+   reference columns, **longer table** and **more digits**, with what such a counter reaches
+   on the same pairs. A model whose screen is no better than theirs has not shown that it
+   understood anything. The columns do not show that a model *does* count digits.
 
    **What the screen cannot show.** It cannot tell a model good at a few kinds from one good
    at all: a model perfect on two kinds and tossing a coin on the other eight passes 68 % of
@@ -400,8 +426,8 @@ So run in two stages:
    (`--repeats 1`, half the time); "same grade" then needs a separate small run with
    `--per-type 2 --repeats 2`.
 
-   With 80 leaks and 80 clean twins of the kinds that can be seen, each share is known to
-   within about 10 points (64 of 80 is 70 to 87 %); with the 60 of the guess kinds, about
+   With 100 leaks and 100 clean twins of the kinds that can be seen, each share is known to
+   within about 8 points (80 of 100 is 71 to 87 %); with the 60 of the guess kinds, about
    12 points. Per kind of leak (10 tables) it stays about 25 points: the report marks those
    *(few)*.
 
@@ -753,6 +779,13 @@ job named. Real model runs belong on the laptop, not on CI.
   - rare combination: "a row whose values are shown", and "a masked cell shows no value";
   - outlier: "one unit, or one small, identifiable group of units" (an extreme school mean
     points to one school, a group of pupils).
+- Benchmark: clean twins of one kind can be the same table. Of the ten twins of a kind in the
+  built-in pack, only 2 differ for L12, 3 for L8, 6 for L11, 7 for L7 and 9 for L2; all ten
+  differ for the other kinds. The ranges count every table as new, so those of the false
+  alarms, and of the measures that use the twins, are somewhat too narrow.
+- Benchmark: the clean twins of L10 and P3 spell true scores of four invented pupils (one each).
+  Random scores in the same range would be cleaner; that changes the pack, so it waits for the
+  next pack version.
 - Benchmark: an ordinary model's answer whose letters got less than half the probability is
   a failed request (it counts against the model), not renormalised.
 

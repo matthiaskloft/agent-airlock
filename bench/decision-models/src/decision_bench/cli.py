@@ -11,6 +11,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from decision_bench import bench_report, gguf, report, variants
 from decision_bench import pack as packs
@@ -27,6 +28,7 @@ from decision_bench.checks import (
 from decision_bench.compare import CompareError, compare_runs
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, TYPES
 from decision_bench.scenario.study import SEED
+from decision_bench.score import surface
 from decision_bench.separation import best_signs, separating
 from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import (
@@ -441,6 +443,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         label=args.label,
         run_name=stem,
         use_socket=False if args.tcp else None,
+        allow_unpinned=args.allow_unpinned_program,
     )
     _say(
         f"Benchmark of {sheet.name}: {len(items)} tables from {pack.name}, each asked "
@@ -468,9 +471,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
             allow_unverified=args.allow_unverified_sheet,
         )
     except VerifyError as err:
+        hint = "; for screening, --allow-unverified-sheet runs it"
         _say(
-            f"REFUSED ({err.code}): {err}; for screening, --allow-unverified-sheet runs it "
-            "and marks the result unverified"
+            f"REFUSED ({err.code}): {err}{hint if err.code == 'not_verified' else ''}. A result "
+            "made with either switch is marked unverified"
         )
         return 1
     except ResumeError as err:
@@ -508,6 +512,20 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 3 if sc["failed"] or sc["too_long"] or sc["server_failed"] else 0
 
 
+def _add_surface(runs: list[dict[str, Any]]) -> None:
+    """Result files of before the surface reference rows do not say how long their tables were.
+    For the built-in pack that can be made up for: the same hash means the same tables."""
+    old = [r for r in runs if any("surface" not in rec for rec in r["records"])]
+    if not old:
+        return
+    pack = packs.builtin_pack()
+    tables = {i.id: i.table for i in packs.select(pack, None, None)}
+    for run in old:
+        if run["facts"]["pack"]["sha256"] == pack.sha256:
+            for rec in run["records"]:
+                rec["surface"] = surface(pack.state(tables[rec["id"]]))
+
+
 def cmd_bench_compare(args: argparse.Namespace) -> int:
     runs = []
     for path in args.runs:
@@ -519,7 +537,14 @@ def cmd_bench_compare(args: argparse.Namespace) -> int:
         if not isinstance(data, dict) or data.get("kind") != "decision-bench benchmark":
             _say(f"REFUSED: {path.name} is not a benchmark result")
             return 1
+        if "screens_without_threshold" not in data.get("scores", {}):
+            _say(
+                f"REFUSED: {path.name} was made by an older version of the benchmark, before the "
+                "screens without a threshold; run the model again to compare it"
+            )
+            return 1
         runs.append(data)
+    _add_surface(runs)
     cmp = bench_report.compare(runs)
     folder = args.out / "bench" / "comparisons"
     md, js = report.write(folder, run_stem("bench-compare"), bench_report.render_compare(cmp), cmp)
@@ -669,6 +694,11 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run a sheet that records no pass of the checks on the pinned build (screening, "
         "CI); the result is marked unverified",
+    )
+    b.add_argument(
+        "--allow-unpinned-program",
+        action="store_true",
+        help="start a program that matches no pinned archive; the result is marked unverified",
     )
     b.add_argument("--server", type=Path, required=True, help="the llama-server program")
     b.add_argument("--sheet", type=Path, required=True)

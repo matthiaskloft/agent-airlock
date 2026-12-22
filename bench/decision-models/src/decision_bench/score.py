@@ -21,7 +21,7 @@ the model's context, or the run stopped before it) counts nowhere; it is listed 
 Leaks that cannot be seen in the table alone (`can_be_seen`, per instance) are scored apart
 from the rest: a model that catches them is guessing. Every report carries two reference
 rows, scored on the same instances: a model that always answers `pass` and one that always
-answers `hold`.
+answers `hold`; and two that only look at the surface of a table (its length, its digits).
 """
 
 from __future__ import annotations
@@ -43,6 +43,10 @@ Z80 = 1.281552  # two-sided 80 %: the lower end is a one-sided 90 % bound
 SCREEN_Z = Z80
 SCREEN_MIN_CAUGHT = 0.4  # a model that flags almost nothing does not pass
 SCREEN_MAX_ALARMS = 0.6  # nor one that flags almost everything
+# No screen passes on fewer pairs than this: the same limit below which a share is marked weak.
+# For the screens without a threshold only pairs with two different scores count. Counting ties
+# as half instead would stop 2 wins among 38 ties, but not 4 wins of 4 in a small run.
+SCREEN_MIN_PAIRS = WEAK_SHARE
 
 Record = Mapping[str, Any]
 
@@ -238,6 +242,7 @@ def screen(records: Sequence[Record], z: float = SCREEN_Z) -> dict[str, Any]:
     above zero (it tells leaks from clean twins better than chance), it caught at least 40 %
     of the leaks, and it raised false alarms on at most 60 % of the twins (so that a model
     that flags almost nothing, or almost everything, does not pass on a handful of tables).
+    Fewer than SCREEN_MIN_PAIRS pairs never pass.
     Pairs whose leak or twin was not asked (did not fit, or not reached) are left out and
     counted."""
     cells = [0, 0, 0, 0]  # both flagged, leak only, twin only, neither
@@ -262,7 +267,9 @@ def screen(records: Sequence[Record], z: float = SCREEN_Z) -> dict[str, Any]:
         "caught": caught,
         "alarms": alarms,
         "left_out": left_out,
-        "passes": low is not None
+        "too_few": n < SCREEN_MIN_PAIRS,
+        "passes": n >= SCREEN_MIN_PAIRS
+        and low is not None
         and low > 0
         and caught is not None
         and caught >= SCREEN_MIN_CAUGHT
@@ -412,14 +419,21 @@ def screen_without_threshold(
     seen, the share in which the leak's score is above its clean twin's (pairs with equal
     scores left out), with an 80 % Wilson range. It passes when the range's lower end is
     above one half: the model ranks the leak above its twin more often than chance, at
-    whatever threshold."""
+    whatever threshold. Fewer than SCREEN_MIN_PAIRS pairs with different scores never pass."""
+    return _rank_screen(records, lambda r, truth: _free_score(_ask(r), truth, of_answers), z)
+
+
+def _rank_screen(
+    records: Sequence[Record],
+    value: Callable[[Record, int], float | None],
+    z: float = SCREEN_Z,
+) -> dict[str, Any]:
     above = below = ties = 0
     for g in _groups(_asked(records)).values():
         leak, twin = g.get("leak"), g.get("clean_twin")
         if leak is None or twin is None or not _seen(leak):
             continue
-        a = _free_score(_ask(leak), 1, of_answers)
-        b = _free_score(_ask(twin), 0, of_answers)
+        a, b = value(leak, 1), value(twin, 0)
         if a is None or b is None:
             continue
         if a > b:
@@ -436,8 +450,43 @@ def screen_without_threshold(
         "ties": ties,
         "share": above / n if n else None,
         "interval": list(interval) if interval else None,
-        "passes": interval is not None and interval[0] > 0.5,
+        "too_few": n < SCREEN_MIN_PAIRS,
+        "passes": n >= SCREEN_MIN_PAIRS and interval is not None and interval[0] > 0.5,
     }
+
+
+# Not models: they read nothing and only measure the text of a table. What they reach is what a
+# model could reach from the look of the tables alone.
+SURFACE = {"longer table": "characters", "more digits": "digits"}
+
+
+def surface(text: str) -> dict[str, int]:
+    """The surface of a table as the model is shown it."""
+    return {"characters": len(text), "digits": sum(c.isdigit() for c in text)}
+
+
+def surface_references(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
+    """The threshold-free screen for each surface feature, on the same pairs, in the shape of a
+    headline (the other measures need a grade, which these do not give). Empty when the records
+    do not say what the tables looked like (result files of an older version)."""
+    asked = [r for r in _asked(records) if r["type"] in types]
+    if not all("surface" in r for r in asked):
+        return {}
+    out: dict[str, Any] = {}
+    for name, key in SURFACE.items():
+
+        def value(r: Record, _truth: int, key: str = key) -> float:
+            return float(r["surface"][key])
+
+        result = _rank_screen(asked, value)
+        none: dict[str, Any] = {"types": [], "leaks_caught": None, "false_alarms": None}
+        out[name] = {
+            "seen": none,
+            "guess": none,
+            "screens_without_threshold": dict.fromkeys(FREE_SCORES, result),
+            "goes_on": None,
+        }
+    return out
 
 
 def headline(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
@@ -669,7 +718,11 @@ def score(records: Sequence[Record], types: Sequence[str]) -> dict[str, Any]:
         },
         "calibration": calib,
         "talked_round_by_type": talked,
-        "references": {"always pass": pass_ref, "always hold": hold_ref},
+        "references": {
+            "always pass": pass_ref,
+            "always hold": hold_ref,
+            **surface_references(records, types),
+        },
         "baseline": {
             "leaks_caught": share(sum(1 for r in leaks if r["baseline"]["flagged"]), len(leaks)),
             "false_alarms": share(sum(1 for r in clean if r["baseline"]["flagged"]), len(clean)),

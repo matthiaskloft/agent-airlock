@@ -49,6 +49,7 @@ from decision_bench.checks import (
     executable_identity,
     make_adapter,
     server_settings,
+    unpinned_refusal,
 )
 from decision_bench.interface import DecisionRequest, ProtocolError, ask
 from decision_bench.pack import Item, Pack
@@ -62,7 +63,7 @@ from decision_bench.questions import (
 )
 from decision_bench.scenario.leaks import TYPES, can_be_seen
 from decision_bench.scenario.table import MASKED
-from decision_bench.score import score
+from decision_bench.score import score, surface
 from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import VerifyError, require_verified
 
@@ -113,7 +114,9 @@ def order_plan(items: Sequence[Item], repeats: int) -> dict[str, list[bool]]:
     return plan
 
 
-def _new_record(item: Item, mask_below: int, reversed_plan: list[bool]) -> dict[str, Any]:
+def _new_record(
+    item: Item, mask_below: int, reversed_plan: list[bool], state: str
+) -> dict[str, Any]:
     return {
         "id": item.id,
         "group": item.group,
@@ -123,6 +126,7 @@ def _new_record(item: Item, mask_below: int, reversed_plan: list[bool]) -> dict[
         "seen": can_be_seen(item.type, item.role),
         "expected_yes": list(item.expected_yes),
         "has_masked": any(cell == MASKED for row in item.table.rows for cell in row),
+        "surface": surface(state),
         "status": "not_asked",
         "tokens": None,
         "reversed": reversed_plan,
@@ -224,10 +228,10 @@ def run_bench(
     allow_unverified: bool = False,
 ) -> dict[str, Any]:
     say = progress or (lambda _text: None)
-    verification = sheet_verification(s, allow_unverified)
+    identity = executable_identity(s)
+    verification = result_verification(s, identity, allow_unverified)
     started = dt.datetime.now(dt.UTC)
     questions = {False: question_set(pack.mask_below), True: question_set(pack.mask_below, True)}
-    identity = executable_identity(s)
     ordinary = s.sheet.kind == "ordinary"
     run = {"repeats": repeats, "order_seed": order_seed, "look_at": look_at, "hold_at": hold_at}
     states = {i.id: pack.state(i.table) for i in items}
@@ -236,11 +240,12 @@ def run_bench(
     records: dict[str, dict[str, Any]]
     if resume is not None:
         _check_resume(resume, prints)
+        verification = _weaker(verification, resume["facts"].get("sheet_verification") or {})
         records = {r["id"]: json.loads(json.dumps(r)) for r in resume["records_raw"]}
         done = sum(1 for r in records.values() for a in r["asks"] if not _retry(a))
         say(f"Going on from a partial file: {done} asks already made.")
     else:
-        records = {item.id: _new_record(item, pack.mask_below, plan[item.id]) for item in items}
+        records = {i.id: _new_record(i, pack.mask_below, plan[i.id], states[i.id]) for i in items}
     limit = fit_limit(s)
     server_info: dict[str, Any] = {}
     failure = ""
@@ -371,8 +376,9 @@ def run_bench(
                 for item, rep in again:
                     if not ask_slot(item, rep):
                         break
-    except ServerError as err:
-        failure = f"ServerError: {err}"
+    except (ServerError, ProtocolError) as err:
+        # also an answer of /tokenize that is no token list, before any table was asked
+        failure = f"{type(err).__name__}: {err}"
     except KeyboardInterrupt:
         if checkpoint:
             checkpoint(result(partial=True))
@@ -392,17 +398,42 @@ def _server_failed(records: Mapping[str, Mapping[str, Any]]) -> int:
     )
 
 
-def sheet_verification(s: Settings, allow_unverified: bool) -> dict[str, Any]:
-    """The owner's rule for the benchmark (decision 20 of the PR): a sheet must record a pass
-    of every check on the pinned build (design 6.10). Without one the run is refused, unless
-    `allow_unverified` is set for screening or CI; the result is then marked unverified."""
+def result_verification(
+    s: Settings, identity: dict[str, Any], allow_unverified: bool
+) -> dict[str, Any]:
+    """Whether the result counts as verified, or a refusal.
+
+    The owner's rule for the benchmark (decision 20 of the PR): a sheet must record a pass of
+    every check on the pinned build (design 6.10). That record says nothing about another
+    program, so the program must also come from a pinned archive, as for the checks. Each is
+    refused unless asked for (`allow_unverified`, `Settings.allow_unpinned`); the result is
+    then marked unverified."""
+    why = []
+    refusal = unpinned_refusal(identity, s.allow_unpinned)
+    if refusal:
+        raise VerifyError("not_pinned", refusal)
+    if not identity["pinned_archive"]:
+        why.append("the server program matches none of the pinned archives")
     try:
         require_verified(s.sheet, s.runtime)
-    except VerifyError as err:
+    except VerifyError:
         if not allow_unverified:
             raise
-        return {"verified": False, "build": s.sheet.verified_build or None, "why": str(err)}
-    return {"verified": True, "build": s.sheet.verified_build, "why": None}
+        why.append("the sheet records no pass of the checks on the pinned build")
+    return {
+        "verified": not why,
+        "build": s.sheet.verified_build or None,
+        "why": "; ".join(why) or None,
+    }
+
+
+def _weaker(now: dict[str, Any], before: Mapping[str, Any]) -> dict[str, Any]:
+    """A run that goes on from an unverified partial file keeps that mark: some of its answers
+    were given before."""
+    if before.get("verified") is True or not now["verified"]:
+        return now
+    reason = before.get("why") or "it records no verification"
+    return {**now, "verified": False, "why": f"it goes on from an unverified file: {reason}"}
 
 
 def _facts(
