@@ -777,6 +777,59 @@ def test_approve_says_none_only_when_nothing_changed(
     )
 
 
+def renamed(project: Path, name: str) -> None:
+    settingsfiles.write(project, CONFIG.replace('name = "example"', f'name = "{name}"'))
+
+
+def test_a_refused_approval_leaves_the_record_of_the_last_one(
+    project: Path, fixed: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only the name changes, so the ledger refuses a second unused approval; the approval after
+    that is still compared with the one that counts."""
+    assert approve_fixed(project) == cli.EXIT_OK
+    renamed(project, "other")
+    for _ in range(2):
+        capsys.readouterr()
+        assert approve_fixed(project) == cli.EXIT_REFUSED
+        out = capsys.readouterr().out
+        assert "duplicate_approval" in out
+        assert changes(out) == "changes since approval 1 (- then, + now):\n" + indented(
+            "- project example\n+ project other"
+        )
+
+
+def test_a_stop_before_the_record_is_kept_is_said(
+    project: Path,
+    fixed: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Approval 3 has the settings of approval 1 and another name; its record is never written.
+    That of approval 1 has the right hashes and must not be taken for it."""
+    from agent_airlock import zone
+
+    assert approve_fixed(project) == cli.EXIT_OK
+    binding.record_run(
+        fixed / "ledger.jsonl", effective(project), REAL.encode(), file="export.tsv",
+        commit=COMMIT, image=IMAGE, approval=1, by="runner",
+    )  # fmt: skip
+
+    def stop(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    renamed(project, "other")
+    with monkeypatch.context() as patch:
+        patch.setattr(zone, "keep", stop)
+        assert approve_fixed(project) == cli.EXIT_USAGE
+    assert ledger.verify(fixed / "ledger.jsonl")[-1].seq == 3
+    capsys.readouterr()
+    renamed(project, "example")
+    assert approve_fixed(project, "89" * 20) == cli.EXIT_OK
+    assert "the settings of approval 3 were not kept in readable form" in changes(
+        capsys.readouterr().out
+    )
+
+
 @pytest.mark.parametrize("damage", ["gone", "changed", "not_json", "planted_name"])
 def test_kept_settings_that_do_not_match_the_ledger_are_not_used(
     project: Path, fixed: Path, capsys: pytest.CaptureFixture[str], damage: str
@@ -805,12 +858,15 @@ def test_kept_settings_that_do_not_match_the_ledger_are_not_used(
     assert "pids" not in shown
 
 
-def test_nothing_is_approved_when_the_settings_cannot_be_kept(
+def test_an_approval_counts_when_the_settings_cannot_be_kept(
     project: Path, fixed: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (fixed / "approved_dir").rmdir()
-    assert approve_fixed(project) == cli.EXIT_USAGE
-    assert not (fixed / "ledger.jsonl").exists()
+    assert approve_fixed(project) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "note: the settings could not be kept in readable form" in out
+    assert out.endswith("\napproval 1\n")
+    assert len(ledger.verify(fixed / "ledger.jsonl")) == 1
 
 
 def keep(project: Path, data: bytes, monkeypatch: pytest.MonkeyPatch) -> int:

@@ -485,6 +485,66 @@ def test_a_change_killed_after_any_step_leaves_whole_files_and_is_named(
     assert doctor(machine, monkeypatch, capsys)["owner_settings_change_finished"] == "ok"
 
 
+@pytest.mark.parametrize("stop", ["", "ledger-verify", "settings-record", "mv", "commit"])
+def test_a_missing_windows_file_appears_only_with_the_change(
+    tmp_path: Path, monkeypatch: Patch, capsys: Out, stop: str
+) -> None:
+    """The runner host has a copy: if the change is refused there, no new file is left here."""
+    file = tmp_path / "ledger.jsonl"
+    machine = Machine(monkeypatch, "win32", None, OLD, fail_on=stop, ledger_file=file)
+    assert (settings(tmp_path, monkeypatch, NEW, "--apply") == 0) == (stop == "")
+    out = capsys.readouterr().out
+    assert "this machine has no such file, but the runner host has one" in out
+    assert "interrupted" not in out and "create" not in machine.log
+    assert machine.here == (None if stop else NEW)
+    assert ("discard" in machine.log) == (stop == "settings-record")
+    machine.fail_on = ""
+    assert settings(tmp_path, monkeypatch, NEW, "--apply") == 0
+    assert (machine.here, machine.runner) == (NEW, NEW)
+    assert [e.state for e in ledger.verify(file)] == ["begun", "done"]
+
+
+@BOTH
+@pytest.mark.parametrize(("step", "ended"), [("settings-record", "dropped"), ("mv", "done")])
+def test_an_open_change_is_closed_before_another_begins(
+    tmp_path: Path, monkeypatch: Patch, platform: str, step: str, ended: str
+) -> None:
+    file, third = tmp_path / "ledger.jsonl", NEW.replace(b"pids = 128", b"pids = 256")
+    assert third != NEW
+    machine = Machine(monkeypatch, platform, OLD, OLD, ledger_file=file)
+    machine.killed_after = step
+    assert settings(tmp_path, monkeypatch, NEW, "--apply") == 2
+    machine.killed_after = ""
+    assert settings(tmp_path, monkeypatch, third, "--apply") == 0
+    assert (machine.here, machine.runner) == (third, third)
+    between = pins.digest(NEW if ended == "done" else OLD)
+    assert [(e.state, e.previous, e.sha256) for e in ledger.verify(file)] == [
+        ("begun", pins.digest(OLD), pins.digest(NEW)),
+        (ended, pins.digest(OLD), pins.digest(NEW)),
+        ("begun", between, pins.digest(third)),
+        ("done", between, pins.digest(third)),
+    ]
+
+
+@BOTH
+def test_the_new_file_is_on_disk_before_the_rename_and_the_folder_before_done(
+    tmp_path: Path, monkeypatch: Patch, capsys: Out, platform: str
+) -> None:
+    machine = Machine(monkeypatch, platform, OLD, OLD)
+    assert settings(tmp_path, monkeypatch, NEW, "--apply") == 0
+    calls = [argv for argv, _ in machine.host.calls]
+    at = [next(i for i, argv in enumerate(calls) if word in argv)
+          for word in ("conv=fsync", "mv", "sync", "settings-close")]  # fmt: skip
+    assert at == sorted(at) and "dd" in calls[at[0]]
+    machine = Machine(monkeypatch, platform, OLD, OLD)
+    answer = machine.respond
+    machine.host.responders = [
+        lambda argv, stdin: fail(1) if "sync" in argv else answer(argv, stdin)  # type: ignore
+    ]
+    assert settings(tmp_path, monkeypatch, NEW, "--apply") == 2
+    assert "settings-close" not in machine.log
+
+
 def test_before_provisioning_the_file_is_replaced_without_a_ledger(
     tmp_path: Path, monkeypatch: Patch
 ) -> None:

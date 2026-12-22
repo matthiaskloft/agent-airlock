@@ -135,8 +135,10 @@ class OwnerSettings:
 @dataclass(frozen=True)
 class Config:                                   # the effective settings
     name: str; export: ExportRules; runs_per_day: int; run: RunSettings
-    image_digests: tuple[str, ...]; windows: WindowsHost
-    linux: LinuxHost = LinuxHost(); kit: str | None = None   # the name of a pins entry
+    image_digests: tuple[str, ...]; windows: WindowsHost | None   # None: no such table
+    linux: LinuxHost | None = None; kit: str | None = None   # kit: the name of a pins entry
+    def windows_host(self) -> WindowsHost: ...  # raises ConfigError without the table
+    def linux_host(self) -> LinuxHost: ...
 
 def parse_owner(text: str) -> OwnerSettings: ...                 # raises ConfigError
 def parse_config(text: str, owner: OwnerSettings) -> Config: ... # the project's file; likewise
@@ -396,13 +398,14 @@ installation there is no ledger, and nothing is recorded. On an installed host t
    entries (`hosts.kit`, `hosts.windows.image`). Those need a new installation.
 2. It shows every value that changes, old and new. Only `owner.toml`, typed, goes on.
 3. It verifies the ledger. On Windows it writes the new file beside the old one, where a window
-   that is not elevated fails.
+   that is not elevated fails. A Windows file that is missing while the runner host has one is
+   written the same way, so it appears only in step 5.
 4. It records in the ledger that the change is **`begun`** (purpose `settings`, section 6). This is
    refused unless the file in force there is the one that was shown.
 5. It replaces the runner host's copy in one step (a rename), then the Windows file in one step.
-   The new file has its owner and mode or access list before it takes the place.
+   The new file has its owner and mode or access list, and is on disk, before it takes the place.
 6. It records that the change is **`done`**. The runner host looks at the file in force there; the
-   caller does not say how the change ended.
+   caller does not say how the change ended. Its folder is written to disk first.
 
 **If it stops**, each file is one whole file, the old or the new, and the gate uses the runner
 host's:
@@ -415,7 +418,10 @@ host's:
 
 `begun` alone never says that a change took effect. Running the same command again finishes it and
 adds `done`, not a second `begun`. To give the change up after step 4, run the command with the
-settings now in force: the ledger then says `dropped`. A file with exactly the draft's bytes on both
+settings now in force: the ledger then says `dropped`. A different change may also follow at once: the
+open one is closed first, `done` or `dropped` by the file in force, and then the new one is begun.
+Only if someone has put a third file there by hand does the open entry stay `begun`: the kit cannot
+say how that change ended. A file with exactly the draft's bytes on both
 sides is kept, and only an open entry is closed, without a question.
 
 An approval binds values, not the moment. After a change of a bound value `check` refuses with
@@ -1174,7 +1180,9 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
   `entry` and `steps`; or `none`. The commit and the shape hash are compared with the ledger entry
   itself. The settings are compared with a readable copy that `approve` keeps when it uses the
   fixed ledger (section 9.1). The copy is used only if each part has the hash the ledger holds for
-  that approval; the name has no hash, so a name altered in the copy would not be noticed. Without
+  that approval, and if it names that approval (its number and time). It is written once the ledger has
+  accepted the approval, so a refused one never replaces it; if the kit stops in between, or the copy
+  cannot be written, the approval counts and the next one has no usable copy. The name has no hash, so a name altered in the copy would not be noticed. Without
   a usable copy the output says so and names the parts that differ by their hashes. It never says
   `none` for something it did not compare.
 - `record_run` is what the planned `airlock run` is to call once a run has ended. Nothing calls it

@@ -92,7 +92,7 @@ def replace_steps(target: Target, data: bytes) -> list[Step]:
         ),
         Step(
             "write the new owner settings there",
-            target.root("dd", f"of={new}", "status=none"),
+            target.root("dd", f"of={new}", "conv=fsync", "status=none"),  # on disk before the mv
             where,
             stdin=data,
             writes=new,
@@ -192,8 +192,11 @@ def change(
     out(f"new SHA-256 {pins.digest(data)}")
     if runner.data is None:
         out("no runner host has owner settings yet: nothing is recorded in a ledger")
+    elif here.data is None:
+        out("this machine has no such file, but the runner host has one: it is written here too")
     elif here.data != runner.data:
-        out("the runner host's copy differs from this file: an earlier change was interrupted")
+        out("the runner host's copy differs from this file: an earlier change was interrupted, or"
+            " one of them was changed by hand")  # fmt: skip
     if not apply:
         out("settings: dry run; nothing is changed. Add --apply to make the change.")
         return EXIT_OK
@@ -229,7 +232,9 @@ def _apply(
         from agent_airlock.hosts import windows_pins
     # On Windows the machine's own file and the runner's are two; on Linux they are one.
     windows_file = on_windows and here.data != data
-    created = here.data is None
+    # Without a copy in the runner host nothing can fail later: the file is created at once.
+    # Otherwise it is staged, also where this machine's file is missing.
+    created = here.data is None and runner.data is None
     if runner.data is not None:
         ready = host.run(list(target.as_user(linux.LAUNCHER, "ledger-verify", zone.LEDGER_PATH)))
         if ready.returncode != 0:
@@ -263,7 +268,7 @@ def _apply(
         done = run_steps(replace_steps(target, data), host, out)
         if done.code != EXIT_OK:
             out(done.message)
-            out(f"the ledger says begun, not done: the runner host was not changed; {AGAIN}")
+            out(f"the ledger says begun, not done; {AGAIN}")
             return EXIT_USAGE
     elif not on_windows:
         done = run_steps(
@@ -287,7 +292,12 @@ def _apply(
 
 
 def _close(host: Host, target: Target, by: str, out: Out) -> int:
-    """The last step: the runner host says in the ledger how the open change ended, if one is."""
+    """The last step: the runner host says in the ledger how the open change ended, if one is.
+    First its folder is written to disk, so that `done` never outlives the rename."""
+    synced = host.run(list(target.root("sync", pins.LINUX_DIR)))
+    if synced.returncode != EXIT_OK:
+        out(f"the runner host's folder could not be written to disk; {AGAIN}")
+        return EXIT_USAGE
     closed = host.run(list(target.as_user(linux.LAUNCHER, "settings-close", "--by", by)))
     _relay(closed, out)
     if closed.returncode != EXIT_OK:

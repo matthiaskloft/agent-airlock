@@ -582,9 +582,14 @@ def _parts(config: Config) -> dict[str, str]:
     }
 
 
+def _approval_id(entry: ledger.Entry) -> str:
+    return f"{entry.seq} {entry.time}"
+
+
 def _kept_parts(entry: ledger.Entry) -> dict[str, str] | None:
     """The settings of an earlier approval as kept beside the ledger, or None. They are used only
-    if each has the hash the ledger holds for that approval (the project's name has none)."""
+    if each has the hash the ledger holds for that approval (the project's name has none), and the
+    file names that very approval: another one may have the same settings and another name."""
     bound = binding.Binding("", entry.shape, entry.settings, entry.images, entry.run, entry.limits)
     try:
         path = Path(zone.approved_path(binding.binding_hash(bound)))
@@ -593,7 +598,9 @@ def _kept_parts(entry: ledger.Entry) -> dict[str, str] | None:
     except (zone.ZoneError, ReadError, ValueError, RecursionError):
         return None
     names = ("settings", "images", "run", "limits", "project")
-    if type(parts) is not dict or set(parts) != set(names):
+    if type(parts) is not dict or parts.pop("approval", None) != _approval_id(entry):
+        return None
+    if set(parts) != set(names):
         return None
     for name in names:
         value = parts[name]
@@ -748,20 +755,20 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     if not _confirmed():
         print("not approved: nothing was written")
         return EXIT_REFUSED
-    if kept:
-        # Before the entry, so that an approval in the ledger can always be compared with.
-        text = json.dumps(_parts(config), sort_keys=True, indent=1) + "\n"
-        try:
-            zone.keep(zone.approved_path(digest), text.encode("ascii"))
-        except zone.ZoneError as err:
-            return _place_refusal(err)
-        except OSError:
-            print("cannot keep the approved settings; nothing was approved", file=sys.stderr)
-            return EXIT_USAGE
     try:
         entry = binding.approve(args.ledger, config, approved, commit=args.commit, by=args.by)
     except ledger.LedgerError as err:
         return _ledger_refusal(err)
+    if kept:
+        # Only once the ledger has the approval: a refused one must not replace the record of an
+        # earlier one. After a stop in between, the next approval says that it cannot compare.
+        parts = {**_parts(config), "approval": _approval_id(entry)}
+        text = json.dumps(parts, sort_keys=True, indent=1) + "\n"
+        try:
+            zone.keep(zone.approved_path(digest), text.encode("ascii"))
+        except (zone.ZoneError, OSError):
+            print("note: the settings could not be kept in readable form; the approval counts, and"
+                  " the next one will name what differs by its hashes only")  # fmt: skip
     print(f"approval {entry.seq}")
     return EXIT_OK
 
@@ -835,7 +842,8 @@ def cmd_project_keep(_config: Config, _args: argparse.Namespace) -> int:
 def cmd_settings_record(args: argparse.Namespace) -> int:
     """Called by `airlock settings` on the runner host, as the runner user: record that a change
     is begun, before it is made. Refused unless the file in force is the one the owner was
-    shown. A change already open is not recorded twice."""
+    shown. A change already open is not recorded twice; another one still open is closed first, as
+    done or dropped, so that the ledger says of each whether it took effect."""
     state = owner.state()
     if state.data is None or pins_file.digest(state.data) != args.previous:
         print("refused: the owner settings in force are not the ones that were shown")
@@ -848,7 +856,24 @@ def cmd_settings_record(args: argparse.Namespace) -> int:
             return None
         return _change(args.sha256, args.size, args.previous), "begun"
 
-    return _record_change(entry, args.by)
+    def other(entries: Sequence[ledger.Entry]) -> tuple[ledger.Entry, str] | None:
+        begun = ledger.open_change(entries)
+        if begun is None or (begun.sha256, begun.previous) == (args.sha256, args.previous):
+            return None
+        ended = _ended(begun, args.previous)
+        if ended is None:  # the file was changed by hand since: the kit cannot say how it ended
+            print(f"entry {begun.seq} of the ledger stays open: another file is in force")
+            return None
+        return begun, ended
+
+    code = _record_change(other, args.by)
+    return code if code != EXIT_OK else _record_change(entry, args.by)
+
+
+def _ended(begun: ledger.Entry, now: str) -> str | None:
+    """How the open change ended, by the SHA-256 of the file in force; None: neither of its two
+    files is in force."""
+    return {begun.sha256: "done", begun.previous: "dropped"}.get(now)
 
 
 def cmd_settings_close(args: argparse.Namespace) -> int:
@@ -865,7 +890,7 @@ def cmd_settings_close(args: argparse.Namespace) -> int:
         if begun is None:
             print("no change of the owner settings is open in the ledger")
             return None
-        ended = {begun.sha256: "done", begun.previous: "dropped"}.get(now)
+        ended = _ended(begun, now)
         if ended is None:
             raise ledger.LedgerError("no_open_change")
         return begun, ended

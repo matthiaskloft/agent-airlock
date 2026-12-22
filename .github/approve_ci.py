@@ -349,6 +349,13 @@ def settings(m: Machine, draft: Path) -> None:
         fail("the ordinary account can write the replaced file")
     if apply(start, "owner.toml\n", "--apply")[0] != 0:
         fail("the owner could not change the settings back")
+    print("== this machine's file is gone: the same command writes it again")
+    Path(owner.state().path).unlink()
+    code, out = apply(start, "owner.toml\n", "--apply")
+    if code != 0 or "this machine has no such file" not in out or owner.state().data != start:
+        fail("the owner's file was not written again")
+    if m.write_as_ordinary(place) or doctor(m, "runner_owner_settings_are_installed") != "ok":
+        fail("the two copies are not as they were")
     code, out = m.kit("ledger-verify")
     if code != 0 or "6 entries; head " not in out:
         fail("the ledger does not hold both changes")
