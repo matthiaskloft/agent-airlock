@@ -24,72 +24,65 @@ General rules for every reader in this document:
   written). No content of a file a command reads ends a command in a traceback; every such case
   is 1 or 2 with a one-line message.
 
-## 1 Configuration: `airlock.toml`
+## 1 Settings: the owner's file and the project's
 
-Written by the project, read with `tomllib`. Unknown keys and tables are refused. A file above
-`MAX_CONFIG_BYTES` (64 KiB) is refused before it is parsed; a parse that fails in any way,
-including deep nesting (`RecursionError`) and an integer literal too long to convert
-(`ValueError`), is a `ConfigError`.
+The settings lie in two files, because an agent may edit the project's. Nothing written there can
+loosen a protection or send `approve` somewhere else.
+
+| Who sets it | What | Where |
+|---|---|---|
+| The owner, one fixed value | the disclosure rules `count_mask_below`, `n_base`, `count_base`, `estimate_digits`; `runs_per_day`; `output_size`, `output_entries`; the approved image digests; the names of the instances and users; the names of the pins entries | `owner.toml` (section 1.2) |
+| The owner sets a maximum, the project a value at or below it | `max_lines`, `memory`, `pids`, `cpus`, `time_limit`, `log_size` | `[maximum]` in `owner.toml`, the value in `airlock.toml` |
+| The project | `name`, `entry`, `steps` | `airlock.toml` |
+
+The disclosure rules are fixed values and not ranges: the same number exported under two rounding
+bases narrows down the true value.
+
+The **project's file**, `airlock.toml`:
 
 ```toml
 [project]
-name = "example"                      # [a-z0-9][a-z0-9_-]{0,39}
+name = "example"                      # [a-z0-9][a-z0-9_-]{0,39}; a label, shown, not bound
 
 [export]
-count_mask_below = 10                 # counts from 1 to this minus 1 must be masked, 2 to 1000000
-count_base = 1                        # exact counts must be a multiple of this, 1 to 1000000
-n_base = 10                           # n must be a multiple of this, 1 to 1000000
-estimate_digits = 4                   # significant digits, 1 to 8
 max_lines = 2000                      # data lines, 1 to 100000
-
-[limits]
-runs_per_day = 2                      # 0 = no limit; required, bound by every approval
 
 [run]
 entry = ["quarto", "render", "analysis.qmd"]   # command inside the container, non-empty
 steps = ["read", "prepare", "analyse", "export"]  # fixed list for failure reports
-memory = "8g"                         # [1-9][0-9]{0,5}[mg], 16m to 256g; no swap on top
-pids = 512                            # 16 to 4096
+memory = "2g"                         # [1-9][0-9]{0,5}[mg], 16m to 256g; no swap on top
+pids = 128                            # 16 to 4096
 cpus = "2"                            # 0.01 to 64, at most two decimals (a string)
-time_limit = 3600                     # wall-clock seconds, 10 to 86400
-output_size = "64m"                   # [1-9][0-9]{0,5}[kmg], 1k to 1g; most bytes written to /out
-output_entries = 4096                 # 16 to 100000; most files and folders in /out
+time_limit = 1800                     # wall-clock seconds, 10 to 86400
 log_size = "1m"                       # [1-9][0-9]{0,5}[kmg], 1k to 1m; bytes kept of stdout and of stderr each
-
-[image]
-digests = ["sha256:<64 hex>"]         # approved images; may be empty
-
-[hosts]
-kit = "kit-0.1.0"                     # optional; names a [kit.<name>] entry of the owner's
-                                      # pins file (section 1.1); install and provision refuse
-                                      # without it
-
-[hosts.windows]
-agent_distribution = "airlock-agents-nodata"
-runner_distribution = "airlock-runner-offline"
-agent_user = "agent"
-runner_user = "runner"
-image = "invented-linux"              # optional; names an [image.<name>] entry of the pins
-                                      # file; `install` refuses to create without it
-
-[hosts.linux]                         # optional; the runner user of `airlock provision`
-user = "runner"
 ```
 
-This file holds no hash and no download address of anything `install` trusts: an agent may edit
-it. `[hosts] kit` and `[hosts.windows] image` are names matching `[a-z0-9][a-z0-9._-]{0,63}`,
-and the pins themselves live in the owner's pins file (section 1.1). A table `[hosts.kit]` or
-`[hosts.windows.image]` (the form before the pins moved) is refused with a message that says
-so; nothing in it is read.
+Every key is required. Each of the six limits must also be at or below the owner's maximum. The
+amounts are compared, not the texts (`"2048m"` is not above `"2g"`). A value above the maximum is
+refused (`run.pids is above the owner's maximum`), never lowered silently. A key or table that is
+the owner's is refused, also with the owner's own value, with a message that names every such key
+and says that it belongs in `owner.toml`. It is never ignored.
 
-Every key of `[export]` and of `[run]` is required and has no default: each value is the
-project's (the data owner's) decision. `templates/airlock.toml` is a commented starting point with suggested values;
-advice on choosing them is in `docs/disclosure-settings.md`. The ranges above are not policy;
-they only make sure that no protection can be switched off (module constants
+Both files are read with `tomllib`. Unknown keys and tables are refused. A file above
+`MAX_CONFIG_BYTES` (64 KiB) is refused before it is parsed; a parse that fails in any way,
+including deep nesting (`RecursionError`) and an integer literal too long to convert
+(`ValueError`), is a `ConfigError`. A project's file that is refused ends the command with
+`configuration: <reason>` and exit code 2. The owner's file ends it with
+`refused: owner settings: <code>: <reason>` and exit code 1.
+
+Only `shape`, `approve` and `check` read the project's file (`--config`, by default `airlock.toml`
+in the current folder). `install`, `provision`, `doctor`, `selftest`, `agent` and `clear` use the
+owner's file alone; the self-test's own container runs with every limit at its maximum.
+`ledger-verify` needs the owner's file too: on Windows it names the instance the ledger is in.
+
+`templates/owner.toml` and `templates/airlock.toml` are commented starting points with suggested
+values; advice on choosing them is in `docs/disclosure-settings.md`. The ranges in this section and
+in 1.2 are not policy; they only make sure that no protection can be switched off (module constants
 `MIN_COUNT_MASK_BELOW`, `MIN_N_BASE`, `MIN_COUNT_BASE`, `MIN_ESTIMATE_DIGITS`,
 `MAX_ESTIMATE_DIGITS`, `MIN_LINES`, `MAX_LINES`, `MAX_BASE` in `agent_airlock.config`).
-`count_mask_below` must be a multiple of `count_base` and of `n_base`, so that a count at or above
-`count_mask_below` cannot round to a number below it; a configuration where it is not is refused.
+
+Both files together give the **effective settings**: the dataclass `Config` below. The gate and the
+runner apply them, and an approval binds them (section 9).
 
 The settings are shown where a person approves. `settings_text(rules)` is the one line
 
@@ -103,13 +96,6 @@ the settings line and then `settings <hash>`. `airlock approve` records the sett
 ledger, and `airlock check` refuses an export whose run, or whose configuration at the time of the
 check, has another one (section 9).
 
-`[limits]` is required and has no default: `runs_per_day` is bound by every approval
-(section 9), and once it is enforced it is the brake on differencing between exports. `[image]`
-and `[hosts.windows]` are optional (`digests` defaults to empty; with no digest, no run can be
-recorded or pass `check`). The two distribution names must differ also when case is ignored (WSL ignores
-it); neither user may be `root`. `image` is optional inside `[hosts.windows]`; its four other
-keys are required. Each of `[hosts.windows]` and `[hosts.linux]` is optional.
-`[hosts.linux] user` follows the user pattern and is not `root`.
 Interface, module `agent_airlock.config`:
 
 ```python
@@ -130,21 +116,35 @@ class RunSettings:
 class WindowsHost:
     agent_distribution: str; runner_distribution: str; agent_user: str; runner_user: str
     image: str | None = None                    # the name of a pins entry
+    # defaults for code only: in the owner's file the four names are required
 
 @dataclass(frozen=True)
 class LinuxHost:
     user: str = "runner"
 
 @dataclass(frozen=True)
-class Config:
+class Maximum:
+    max_lines: int; memory: str; pids: int; cpus: str; time_limit: int; log_size: str
+
+@dataclass(frozen=True)
+class OwnerSettings:
+    count_mask_below: int; n_base: int; count_base: int; estimate_digits: int; runs_per_day: int
+    output_size: str; output_entries: int; maximum: Maximum; image_digests: tuple[str, ...]
+    windows: WindowsHost; linux: LinuxHost; kit: str | None
+
+@dataclass(frozen=True)
+class Config:                                   # the effective settings
     name: str; export: ExportRules; runs_per_day: int; run: RunSettings
     image_digests: tuple[str, ...]; windows: WindowsHost
     linux: LinuxHost = LinuxHost(); kit: str | None = None   # the name of a pins entry
 
-def load_config(path: Path) -> Config: ...      # raises ConfigError
+def parse_owner(text: str) -> OwnerSettings: ...                 # raises ConfigError
+def parse_config(text: str, owner: OwnerSettings) -> Config: ... # the project's file; likewise
+def load_config(path: Path, owner: OwnerSettings) -> Config: ...
+def owner_config(owner: OwnerSettings) -> Config: ...  # without a project, limits at the maximum
+def project_text(config: Config) -> str: ...    # its project part, written as an airlock.toml
 def settings_text(rules: ExportRules) -> str: ...
 def settings_hash(rules: ExportRules) -> str: ...
-def parse_config(text: str) -> Config: ...
 def size_bytes(text: str) -> int: ...           # "64m" -> 67108864; k, m, g are powers of 1024
 def cpu_hundredths(text: object) -> int | None: ...  # "0.5" -> 50; None if not CPUS_PATTERN
 def limit_problem(run: RunSettings) -> str | None: ...  # first [run] limit out of range
@@ -248,12 +248,12 @@ is byte for byte this machine's file). The self-test reports `pins_owner_only` o
 elevated) and `runner_pins_owner_only` on the runner host, where the calling user also tries
 to open the file for writing and must be refused.
 
-**Migration** from a configuration that pinned in `airlock.toml`:
+**Migration** from a configuration that pinned in `airlock.toml` (then go on with section 1.3):
 
 1. Move the values into a draft of the pins file: `[hosts.windows.image]` `name`, `url` and
    `sha256` become `[image.<name>]` with `url`, `sha256` and a new `checksums`;
    `[hosts.kit]` `wheel` and `sha256` become `[kit.<a name you choose>]`.
-2. In `airlock.toml` replace the two tables by `image = "<name>"` inside `[hosts.windows]` and
+2. In `owner.toml` (section 1.2) replace the two tables by `image = "<name>"` inside `[hosts.windows]` and
    `kit = "<name>"` inside `[hosts]`.
 3. Run `airlock pins --from <draft> --apply` as administrator, then `install` or `provision`.
 
@@ -281,11 +281,136 @@ class Pins:
     def kit(self, name: str | None) -> KitPin | None: ...
 
 def parse_pins(data: bytes) -> Pins: ...       # raises PinsError
-def trusted_path() -> str: ...                 # where this host's file lies
-def read_trusted() -> bytes: ...               # only if trusted; raises PinsError
+def trusted_path(name: str = FILE_NAME) -> str: ...   # where this host's file lies
+def read_trusted(name: str = FILE_NAME) -> bytes: ... # only if trusted; raises PinsError
 def posix_problem(folders, file, *, owner=0) -> str | None: ...       # the Linux judgement
 def windows_problem(security: Security, role: str) -> str | None: ... # the Windows judgement
 ```
+
+### 1.2 The owner's settings file
+
+`owner.toml` lies beside `pins.toml`: in the folder `agent-airlock` of the machine's program-data
+folder on Windows, in `/etc/agent-airlock` on Linux and inside the runner instance. The same rules
+hold: **it is read only if no other account could have written it** (section 1.1: owner, mode or
+access list, every folder above, no link), and a refusal is one of the same codes. It is a file of
+its own because the two live differently: the kit never overwrites the pins, while these settings
+are meant to be changed on an installed host.
+
+```toml
+[export]
+count_mask_below = 10                 # counts from 1 to this minus 1 must be masked, 2 to 1000000
+n_base = 10                           # n must be a multiple of this, 1 to 1000000
+count_base = 1                        # exact counts must be a multiple of this, 1 to 1000000
+estimate_digits = 4                   # significant digits, 1 to 8
+
+[limits]
+runs_per_day = 0                      # 0 = no limit; shown and bound, not enforced yet
+
+[run]
+output_size = "16m"                   # [1-9][0-9]{0,5}[kmg], 1k to 1g; most bytes written to /out
+output_entries = 4096                 # 16 to 100000; most files and folders in /out
+
+[maximum]                             # the most a project may set; the ranges of section 1
+max_lines = 2000
+memory = "2g"
+pids = 128
+cpus = "2"
+time_limit = 1800
+log_size = "1m"
+
+[image]
+digests = ["sha256:<64 hex>"]         # approved images; may be empty, then no run passes
+
+[hosts]
+kit = "kit-0.1.0"                     # optional; names a [kit.<name>] entry of the pins file;
+                                      # install and provision refuse without it
+
+[hosts.windows]
+agent_distribution = "airlock-agents-nodata"
+runner_distribution = "airlock-runner-offline"
+agent_user = "agent"
+runner_user = "runner"
+image = "invented-linux"              # optional; names an [image.<name>] entry of the pins file;
+                                      # `install` refuses to create without it
+
+[hosts.linux]                         # the runner user of `airlock provision`
+user = "runner"
+```
+
+Every table and every key is required, except the two names of pins entries. **Nothing has a
+built-in replacement:** without a file that is there, trusted and valid, every command but `pins`
+and `settings` refuses. `count_mask_below` must be a multiple of `count_base` and of `n_base`, so
+that a count at or above it cannot round to a number below it. The two distribution names must
+differ also when case is ignored (WSL ignores it), and no user may be `root`. `kit` and `image` are
+names matching `[a-z0-9][a-z0-9._-]{0,63}`; a table `[hosts.kit]` or `[hosts.windows.image]` (the
+form before the pins moved) is refused. So is a table not listed here. Settings of the review layer,
+once built, belong in this file as further tables of the owner's.
+
+**On Windows there are two copies**, this machine's and the one install puts into the runner
+instance. The launcher takes the names of the instance and the user from this machine's file and
+from nowhere else. The gate inside applies the copy there. `doctor` compares them byte for byte
+(`runner_owner_settings_are_installed`), and the launcher prints a `note` when they differ.
+
+**Reported** by `doctor` as `owner_settings_owner_only`, and by the self-test as
+`owner_settings_owner_only` (Windows) and `runner_owner_settings_owner_only` (the runner host),
+like the pins file (section 1.1).
+
+Interface, module `agent_airlock.owner`: `state() -> OwnerState` (`status` is `ok`, `missing` or
+`wrong`; it holds settings only with `ok`), `parse(data)`, `values(settings)`, `changed(old, new)`
+and `tied(name)`.
+
+### 1.3 Coming from one single `airlock.toml`
+
+An `airlock.toml` from before the split holds the owner's keys too. It is refused, and the message
+names them. Then:
+
+1. Copy `templates/owner.toml` to a draft. Move into it, from the old file: `[export]` without
+   `max_lines`, `[limits]`, `output_size` and `output_entries` of `[run]`, `[image]` and all
+   `[hosts...]` tables. Fill in both `[hosts.windows]` and `[hosts.linux]`.
+2. In the draft's `[maximum]`, set the most any project may ask for; the old values are a start.
+3. Delete what you moved from `airlock.toml`. What stays: `[project]`, `max_lines` in `[export]`,
+   and `entry`, `steps`, `memory`, `pids`, `cpus`, `time_limit`, `log_size` in `[run]`.
+4. Run `airlock settings --from <draft> --by <name>`, then the same with `--apply`, as
+   administrator.
+5. An installation made by an earlier version is not changed in place: remove it (the install
+   guides, Removal) and install again. Keep the ledger file if it holds entries you need; it is
+   read unchanged (section 6).
+
+### 1.4 Changing the owner's settings: `airlock settings`
+
+```text
+airlock settings --from <draft.toml> --by <name>            a dry run: old and new values
+airlock settings --from <draft.toml> --by <name> --apply    after the typed confirmation `owner.toml`
+```
+
+Run by the owner, on Windows from a window started as administrator. The draft is the whole new
+file. The first use creates the file, before `install` or `provision`; there is no ledger yet, so
+that is not recorded. On an installed host the command changes the settings in this order:
+
+1. It reads both copies. It refuses if either is not trusted or not valid, if it cannot tell
+   whether there is an installation, or if a value changes that **the installation was made
+   from**: the instance names and users, `output_size`, `output_entries`, and the names of the pins
+   entries (`hosts.kit`, `hosts.windows.image`). Those need a new installation.
+2. It shows every value that changes, old and new. Only `owner.toml`, typed, goes on.
+3. It verifies the ledger. On Windows it writes the new file beside the old one, where a window
+   that is not elevated fails.
+4. It records the change in the ledger (purpose `settings`, section 6). This is refused unless the
+   file in force there is the one that was shown.
+5. It replaces the runner host's copy in one step (a rename), then the Windows file in one step.
+   The new file has its owner and mode or access list before it takes the place.
+
+If it stops after step 4, it says so: the ledger holds a change that is not in force yet, or not on
+both sides. Running the same command again finishes it. If only the Windows file was left, the
+change is not recorded twice; otherwise there is a second entry. A file with exactly the draft's
+bytes on both sides is kept.
+
+An approval binds values, not the moment. After a change of a bound value `check` refuses with
+`<part>_differs`. If the owner sets the old value again, the approval holds again. A change of a
+maximum alone ends no approval, but a project's file above the new maximum is refused.
+
+What the entry shows is that someone who could act as the runner user recorded it, not who did
+(section 9.1). A change made by hand, as administrator, is not recorded, and the ledger does not
+notice it.
 
 ## 2 Export: `export.tsv`
 
@@ -469,7 +594,7 @@ only, one line feed at the end. Fields, all required:
 | `seq` | running number, from 1 |
 | `time` | UTC, `YYYY-MM-DDTHH:MM:SSZ`; not earlier than the previous line's (`time_order`); equal is allowed |
 | `direction` | `in`, `out` or `internal` |
-| `purpose` | `code`, `request`, `shape`, `image`, `export`, `masked_log`, `form`, `selftest`, `approval`, `run`; an entry with purpose `export` and decision `approved` must have a file and its hash (`export_without_hash`) |
+| `purpose` | `code`, `request`, `shape`, `image`, `export`, `masked_log`, `form`, `selftest`, `approval`, `run`, `settings`; an entry with purpose `export` and decision `approved` must have a file and its hash (`export_without_hash`) |
 | `file` | file name without folder, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, or `""` |
 | `size` | bytes, 0 to 2^53 |
 | `sha256` | 64 lower-case hex digits, or `""` when there is no file |
@@ -490,7 +615,14 @@ of keys is `bad_keys`):
 | `run` | `approval`, `run` | SHA-256 of the run settings, all of `[run]` (section 9) |
 | `approval` | `run` | the `seq` of the approval the run claims, an integer from 1 to `seq - 1`; 0 for none |
 
-Rules for these entries, each with its code (`line <n>: <code>` from `verify`, `<code>` from
+An entry with purpose `settings` records a change of the owner's settings (section 1.4). It has one
+more field, and only it has it: `previous`, the SHA-256 of the file replaced (`bad_previous`).
+`file` is `owner.toml`, `size` and `sha256` are the new file's, the direction is `internal`, the
+decision `approved`, and `commit` and `image` are empty. A ledger from before this purpose existed
+is read unchanged and its lines are never rewritten; a kit from before it refuses a ledger that
+holds such an entry.
+
+Rules for the entries of approvals and runs, each with its code (`line <n>: <code>` from `verify`, `<code>` from
 `append`):
 
 | Code | When |
@@ -524,8 +656,9 @@ def append(path: Path, *, direction: str, purpose: str, file: str, size: int, sh
            commit: str, image: str, decision: str, by: str, now: datetime | None = None,
            shape: str | None = None, settings: str | None = None, images: str | None = None,
            run: str | None = None, limits: str | None = None,
-           approval: int | None = None) -> Entry: ...
-    # shape, settings, images, run, limits: for `approval` and `run` only; approval: `run` only
+           approval: int | None = None, previous: str | None = None) -> Entry: ...
+    # shape, settings, images, run, limits: for `approval` and `run` only; approval: `run` only;
+    # previous: `settings` only
 def verify(path: Path) -> tuple[Entry, ...]: ...     # raises LedgerError naming the first bad line
 def verify_with_head(path: Path) -> tuple[tuple[Entry, ...], str]: ...  # both from one read
 def bind_code(run: Entry, approval: Entry, used: Set[int]) -> str | None: ...  # section 9
@@ -931,14 +1064,14 @@ What the checks establish, and what they do not:
 
 Module `agent_airlock.binding`. `airlock check` passes an export only if the ledger holds a run
 entry with exactly those bytes, and that entry follows from an approval no earlier run used, under
-the configuration in force at the check.
+the settings in force at the check.
 
-**Precondition: the ledger path and the configuration path that `approve` and `check` use are
-fixed outside the agent's reach, and the agent cannot run `approve`.** It is not enough that the
-agent cannot write *the* ledger. `--ledger` and `--config` are arguments, a missing file is an
-empty ledger, and `binding.approve` and `binding.record_run` can be imported. So an agent can build
-a two-line ledger that verifies in its own folder, with a configuration of its own, and
-`check --ledger <that file>` passes. The entries carry no secret and no signature. Whoever can
+**Precondition: the ledger path that `approve` and `check` use is fixed outside the agent's reach,
+and the agent cannot run `approve`.** It is not enough that the agent cannot write *the* ledger.
+`--ledger` is an argument, a missing file is an empty ledger, and `binding.approve` and
+`binding.record_run` can be imported. So an agent can build a two-line ledger that verifies in its
+own folder, and `check --ledger <that file>` passes. The project's file (`--config`) may be the
+agent's: it can only stay within the owner's settings, and it is bound. The entries carry no secret and no signature. Whoever can
 write the ledger file can append an approval that verifies, rewrite the chain from any line on, or
 cut lines off the end. Cutting lines off the end also frees an approval that a run had used.
 `airlock approve` does not check who runs it. Section 9.1 says how far the kit establishes the
@@ -992,8 +1125,9 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
 - `airlock shape <export>` shows everything an approval would bind. First the content, every
   line of it indented by two spaces: the shape as `render_text` shows it, then, after the line
   `an approval binds the shape above and:`, the settings line and the image list, run settings and
-  limits in their byte forms. Then the kit's own lines, at column 0: a line saying that the commit
-  is recorded as typed and not verified, then `shape <hash>`, `settings <hash>`, `images <hash>`,
+  limits in their byte forms. Then the kit's own lines, at column 0: a line saying that
+  `runs_per_day` is recorded and not enforced, the project's name (indented) under a line saying
+  that it is not bound, a line saying that the commit is recorded as typed and not verified, then `shape <hash>`, `settings <hash>`, `images <hash>`,
   `run <hash>`, `limits <hash>`, and last `binding <hash>`. No value from a file (a cell, a name, an
   entry argument, a digest) is printed at column 0, so none can form or imitate one of these
   lines; the binding hash is always the last line. The binding hash is the SHA-256 of
@@ -1003,18 +1137,27 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
 - `airlock approve <shape file> --binding-hash <hash> --commit <40 hex> --ledger <file> --by <name>`
   checks its arguments, parses the shape file and verifies the ledger. It then shows what it is
   about to approve, derived from the shape file and the configuration as they are at that moment:
-  the same block as `shape`, then `commit <commit>`. It refuses if the binding hash of what it
+  the same block as `shape`, then `commit <commit>`, then what changed since the last approval in
+  this ledger (below). It refuses if the binding hash of what it
   shows is not the one given. Otherwise it asks `record this approval? type yes:` and reads one
   line from standard input; only `yes` counts, anything else ends with
   `not approved: nothing was written`. So what is written is what `shape` showed for the bound
   tables (shape, `[export]`, `[image]`, `[run]`, `[limits]`), provided the person compared the
-  binding hash; `[project]` and `[hosts]` are not bound. It then appends an approval entry:
+  binding hash; the project's name and `[hosts]` are not bound. It then appends an approval entry:
   direction `internal`, purpose `approval`, decision `approved`, no file, no image, the commit, and
   the five hashes, and prints `approval <seq>`. Exit code 2, with one line on stderr and no
   `refused:`: a malformed hash, commit or name, or a ledger that cannot be read or written (the
   messages of section 6). Exit code 1, with `refused: ...` on stdout: a shape file that is not
   valid, a binding hash that differs, no confirmation, or a ledger that does not verify or refuses
   the entry (`refused: ledger: <code>`, for example `duplicate_approval`).
+  **Changes since the last approval.** `approve` marks each difference from the last approval entry:
+  `- ` the value then, `+ ` the value now, one value per line and named, with the project's name,
+  `entry` and `steps`; or `none`. The commit and the shape hash are compared with the ledger entry
+  itself. The settings are compared with a readable copy that `approve` keeps when it uses the
+  fixed ledger (section 9.1). The copy is used only if each part has the hash the ledger holds for
+  that approval; the name has no hash, so a name altered in the copy would not be noticed. Without
+  a usable copy the output says so and names the parts that differ by their hashes. It never says
+  `none` for something it did not compare.
 - `record_run` is what the planned `airlock run` is to call once a run has ended. Nothing calls it
   yet. It refuses an export that does not pass the rules (`export_refused`) and an image that is
   not in the configuration (`image_not_approved`). Otherwise it appends a run entry: direction
@@ -1073,13 +1216,16 @@ number of runs or a time is open: the maintainer decides.
 - **What the images contain.** The image list names images by digest; the gate does not look
   inside them. That the image that ran has the content its digest stands for is up to the
   container engine.
-- **The rest of the configuration.** The approval binds `[export]`, `[image] digests`, all of
-  `[run]` and `[limits]`. It does not bind, and `shape` does not show:
-  - `[project]`: only the project's name, used in reports. It changes nothing a run does or an
-    export may contain.
-  - `[hosts.windows]`: which WSL distributions and users the doctor checks (section 8). It
-    describes the host's setup, which the doctor checks on the host each time, not what a run
-    does or an export may contain. A host set up otherwise fails the doctor, not the binding.
+- **The rest of the settings.** The approval binds the effective settings: `[export]`,
+  `[image] digests`, all of `[run]` and `[limits]`, whichever file a value came from. It does not
+  bind:
+  - the project's name, a label. It is shown, and marked when it changed. It changes nothing a run
+    does or an export may contain.
+  - `[hosts]`: which instances, users and pins entries the kit uses (section 8). Only the owner sets
+    them. They describe the host, which the doctor checks each time.
+  - `[maximum]`: it only decides which project files are accepted.
+- **That runs per day are limited.** `runs_per_day` is shown and bound, and nothing enforces it:
+  there is no `airlock run`, so nothing counts.
 - **Who approved.** `--by` is a name, not an identity.
 - **Expiry or withdrawal.** An approval does not expire with time, and it cannot be withdrawn yet.
 - **That the record was made by a run.** `record_run` records what its caller says ran: the
@@ -1093,12 +1239,14 @@ number of runs or a time is open: the maintainer decides.
 3. Locking between writers of the ledger, and a line lost in a crash before it is on disk
    (section 6).
 
-### 9.1 The fixed ledger and the shapes to approve
+### 9.1 The fixed ledger and what is kept beside it
 
 Module `agent_airlock.zone`. On the runner host (the runner instance of a Windows host, or a Linux
 machine) the ledger is `/var/lib/airlock/ledger.jsonl`, and shapes to approve are kept in
-`/var/lib/airlock/shapes/<shape hash>.shape`. Both folders are the runner user's, mode `0700`;
-install or provision makes them.
+`/var/lib/airlock/shapes/<shape hash>.shape`. Beside them lie the project files sent from Windows
+(`projects/<SHA-256>.toml`) and the settings of each approval in readable form
+(`approved/<binding hash>.json`). All these folders are the runner user's, mode `0700`; install or
+provision makes them.
 
 **On Windows** the launcher forwards `shape`, `approve`, `check`, `ledger-verify` and `clear` and
 builds the forwarded command itself from the parsed arguments. It has no `--ledger` and no
@@ -1111,13 +1259,20 @@ builds the forwarded command itself from the parsed arguments. It has no `--ledg
 | `airlock check <export> [--shape <shape hash>]` | `check <export> --ledger <the fixed ledger> [--shape <kept shape>]` |
 | `airlock ledger-verify` | `ledger-verify <the fixed ledger>` |
 
+**The project's file travels with the request.** For `shape`, `approve` and `check` the launcher
+reads the project's `airlock.toml`, checks it against this machine's owner settings, and sends its
+bytes to the runner instance (`project-keep`, an internal command). The kit there checks them again,
+against the owner settings installed there, keeps the file under its SHA-256 and answers with that
+hash. The command then runs with `--config` naming the kept file, which is refused if it no longer
+has that hash. So the instance, the user and the rules never come from the project's file.
+
 The typed `yes` goes through to the question asked inside. The export's path is still the
 caller's: it is only read, and one that starts with `-` is refused. On Linux the commands keep
 `--ledger` and `--out` (the self-test uses a temporary ledger); `shape --keep` is there too.
 
 **The place is checked, not only named.** Whenever a command is given the fixed ledger, and
-whenever a shape is kept, the kit refuses (`refused: /var/lib/airlock: <code>: <reason>`, exit
-code 1) unless every folder above is root's and writable by root alone, both folders are the
+whenever one of these files is kept or a kept project file is read, the kit refuses (`refused: /var/lib/airlock: <code>: <reason>`, exit
+code 1) unless every folder above is root's and writable by root alone, the folders are the
 calling user's and closed to group and others, and the ledger, if there is one, is a regular file
 of the calling user's, closed to group and others:
 
@@ -1125,7 +1280,7 @@ of the calling user's, closed to group and others:
 |---|---|
 | `missing`, `unreadable` | a folder does not exist, or something cannot be examined |
 | `folder_is_not_a_plain_folder`, `folder_owner_is_not_root`, `folder_others_can_write` | a folder above |
-| `own_folder_is_not_a_plain_folder`, `own_folder_is_not_yours`, `own_folder_open_to_others` | the ledger folder or the shapes folder |
+| `own_folder_is_not_a_plain_folder`, `own_folder_is_not_yours`, `own_folder_open_to_others` | the ledger folder or a folder in it |
 | `file_is_not_a_regular_file`, `file_is_not_yours`, `file_open_to_others` | the ledger |
 
 The check sees the state now. It does not show that nobody wrote while the place was open. A
@@ -1136,7 +1291,9 @@ answered `yes`. Not that it was the owner. In particular, on Windows:
 
 - **Nothing stops an agent that runs under the owner's Windows account from typing the `yes`
   itself**, through a pipe or a terminal. It can also skip `approve` and enter the runner instance
-  as root (`wsl.exe -d <instance> -u root`), where it can rewrite the ledger. The fixed paths are
+  as root (`wsl.exe -d <instance> -u root`), where it can rewrite the ledger and the owner settings
+  installed there. The split of the settings does not change this: it protects against edits in the
+  project folder and against an agent inside its own instance. The fixed paths are
   no wall against such an agent; they prevent a wrong ledger by mistake, and they leave a caller
   of the launcher alone no way to name another one.
 - What does hold is the wall around the agent instance: an agent that runs there, as intended, has
@@ -1146,15 +1303,16 @@ answered `yes`. Not that it was the owner. In particular, on Windows:
   refuse an approval the owner did not sign, is not built.
 
 ```python
-LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str
+LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str; PROJECTS_DIR: str; APPROVED_DIR: str
 REASONS: dict[str, str]                       # code -> reason
 class ZoneError(Exception): ...               # the message is one of the codes
-def shape_path(digest: str) -> str: ...
+def shape_path(digest: str) -> str: ...       # and project_path, approved_path
 def problem(above, own, file, *, uid: int, root: int = 0) -> str | None: ...   # lstat results
 def check_place(path: str, *, uid: int, ...) -> None: ...                      # raises ZoneError
 def is_ledger(path: Path) -> bool: ...
 def check_ledger(path: Path) -> None: ...     # only if `path` is the fixed ledger
-def keep_shape(digest: str, data: bytes) -> None: ...   # written whole, mode 0600
+def keep(path: str, data: bytes) -> None: ...  # one of those paths; written whole, mode 0600
+def check_kept(path: Path) -> None: ...        # before a kept project file is read
 ```
 
 ## 10 Install, provision and self-test
@@ -1273,7 +1431,7 @@ def runner_selftest(config: Config, host: Host, image_digest: str, secret: str,
 def runner_checks(config: Config, image_digest: str, out: Path = Path(linux.OUTPUT_AREA),
                   podman: Sequence[str] = ("podman",)) -> list[Result]: ...
 # RUNNER_NAMES: runner.check_output_area on the output area, then a real runner.run_container
-# (check_podman, check_no_run, the run lock) with the project's [run] limits and the fixed
+# (check_podman, check_no_run, the run lock) with the owner's maximums as limits and the fixed
 # LIMITS_SCRIPT, whose cgroup values must equal expected_limits(config). Empties the area after.
 def gate_checks(rules: ExportRules, secret: str, planted_export: bytes | None) -> list[Result]: ...
 def container_checks(config: Config, host: Host, prefix: Sequence[str], image_digest: str,

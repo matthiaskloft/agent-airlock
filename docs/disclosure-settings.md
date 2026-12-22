@@ -1,8 +1,11 @@
-# Choosing the settings of a project
+# Choosing the settings
 
-The kit fixes how values are written and checked. How strict the checks are is decided per
-project, in the `[export]` table of its `airlock.toml`. This document says what each setting does
-and how to choose it. `templates/airlock.toml` is the starting point.
+The kit fixes how values are written and checked. How strict the checks are is the owner's
+decision, in the `[export]` table of the owner's settings file, `owner.toml`, which only an
+administrator may write (`docs/formats.md`, section 1.2). A project cannot change these values, nor
+choose stricter ones: they are fixed, because one number exported under two rounding bases narrows
+down the true value. Only `max_lines` is the project's, up to the owner's maximum. This document
+says what each setting does and how to choose it. `templates/owner.toml` is the starting point.
 
 ## Who decides
 
@@ -102,6 +105,7 @@ Every estimate is written with exactly this many significant digits.
 
 The largest number of values in one export.
 
+- The owner sets the maximum (`[maximum]`), the project a value at or below it in `airlock.toml`.
 - Set it a little above what your largest table needs. A limit far above the need is room for
   more than tables.
 - The format allows up to 100000.
@@ -109,16 +113,20 @@ The largest number of values in one export.
 ## Changing a setting
 
 A setting is part of what a person approves. The commands that show a shape, approve it or check
-an export print the settings and a hash of them. A change to `airlock.toml` therefore shows as a
-different hash at the next approval. Treat a changed hash like a changed shape: look at what
-changed and why before approving anything under it.
+an export print the settings and a hash of them, and `approve` marks what changed since the last
+approval. Look at what changed and why before approving anything under it.
+
+The owner changes the owner's settings with `airlock settings` (`docs/formats.md`, section 1.4). It
+shows old and new values, asks for a typed confirmation and records the change in the ledger. The
+values in this document need no new installation. Change a rounding rule rarely: exports made before
+and after can be compared, which narrows down the true values.
 
 Each approval records the settings hash in the ledger. `airlock check` refuses an export whose run
 entry records other settings than the approved ones, and an export checked under other settings
 than the approved ones (`settings_differs`, see `docs/formats.md`, section 9). A run entry records
 what the program that wrote it says the run used; there is no `run` command yet. This holds only
-if the ledger path and the configuration path used by `approve` and `check` are fixed outside the
-agent's reach and the agent cannot run `approve`.
+if the ledger path used by `approve` and `check` is fixed outside the agent's reach and the agent
+cannot run `approve`.
 
 ## How much an accepted export can carry
 
@@ -131,19 +139,21 @@ only the review of what each cell means, and how often exports leave, limits tha
 
 ## What is shown and what is enforced
 
-Checked by `airlock check`, provided the ledger path and the configuration path it uses are
-fixed outside the agent's reach and the agent cannot run `approve`: the run entry of the export,
-and the `airlock.toml` in force at the check, must have the settings, the image list, the whole
+Checked by `airlock check`, provided the ledger path it uses is fixed
+outside the agent's reach and the agent cannot run `approve`: the run entry of the export,
+and the owner's and the project's settings at the check, must have the settings, the image list, the whole
 `[run]` section (entry command, steps and limits) and `[limits]` of the approval the run claims
 (`docs/formats.md`, section 9).
 
 Not checked:
 - That a run happened as its ledger entry says. There is no `run` command yet, so nothing records
   real runs or proves which image, code, data folder or limits were really used.
-- Who wrote the ledger. Its fixed place, and that of the configuration, who may write them and
-  a stored head are open decisions.
+- Who wrote the ledger. It has a fixed place, but no stored head and no signature
+  (`docs/formats.md`, section 9.1).
+- How many runs there are per day. `runs_per_day` is shown and bound by an approval, and nothing
+  enforces it yet.
 - Which code ran. The commit is recorded as typed at `approve` and not verified.
-- `[project]` and `[hosts]`, which are not part of the approval (`docs/formats.md`, section 9,
+- The project's name and `[hosts]`, which are not part of the approval (`docs/formats.md`, section 9,
   says why).
 - What is inside the images. The image list names images by digest only.
 

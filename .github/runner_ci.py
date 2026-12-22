@@ -6,11 +6,12 @@ fresh in CI, whose ID cannot be in a configuration written before (it is approve
 only).
 
 Usage:
-  runner_ci.py write-config <wheel> <out.toml> <pins draft> [<image url> <sha256> <checksums>]
-                                  the project's file, and the draft of the owner's pins file
+  runner_ci.py write-config <wheel> <out.toml> <owner draft> <pins draft>
+                            [<image url> <sha256> <checksums>]
+                                  the project's file, and the drafts of the owner's two files
   runner_ci.py windows-agent-selftest <config.toml>
   runner_ci.py probe-signature                         (what the probe's check sees)
-  runner_ci.py windows-pull-image <config.toml>         (the pinned image, as the owner pulls it)
+  runner_ci.py windows-pull-image                       (the pinned image, as the owner pulls it)
   runner_ci.py image-id ref|id                          (the pinned test image)
   runner_ci.py expect <open checks, comma-separated or -> <names> -- <command...>
                                   names: windows-doctor, windows-selftest, linux-selftest
@@ -30,8 +31,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from agent_airlock import cli, selftest
-from agent_airlock.config import Config, load_config
+from agent_airlock import cli, owner, selftest
+from agent_airlock.config import Config, owner_config
 from agent_airlock.hosts import (
     windows,
     windows_probe,
@@ -45,6 +46,19 @@ name = "ci-runner-host"
 
 [export]
 max_lines = 100
+
+[run]
+entry = ["sh", "-c", "true"]
+steps = ["run"]
+memory = "256m"
+pids = 64
+cpus = "1"
+time_limit = 120
+log_size = "64k"
+"""
+# The draft of the owner's settings (docs/formats.md, section 1.2), for `airlock settings`.
+OWNER = """\
+[export]
 estimate_digits = 4
 n_base = 10
 count_base = 1
@@ -54,14 +68,15 @@ count_mask_below = 10
 runs_per_day = 2
 
 [run]
-entry = ["sh", "-c", "true"]
-steps = ["run"]
+output_size = "64m"
+output_entries = 1000
+
+[maximum]
+max_lines = 100
 memory = "256m"
 pids = 64
 cpus = "1"
 time_limit = 120
-output_size = "64m"
-output_entries = 1000
 log_size = "64k"
 
 [hosts]
@@ -88,7 +103,7 @@ TEST_IMAGE_REF = (
 )
 TEST_IMAGE_ID = "sha256:6829467b9c16a1c6e24da47133fdfd63f0a297a39d39e3d642c3454b2d03ceb2"
 # The draft of the owner's pins file (docs/formats.md, section 1.1): what `airlock pins`
-# installs where only the administrator may write. The project's file above only names entries.
+# installs where only the administrator may write. The owner's settings only name entries.
 PINS_KIT = """\
 [kit.ci-kit]
 wheel = "{wheel}"
@@ -163,7 +178,8 @@ NAMES = {
         *windows.ALL_CHECK_NAMES,
         "pins_owner_only",
         "runner_pins_are_installed",
-        "project_config_is_installed",
+        cli.OWNER_NAME,
+        "runner_owner_settings_are_installed",
     ),
     "windows-selftest": (
         windows_selftest.WSL_HOST_NAME,
@@ -173,8 +189,10 @@ NAMES = {
         *selftest.CONTAINER_NAMES,
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
-        cli.PINS_NAME,  # added by the command line: this machine's pins file
-        cli.RUNNER_PINS_NAME,  # and, in the runner part, the copy inside the runner instance
+        cli.PINS_NAME,  # added by the command line: this machine's two owner files
+        cli.OWNER_NAME,
+        cli.RUNNER_PINS_NAME,  # and, in the runner part, the copies inside the runner instance
+        cli.RUNNER_OWNER_NAME,
     ),
     "linux-selftest": (
         "runner_host",
@@ -183,6 +201,7 @@ NAMES = {
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
         cli.RUNNER_PINS_NAME,
+        cli.RUNNER_OWNER_NAME,
     ),
 }
 
@@ -239,23 +258,24 @@ def main(argv: list[str]) -> int:
     host = RealHost()
     if command == "write-config":
         wheel = Path(args[0])
-        named = 'image = "ubuntu-noble-wsl"\n' if len(args) == 6 else ""
-        text = CONFIG.format(image=named)
+        named = 'image = "ubuntu-noble-wsl"\n' if len(args) == 7 else ""
+        settings = OWNER.format(image=named)
+        owner.parse(settings.encode())  # a mistake here shows now, not on the machine
         draft = PINS_KIT.format(
             wheel=wheel.name, sha=hashlib.sha256(wheel.read_bytes()).hexdigest()
         )
-        if len(args) == 6:
-            draft += PINS_IMAGE.format(url=args[3], sha=args[4], checksums=args[5])
-        Path(args[1]).write_text(text, encoding="utf-8", newline="\n")
-        Path(args[2]).write_text(draft, encoding="utf-8", newline="\n")
-        print(text)
-        print(f"-- the draft of the pins file ({args[2]}):")
-        print(draft)
+        if len(args) == 7:
+            draft += PINS_IMAGE.format(url=args[4], sha=args[5], checksums=args[6])
+        for path, text in zip(args[1:4], (CONFIG, settings, draft), strict=True):
+            Path(path).write_text(text, encoding="utf-8", newline="\n")
+            print(f"-- {path}:\n{text}")
         return 0
     if command == "probe-signature":
         return probe_signature(host)
     if command == "windows-pull-image":
-        return windows_pull_image(load_config(Path(args[0])), host)
+        settings_now = owner.state().settings
+        assert settings_now is not None
+        return windows_pull_image(owner_config(settings_now), host)
     if command == "image-id":
         print(TEST_IMAGE_REF if args[0] == "ref" else TEST_IMAGE_ID)
         return 0

@@ -9,6 +9,7 @@ import pytest
 from fakehost import FakeHost, fail
 from linuxworld import CallerLinux, LinuxWorld, LocalLinux
 
+from agent_airlock import zone
 from agent_airlock.config import RunSettings
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import linux_install as li
@@ -19,11 +20,11 @@ USER = "bob"
 WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
 WHEEL_DATA = b"invented wheel bytes"
 WHEEL_SHA = hashlib.sha256(WHEEL_DATA).hexdigest()
-CONFIG = b'[project]\nname = "lab"\n'
+OWNER = b"# invented owner settings\n"  # installed byte for byte; read by the caller
 SIZE = 64 * 1024 * 1024
 ENTRIES = 1000
 PINS = f'[kit.lab]\nwheel = "{WHEEL}"\nsha256 = "{WHEEL_SHA}"\n'.encode()
-SETTINGS = li.Settings(SIZE, ENTRIES, WHEEL, WHEEL_SHA, WHEEL_DATA, CONFIG, PINS)
+SETTINGS = li.Settings(SIZE, ENTRIES, WHEEL, WHEEL_SHA, WHEEL_DATA, OWNER, PINS)
 TARGET = linux.local_target(USER, is_root=False)
 
 
@@ -72,10 +73,10 @@ def test_tmpfs_size_is_rounded_down_to_pages(size: int, page: int, expected: int
     assert linux.page_capped(size, page) == expected
 
 
-def test_launcher_runs_the_kit_with_the_fixed_config() -> None:
+def test_launcher_runs_the_kit_and_fixes_no_settings() -> None:
     text = linux.launcher().decode()
     assert text.startswith("#!/bin/sh\n")
-    assert f'{linux.VENV}/bin/airlock --config {linux.CONFIG_PATH} "$@"\n' in text
+    assert f'{linux.VENV}/bin/airlock "$@"\n' in text
     # A clean environment: only the search path, HOME, LANG and the runtime folder.
     assert "exec /usr/bin/env -i PATH=" in text
     assert 'XDG_RUNTIME_DIR="/run/user/$uid"' in text and 'HOME="$home"' in text
@@ -152,7 +153,7 @@ def test_host_that_cannot_be_provisioned_is_refused(world: LinuxWorld, words: st
 
 @pytest.mark.parametrize(
     "path",
-    [linux.DELEGATE_PATH, linux.OUTPUT_UNIT_PATH, linux.CONFIG_PATH, linux.LAUNCHER],
+    [linux.DELEGATE_PATH, linux.OUTPUT_UNIT_PATH, linux.OWNER_PATH, linux.LAUNCHER],
 )
 def test_existing_file_with_other_content_is_refused(path: str) -> None:
     world = LinuxWorld(users={USER: 1000})
@@ -214,7 +215,7 @@ def test_apply_provisions_and_doctor_finds_everything_ok() -> None:
     uid = world.users[USER]
     assert world.files[linux.OUTPUT_UNIT_PATH] == linux.output_unit(SIZE, ENTRIES, uid, uid)
     assert world.files[f"{linux.WHEEL_DIR}/{WHEEL}"] == WHEEL_DATA
-    assert world.files[linux.CONFIG_PATH] == CONFIG
+    assert world.files[linux.OWNER_PATH] == OWNER
     assert world.subuid == {USER: (131072, 65536)} == world.subgid  # after the floor, aligned
     assert written(host)[-1] == linux.KIT_PIN_PATH  # the pin is written last
     for name in linux.CHECK_NAMES:
@@ -357,13 +358,6 @@ def test_parse_subids(data: bytes, expected: object) -> None:
     assert linux.parse_subids(data) == expected
 
 
-def test_launcher_refuses_an_option_before_the_subcommand() -> None:
-    text = linux.launcher().decode()
-    case = text.index('case "${1-}" in')
-    assert case < text.index("exec ")
-    assert '""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;' in text
-
-
 @pytest.mark.parametrize("probe", [2, 127])
 def test_subid_probe_that_cannot_answer_stops(probe: int) -> None:
     host = make(LinuxWorld(grep_code=probe))
@@ -489,6 +483,10 @@ def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
         (linux.LEDGER_DIR, ("root", 0o700)),  # not the runner user's
         (linux.SHAPES_DIR, ("root", 0o700)),
         (linux.SHAPES_DIR, (USER, 0o755)),
+        (zone.PROJECTS_DIR, (USER, 0o755)),
+        (zone.APPROVED_DIR, ("root", 0o700)),
+        (linux.OWNER_PATH, (USER, 0o644)),  # the owner's settings, writable by the runner user
+        (linux.OWNER_PATH, ("root", 0o664)),
         (linux.KIT_DIR, ("root", 0o777)),
     ],
 )

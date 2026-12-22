@@ -1,0 +1,70 @@
+# The owner's settings, to copy and adapt (docs/formats.md, section 1.2). This template is not in
+# force: `airlock settings --from <your copy> --by <name> --apply`, run by the owner, installs it
+# where only an administrator may write, and changes it later. Every value is required and none has
+# a built-in replacement: without a valid file the kit refuses. The values below are suggestions.
+# Guidance on choosing the [export] values: docs/disclosure-settings.md
+#
+# To complete for install: [hosts] kit (the name of the pinned wheel) and, on Windows,
+# [hosts.windows] image (the name of the pinned image). The pins themselves (hashes, addresses)
+# live in the pins file, pins.toml (docs/install-windows.md, docs/install-linux.md).
+
+[export]
+# The disclosure rules. Fixed values, not ranges: the same number exported under two rounding
+# bases narrows down the true value.
+# Counts from 1 to this minus 1 are written as the word masked. The value is a
+# placeholder until the data owner's official minimum is known.
+count_mask_below = 10
+# Sample sizes (kind n) below count_mask_below are masked like counts; the others are rounded to
+# a multiple of this. count_mask_below must be a multiple of it.
+n_base = 10
+# Exact counts are rounded to a multiple of this; 1 means exact counts. count_mask_below must be
+# a multiple of it.
+count_base = 1
+# Significant digits of every estimate.
+estimate_digits = 4
+
+[limits]
+# Runs on the real data per day; 0 means no limit. Shown and bound by every approval. Not enforced
+# yet: the kit has no command that runs an analysis, so nothing counts.
+runs_per_day = 0
+
+[run]
+# The output area of the runner host is made this large by the installation; changing either value
+# later needs a new installation.
+# Most bytes a run may write to /out, in k, m or g, 1k to 1g.
+output_size = "16m"
+# Most files and folders a run may leave in /out, 16 to 100000.
+output_entries = 4096
+
+[maximum]
+# The most a project may set in its own file for each of these; it may set less.
+# Data lines of one export, 1 to 100000.
+max_lines = 2000
+# Memory of the container, m or g, 16m to 256g. Before each run the kit also refuses memory or CPUs
+# above three quarters of what the host has.
+memory = "2g"
+# Processes and threads at once, 16 to 4096.
+pids = 128
+# CPUs, a decimal with at most two places, 0.01 to 64.
+cpus = "2"
+# Wall-clock seconds, 10 to 86400.
+time_limit = 1800
+# Bytes kept of a run's stdout and of its stderr each, 1k to 1m.
+log_size = "1m"
+
+[image]
+# Approved container images, by digest (podman image ID): sha256: and 64 lower-case hex digits.
+# The value below is an invented placeholder; it names no image. A run with an image that is not
+# listed is refused, and every approval binds this list.
+digests = ["sha256:0000000000000000000000000000000000000000000000000000000000000000"]
+
+# The names of the instances and users. The kit goes to these and to no others; changing one later
+# needs a new installation. Both tables are required, also the one this host does not use.
+[hosts.windows]
+agent_distribution = "airlock-agents-nodata"
+runner_distribution = "airlock-runner-offline"
+agent_user = "agent"
+runner_user = "runner"
+
+[hosts.linux]
+user = "runner"

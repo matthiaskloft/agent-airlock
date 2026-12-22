@@ -1,8 +1,18 @@
-"""The project's configuration file, `airlock.toml` (docs/formats.md, section 1)."""
+"""The two settings files and what they give together (docs/formats.md, section 1).
+
+- The owner settings, `owner.toml` (section 1.2): fixed values and maximums only the owner sets.
+  They lie outside every project, where only an administrator may write (agent_airlock/owner.py).
+- The project settings, `airlock.toml` (section 1): an agent may edit them. They name what runs
+  and may stay at or below the owner's maximums; a key of the owner's is refused there.
+
+`parse_config` puts both together: a `Config` holds the effective settings, which the gate and
+the runner apply and an approval binds.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import tomllib
 from dataclasses import dataclass
@@ -19,7 +29,8 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class ExportRules:
-    """The disclosure settings of a project. No defaults: every value is the project's decision."""
+    """The disclosure settings in force. No defaults: all are the owner's, but for max_lines,
+    which the project sets up to the owner's maximum."""
 
     max_lines: int
     estimate_digits: int
@@ -30,7 +41,9 @@ class ExportRules:
 
 @dataclass(frozen=True)
 class RunSettings:
-    """The limits of a run. No defaults: every limit is the project's decision."""
+    """What runs, and the limits of a run. No defaults. `entry` and `steps` are the project's,
+    `output_size` and `output_entries` the owner's, and the project sets the other limits up to
+    the owner's maximums."""
 
     entry: tuple[str, ...]
     steps: tuple[str, ...]
@@ -63,7 +76,39 @@ class LinuxHost:
 
 
 @dataclass(frozen=True)
+class Maximum:
+    """The highest value a project may set for each of these. No defaults."""
+
+    max_lines: int
+    memory: str
+    pids: int
+    cpus: str
+    time_limit: int
+    log_size: str
+
+
+@dataclass(frozen=True)
+class OwnerSettings:
+    """What the owner's settings file holds. Nothing here has a default."""
+
+    count_mask_below: int
+    n_base: int
+    count_base: int
+    estimate_digits: int
+    runs_per_day: int
+    output_size: str
+    output_entries: int
+    maximum: Maximum
+    image_digests: tuple[str, ...]
+    windows: WindowsHost
+    linux: LinuxHost
+    kit: str | None
+
+
+@dataclass(frozen=True)
 class Config:
+    """The effective settings: the owner's and the project's together."""
+
     name: str
     export: ExportRules
     runs_per_day: int
@@ -76,7 +121,7 @@ class Config:
     kit: str | None = None
 
 
-# Ranges of the [export] settings. They are not policy: every value inside them is the project's
+# Ranges of the [export] settings. They are not policy: every value inside them is the owner's
 # decision. They only make sure that no protection can be switched off (no masking, no rounding,
 # unbounded digits or lines). Policy advice lives in docs/disclosure-settings.md.
 MIN_COUNT_MASK_BELOW = 2
@@ -98,9 +143,9 @@ MEMORY_PATTERN = "[1-9][0-9]{0,5}[mg]"
 CPUS_PATTERN = "(?:0|[1-9][0-9]{0,2})(?:\\.[0-9]{1,2})?"
 # A size in KiB, MiB or GiB.
 SIZE_PATTERN = "[1-9][0-9]{0,5}[kmg]"
-# Ranges of the [run] limits. Not policy: inside them every value is the project's decision. They
-# only make sure that no limit is set so high that it is switched off in effect. The runner also
-# refuses memory or CPUs above three quarters of what the host has.
+# Ranges of the [run] limits. Not policy: inside them the owner decides, and the project below the
+# owner's maximums. They only make sure that no limit is set so high that it is switched off in
+# effect. The runner also refuses memory or CPUs above three quarters of what the host has.
 MIB = 1024 * 1024
 MIN_MEMORY_BYTES = 16 * MIB
 MAX_MEMORY_BYTES = 256 * 1024 * MIB
@@ -125,8 +170,8 @@ _DIGEST = "sha256:[0-9a-f]{64}"
 _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
 _ENTRY_ARG = "[\\x20-\\x7e]{1,4096}"
-# A hash or a download address in the project's file is refused with this: an agent may edit
-# that file, so it only names an entry of the owner's pins file (agent_airlock/pins.py).
+# A hash or a download address in the settings is refused with this: they only name an entry of
+# the owner's pins file (agent_airlock/pins.py).
 PINS_MOVED = (
     " holds a pin; pins live in the owner's pins file now and this file only names an entry"
     " of it (docs/formats.md, section 1.1, has the migration)"
@@ -242,125 +287,249 @@ def limit_problem(run: RunSettings) -> str | None:
     return None
 
 
-def parse_config(text: str) -> Config:
-    """Parse and validate the text of an `airlock.toml`. Raises ConfigError."""
+def _parse(text: str, what: str) -> dict[str, Any]:
     if type(text) is not str:
-        raise ConfigError("configuration is not text")
+        raise ConfigError(f"{what} is not text")
     if len(text) > MAX_CONFIG_BYTES:
-        raise ConfigError("configuration file is too large")
+        raise ConfigError(f"{what} file is too large")
     try:
-        data = tomllib.loads(text)
+        return tomllib.loads(text)
     except (ValueError, RecursionError):
         # TOMLDecodeError is a ValueError; a huge integer literal raises ValueError and deep
         # nesting RecursionError. Each is a malformed file, never a crash.
-        raise ConfigError("configuration is not valid TOML") from None
-    if set(data) - {"project", "export", "limits", "run", "image", "hosts"}:
+        raise ConfigError(f"{what} is not valid TOML") from None
+
+
+def _required(data: dict[str, Any], key: str, keys: set[str]) -> dict[str, Any]:
+    table = _table(data, key, required=True)
+    assert table is not None
+    _keys(table, key, keys)
+    return table
+
+
+# The settings a project may lower: each is a maximum in the owner's file and a value in the
+# project's, there in this table.
+_LOWERED = {
+    "max_lines": "export",
+    "memory": "run",
+    "pids": "run",
+    "cpus": "run",
+    "time_limit": "run",
+    "log_size": "run",
+}
+_OWNER_EXPORT = ("count_mask_below", "n_base", "count_base", "estimate_digits")
+_OWNER_RUN = ("output_size", "output_entries")
+# Tables of the owner's file that a project's file never has. Tables added to the owner's file
+# later (for the review layer, say) belong here too.
+_OWNER_TABLES = ("limits", "maximum", "image", "hosts")
+OWNER_ONLY = (
+    ": set by the owner, not by the project. It belongs in the owner's settings file, owner.toml;"
+    " remove it here (docs/formats.md, section 1.3, has the migration)"
+)
+
+
+def _lowered(tables: dict[str, dict[str, Any]], where: str = "") -> Maximum:
+    """The six values a project may lower, read from the table each lies in, within the ranges
+    of this module. `where` names one table for all of them (the owner's [maximum])."""
+
+    def at(key: str) -> tuple[dict[str, Any], str, str]:
+        name = where or _LOWERED[key]
+        return tables[name], name, key
+
+    found = Maximum(
+        max_lines=_int(*at("max_lines"), MIN_LINES, MAX_LINES),
+        memory=_str(*at("memory"), MEMORY_PATTERN),
+        pids=_int(*at("pids"), MIN_PIDS, MAX_PIDS),
+        cpus=_str(*at("cpus"), CPUS_PATTERN),
+        time_limit=_int(*at("time_limit"), MIN_TIME_LIMIT, MAX_TIME_LIMIT),
+        log_size=_str(*at("log_size"), SIZE_PATTERN),
+    )
+    for key in ("memory", "cpus", "log_size"):
+        low, high = _AMOUNT_RANGES[key]
+        if not low <= amount(key, getattr(found, key)) <= high:
+            # A fixed key name from this module, never file content.
+            raise ConfigError(f"{where or _LOWERED[key]}.{key} is out of range")
+    return found
+
+
+_AMOUNT_RANGES = {
+    "memory": (MIN_MEMORY_BYTES, MAX_MEMORY_BYTES),
+    "cpus": (MIN_CPU_HUNDREDTHS, MAX_CPU_HUNDREDTHS),
+    "log_size": (MIN_LOG_BYTES, MAX_LOG_BYTES),
+}
+
+
+def amount(key: str, value: int | str) -> int:
+    """A value a project may lower as a number to compare: bytes, hundredths of a CPU, or the
+    integer itself. So "2048m" is not above "2g", nor "2.0" above "2"."""
+    if type(value) is int:
+        return value
+    if key == "cpus":
+        found = cpu_hundredths(value)
+        if found is None:
+            raise ConfigError("run.cpus is not allowed")
+        return found
+    return size_bytes(str(value))
+
+
+def parse_owner(text: str) -> OwnerSettings:
+    """Parse and validate the text of an owner settings file. Raises ConfigError. Every value is
+    required: nothing is filled in for the owner, but the two names of pins entries, without
+    which install and provision refuse."""
+    data = _parse(text, "owner settings")
+    if set(data) - {"export", "limits", "run", "maximum", "image", "hosts"}:
         raise ConfigError("unknown table")
-
-    project = _table(data, "project", required=True)
-    assert project is not None
-    _keys(project, "project", {"name"})
-    name = _str(project, "project", "name", _NAME)
-
-    export = _table(data, "export", required=True)
-    assert export is not None
-    _keys(
-        export,
-        "export",
-        {"max_lines", "estimate_digits", "n_base", "count_base", "count_mask_below"},
-    )
-    rules = ExportRules(
-        max_lines=_int(export, "export", "max_lines", MIN_LINES, MAX_LINES),
-        estimate_digits=_int(
-            export, "export", "estimate_digits", MIN_ESTIMATE_DIGITS, MAX_ESTIMATE_DIGITS
-        ),
-        n_base=_int(export, "export", "n_base", MIN_N_BASE, MAX_BASE),
-        count_base=_int(export, "export", "count_base", MIN_COUNT_BASE, MAX_BASE),
-        count_mask_below=_int(export, "export", "count_mask_below", MIN_COUNT_MASK_BELOW, MAX_BASE),
-    )
+    export = _required(data, "export", set(_OWNER_EXPORT))
+    mask = _int(export, "export", "count_mask_below", MIN_COUNT_MASK_BELOW, MAX_BASE)
+    n_base = _int(export, "export", "n_base", MIN_N_BASE, MAX_BASE)
+    count_base = _int(export, "export", "count_base", MIN_COUNT_BASE, MAX_BASE)
+    digits = _int(export, "export", "estimate_digits", MIN_ESTIMATE_DIGITS, MAX_ESTIMATE_DIGITS)
     # A count at or above count_mask_below must not round to a number below it.
-    if rules.count_mask_below % rules.count_base != 0:
+    if mask % count_base != 0:
         raise ConfigError("export.count_mask_below is not a multiple of export.count_base")
-    if rules.count_mask_below % rules.n_base != 0:
+    if mask % n_base != 0:
         raise ConfigError("export.count_mask_below is not a multiple of export.n_base")
-
-    # Required, no default: it is bound by an approval and is the project's decision.
-    limits = _table(data, "limits", required=True)
-    assert limits is not None
-    _keys(limits, "limits", {"runs_per_day"})
-    runs_per_day = _int(limits, "limits", "runs_per_day", 0, None)
-
-    run = _table(data, "run", required=True)
-    assert run is not None
-    _keys(
-        run,
-        "run",
-        {
-            "entry",
-            "steps",
-            "memory",
-            "pids",
-            "cpus",
-            "time_limit",
-            "output_size",
-            "output_entries",
-            "log_size",
-        },
-    )
-    settings = RunSettings(
-        entry=_str_list(run, "run", "entry", _ENTRY_ARG, non_empty=True, unique=False),
-        steps=_str_list(run, "run", "steps", _STEP, non_empty=True, unique=True),
-        memory=_str(run, "run", "memory", MEMORY_PATTERN),
-        pids=_int(run, "run", "pids", MIN_PIDS, MAX_PIDS),
-        cpus=_str(run, "run", "cpus", CPUS_PATTERN),
-        time_limit=_int(run, "run", "time_limit", MIN_TIME_LIMIT, MAX_TIME_LIMIT),
-        output_size=_str(run, "run", "output_size", SIZE_PATTERN),
+    limits = _required(data, "limits", {"runs_per_day"})
+    run = _required(data, "run", set(_OWNER_RUN))
+    output_size = _str(run, "run", "output_size", SIZE_PATTERN)
+    if not MIN_OUTPUT_BYTES <= size_bytes(output_size) <= MAX_OUTPUT_BYTES:
+        raise ConfigError("run.output_size is out of range")
+    maximum = _required(data, "maximum", set(_LOWERED))
+    image = _required(data, "image", {"digests"})
+    hosts = _table(data, "hosts", required=True)
+    assert hosts is not None
+    if set(hosts) - {"windows", "linux", "kit"}:
+        raise ConfigError("unknown table in [hosts]")
+    linux = _table(hosts, "linux", required=False)
+    if linux is None:
+        raise ConfigError("missing table [hosts.linux]")
+    _keys(linux, "hosts.linux", {"user"})
+    user = _str(linux, "hosts.linux", "user", _USER)
+    if user == "root":
+        raise ConfigError("hosts.linux: the user must not be root")
+    return OwnerSettings(
+        count_mask_below=mask,
+        n_base=n_base,
+        count_base=count_base,
+        estimate_digits=digits,
+        runs_per_day=_int(limits, "limits", "runs_per_day", 0, None),
+        output_size=output_size,
         output_entries=_int(run, "run", "output_entries", MIN_OUTPUT_ENTRIES, MAX_OUTPUT_ENTRIES),
-        log_size=_str(run, "run", "log_size", SIZE_PATTERN),
+        maximum=_lowered({"maximum": maximum}, "maximum"),
+        image_digests=_str_list(image, "image", "digests", _DIGEST, non_empty=False, unique=True),
+        windows=_windows_host(hosts),
+        linux=LinuxHost(user=user),
+        kit=_pin_name(hosts, "hosts", "kit"),
     )
-    problem = limit_problem(settings)
-    if problem is not None:
-        # A fixed key name from this module, never file content.
-        raise ConfigError(f"run.{problem} is out of range")
 
-    digests: tuple[str, ...] = ()
-    image = _table(data, "image", required=False)
-    if image is not None:
-        _keys(image, "image", {"digests"})
-        digests = _str_list(image, "image", "digests", _DIGEST, non_empty=False, unique=True)
 
-    windows = WindowsHost()
-    linux = LinuxHost()
-    kit: str | None = None
-    hosts = _table(data, "hosts", required=False)
-    if hosts is not None:
-        if set(hosts) - {"windows", "linux", "kit"}:
-            raise ConfigError("unknown table in [hosts]")
-        windows = _windows_host(hosts)
-        linux_table = _table(hosts, "linux", required=False)
-        if linux_table is not None:
-            _keys(linux_table, "hosts.linux", {"user"})
-            linux = LinuxHost(user=_str(linux_table, "hosts.linux", "user", _USER))
-            if linux.user == "root":
-                raise ConfigError("hosts.linux: the user must not be root")
-        kit = _pin_name(hosts, "hosts", "kit")
+def _owner_only(data: dict[str, Any]) -> list[str]:
+    """The owner's keys and tables found in a project's file: fixed names, never content."""
+    found = [f"[{name}]" for name in _OWNER_TABLES if name in data]
+    for table, keys in (("export", _OWNER_EXPORT), ("run", _OWNER_RUN)):
+        part = data.get(table)
+        if isinstance(part, dict):
+            found += [f"{table}.{key}" for key in keys if key in part]
+    return found
 
+
+def _effective(
+    owner: OwnerSettings, name: str, entry: tuple[str, ...], steps: tuple[str, ...], own: Maximum
+) -> Config:
     return Config(
         name=name,
-        export=rules,
-        runs_per_day=runs_per_day,
-        run=settings,
-        image_digests=digests,
-        windows=windows,
-        linux=linux,
-        kit=kit,
+        export=ExportRules(
+            max_lines=own.max_lines,
+            estimate_digits=owner.estimate_digits,
+            n_base=owner.n_base,
+            count_base=owner.count_base,
+            count_mask_below=owner.count_mask_below,
+        ),
+        runs_per_day=owner.runs_per_day,
+        run=RunSettings(
+            entry=entry,
+            steps=steps,
+            memory=own.memory,
+            pids=own.pids,
+            cpus=own.cpus,
+            time_limit=own.time_limit,
+            output_size=owner.output_size,
+            output_entries=owner.output_entries,
+            log_size=own.log_size,
+        ),
+        image_digests=owner.image_digests,
+        windows=owner.windows,
+        linux=owner.linux,
+        kit=owner.kit,
+    )
+
+
+def parse_config(text: str, owner: OwnerSettings) -> Config:
+    """Parse and validate the text of an `airlock.toml` under the owner's settings; return the
+    effective settings. Raises ConfigError: also for a key of the owner's and for a value above
+    the owner's maximum, which is never lowered silently."""
+    data = _parse(text, "configuration")
+    misplaced = _owner_only(data)
+    if misplaced:
+        raise ConfigError(", ".join(misplaced) + OWNER_ONLY)
+    if set(data) - {"project", "export", "run"}:
+        raise ConfigError("unknown table")
+    project = _required(data, "project", {"name"})
+    name = _str(project, "project", "name", _NAME)
+    tables = {
+        "export": _required(data, "export", {"max_lines"}),
+        "run": _required(
+            data, "run", {"entry", "steps", *(k for k, t in _LOWERED.items() if t == "run")}
+        ),
+    }
+    own = _lowered(tables)
+    for key, table in _LOWERED.items():
+        if amount(key, getattr(own, key)) > amount(key, getattr(owner.maximum, key)):
+            raise ConfigError(f"{table}.{key} is above the owner's maximum")
+    config = _effective(
+        owner,
+        name,
+        _str_list(tables["run"], "run", "entry", _ENTRY_ARG, non_empty=True, unique=False),
+        _str_list(tables["run"], "run", "steps", _STEP, non_empty=True, unique=True),
+        own,
+    )
+    problem = limit_problem(config.run)
+    if problem is not None:
+        raise ConfigError(f"run.{problem} is out of range")
+    return config
+
+
+def owner_config(owner: OwnerSettings) -> Config:
+    """Settings for the commands that are not about a project (install, doctor, the self-test):
+    the owner's file alone, each limit at its maximum. No project's file is read for them."""
+    return _effective(owner, "owner", ("true",), ("none",), owner.maximum)
+
+
+def project_text(config: Config) -> str:
+    """The text of an `airlock.toml` with the project's values of `config`: the self-test's own
+    project, for the commands that need one."""
+    run = config.run
+
+    def text(value: str | int | tuple[str, ...]) -> str:
+        # A string, an integer and a list of strings are written the same in JSON and in TOML.
+        return json.dumps(value)
+
+    return (
+        f"[project]\nname = {text(config.name)}\n"
+        f"[export]\nmax_lines = {config.export.max_lines}\n"
+        f"[run]\nentry = {text(run.entry)}\nsteps = {text(run.steps)}\n"
+        + "".join(
+            f"{key} = {text(getattr(run, key))}\n"
+            for key, table in _LOWERED.items()
+            if table == "run"
+        )
     )
 
 
 def _windows_host(hosts: dict[str, Any]) -> WindowsHost:
     win = _table(hosts, "windows", required=False)
     if win is None:
-        return WindowsHost()
+        raise ConfigError("missing table [hosts.windows]")
     where = "hosts.windows"
     names = {k: v for k, v in win.items() if k != "image"}
     _keys(
@@ -398,18 +567,25 @@ def settings_hash(rules: ExportRules) -> str:
     return hashlib.sha256((settings_text(rules) + "\n").encode("ascii")).hexdigest()
 
 
-def load_config(path: Path) -> Config:
-    """Read and validate an `airlock.toml`. Raises ConfigError."""
+def decode(raw: bytes, what: str = "configuration") -> str:
     try:
-        raw = read_limited(path, MAX_CONFIG_BYTES)
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{what} file is not UTF-8") from None
+
+
+def read_project(path: Path) -> bytes:
+    """The bytes of an `airlock.toml`. Raises ConfigError."""
+    try:
+        return read_limited(path, MAX_CONFIG_BYTES)
     except ReadError as err:
         if str(err) == "too_large":
             raise ConfigError("configuration file is too large") from None
         if str(err) == "not_regular":
             raise ConfigError("configuration file is not a regular file") from None
         raise ConfigError("configuration file cannot be read") from None
-    try:
-        text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        raise ConfigError("configuration file is not UTF-8") from None
-    return parse_config(text)
+
+
+def load_config(path: Path, owner: OwnerSettings) -> Config:
+    """Read an `airlock.toml` and validate it under the owner's settings. Raises ConfigError."""
+    return parse_config(decode(read_project(path)), owner)

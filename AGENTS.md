@@ -62,8 +62,8 @@ consumer accepts it.
 - The real Windows install (`windows-install` in `.github/workflows/wsl-trial.yml`, about 15
   minutes, Windows minutes count double) runs on a pull request only when it changes the WSL side
   on Windows: `hosts/windows*.py`, `hosts/agent_room.py`, `hosts/plan.py`, `hosts/command.py`,
-  `selftest.py`, `cli.py`, `pins.py`, `zone.py`, that workflow or the scripts it runs (the `paths` list there; keep the
-  two lists equal). It also runs on merge into `main` and weekly.
+  `hosts/settings.py`, `selftest.py`, `cli.py`, `pins.py`, `owner.py`, `config.py`, `zone.py`,
+  that workflow or the scripts it runs (the `paths` list there; keep the two lists equal). It also runs on merge into `main` and weekly.
 - Counting CI before a merge: a job that did not run is not a pass. A missing or skipped
   `wsl-trial` run counts only if `git diff --name-only <base>...<head>` touches none of those
   paths; otherwise `Windows half for real` must have run and passed on the head commit itself.
@@ -80,19 +80,22 @@ consumer accepts it.
 ## Layout
 
 - `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
-  `binding`, `files`), the configuration (`config`), the owner's pins file (`pins`: its format
+  `binding`, `files`), the formats of the owner's and the project's settings (`config`), the
+  owner's settings file in its trusted place (`owner`), the owner's pins file (`pins`: its format
   and the check that no other account could have written it; `hosts/windows_pins` reads owner
   and access list on Windows), the runner host's fixed ledger and shapes folder with the check
   that only the calling user can write there (`zone`), the container command (`runner`), the
   self-test checks (`selftest`), `hosts/` with the Windows adapter (`windows`: doctor,
   `windows_install`, `windows_selftest`, `windows_probe`: the launch probe), the runner host
-  (`linux`: doctor and layout, `linux_install`), the steps both halves run (`plan`) and
+  (`linux`: doctor and layout, `linux_install`), the steps both halves run (`plan`), the
+  owner's change of the settings (`settings`) and
   `command`, the one interface to the host; and the command line (`cli`, whose `entry` is the
   launcher).
 - `writers/`: reference writers for `export.tsv`, one per language.
 - `tests/`: unit tests with fakes; `tests/product/`: product checks.
 - `tools/check_public.py`: refuses private content (paths, addresses, tokens).
-- `examples/`: a small invented project; `templates/`: a commented starting configuration.
+- `examples/`: a small invented project; `templates/`: commented starting settings, the owner's and the
+  project's.
 - `docs/`: the specification (`formats.md`), advice on settings (`disclosure-settings.md`) and
   the owner's guides to install and self-test (`install-windows.md`, `install-linux.md`).
 - `.githooks/`: the pre-commit hook.

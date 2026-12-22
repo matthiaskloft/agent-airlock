@@ -16,21 +16,21 @@ not find `/usr/sbin` programs such as `useradd` otherwise; observed on WSL 3.0.5
 
 | What | Where | Owner, mode |
 |---|---|---|
-| the runner user | `[hosts.linux] user` (default `runner`; on Windows `[hosts.windows] runner_user`) | uid above 0, own group |
+| the runner user | `[hosts.linux] user` in the owner's settings (on Windows `[hosts.windows] runner_user`) | uid above 0, own group |
 | sub-ids for rootless Podman | `/etc/subuid`, `/etc/subgid` | a range of 65536 that is the user's own |
 | Podman 4.3 or newer, `uidmap`, `dbus-user-session`, `python3-venv` | Debian packages | root |
 | cgroup v2 controllers `cpu memory pids` delegated to every user's systemd manager | `/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf` | root, 0644 |
 | the user's systemd manager runs without a login | `/var/lib/systemd/linger/<user>` | root |
 | the output area: a tmpfs with `size=` and `nr_inodes=` | mount unit `/etc/systemd/system/srv-airlock-out.mount`, mounted at `/srv/airlock/out` | the user, 0700 |
 | the kit, installed from the pinned wheel only | `/opt/airlock/wheels/<wheel>`, virtual environment `/opt/airlock/venv` | root, not writable by the user |
-| the project's configuration, fixed | `/etc/airlock/airlock.toml` | root, 0644 |
+| the owner's settings and pins | `/etc/agent-airlock/owner.toml`, `/etc/agent-airlock/pins.toml` (on a plain Linux machine you create them; into a runner instance install copies them) | root, 0644 |
 | the launcher | `/usr/local/bin/airlock` | root, 0755 |
-| the ledger folder, and in it the shapes to approve | `/var/lib/airlock`, `/var/lib/airlock/shapes` | the user, 0700 |
+| the ledger folder, and in it the shapes to approve, the project files sent from Windows and the settings of each approval | `/var/lib/airlock`, and in it `shapes`, `projects`, `approved` | the user, 0700 |
 | the record of the installed kit, written last | `/etc/airlock/kit.sha256` | root, 0644 |
 
 What this means for the zones:
 
-- The runner user can run the kit but cannot change it, its configuration or the launcher.
+- The runner user can run the kit but cannot change it, the owner's settings or the launcher.
   It can write only the output area and the ledger folder. Every file and folder provisioning
   writes gets its owner and mode explicitly (`install -d -m`, `chown`, `chmod` right after each
   `dd`), never from the umask of the calling root process; `pip` writes the kit's venv, from
@@ -38,7 +38,7 @@ What this means for the zones:
   owner and mode of each file and folder (`install_files_owned`, below), and the real-host CI
   job proves it finds a loosened systemd drop-in (a world-writable drop-in would be root at the
   next start of the user manager).
-- The output area is capped by the kernel: its size is the project's `output_size` rounded down
+- The output area is capped by the kernel: its size is the owner's `output_size` rounded down
   to whole pages (a tmpfs rounds up), and its inode count is `output_entries`. A tmpfs reports
   both exactly, as the runner's `check_output_area` reads them with `statvfs`. It is emptied
   when the host stops, so an unexported run is lost rather than kept.
@@ -59,8 +59,8 @@ What this means for the zones:
   Ubuntu 24.04 qualifies: its Podman is 4.9. Ubuntu 22.04 does not, because its Podman is 3.4.
   On WSL, the Windows half writes `[boot] systemd=true`.
 - The kit's wheel, pinned in **your pins file**, `/etc/agent-airlock/pins.toml`, which only
-  root may write. The pin does not come from the project's `airlock.toml`, which an agent may
-  edit; that file only names the entry (`kit = "my-kit"` in `[hosts]`). Build the wheel with
+  root may write. The owner's settings (below) only name the entry (`kit = "my-kit"` in
+  `[hosts]`). Build the wheel with
   `uv build --wheel`, take its hash with `sha256sum`, and write a draft anywhere:
 
 ```toml
@@ -86,9 +86,24 @@ airlock pins --from pins-draft.toml --apply
   Windows instead ([install-windows.md](install-windows.md)), and the Windows half installs a
   copy at this path inside the runner instance.
 
-- The project's `[run]` limits (`docs/formats.md`, section 7). `output_size` and
+- **Your settings file**, `/etc/agent-airlock/owner.toml`, under the same rules as the pins file:
+  the disclosure rules, the approved images, the runner user, and the most a project may ask for
+  ([formats.md](formats.md#12-the-owners-settings-file)). The project's `airlock.toml`, which an
+  agent may edit, holds none of these. Copy `templates/owner.toml`, fill it in, and create it:
+
+```sh
+airlock settings --from owner-draft.toml --by me
+airlock settings --from owner-draft.toml --by me --apply
+```
+
+  The first shows every value and changes nothing; the second asks you to type `owner.toml`. The
+  same command changes the settings later (section 6, Changing the settings). Without this file
+  every command but `pins` and `settings` refuses.
+
+- The limits of a run (`docs/formats.md`, section 7). `output_size` and
   `output_entries` cap the output area; `memory` and `cpus` must be at most three quarters of
-  what the runner host has, which the runner checks at every run and the self-test with it.
+  what the runner host has, which the runner checks at every run and the self-test with it (the
+  self-test uses the owner's maximums).
 
 Provisioning makes no network access of its own. `apt-get` does: the package lists and
 packages come from the distribution's archive, and their versions are not pinned. The kit comes
@@ -150,10 +165,9 @@ shared range would let another user's containers and the runner's share ids.
 | 6 | `<root> sha256sum --check --strict --quiet -` (the pin line on standard input) | the kit is not installed |
 | 7 | `<root> python3 -m venv /opt/airlock/venv`, only if `test -e /opt/airlock/venv` exits 1 | |
 | 8 | `<root> /opt/airlock/venv/bin/python -m pip install --no-index --no-deps --no-cache-dir /opt/airlock/wheels/<wheel>` | the kit is not installed |
-| 9 | `<root> install -d -m 0755 -o root -g root /etc/airlock`, then `dd of=/etc/airlock/airlock.toml conv=excl` | the config is absent |
-| 9a | `<root> install -d -m 0700 -o root -g root /etc/agent-airlock` (only if `test -d` exits 1), `chown root:root` and `chmod 0700` on the folder, then `dd of=/etc/agent-airlock/pins.toml conv=excl`, `chown root:root`, `chmod 0644`, and last `chmod 0755` on the folder (closed to others while the file is written) | the pins file is absent. That is the case inside the runner instance of a Windows host; on a plain Linux machine the file is there, because it was read from there |
+| 9 | `<root> install -d -m 0700 -o root -g root /etc/agent-airlock` (only if `test -d` exits 1), `chown root:root` and `chmod 0700` on the folder, then for `pins.toml` and `owner.toml` in it `dd of=<file> conv=excl`, `chown root:root`, `chmod 0644`, and last `chmod 0755` on the folder (closed to others while a file is written) | the file is absent. That is the case inside the runner instance of a Windows host; on a plain Linux machine both are there, because they were read from there |
 | 10 | `<root> dd of=/usr/local/bin/airlock conv=excl`, then `<root> chmod 0755 /usr/local/bin/airlock` | the launcher is absent |
-| 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1; then the same for `/var/lib/airlock/shapes` | |
+| 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1; then the same for `shapes`, `projects` and `approved` in it | |
 | 12 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
 | 13 | `<root> chmod -R go-w /opt/airlock /etc/airlock`, last | the kit, config or launcher was just written |
 
@@ -196,17 +210,15 @@ WantedBy=multi-user.target
 ```sh
 #!/bin/sh
 # /usr/local/bin/airlock
-case "${1-}" in
-  ""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;
-esac
 uid=$(/usr/bin/id -u)
 home=$(/usr/bin/getent passwd "$uid" | /usr/bin/cut -d: -f6)
 exec /usr/bin/env -i PATH=<fixed> HOME="$home" LANG=C.UTF-8 \
-  XDG_RUNTIME_DIR="/run/user/$uid" /opt/airlock/venv/bin/airlock --config /etc/airlock/airlock.toml "$@"
+  XDG_RUNTIME_DIR="/run/user/$uid" /opt/airlock/venv/bin/airlock "$@"
 ```
 
-The launcher refuses an option before the subcommand, so no second `--config` can replace the
-fixed one. It starts the kit in a clean environment: no variable of the caller's (such as
+`--config` names the project's file, for `shape`, `approve` and `check`. The owner's settings have
+one fixed place, which no argument changes, and the project's file may only stay within them. The
+launcher starts the kit in a clean environment: no variable of the caller's (such as
 `PYTHONPATH` or `XDG_CONFIG_HOME`) reaches the kit or Podman. On GitHub's Ubuntu machine,
 `sudo` passed on the caller's `XDG_CONFIG_HOME`, and Podman then read another user's
 configuration. `XDG_RUNTIME_DIR` is set because a command started by `wsl.exe --exec` has no login
@@ -246,9 +258,9 @@ issues only read commands.
 | `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
 | `podman_rootless` | `podman info` as the user, in a clean environment started in `/` (`env -i -C /` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`; Podman changes into the current folder, which the user may not enter), shows rootless, cgroup v2, the cgroup manager `systemd` (each container's scope is made under the user's systemd manager) and the controllers `cpu`, `memory`, `pids` |
 | `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
-| `install_files_owned` | each file and folder provisioning writes has exactly its owner and mode: the delegate drop-in folder `0755` and file `0644`, the output unit `0644`, `/opt/airlock` and its `wheels` folder `0755`, the wheel `0644`, `/etc/airlock` `0755`, its config and pin `0644`, `/etc/agent-airlock` `0755` and the pins file in it `0644`, the launcher `0755` (all `root:root`), and the ledger folder `/var/lib/airlock` with its `shapes` folder the runner user's, `0700` |
+| `install_files_owned` | each file and folder provisioning writes has exactly its owner and mode: the delegate drop-in folder `0755` and file `0644`, the output unit `0644`, `/opt/airlock` and its `wheels` folder `0755`, the wheel `0644`, `/etc/airlock` `0755`, the pin in it `0644`, `/etc/agent-airlock` `0755` and the pins file and the owner's settings in it `0644`, the launcher `0755` (all `root:root`), and the ledger folder `/var/lib/airlock` with its folders `shapes`, `projects` and `approved` the runner user's, `0700` |
 | `pins_owner_only` | (printed by `airlock doctor` after the checks above; the kit reads it itself, without `sudo`) `/etc/agent-airlock/pins.toml` is a regular file, root's, not writable by group or others, and so is every folder from `/` down to its own. `missing` means there is none. With `wrong`, a `note` line gives the reason. Without trusted pins `kit_installed` has nothing to compare with and is not `ok` either |
-| `project_config_is_installed` | (Linux `airlock doctor` only; on Windows the same line at the end) the project's `airlock.toml` given with `--config` is byte for byte `/etc/airlock/airlock.toml`. `wrong` means `check` and the self-test use other values than the project shows |
+| `owner_settings_owner_only` | (printed there too) the same for `/etc/agent-airlock/owner.toml`, which must also be valid. If it is not `ok`, `doctor` prints only this line and the reason: it does not know which host to check |
 | `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o ( ! -type l -perm /022 ) ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone; a symbolic link's own mode means nothing, so a link is checked for its owner and its target: `find` never follows links, so a link must be relative without `..` (it stays in the kit, which the same `find` checks) or absolute into `/usr` (the system's Python); any other link is reported. The full expression is `linux.find_loose()`), and the entry point the launcher runs, `/opt/airlock/venv/bin/airlock`, is there and executable (a file test; nothing of the kit is run). With the pin in place but the entry point missing, provisioning refuses (never repaired in place). The venv's contents are not compared with the wheel: a file changed by root inside the venv is not found |
 
 ## 6 Self-test of the runner host
@@ -260,7 +272,7 @@ forwards it, after the agent instance's checks. The Linux product checks run the
 (`selftest.runner_selftest`).
 
 The image must be in the runner user's own Podman store, and its ID in `[image] digests`
-**before** provisioning (the configuration is installed then and not changed later). An owner
+of the owner's settings (from the start, or added later with `airlock settings`). An owner
 pins the image ID, then after provisioning pulls the image by its manifest digest as the
 runner user, and compares:
 
@@ -278,10 +290,11 @@ for linux/amd64 this way (`.github/runner_ci.py`).
 | Check | `ok` when |
 |---|---|
 | `runner_host` | every doctor check of section 5 is `ok`; a `wrong` one is `failed`, a `missing` one `not_run` |
-| `runner_output_area_capped` | the runner's own `check_output_area` accepts `/srv/airlock/out` with the project's `output_size` and `output_entries` (empty, capped size and inode count, neither reported as zero) |
-| `runner_run_container` | the runner's own `run_container` (with `check_podman`, `check_no_run` and the run lock) runs a container with the project's `[run]` limits, invented code and an empty data folder; the run finishes with exit 0, its output passes `check_output`, and the output area is emptied again afterwards. Any refusal of the runner is `failed` |
+| `runner_output_area_capped` | the runner's own `check_output_area` accepts `/srv/airlock/out` with the owner's `output_size` and `output_entries` (empty, capped size and inode count, neither reported as zero) |
+| `runner_run_container` | the runner's own `run_container` (with `check_podman`, `check_no_run` and the run lock) runs a container with the owner's maximums as limits, invented code and an empty data folder; the run finishes with exit 0, its output passes `check_output`, and the output area is emptied again afterwards. Any refusal of the runner is `failed` |
 | `runner_limits_enforced` | inside that container, the fixed script reads its own cgroup: `memory.max` is `memory` in bytes, `memory.swap.max` is 0, `pids.max` is `pids`, and `cpu.max` is `<cpus × 100000> 100000`; anything else is `failed` |
 | `runner_pins_owner_only` | the pins file passes the check of `pins_owner_only`, and the calling user's attempt to open it for writing is refused (nothing is written either way). Run as root, the attempt is left out and the reason says so. No pins file is `not_run` |
+| `runner_owner_settings_owner_only` | the same for `/etc/agent-airlock/owner.toml` |
 | `container_*`, `selftest_cleanup`, `gate_*`, `secret_not_in_kit_output`, `ledger_verifies` | as in [install-windows.md](install-windows.md#5-self-test), with the container started on this host |
 
 After an interruption, `airlock clear` (as the runner user, through the launcher) removes left
@@ -289,6 +302,14 @@ containers of runs and empties the output area: see
 [install-windows.md](install-windows.md#8-after-an-interruption-clearing-a-stuck-state). What a
 fully green self-test proves and what it does not:
 [install-windows.md](install-windows.md#9-what-a-fully-green-self-test-proves-and-what-it-does-not).
+
+### Changing the settings
+
+Edit your draft and run `airlock settings --from <draft> --by <name>`, then with `--apply`. It shows
+old and new values, asks you to type `owner.toml`, records the change in the ledger and replaces the
+file in one step. The runner user, `output_size`, `output_entries` and the names of the pins entries
+cannot be changed this way: the installation was made from them, so they need a new one
+([formats.md](formats.md#14-changing-the-owners-settings-airlock-settings)).
 
 ## 7 Removal (by hand; there is no command)
 

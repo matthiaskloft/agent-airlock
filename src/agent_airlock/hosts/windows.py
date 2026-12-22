@@ -285,7 +285,7 @@ def _decode_utf8(data: bytes) -> str | None:
         return None
 
 
-def _listed_names(run: Runner) -> frozenset[str] | None:
+def listed_names(run: Runner) -> frozenset[str] | None:
     result = run([_WSL, "--list", "--quiet"])
     if result.returncode != 0:
         return None
@@ -984,7 +984,7 @@ def doctor(
 
 def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
     installed = run([_WSL, "--version"]).returncode == 0
-    listed = _listed_names(run) if installed else None
+    listed = listed_names(run) if installed else None
     versions = _listed_versions(run) if installed else None
     same = windows.agent_distribution.lower() == windows.runner_distribution.lower()
     agent = _Host(run, windows.agent_distribution, windows.agent_user, listed, versions)

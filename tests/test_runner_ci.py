@@ -98,18 +98,25 @@ def test_the_linux_selftest_set_is_what_runner_selftest_returns() -> None:
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
         cli.RUNNER_PINS_NAME,
+        cli.RUNNER_OWNER_NAME,
     )
-    assert ci.NAMES["windows-selftest"][-2:] == (cli.PINS_NAME, cli.RUNNER_PINS_NAME)
-    assert ci.NAMES["windows-doctor"][-3:] == (
+    assert ci.NAMES["windows-selftest"][-4:] == (
+        cli.PINS_NAME,
+        cli.OWNER_NAME,
+        cli.RUNNER_PINS_NAME,
+        cli.RUNNER_OWNER_NAME,
+    )
+    assert ci.NAMES["windows-doctor"][-4:] == (
         "pins_owner_only",
         "runner_pins_are_installed",
-        "project_config_is_installed",
+        "owner_settings_owner_only",
+        "runner_owner_settings_are_installed",
     )
 
 
 def test_the_linux_selftest_set_matches_a_simulated_run() -> None:
     """The set CI expects is exactly what runner_selftest returns on a working host, and the
-    check of the pins file that the command line adds."""
+    checks of the owner's two files that the command line adds."""
     import test_selftest as ts
 
     from agent_airlock import cli
@@ -117,4 +124,21 @@ def test_the_linux_selftest_set_matches_a_simulated_run() -> None:
     ci = runner_ci()
     world, _ = ts.provisioned()
     names = tuple(r.name for r in ts.run_runner(world))
-    assert (*names, cli.RUNNER_PINS_NAME) == ci.NAMES["linux-selftest"]
+    assert (*names, cli.RUNNER_PINS_NAME, cli.RUNNER_OWNER_NAME) == ci.NAMES["linux-selftest"]
+
+
+def test_write_config_gives_files_the_kit_accepts(tmp_path: Path) -> None:
+    from agent_airlock import owner, pins
+    from agent_airlock.config import load_config
+
+    wheel = tmp_path / "agent_airlock-0.0.0-py3-none-any.whl"
+    wheel.write_bytes(b"invented")
+    out = [str(tmp_path / n) for n in ("airlock.toml", "owner-draft.toml", "pins-draft.toml")]
+    image = ["https://images.example.org/x.tar", "ab" * 32, "https://images.example.org/SUMS"]
+    for more in ([], image):
+        assert runner_ci().main(["write-config", str(wheel), *out, *more]) == 0
+        settings = owner.parse(Path(out[1]).read_bytes())
+        config = load_config(Path(out[0]), settings)
+        found = pins.parse_pins(Path(out[2]).read_bytes())
+        assert (config.windows.image is not None) == bool(more)
+        assert found.kit(config.kit) is not None

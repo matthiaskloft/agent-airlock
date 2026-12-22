@@ -1,0 +1,34 @@
+# An invented example of the owner's settings; every value is made up.
+
+[export]
+count_mask_below = 10
+n_base = 10
+count_base = 1
+estimate_digits = 4
+
+[limits]
+runs_per_day = 2
+
+[run]
+output_size = "16m"
+output_entries = 4096
+
+[maximum]
+max_lines = 200
+memory = "2g"
+pids = 128
+cpus = "2"
+time_limit = 1800
+log_size = "1m"
+
+[image]
+digests = ["sha256:e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"]
+
+[hosts.windows]
+agent_distribution = "example-agents"
+runner_distribution = "example-runner"
+agent_user = "agent"
+runner_user = "runner"
+
+[hosts.linux]
+user = "example-runner"

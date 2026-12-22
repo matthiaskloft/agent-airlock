@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from settingsfiles import effective
 
 from agent_airlock import binding, ledger, shape
 from agent_airlock.binding import BindingError
-from agent_airlock.config import Config, RunSettings, parse_config, settings_hash, settings_text
+from agent_airlock.config import Config, RunSettings, settings_hash, settings_text
 from agent_airlock.export import Cell, parse_export
 from agent_airlock.ledger import LedgerError
 
@@ -63,7 +64,7 @@ OTHER_SHAPE = REAL.replace(b"Group A", b"Group B")
 
 def config(old: str = "", new: str = "") -> Config:
     assert old in CONFIG
-    return parse_config(CONFIG.replace(old, new) if old else CONFIG)
+    return effective(CONFIG.replace(old, new) if old else CONFIG)
 
 
 def cells(data: bytes, cfg: Config | None = None) -> tuple[Cell, ...]:
@@ -867,7 +868,7 @@ def test_limits_are_bound_and_project_and_hosts_are_not() -> None:
         '\n[hosts.windows]\nagent_distribution = "dist-a"\nrunner_distribution = "dist-b"\n'
         'agent_user = "user_a"\nrunner_user = "user_b"\n'
     )
-    assert digest(parse_config(CONFIG + hosts)) == base
+    assert digest(effective(CONFIG + hosts)) == base
 
 
 def test_limits_bytes_is_exact() -> None:

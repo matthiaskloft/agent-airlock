@@ -446,7 +446,7 @@ def make_plan(
         raise InstallRefusedError("WSL is older than the oldest accepted version")
     plan.notes.append("WSL version {}.{}.{}".format(*found))
 
-    listed = windows._listed_names(lambda argv: host.run(list(argv)))
+    listed = windows.listed_names(lambda argv: host.run(list(argv)))
     if listed is None:
         raise InstallRefusedError("the list of WSL instances cannot be read")
     listed_lower = {n.lower(): n for n in listed}

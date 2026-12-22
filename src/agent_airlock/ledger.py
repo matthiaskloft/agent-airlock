@@ -38,6 +38,7 @@ PURPOSES = (
     "selftest",
     "approval",
     "run",
+    "settings",
 )
 DECISIONS = ("approved", "refused")
 _FIELDS = frozenset(
@@ -61,6 +62,8 @@ BINDING_FIELDS = ("shape", "settings", "images", "run", "limits")
 _EXTRA_FIELDS: dict[str, frozenset[str]] = {
     "approval": frozenset(BINDING_FIELDS),
     "run": frozenset((*BINDING_FIELDS, "approval")),
+    # A change of the owner settings: `sha256` is the new file, `previous` the one replaced.
+    "settings": frozenset({"previous"}),
 }
 # Why a run does not follow from the approval it names, in the order they are tested.
 BIND_CODES = (
@@ -100,6 +103,7 @@ class Entry:
     run: str = ""  # the hash of the run settings, not a run
     limits: str = ""
     approval: int = 0  # run only: the seq of the approval the run claims, 0 for none
+    previous: str = ""  # settings only: the hash of the owner settings file replaced
 
 
 def _fields_for(purpose: object) -> frozenset[str]:
@@ -160,8 +164,28 @@ def _validate(obj: dict[str, Any]) -> str | None:
     prev = obj["prev"]
     if not _is_str(prev) or _HEX64.fullmatch(prev) is None:
         return "bad_prev"
+    if obj["purpose"] == "settings":
+        return _validate_settings(obj)
     if obj["purpose"] in _EXTRA_FIELDS:
         return _validate_binding(obj)
+    return None
+
+
+def _validate_settings(obj: dict[str, Any]) -> str | None:
+    """The rules for a change of the owner settings, on top of the base fields."""
+    previous = obj["previous"]
+    if not _is_str(previous) or _HEX64.fullmatch(previous) is None:
+        return "bad_previous"
+    if obj["direction"] != "internal":
+        return "bad_direction"
+    if obj["file"] == "":
+        return "bad_file"  # the hash of the new file must be there
+    if obj["commit"] != "":
+        return "bad_commit"
+    if obj["image"] != "":
+        return "bad_image"
+    if obj["decision"] != "approved":
+        return "bad_decision"
     return None
 
 
@@ -374,12 +398,14 @@ def append(
     run: str | None = None,
     limits: str | None = None,
     approval: int | None = None,
+    previous: str | None = None,
 ) -> Entry:
     """Verify the ledger, validate the fields and append one line.
 
     The binding fields (`shape`, `settings`, `images`, `run`, `limits`, and `approval` for a run)
     are given
-    exactly for the purposes `approval` and `run`, and left out otherwise.
+    exactly for the purposes `approval` and `run`, and left out otherwise; `previous` exactly for
+    `settings`.
     Raises LedgerError and nothing else, whatever the argument values.
     """
     if not isinstance(path, Path):
@@ -419,6 +445,7 @@ def append(
         "run": run,
         "limits": limits,
         "approval": approval,
+        "previous": previous,
     }
     obj.update({key: value for key, value in extra.items() if value is not None})
     if set(obj) != _fields_for(purpose):

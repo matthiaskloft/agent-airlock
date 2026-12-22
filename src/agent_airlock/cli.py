@@ -1,9 +1,15 @@
-"""The `airlock` command. No subcommand releases anything. `shape --out` and `shape --keep` write
-a file and `approve` appends to the ledger; nothing else writes."""
+"""The `airlock` command. No subcommand releases anything.
+
+Settings come from two files (agent_airlock/config.py). The owner's has one fixed place and is
+read only if it is trusted (agent_airlock/owner.py); no argument names another. The project's
+(`--config`) is read only by the commands about a project's export: PROJECT_COMMANDS."""
 
 from __future__ import annotations
 
 import argparse
+import difflib
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -12,14 +18,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_airlock import binding, export, ledger, render, runner, shape, zone
+from agent_airlock import binding, export, ledger, owner, render, runner, shape, zone
 from agent_airlock import pins as pins_file
 from agent_airlock import selftest as selftest_checks
 from agent_airlock.config import (
     MAX_CONFIG_BYTES,
     Config,
     ConfigError,
-    load_config,
+    OwnerSettings,
+    decode,
+    owner_config,
+    parse_config,
+    read_project,
     settings_hash,
     settings_text,
 )
@@ -28,6 +38,7 @@ from agent_airlock.files import READ_CODES, ReadError, read_limited
 from agent_airlock.hosts import linux, linux_install, windows, windows_install, windows_selftest
 from agent_airlock.hosts.command import RealHost
 from agent_airlock.hosts.plan import Step, print_steps, run_steps
+from agent_airlock.hosts.settings import change as change_settings
 
 EXIT_OK = 0
 EXIT_REFUSED = 1  # the input was read and refused
@@ -67,6 +78,9 @@ def _print_settings(config: Config) -> None:
 _HASH = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _BY = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+BY_TEXT = "--by is not a name of the form [a-z0-9][a-z0-9_-]{0,39}"
+# The commands about a project's export: the only ones that read the project's file.
+PROJECT_COMMANDS = frozenset({"shape", "approve", "check", "project-keep"})
 
 
 def _read(path: Path, limit: int, what: str) -> bytes | int:
@@ -177,41 +191,53 @@ def _linux_settings(
             return data
         wheel = data
         print(f"pins: the wheel file has SHA-256 {pins_file.digest(wheel)}; pinned {kit.sha256}")
-    text = _read(args.config, MAX_CONFIG_BYTES, "configuration")
-    if isinstance(text, int):
-        return text
+    settings = owner.state()
+    if settings.data is None:  # it was trusted when this command started; it is not any more
+        print("refused: " + settings.note())
+        return EXIT_REFUSED
+    if settings.settings is None or owner_config(settings.settings) != config:
+        print("refused: the owner settings changed while this command ran; run it again")
+        return EXIT_REFUSED
     return linux_install.Settings(
         output_size=limits[0],
         output_entries=limits[1],
         wheel=kit.wheel,
         wheel_sha256=kit.sha256,
         wheel_data=wheel,
-        config_text=text,
+        owner_text=settings.data,
         pins_text=state.data,
     )
 
 
-def runner_pins(config: Config, state: PinsState) -> str:
-    """On Windows: ok when the copy of the pins file inside the runner instance is byte for byte
-    this machine's pins file; wrong when it differs; missing when either cannot be read."""
-    if state.data is None:
+def runner_copy(config: Config, data: bytes | None, path: str) -> str:
+    """On Windows: ok when the copy of an owner's file at `path` inside the runner instance is
+    byte for byte this machine's (`data`); wrong when it differs; missing when either cannot be
+    read."""
+    if data is None:
         return windows.MISSING
     win = config.windows
     done = RealHost().run(
-        [*windows.wsl_exec(win.runner_distribution, win.runner_user), "cat", linux.PINS_PATH],
-        timeout=60,
+        [*windows.wsl_exec(win.runner_distribution, win.runner_user), "cat", path], timeout=60
     )
     if done.returncode != 0:
         return windows.MISSING
-    return windows.OK if done.stdout == state.data else windows.WRONG
+    return windows.OK if done.stdout == data else windows.WRONG
 
 
-def cmd_doctor(config: Config, args: argparse.Namespace) -> int:
+def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
     state = pins_state()
-    extra = [("pins_owner_only", state.status)]
+    notes: list[str] = []
+    settings = owner.state()
+    extra = [("pins_owner_only", state.status), (OWNER_NAME, settings.status)]
     if sys.platform == "win32":
         checks = windows.doctor(config.windows, windows.real_runner, _expected(config, state))
-        extra.append(("runner_pins_are_installed", runner_pins(config, state)))
+        extra.append(
+            ("runner_pins_are_installed", runner_copy(config, state.data, linux.PINS_PATH))
+        )
+        installed = runner_copy(config, settings.data, linux.OWNER_PATH)
+        extra.append(("runner_owner_settings_are_installed", installed))
+        if installed != windows.OK:
+            notes.append(DRIFT_TEXT)
     else:
         caller = _caller()
         if caller is None:
@@ -225,50 +251,19 @@ def cmd_doctor(config: Config, args: argparse.Namespace) -> int:
     for name, status in extra:
         print(f"{status:<8}{name}")
     if state.status != windows.OK:
-        print("note    " + _pins_note(state))
-    drift = config_drift(config, args.config)
-    print(f"{drift:<8}project_config_is_installed")
-    if drift != "ok":
-        print(DRIFT_TEXT.format(path=args.config, installed=linux.CONFIG_PATH))
-    ok = drift == "ok" and all(c.status == "ok" for c in checks)
+        notes.append(_pins_note(state))
+    for note in notes:
+        print("note    " + note)
+    ok = all(c.status == "ok" for c in checks)
     ok = ok and all(status == windows.OK for _, status in extra)
     return EXIT_OK if ok else EXIT_REFUSED
 
 
 DRIFT_TEXT = (
-    "note    the project's configuration ({path}) is not the installed one ({installed}):"
-    " `check`, `shape`, `ledger-verify` and the self-test's runner part use the installed one."
-    " A changed configuration is not applied by install yet (an owner decision is pending);"
-    " until then, put back the installed version or see docs/install-windows.md, Known limits."
+    "owner settings: this machine's file is not the one installed in the runner instance"
+    f" ({linux.OWNER_PATH}), which the gate uses; `airlock settings` with the settings you want"
+    " finishes an interrupted change (docs/formats.md, section 1.4)"
 )
-
-
-def installed_config(config: Config) -> bytes | None:
-    """The bytes of the runner's installed configuration, or None if they cannot be read."""
-    if sys.platform != "win32":
-        try:
-            return Path(linux.CONFIG_PATH).read_bytes()
-        except OSError:
-            return None
-    win = config.windows
-    done = RealHost().run(
-        [*windows.wsl_exec(win.runner_distribution, win.runner_user), "cat", linux.CONFIG_PATH],
-        timeout=60,
-    )
-    return done.stdout if done.returncode == 0 else None
-
-
-def config_drift(config: Config, path: Path) -> str:
-    """ok when the project's airlock.toml is byte for byte the installed one; wrong when it
-    differs; missing when either cannot be read."""
-    try:
-        project = Path(path).read_bytes()
-    except OSError:
-        return "missing"
-    installed = installed_config(config)
-    if installed is None:
-        return "missing"
-    return "ok" if installed == project else "wrong"
 
 
 def default_instances_dir() -> str | None:
@@ -424,15 +419,18 @@ def _in_wsl() -> bool:
 # or the runner instance, where the calling user also tries to open the file for writing).
 PINS_NAME = "pins_owner_only"
 RUNNER_PINS_NAME = "runner_pins_owner_only"
+OWNER_NAME = "owner_settings_owner_only"
+RUNNER_OWNER_NAME = "runner_owner_settings_owner_only"
 
 
-def pins_result(name: str, state: PinsState) -> selftest_checks.Result:
-    """ok only if the pins file is trusted and, where the attempt can be made, the calling user
-    was refused when it tried to open the file for writing."""
+def owned_result(name: str, state: PinsState | owner.OwnerState) -> selftest_checks.Result:
+    """ok only if the file (the pins, the owner settings) is trusted and, where the attempt can
+    be made, the calling user was refused when it tried to open the file for writing."""
+    note = _pins_note(state) if isinstance(state, PinsState) else state.note()
     if state.status == windows.MISSING:
-        return selftest_checks.not_run(name, _pins_note(state))
+        return selftest_checks.not_run(name, note)
     if state.status != windows.OK or state.data is None:
-        return selftest_checks.failed(name, _pins_note(state))
+        return selftest_checks.failed(name, note)
     told = f"{state.path} is the administrator's alone (SHA-256 {pins_file.digest(state.data)})"
     attempt = pins_file.write_attempt(state.path)
     if attempt == "opened":
@@ -454,7 +452,11 @@ def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
         results = windows_selftest.agent_selftest(
             config, RealHost(), note=lambda line: print(f"info    {line}")
         )
-        results = [*results, pins_result(PINS_NAME, pins_state())]
+        results = [
+            *results,
+            owned_result(PINS_NAME, pins_state()),
+            owned_result(OWNER_NAME, owner.state()),
+        ]
         for result in results:
             print(f"{result.status:<8}{result.name}: {result.reason}")
         print(f"then, inside {config.windows.runner_distribution}: airlock selftest")
@@ -476,7 +478,11 @@ def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
         linux.caller_target(runner_user(config, caller), caller, is_root=_is_root()),
         _expected(config, state),
     )
-    results = [*results, pins_result(RUNNER_PINS_NAME, state)]
+    results = [
+        *results,
+        owned_result(RUNNER_PINS_NAME, state),
+        owned_result(RUNNER_OWNER_NAME, owner.state()),
+    ]
     for result in results:
         print(f"{result.status:<8}{result.name}: {result.reason}")
     return selftest_checks.exit_code(results)
@@ -496,7 +502,7 @@ def cmd_shape(config: Config, args: argparse.Namespace) -> int:
         if args.out is not None:
             args.out.write_bytes(shape.shape_bytes(cells))
         if args.keep:
-            zone.keep_shape(digest, shape.shape_bytes(cells))
+            zone.keep(zone.shape_path(digest), shape.shape_bytes(cells))
     except zone.ZoneError as err:
         return _place_refusal(err)
     except (OSError, ValueError):
@@ -521,6 +527,9 @@ COMMIT_NOTE = (
 )
 
 
+LIMITS_NOTE = "runs_per_day is recorded and bound, not enforced: nothing counts runs yet"
+
+
 def _print_binding(config: Config, shape_hash: str) -> str:
     """Show everything an approval binds, then the hashes, the binding hash last; return it.
 
@@ -531,6 +540,9 @@ def _print_binding(config: Config, shape_hash: str) -> str:
     _show(binding.images_bytes(config.image_digests).decode("ascii"))
     _show(binding.run_bytes(config.run).decode("ascii"))
     _show(binding.limits_bytes(config.runs_per_day).decode("ascii"))
+    print(LIMITS_NOTE)
+    print("not bound, a label only, the project's name:")
+    _show(f"project {config.name}")
     print(COMMIT_NOTE)
     bound = binding.binding_of(config, shape_hash, "")
     for name in ("shape", "settings", "images", "run", "limits"):
@@ -538,6 +550,93 @@ def _print_binding(config: Config, shape_hash: str) -> str:
     digest = binding.binding_hash(bound)
     print(f"binding {digest}")
     return digest
+
+
+def _parts(config: Config) -> dict[str, str]:
+    """The settings an approval binds, each in the form whose SHA-256 the ledger holds, and the
+    project's name, which it does not bind."""
+    return {
+        "settings": settings_text(config.export) + "\n",
+        "images": binding.images_bytes(config.image_digests).decode("ascii"),
+        "run": binding.run_bytes(config.run).decode("ascii"),
+        "limits": binding.limits_bytes(config.runs_per_day).decode("ascii"),
+        "project": config.name + "\n",
+    }
+
+
+def _kept_parts(entry: ledger.Entry) -> dict[str, str] | None:
+    """The settings of an earlier approval as kept beside the ledger, or None. They are used only
+    if each has the hash the ledger holds for that approval (the project's name has none)."""
+    bound = binding.Binding("", entry.shape, entry.settings, entry.images, entry.run, entry.limits)
+    try:
+        path = Path(zone.approved_path(binding.binding_hash(bound)))
+        zone.check_kept(path)
+        parts = json.loads(read_limited(path, MAX_APPROVED_BYTES))
+    except (zone.ZoneError, ReadError, ValueError, RecursionError):
+        return None
+    names = ("settings", "images", "run", "limits", "project")
+    if type(parts) is not dict or set(parts) != set(names):
+        return None
+    for name in names:
+        value = parts[name]
+        if type(value) is not str or not value.isascii():
+            return None
+        if name == "project":
+            if _BY.fullmatch(value.removesuffix("\n")) is None:
+                return None
+        elif hashlib.sha256(value.encode("ascii")).hexdigest() != getattr(entry, name):
+            return None
+    return parts
+
+
+MAX_APPROVED_BYTES = 1024 * 1024
+
+
+def _lines(parts: dict[str, str]) -> list[str]:
+    """The settings one value per line, each with its name, to compare two approvals."""
+    lines = ["project " + parts["project"].strip()]
+    lines += parts["settings"].removeprefix("settings: ").split()
+    lines += ["image " + line for line in parts["images"].splitlines()[1:]]
+    run = iter(parts["run"].splitlines()[1:])
+    for line in run:
+        name, _, value = line.partition(" ")
+        if name in ("entry", "steps"):  # a list: its length, then one item per line
+            lines += [f"{name}: {next(run)}" for _ in range(int(value))]
+        else:
+            lines.append(line)
+    return lines + parts["limits"].splitlines()[1:]
+
+
+def _print_changes(config: Config, shape_hash: str, commit: str, entries: Sequence[ledger.Entry],
+                   *, kept: bool) -> None:  # fmt: skip
+    """Mark what differs from the last approval in the ledger. Never says "no change" where it
+    could not compare."""
+    last = next((e for e in reversed(entries) if e.purpose == "approval"), None)
+    if last is None:
+        print("changes: this is the first approval in this ledger")
+        return
+    print(f"changes since approval {last.seq} (- then, + now):")
+    changes = []
+    for name, then, now in (("commit", last.commit, commit), ("shape", last.shape, shape_hash)):
+        if then != now:
+            changes += [f"- {name} {then}", f"+ {name} {now}"]
+    old = _kept_parts(last) if kept else None
+    if old is not None:
+        changes += [
+            line for line in difflib.ndiff(_lines(old), _lines(_parts(config))) if line[0] in "+-"
+        ]
+    _show("\n".join(changes) or "none")
+    if old is None:
+        bound = binding.binding_of(config, shape_hash, commit)
+        differ = [
+            name
+            for name in ("settings", "images", "run", "limits")
+            if getattr(last, name) != getattr(bound, name)
+        ]
+        print(
+            f"the settings of approval {last.seq} were not kept in readable form; by their hashes"
+            f" these parts differ: {', '.join(differ) or 'none'}"
+        )
 
 
 # Why an entry could not be written. Nothing was refused (exit 2, stderr).
@@ -587,7 +686,7 @@ def _approval_arguments(args: argparse.Namespace) -> str | None:
     for value, pattern, text in (
         (args.binding_hash, _HASH, "--binding-hash is not 64 lower-case hex digits"),
         (args.commit, _COMMIT, "--commit is not 40 lower-case hex digits"),
-        (args.by, _BY, "--by is not a name of the form [a-z0-9][a-z0-9_-]{0,39}"),
+        (args.by, _BY, BY_TEXT),
     ):
         if type(value) is not str or pattern.fullmatch(value) is None:
             return text
@@ -613,7 +712,7 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
         return EXIT_REFUSED
     try:
         zone.check_ledger(args.ledger)
-        ledger.verify(args.ledger)  # a broken ledger is reported before the person is asked
+        entries = ledger.verify(args.ledger)  # a broken ledger is reported before asking
     except zone.ZoneError as err:
         return _place_refusal(err)
     except ledger.LedgerError as err:
@@ -622,6 +721,8 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     _show(render.render_text(approved))
     digest = _print_binding(config, shape.shape_hash(approved))
     print(f"commit {args.commit}")
+    kept = zone.is_ledger(args.ledger)
+    _print_changes(config, shape.shape_hash(approved), args.commit, entries, kept=kept)
     # The shape file and the configuration must be what the person saw: nothing is written else.
     if digest != args.binding_hash:
         print("refused: the shape file or the configuration does not have the given binding hash")
@@ -629,6 +730,16 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     if not _confirmed():
         print("not approved: nothing was written")
         return EXIT_REFUSED
+    if kept:
+        # Before the entry, so that an approval in the ledger can always be compared with.
+        text = json.dumps(_parts(config), sort_keys=True, indent=1) + "\n"
+        try:
+            zone.keep(zone.approved_path(digest), text.encode("ascii"))
+        except zone.ZoneError as err:
+            return _place_refusal(err)
+        except OSError:
+            print("cannot keep the approved settings; nothing was approved", file=sys.stderr)
+            return EXIT_USAGE
     try:
         entry = binding.approve(args.ledger, config, approved, commit=args.commit, by=args.by)
     except ledger.LedgerError as err:
@@ -685,6 +796,63 @@ def cmd_ledger_verify(_config: Config, args: argparse.Namespace) -> int:
         return _ledger_refusal(err, prefix="")
     print(f"{len(entries)} entries; head {head}")
     return EXIT_OK
+
+
+def cmd_project_keep(_config: Config, _args: argparse.Namespace) -> int:
+    """Called by the launcher on Windows: keep the project's file, given on standard input and
+    already validated against the installed owner settings, under its hash."""
+    data: bytes = _args.project_data
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        zone.keep(zone.project_path(digest), data)
+    except zone.ZoneError as err:
+        return _place_refusal(err)
+    except OSError:
+        print("cannot keep the project's file", file=sys.stderr)
+        return EXIT_USAGE
+    print(f"project {digest}")
+    return EXIT_OK
+
+
+def cmd_settings_record(args: argparse.Namespace) -> int:
+    """Called by `airlock settings` on the runner host, as the runner user: record the change
+    about to be made. Refused unless the file in force is the one the owner was shown."""
+    state = owner.state()
+    if state.data is None or pins_file.digest(state.data) != args.previous:
+        print("refused: the owner settings in force are not the ones that were shown")
+        return EXIT_REFUSED
+    path = Path(zone.LEDGER_PATH)
+    try:
+        zone.check_ledger(path)
+        entry = ledger.append(
+            path, direction="internal", purpose="settings", file=owner.FILE_NAME, size=args.size,
+            sha256=args.sha256, commit="", image="", decision="approved", by=args.by,
+            previous=args.previous,
+        )  # fmt: skip
+    except zone.ZoneError as err:
+        return _place_refusal(err)
+    except ledger.LedgerError as err:
+        return _ledger_refusal(err)
+    print(f"the change is entry {entry.seq} of the ledger")
+    return EXIT_OK
+
+
+def cmd_settings(args: argparse.Namespace) -> int:
+    """Owner only: create the owner's settings file, or change it. A dry run unless --apply."""
+    if _BY.fullmatch(args.by) is None:
+        print(f"settings: {BY_TEXT}", file=sys.stderr)
+        return EXIT_USAGE
+    data = _read(args.draft, MAX_CONFIG_BYTES, "draft of the owner settings")
+    if isinstance(data, int):
+        return data
+
+    def target(settings: OwnerSettings) -> linux.Target:
+        if sys.platform == "win32":
+            win = settings.windows
+            return linux.wsl_target(win.runner_distribution, win.runner_user)
+        return linux.local_target(settings.linux.user, is_root=_is_root())
+
+    return change_settings(RealHost(), target, data, args.by, print, input, apply=args.apply)
 
 
 PINS_CONFIRM = pins_file.FILE_NAME
@@ -791,7 +959,12 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
     its hash, and paths stay text (they are paths inside the instance, not Windows ones)."""
     inside: type = str if launcher else Path
     parser = argparse.ArgumentParser(prog="airlock")
-    parser.add_argument("--config", type=Path, default=Path("airlock.toml"))
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("airlock.toml"),
+        help="the project's file (shape, approve and check read it, nothing else does)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser(
@@ -848,6 +1021,23 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
     p.add_argument(
         "--apply", action="store_true", help="create the file, after a typed confirmation"
     )
+
+    p = sub.add_parser(
+        "settings",
+        help="create the owner's settings file from a draft, or change it later; a dry run unless"
+        " --apply (run by the owner, on Windows as administrator)",
+    )
+    p.add_argument("--from", dest="draft", type=Path, required=True, help="the new content")
+    p.add_argument("--by", required=True, help="who changes it (a name, not a proof)")
+    p.add_argument("--apply", action="store_true", help="make the change, after a confirmation")
+
+    if not launcher:  # used by the kit itself, between Windows and the runner instance
+        p = sub.add_parser("project-keep", help="(internal) keep a project's file for a request")
+        p.set_defaults(func=cmd_project_keep)
+        p = sub.add_parser("settings-record", help="(internal) record a change of the settings")
+        for name in ("--sha256", "--previous", "--by"):
+            p.add_argument(name, required=True)
+        p.add_argument("--size", type=int, required=True)
 
     p = sub.add_parser(
         "install",
@@ -920,39 +1110,114 @@ def _entry(argv: list[str]) -> int:
         # Bad arguments end here, with exit code 2: also --ledger and --out, which it lacks.
         args = build_parser(launcher=True).parse_args(argv)
         if args.command in FORWARDED:
-            command = forwarded_command(args)
-            if isinstance(command, str):
-                print(f"{args.command}: {command}", file=sys.stderr)
-                return EXIT_USAGE
-            try:
-                config = load_config(args.config)
-            except ConfigError as err:
-                print(f"configuration: {err}", file=sys.stderr)
-                return EXIT_USAGE
-            if config_drift(config, args.config) == "wrong":
-                print(DRIFT_TEXT.format(path=args.config, installed=linux.CONFIG_PATH))
-            return _forward(config, command)
+            return _launch(args)
     return main(argv)
+
+
+def _launch(args: argparse.Namespace) -> int:
+    """Run a forwarded command inside the runner instance that the owner's settings name. The
+    project's file is sent there first; it cannot say where."""
+    command = forwarded_command(args)
+    if isinstance(command, str):
+        print(f"{args.command}: {command}", file=sys.stderr)
+        return EXIT_USAGE
+    state = owner.state()
+    if state.settings is None:
+        print("refused: " + state.note())
+        return EXIT_REFUSED
+    config = owner_config(state.settings)
+    project: list[str] = []
+    if args.command in PROJECT_COMMANDS:
+        try:
+            data = read_project(args.config)
+            parse_config(decode(data), state.settings)
+        except ConfigError as err:
+            print(f"configuration: {err}", file=sys.stderr)
+            return EXIT_USAGE
+        sent = _send_project(config, data)
+        if isinstance(sent, int):
+            return sent
+        project = ["--config", sent]
+    if runner_copy(config, state.data, linux.OWNER_PATH) != windows.OK:
+        print("note    " + DRIFT_TEXT)
+    return _forward(config, [*project, *command])
+
+
+def _send_project(config: Config, data: bytes) -> str | int:
+    """Keep the project's file in the runner instance, where the gate checks it against the
+    settings installed there. Its path inside, or the exit code."""
+    win = config.windows
+    done = RealHost().run(
+        [
+            *windows.wsl_exec(win.runner_distribution, win.runner_user),
+            linux.LAUNCHER,
+            "project-keep",
+        ],
+        stdin=data,
+        timeout=60,
+    )
+    digest = hashlib.sha256(data).hexdigest()
+    if done.returncode == EXIT_OK and done.stdout == f"project {digest}\n".encode():
+        return zone.project_path(digest)
+    print(done.stdout.decode("utf-8", "replace"), end="")
+    print(done.stderr.decode("utf-8", "replace"), end="", file=sys.stderr)
+    print("the project's file could not be sent to the runner instance", file=sys.stderr)
+    return EXIT_REFUSED if done.returncode == EXIT_REFUSED else EXIT_USAGE
+
+
+def _project_data(args: argparse.Namespace) -> bytes | int:
+    """The bytes of the project's file: from standard input for project-keep, else the file
+    --config names. A kept one must have the hash it is named by. Or the exit code."""
+    if args.command == "project-keep":
+        data = sys.stdin.buffer.read(MAX_CONFIG_BYTES + 1)
+        if len(data) > MAX_CONFIG_BYTES:
+            raise ConfigError("configuration file is too large")
+        return data
+    if not zone.kept_project(args.config):
+        return read_project(args.config)
+    try:
+        zone.check_kept(args.config)
+    except zone.ZoneError as err:
+        return _place_refusal(err)
+    data = read_project(args.config)
+    if args.config.as_posix() != zone.project_path(hashlib.sha256(data).hexdigest()):
+        raise ConfigError("the kept project file does not have the hash it is named by")
+    return data
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "pins":  # the owner's file, outside every project: no configuration
-        try:
-            return cmd_pins(args)
-        except KeyboardInterrupt:
-            print(INTERRUPTED, file=sys.stderr)
-            return EXIT_USAGE
     try:
-        config = load_config(args.config)
-    except ConfigError as err:
-        print(f"configuration: {err}", file=sys.stderr)
-        return EXIT_USAGE
-    try:
-        result: int = args.func(config, args)
+        return _main(args)
     except KeyboardInterrupt:
         print(INTERRUPTED, file=sys.stderr)
         return EXIT_USAGE
+
+
+def _main(args: argparse.Namespace) -> int:
+    # These read the owner's files themselves, or need no settings.
+    alone = {"pins": cmd_pins, "settings": cmd_settings, "settings-record": cmd_settings_record}
+    if args.command in alone:
+        return alone[args.command](args)
+    state = owner.state()
+    if state.settings is None:
+        if args.command == "doctor":
+            print(f"{state.status:<8}{OWNER_NAME}")
+        print("refused: " + state.note())
+        return EXIT_REFUSED
+    if args.command in PROJECT_COMMANDS:
+        try:
+            data = _project_data(args)
+            if isinstance(data, int):
+                return data
+            config = parse_config(decode(data), state.settings)
+        except ConfigError as err:
+            print(f"configuration: {err}", file=sys.stderr)
+            return EXIT_USAGE
+        args.project_data = data
+    else:
+        config = owner_config(state.settings)
+    result: int = args.func(config, args)
     return result
 
 

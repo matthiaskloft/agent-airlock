@@ -9,11 +9,12 @@ Layout (docs/install-linux.md):
 
 - the kit: a root-owned virtual environment under KIT_DIR, installed from a pinned wheel; the
   runner user can run it but not change it.
-- the launcher LAUNCHER: runs the kit with the fixed configuration CONFIG_PATH.
+- the launcher LAUNCHER: runs the kit in a clean environment. The owner's settings have one fixed
+  place (OWNER_PATH), which no argument changes; the project's file comes with each request.
 - the output area OUTPUT_AREA: a tmpfs mounted by a systemd unit, with `size=` and `nr_inodes=`
-  no larger than the project's output_size and output_entries, owned by the runner user, mode
+  no larger than the owner's output_size and output_entries, owned by the runner user, mode
   0700. A tmpfs reports both caps exactly; it is emptied when the host stops.
-- the ledger folder LEDGER_DIR and in it SHAPES_DIR, owned by the runner user, mode 0700.
+- the ledger folder LEDGER_DIR and in it zone.KEPT_DIRS, owned by the runner user, mode 0700.
 - cgroup v2 controllers cpu, memory and pids delegated to the runner user's systemd manager,
   which lingers (it runs without a login, as a command started by wsl.exe has none).
 """
@@ -25,7 +26,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from agent_airlock import pins, runner, zone
+from agent_airlock import owner, pins, runner, zone
 from agent_airlock.hosts.windows import (
     FIXED_PATH,
     MISSING,
@@ -43,13 +44,13 @@ VENV = KIT_DIR + "/venv"
 KIT_ENTRY = VENV + "/bin/airlock"  # what the launcher runs
 WHEEL_DIR = KIT_DIR + "/wheels"
 CONFIG_DIR = "/etc/airlock"
-CONFIG_PATH = CONFIG_DIR + "/airlock.toml"
 KIT_PIN_PATH = CONFIG_DIR + "/kit.sha256"  # written last: provisioning finished
 LAUNCHER = "/usr/local/bin/airlock"
 # The owner's pins file. On a plain Linux machine the owner creates it (`airlock pins`); in the
 # runner instance of a Windows host the Windows half installs a copy of the Windows one.
 PINS_DIR = pins.LINUX_DIR
 PINS_PATH = pins.LINUX_PATH
+OWNER_PATH = owner.LINUX_PATH  # the owner's settings, beside the pins, made the same way
 OUTPUT_AREA = "/srv/airlock/out"
 # systemd names a mount unit after its mount point; the path holds no character it escapes.
 OUTPUT_UNIT = "srv-airlock-out.mount"
@@ -58,7 +59,7 @@ DELEGATE_DIR = "/etc/systemd/system/user@.service.d"
 DELEGATE_PATH = DELEGATE_DIR + "/agent-airlock-delegate.conf"
 LEDGER_DIR = zone.LEDGER_DIR
 SHAPES_DIR = zone.SHAPES_DIR  # shapes kept for approve, inside the ledger folder
-USER_DIRS = (LEDGER_DIR, SHAPES_DIR)  # the runner user's, 0700
+USER_DIRS = (LEDGER_DIR, *zone.KEPT_DIRS)  # the runner user's, 0700
 LINGER_DIR = "/var/lib/systemd/linger"
 
 # Debian-family packages. podman must be at least MIN_PODMAN (Ubuntu 24.04 has 4.9).
@@ -177,18 +178,16 @@ def output_unit(size: int, entries: int, uid: int | str, gid: int | str) -> byte
 def launcher() -> bytes:
     return (
         "#!/bin/sh\n"
-        "# Written by agent-airlock install. Runs the kit with its fixed configuration in a clean\n"
+        "# Written by agent-airlock install. Runs the kit in a clean\n"
         "# environment: nothing of the caller's (PYTHONPATH, XDG_CONFIG_HOME, ...) reaches it,\n"
         "# only the search path, HOME from the password file and the runtime folder rootless\n"
         "# podman needs (a command started by wsl.exe has none).\n"
-        "# The subcommand must come first: no option before it can replace the configuration.\n"
-        'case "${1-}" in\n'
-        '  ""|-*) echo "airlock: the subcommand comes first" >&2; exit 2 ;;\n'
-        "esac\n"
+        "# --config names the project's file, which may only stay within the owner's settings;\n"
+        "# those have one fixed place, which no argument changes.\n"
         "uid=$(/usr/bin/id -u)\n"
         'home=$(/usr/bin/getent passwd "$uid" | /usr/bin/cut -d: -f6)\n'
         f'exec /usr/bin/env -i PATH={FIXED_PATH} HOME="$home" LANG=C.UTF-8 \\\n'
-        f'  XDG_RUNTIME_DIR="/run/user/$uid" {VENV}/bin/airlock --config {CONFIG_PATH} "$@"\n'
+        f'  XDG_RUNTIME_DIR="/run/user/$uid" {VENV}/bin/airlock "$@"\n'
     ).encode("ascii")
 
 
@@ -225,13 +224,12 @@ def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:
         (WHEEL_DIR, "d", "0755"),
         (f"{WHEEL_DIR}/{wheel}", "f", "0644"),
         (CONFIG_DIR, "d", "0755"),
-        (CONFIG_PATH, "f", "0644"),
         (PINS_DIR, "d", "0755"),
         (PINS_PATH, "f", "0644"),
+        (OWNER_PATH, "f", "0644"),
         (KIT_PIN_PATH, "f", "0644"),
         (LAUNCHER, "f", "0755"),
-        (LEDGER_DIR, "d", "0700"),
-        (SHAPES_DIR, "d", "0700"),
+        *((folder, "d", "0700") for folder in USER_DIRS),
     )
 
 
@@ -532,11 +530,12 @@ class _Doctor:
             return WRONG
         statuses = []
         for path, kind, mode in owned_files(self.expected.wheel):
-            owner = self.t.user if path in USER_DIRS else "root"
-            # The shapes folder lies in the ledger folder, mode 0700: a caller reading without
-            # sudo (caller_target) cannot see it, so its owner is asked, as in output_area.
-            reach = self.t.as_user if path == SHAPES_DIR else self.t.root
-            done = self._ok(reach(*owned_probe(path, mode, kind, owner)))
+            holder = self.t.user if path in USER_DIRS else "root"
+            # The folders of kept files lie in the ledger folder, mode 0700: a caller reading
+            # without sudo (caller_target) cannot see them, so their owner is asked, as in
+            # output_area.
+            reach = self.t.as_user if path in zone.KEPT_DIRS else self.t.root
+            done = self._ok(reach(*owned_probe(path, mode, kind, holder)))
             statuses.append(owned_status(done, path))
         if all(s == OK for s in statuses):
             return OK

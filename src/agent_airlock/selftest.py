@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent_airlock import binding, export, ledger, runner
-from agent_airlock.config import Config, ExportRules, cpu_hundredths, size_bytes
+from agent_airlock.config import Config, ExportRules, cpu_hundredths, project_text, size_bytes
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows as doctor_status
 from agent_airlock.hosts.command import Host
@@ -170,12 +170,15 @@ def gate_checks(
     outputs: list[bytes] = list(kept)
 
     def kit(*args: str, stdin: bytes | None = None) -> tuple[int, bytes]:
-        done = host.run([launcher, *args], stdin=stdin, timeout=120)
+        done = host.run([launcher, "--config", str(project), *args], stdin=stdin, timeout=120)
         outputs.extend((done.stdout, done.stderr))
         return done.returncode, done.stdout
 
     with tempfile.TemporaryDirectory(prefix="airlock-selftest-flow.") as folder:
         base = Path(folder)
+        # The self-test's own project: the owner's settings with every limit at its maximum.
+        project = base / "airlock.toml"
+        project.write_bytes(project_text(config).encode("utf-8"))
         good, bad, planted = base / "good.tsv", base / "bad.tsv", base / "planted.tsv"
         shape_file, path = base / "good.shape", base / "ledger.jsonl"
         good_data = good_export(config.export)
