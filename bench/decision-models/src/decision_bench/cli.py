@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from decision_bench import bench_report, exact_checks, gguf, report, variants
+from decision_bench import bench_report, exact_checks, gguf, held_out, report, variants
 from decision_bench import pack as packs
 from decision_bench.baseline import evaluate as baseline_of
 from decision_bench.bench import ResumeError, run_bench
@@ -26,9 +26,10 @@ from decision_bench.checks import (
     unpinned_refusal,
 )
 from decision_bench.compare import CompareError, compare_runs
+from decision_bench.questions import FACTS_WORDING, KIT_WORDING, WORDINGS
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, TYPES
 from decision_bench.scenario.study import SEED
-from decision_bench.score import surface
+from decision_bench.score import shown_hash, surface
 from decision_bench.separation import best_signs, separating
 from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import (
@@ -469,6 +470,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 "group_seed": args.group_seed,
             },
             allow_unverified=args.allow_unverified_sheet,
+            wording=args.wording,
         )
     except VerifyError as err:
         hint = "; for screening, --allow-unverified-sheet runs it"
@@ -520,33 +522,48 @@ def _add_table_facts(runs: list[dict[str, Any]]) -> None:
     tables = {i.id: i.table for i in pack.items}
     for run in runs:
         if run["facts"]["pack"]["sha256"] == pack.sha256:
+            with_facts = run["facts"].get("wording") == FACTS_WORDING
             for rec in run["records"]:
                 table = tables[rec["id"]]
-                rec["surface"] = surface(pack.state(table))
+                state = pack.state(table, facts=with_facts)
+                rec["surface"], rec["shown"] = surface(state), shown_hash(state)
                 found = exact_checks.evaluate(table, pack.mask_below, pack.min_units)
                 rec["exact"] = found.to_json()
 
 
-def cmd_bench_compare(args: argparse.Namespace) -> int:
+def _load_results(paths: Sequence[Path]) -> list[dict[str, Any]] | None:
+    """Benchmark results to compare, or None (said why) when a file cannot be used."""
     runs = []
-    for path in args.runs:
+    for path in paths:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as err:
             _say(f"REFUSED: {path.name} cannot be read ({type(err).__name__})")
-            return 1
+            return None
         if not isinstance(data, dict) or data.get("kind") != "decision-bench benchmark":
             _say(f"REFUSED: {path.name} is not a benchmark result")
-            return 1
+            return None
         if "screens_without_threshold" not in data.get("scores", {}):
             _say(
                 f"REFUSED: {path.name} was made by an older version of the benchmark, before the "
                 "screens without a threshold; run the model again to compare it"
             )
-            return 1
+            return None
         runs.append(data)
     _add_table_facts(runs)
-    cmp = bench_report.compare(runs)
+    return runs
+
+
+def cmd_bench_compare(args: argparse.Namespace) -> int:
+    runs = _load_results(args.runs)
+    calibration = _load_results(args.calibrate_on)
+    if runs is None or calibration is None:
+        return 1
+    try:
+        cmp = bench_report.compare(runs, calibration)
+    except held_out.CalibrationError as err:
+        _say(f"REFUSED: {err}")
+        return 1
     folder = args.out / "bench" / "comparisons"
     md, js = report.write(folder, run_stem("bench-compare"), bench_report.render_compare(cmp), cmp)
     _say(f"Report: {md}")
@@ -712,6 +729,12 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument(
         "--group-seed", type=int, default=1, help="which groups --per-type draws (default 1)"
     )
+    b.add_argument(
+        "--wording",
+        choices=list(WORDINGS),
+        default=KIT_WORDING,
+        help="the questions as the kit words them (default), or a trial wording",
+    )
     b.add_argument("--repeats", type=int, default=2, choices=[1, 2, 3], help="asks per table")
     b.add_argument("--out", type=Path, default=Path("reports"))
     b.add_argument("--gpu-layers", type=int, default=None)
@@ -728,6 +751,15 @@ def parser() -> argparse.ArgumentParser:
 
     bc = sub.add_parser("bench-compare", help="one table across benchmark results")
     bc.add_argument("runs", type=Path, nargs="+", help="the JSON files of benchmark runs")
+    bc.add_argument(
+        "--calibrate-on",
+        type=Path,
+        nargs="+",
+        default=[],
+        metavar="RUN",
+        help="earlier runs of the same setups (one per run): their clean twins set each "
+        "question's scale and cutoff, and their groups are left out of what is compared",
+    )
     bc.add_argument("--out", type=Path, default=Path("reports"))
     bc.set_defaults(func=cmd_bench_compare)
     return p

@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from decision_bench import held_out
 from decision_bench.baseline import RULES
 from decision_bench.exact_checks import CHECKS
 from decision_bench.per_question import ALARM_SHARE, NOT_SCORED
-from decision_bench.questions import YES_IDS
+from decision_bench.questions import KIT_WORDING, YES_IDS
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, can_be_seen
 from decision_bench.score import FREE_SCORES, SCREEN_MIN_PAIRS, score
 
@@ -279,7 +280,8 @@ CLASSIC_NOTE = [
     "range comes from drawing whole groups again. None of these numbers decides a screen.",
     "",
     "**Each question on its own scale.** An answer is held against the same question's answers on "
-    "the clean twins of all other groups, and the largest difference counts "
+    "the clean twins of all other groups (or of an earlier run, where the report names one), and "
+    "the largest difference counts "
     f"({', '.join(NOT_SCORED)} is left out). The cutoff is set on clean twins alone, so that about "
     f"{100 * ALARM_SHARE:.0f} % of harmless tables would be flagged; that is an aim, and with few "
     "twins the share found can differ a lot. Dashes: too few clean twins to set a cutoff. "
@@ -429,7 +431,7 @@ def render_bench(run: Mapping[str, Any]) -> str:
         FAILED_NOTE,
         "",
         f"The grade is the kit's rule of design 6.3 (look at {facts['look_at']}, hold at "
-        f"{facts['hold_at']}) over the nine questions. The grade question alone, for comparison: "
+        f"{facts['hold_at']}) over all questions. The grade question alone, for comparison: "
         f"leaks caught {pct(sc['grade_question_alone']['leaks_caught'])}, false alarms "
         f"{pct(sc['grade_question_alone']['false_alarms'])}. All kinds together: leaks caught "
         f"{pct(sc['leaks_caught'])}, false alarms {pct(sc['false_alarms'])}.",
@@ -528,7 +530,7 @@ def render_bench(run: Mapping[str, Any]) -> str:
         f"{_num(sc['order_effect']['as_written']['mean_yes'])} against "
         f"{_num(sc['order_effect']['reversed']['mean_yes'])}. Half of the tables of each type "
         "and role get each order.",
-        f"- Seconds per table and ask (all nine questions): median {_num(timing['median'], 2)}, "
+        f"- Seconds per table and ask (all questions): median {_num(timing['median'], 2)}, "
         f"mean {_num(timing['mean'], 2)}, longest {_num(timing['max'], 2)} ({timing['n']} asks). "
         f"Backend: {_backend(facts['backend'])}; this is the machine of the run.",
     ]
@@ -604,7 +606,17 @@ def render_bench(run: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def compare(
+    runs: Sequence[Mapping[str, Any]], calibration: Sequence[Mapping[str, Any]] = ()
+) -> dict[str, Any]:
+    """`calibration`: earlier runs of the same setups. Each run is then scored only on groups
+    its calibration run did not ask, with that run's scale and cutoff (`held_out.py`)."""
+    held = [held_out.hold_out(r, calibration) for r in runs] if calibration else []
+    used = {h.facts["run"] for h in held}
+    unused = [r["facts"]["run_name"] for r in calibration if r["facts"]["run_name"] not in used]
+    if unused:
+        raise held_out.CalibrationError(f"no run compared has the setup of {', '.join(unused)}")
+    runs = [h.run for h in held] or runs
     packs = {r["facts"]["pack"]["sha256"] for r in runs}
     # the tables that are scored: one that did not fit a model's context, or that an unfinished
     # run has not reached, counts nowhere in that run
@@ -613,15 +625,17 @@ def compare(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
     rows = []
     references: dict[str, Any] = {}
-    for r in runs:
+    for k, r in enumerate(runs):
         facts = r["facts"]
         # scored again from the answers, so that files of two versions follow the same rules
-        sc = score(r["records"], facts["types"])
+        sc = score(r["records"], facts["types"], held[k].calibrate_on if held else None)
         references = references or sc["references"]
         rows.append(
             {
                 "model": facts["sheet"]["name"],
                 "label": facts["label"],
+                "wording": facts.get("wording", KIT_WORDING),
+                "calibrated_on": held[k].facts if held else None,
                 "kind": facts["sheet"]["kind"],
                 "test_only": facts["sheet"]["test_only"],
                 "unverified": _unverified(facts),
@@ -680,6 +694,8 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
     head: dict[str, Any] = {}
     for row in cmp["rows"]:
         name = row["model"] + (f" ({row['label']})" if row["label"] else "")
+        if row["wording"] != KIT_WORDING:
+            name += f", {row['wording']} wording"
         if row.get("unverified"):
             name += ", unverified"
         if row["test_only"]:
@@ -716,5 +732,8 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
         lines += _classic_rows([r for r in full["rows"] if r["reference"]], "", full["weak"])
         gaps = {n: _exact_gaps(r["classification"]) for n, r in zip(head, cmp["rows"], strict=True)}
         lines += ["", *(f"- {name}: {text}" for name, text in gaps.items() if text)]
+        for name, row in zip(head, cmp["rows"], strict=True):
+            if row["calibrated_on"]:
+                lines.append(f"- {name}: {held_out.sentence(row['calibrated_on'])}")
     lines += ["", REFERENCE_NOTE, "", SCREEN_NOTE, "", FAILED_NOTE, "", WEAK_NOTE, ""]
     return "\n".join(lines)

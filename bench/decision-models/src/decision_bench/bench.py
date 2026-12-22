@@ -1,7 +1,7 @@
 """One benchmark run: one model file, one pack, every chosen instance asked once or more.
 
 The server is started once with the sheet's settings (prompt caching on for an ordinary model,
-whose nine questions share the table at the start of the prompt; a native model gets all nine
+whose questions share the table at the start of the prompt; a native model gets them all
 in one request). Before an instance is asked, its prompt is measured with the server's own
 tokenizer: if it does not fit the model's context (for a native model: one physical batch, as
 its sheet asks), it is **not asked** and is reported as such. Nothing is cut short.
@@ -54,23 +54,27 @@ from decision_bench.checks import (
 from decision_bench.interface import DecisionRequest, ProtocolError, ask
 from decision_bench.pack import Item, Pack
 from decision_bench.questions import (
+    FACTS_WORDING,
     HOLD_AT,
+    KIT_WORDING,
     LOOK_AT,
-    QUESTIONS_VERSION,
+    WORDINGS,
+    fold_parts,
     grade_only,
     kit_grade,
     question_set,
 )
 from decision_bench.scenario.leaks import TYPES, can_be_seen
 from decision_bench.scenario.table import MASKED
-from decision_bench.score import score, surface
+from decision_bench.score import score, shown_hash, surface
 from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import VerifyError, require_verified
 
 # Room left for what the server adds around the state: the native decision prompt (its own
-# template and the nine questions) or, for adapter b, the chat template, one question and its
+# template and the questions) or, for adapter b, the chat template, one question and its
 # options. Measured on the tiny models is far less; this is a margin, not a measurement.
 NATIVE_MARGIN = 512
+REWORDED_NATIVE_MARGIN = 1024  # more and longer questions in the one request
 ORDINARY_MARGIN = 256
 ORDER_SCHEME = "balanced-alternating-v1"
 CHECKPOINT_EVERY = 10
@@ -92,10 +96,11 @@ def token_count(server_client: Any, text: str) -> int:
     return len(tokens)
 
 
-def fit_limit(s: Settings) -> int:
+def fit_limit(s: Settings, wording: str = KIT_WORDING) -> int:
     spec = s.sheet.server
     if s.sheet.kind == "native":
-        return min(spec.context, spec.ubatch) - NATIVE_MARGIN
+        margin = NATIVE_MARGIN if wording == KIT_WORDING else REWORDED_NATIVE_MARGIN
+        return min(spec.context, spec.ubatch) - margin
     return spec.context - ORDINARY_MARGIN
 
 
@@ -127,6 +132,7 @@ def _new_record(
         "expected_yes": list(item.expected_yes),
         "has_masked": any(cell == MASKED for row in item.table.rows for cell in row),
         "surface": surface(state),
+        "shown": shown_hash(state),
         "status": "not_asked",
         "tokens": None,
         "reversed": reversed_plan,
@@ -154,6 +160,7 @@ def fingerprint(
     states: Mapping[str, str],
     identity: Mapping[str, Any],
     run: Mapping[str, Any],
+    wording: str = KIT_WORDING,
 ) -> dict[str, Any]:
     """Everything that shapes an answer, part by part, so that a partial file of another run
     is refused with the part that differs."""
@@ -161,14 +168,14 @@ def fingerprint(
     for item in items:
         prompts.update(states[item.id].encode("utf-8") + b"\0")
     for reverse in (False, True):
-        for q in question_set(pack.mask_below, reverse):
+        for q in question_set(pack.mask_below, reverse, wording, pack.units):
             prompts.update(json.dumps(asdict(q), sort_keys=True).encode("utf-8"))
     return {
         "set of tables": [i.id for i in items],
         "tool version": __version__,
         "tool code": code_hash(),
         "machine": f"{platform.system()} {platform.machine()} {platform.processor()}".strip(),
-        "questions": QUESTIONS_VERSION,
+        "questions": WORDINGS[wording],
         "prompts": prompts.hexdigest(),
         "model file": s.sheet.sha256,
         "sheet": {
@@ -227,16 +234,20 @@ def run_bench(
     checkpoint: Checkpoint | None = None,
     selection: Mapping[str, Any] | None = None,
     allow_unverified: bool = False,
+    wording: str = KIT_WORDING,
 ) -> dict[str, Any]:
     say = progress or (lambda _text: None)
     identity = executable_identity(s)
     verification = result_verification(s, identity, allow_unverified)
     started = dt.datetime.now(dt.UTC)
-    questions = {False: question_set(pack.mask_below), True: question_set(pack.mask_below, True)}
+    questions = {
+        reverse: question_set(pack.mask_below, reverse, wording, pack.units)
+        for reverse in (False, True)
+    }
     ordinary = s.sheet.kind == "ordinary"
     run = {"repeats": repeats, "order_seed": order_seed, "look_at": look_at, "hold_at": hold_at}
-    states = {i.id: pack.state(i.table) for i in items}
-    prints = fingerprint(s, pack, items, states, identity, run)
+    states = {i.id: pack.state(i.table, facts=wording == FACTS_WORDING) for i in items}
+    prints = fingerprint(s, pack, items, states, identity, run, wording)
     plan = order_plan(items, repeats)
     records: dict[str, dict[str, Any]]
     if resume is not None:
@@ -250,7 +261,7 @@ def run_bench(
             i.id: _new_record(i, pack.mask_below, pack.min_units, plan[i.id], states[i.id])
             for i in items
         }
-    limit = fit_limit(s)
+    limit = fit_limit(s, wording)
     server_info: dict[str, Any] = {}
     placements: list[dict[str, Any]] = []  # filled in by the server when it stops
     failure = ""
@@ -259,7 +270,9 @@ def run_bench(
     def result(partial: bool) -> dict[str, Any]:
         finished = _finish(records)
         chosen = [t for t in TYPES if any(i.type == t for i in items)]
-        facts = _facts(s, pack, chosen, started, identity, server_info, limit, failure, run)
+        facts = _facts(
+            s, pack, chosen, started, identity, server_info, limit, failure, run, wording
+        )
         facts["backend"] = backend_facts(s, identity, placements)
         facts["fingerprint"] = prints
         facts["sheet_verification"] = verification
@@ -334,7 +347,7 @@ def run_bench(
                         "seconds": time.monotonic() - t0,
                     }
                 else:
-                    probs = {q: dict(a.probabilities) for q, a in answers.items()}
+                    probs = fold_parts({q: dict(a.probabilities) for q, a in answers.items()})
                     record["asks"][rep] = {
                         "reversed": reverse,
                         "ok": True,
@@ -453,6 +466,7 @@ def _facts(
     limit: int,
     failure: str,
     run: Mapping[str, Any],
+    wording: str,
 ) -> dict[str, Any]:
     finished = dt.datetime.now(dt.UTC)
     sheet = s.sheet
@@ -491,7 +505,8 @@ def _facts(
             "min_units": pack.min_units,
             "units": pack.units,
         },
-        "questions": QUESTIONS_VERSION,
+        "questions": WORDINGS[wording],
+        "wording": wording,
         "look_at": run["look_at"],
         "hold_at": run["hold_at"],
         "repeats": run["repeats"],
