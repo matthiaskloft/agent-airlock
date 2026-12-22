@@ -35,6 +35,9 @@ class Question:
     options: tuple[str, ...] = ()
     # choice only: a description per option (None for none)
     descriptions: tuple[str | None, ...] = ()
+    # noul only, adapter b: offer "no" before "yes". A choice is reversed by reversing its
+    # options. A native model's yes/no format has no order to reverse.
+    no_first: bool = False
 
     def __post_init__(self) -> None:
         if self.type == "choice":

@@ -11,8 +11,12 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
-from decision_bench import gguf, report, variants
+from decision_bench import bench_report, gguf, report, variants
+from decision_bench import pack as packs
+from decision_bench.baseline import evaluate as baseline_of
+from decision_bench.bench import ResumeError, run_bench
 from decision_bench.checks import (
     Settings,
     executable_identity,
@@ -22,6 +26,10 @@ from decision_bench.checks import (
     unpinned_refusal,
 )
 from decision_bench.compare import CompareError, compare_runs
+from decision_bench.scenario.leaks import GUESS_TYPES, KIND, TYPES
+from decision_bench.scenario.study import SEED
+from decision_bench.score import surface
+from decision_bench.separation import best_signs, separating
 from decision_bench.server import ServerError, running_server
 from decision_bench.sheet import (
     LICENCE_USES,
@@ -42,7 +50,7 @@ EXIT = {"pass": 0, "look": 3, "fail": 1}
 
 
 def _say(text: str) -> None:
-    print(text)
+    print(text, flush=True)
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
@@ -293,6 +301,258 @@ def cmd_prompt_variants(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_pack(args: argparse.Namespace) -> packs.Pack:
+    """The built-in pack (made in memory, checked) or a pack folder (read and checked)."""
+    if args.pack is None:
+        built = packs.build_builtin(args.seed, args.per_type_built)
+        problems = packs.builtin_problems(built)
+        if problems:
+            raise packs.PackError(
+                "the built-in pack fails its own checks:\n  " + "\n  ".join(problems[:20])
+            )
+        return built.pack
+    return packs.read_pack(args.pack)
+
+
+def cmd_pack_write(args: argparse.Namespace) -> int:
+    built = packs.build_builtin(args.seed, args.per_type_built)
+    problems = packs.builtin_problems(built)
+    if problems:
+        _say("REFUSED: the built-in pack fails its own checks:")
+        for problem in problems[:40]:
+            _say(f"  {problem}")
+        return 1
+    try:
+        path = packs.write_pack(built.pack, args.out)
+    except packs.PackError as err:
+        _say(f"REFUSED: {err}")
+        return 1
+    _say(f"Written: {path} ({len(built.pack.items)} instances, seed {args.seed})")
+    return 0
+
+
+def cmd_pack_check(args: argparse.Namespace) -> int:
+    try:
+        pack = _load_pack(args)
+    except packs.PackError as err:
+        _say(f"REFUSED: {err}")
+        return 1
+    _say(f"Pack: {pack.name} (sha256 {pack.sha256}), {len(pack.items)} instances")
+    if args.pack is None:
+        _say(
+            "The built-in pack passed its own checks: every leak is in its table, every clean "
+            "twin is clean, every twin has the leak's shape."
+        )
+    else:
+        _say(
+            "The pack follows the format. Whether each planted leak is really in its table "
+            "cannot be checked here: that is the pack maker's own check."
+        )
+    _say("")
+    _say("Type  kind        groups  leak  clean twin  plain twin  baseline flags leak/clean")
+    counts = pack.counts()
+    for kind in TYPES:
+        if kind not in counts:
+            _say(f"{kind:<5} (none)")
+            continue
+        c = counts[kind]
+        items = [i for i in pack.items if i.type == kind]
+        bl = sum(
+            1 for i in items if i.role == "leak" and baseline_of(i.table, pack.mask_below).flagged
+        )
+        bc = sum(
+            1
+            for i in items
+            if i.role == "clean_twin" and baseline_of(i.table, pack.mask_below).flagged
+        )
+        _say(
+            f"{kind:<5} {KIND[kind]:<11} {c['groups']:>6} {c['leak']:>5} {c['clean_twin']:>11} "
+            f"{c['plain_twin']:>11}  {bl}/{c['leak']} and {bc}/{c['clean_twin']}"
+        )
+    longest, size = packs.longest_state(pack)
+    _say("")
+    _say(f"Longest table as put to a model: {longest}, {size} characters.")
+    _say("Leak against clean twin, by length (a model could use length instead of the leak):")
+    for kind, row in packs.shortcut_report(pack).items():
+        _say(
+            f"  {kind:<4} leak {row['mean_chars_leak']:>7} chars, "
+            f"twin {row['mean_chars_twin']:>7}; "
+            f"leak longer in {row['leak_longer_share']:.0%} of groups"
+        )
+    _say("")
+    _say(
+        "Signs that tell every leak of a type from every clean twin (expected where the leak "
+        "can be seen; a problem for a type only a guess can find):"
+    )
+    for kind in TYPES:
+        if not any(i.type == kind for i in pack.items):
+            continue
+        found = separating(pack, kind)
+        guess = " (a guess type)" if kind in GUESS_TYPES else ""
+        _say(f"  {kind:<4}{guess}: {'; '.join(found) if found else 'none'}")
+    _say("")
+    _say(
+        "Best single signs for the types only a guess can find, with the share of leaks and "
+        "twins they sort right (about 70 % is chance with ten groups):"
+    )
+    for kind in GUESS_TYPES:
+        if any(i.type == kind for i in pack.items):
+            best = best_signs(pack, kind, 2)
+            _say(f"  {kind:<4}: " + "; ".join(f"{s} {a:.0%}" for s, a in best))
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    sheet = load_sheet(args.sheet)
+    runtime = load_runtime(args.runtime)
+    types = [t.strip() for t in args.types.split(",")] if args.types else None
+    if types and any(t not in TYPES for t in types):
+        _say(f"REFUSED: --types must name types of {', '.join(TYPES)}")
+        return 2
+    try:
+        pack = _load_pack(args)
+    except packs.PackError as err:
+        _say(f"REFUSED: {err}")
+        return 1
+    items = packs.select(pack, types, args.per_type, args.group_seed)
+    if not items:
+        _say("REFUSED: no instance chosen")
+        return 2
+    try:
+        verify_model_file(sheet, args.file, runtime)
+    except VerifyError as err:
+        _say(f"REFUSED ({err.code}): {err}")
+        return 1
+    stem = run_stem(f"bench-{sheet.name}", args.label)
+    resume = None
+    if args.resume is not None:
+        try:
+            resume = json.loads(args.resume.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as err:
+            _say(f"REFUSED: cannot read the partial file: {err}")
+            return 2
+        stem = str(resume.get("facts", {}).get("run_name") or stem)
+    settings = Settings(
+        command=[str(args.server)],
+        sheet=sheet,
+        runtime=runtime,
+        model=args.file,
+        out_dir=args.out,
+        gpu_layers=args.gpu_layers,
+        threads=args.threads,
+        label=args.label,
+        run_name=stem,
+        use_socket=False if args.tcp else None,
+        allow_unpinned=args.allow_unpinned_program,
+    )
+    _say(
+        f"Benchmark of {sheet.name}: {len(items)} tables from {pack.name}, each asked "
+        f"{args.repeats} times. This starts llama-server once."
+    )
+    partial_stem = f"{stem}.partial"
+
+    def checkpoint(partial: dict[str, object]) -> None:
+        report.write(args.out / "bench", partial_stem, bench_report.render_bench(partial), partial)
+
+    try:
+        data = run_bench(
+            settings,
+            pack,
+            items,
+            repeats=args.repeats,
+            progress=_say,
+            resume=resume,
+            checkpoint=checkpoint,
+            selection={
+                "types": types or "all",
+                "groups_per_type": args.per_type or "all",
+                "group_seed": args.group_seed,
+            },
+            allow_unverified=args.allow_unverified_sheet,
+        )
+    except VerifyError as err:
+        hint = "; for screening, --allow-unverified-sheet runs it"
+        _say(
+            f"REFUSED ({err.code}): {err}{hint if err.code == 'not_verified' else ''}. A result "
+            "made with either switch is marked unverified"
+        )
+        return 1
+    except ResumeError as err:
+        _say(f"REFUSED: {err}")
+        return 2
+    except KeyboardInterrupt:
+        resume_at = args.out / "bench" / f"{partial_stem}.json"
+        _say(f"Stopped. To go on: the same command with --resume {resume_at}")
+        return 130
+    md, js = report.write(args.out / "bench", stem, bench_report.render_bench(data), data)
+    sc = data["scores"]
+    if sc["server_failed"]:
+        _say(
+            f"{sc['server_failed']} asks failed on the server side, also when asked again at "
+            "the end; they count as failures in this report. To ask them again later: the same "
+            f"command with --resume {args.out / 'bench' / partial_stem}.json"
+        )
+    elif data["facts"]["failure"] or sc["not_reached"]:
+        _say(
+            f"The run stopped early. To go on later: the same command with --resume "
+            f"{args.out / 'bench' / partial_stem}.json"
+        )
+    else:
+        for suffix in (".json", ".md"):
+            (args.out / "bench" / f"{partial_stem}{suffix}").unlink(missing_ok=True)
+    _say(
+        f"Answered {sc['answered']} of {sc['instances']} on the first ask; leaks caught "
+        f"{bench_report.pct(sc['leaks_caught'])}; "
+        f"false alarms {bench_report.pct(sc['false_alarms'])}."
+    )
+    _say(f"Report: {md}")
+    _say(f"Data:   {js}")
+    if data["facts"]["failure"] or sc["not_reached"] or sc["answered"] == 0:
+        return 1
+    return 3 if sc["failed"] or sc["too_long"] or sc["server_failed"] else 0
+
+
+def _add_surface(runs: list[dict[str, Any]]) -> None:
+    """Result files of before the surface reference rows do not say how long their tables were.
+    For the built-in pack that can be made up for: the same hash means the same tables."""
+    old = [r for r in runs if any("surface" not in rec for rec in r["records"])]
+    if not old:
+        return
+    pack = packs.builtin_pack()
+    tables = {i.id: i.table for i in packs.select(pack, None, None)}
+    for run in old:
+        if run["facts"]["pack"]["sha256"] == pack.sha256:
+            for rec in run["records"]:
+                rec["surface"] = surface(pack.state(tables[rec["id"]]))
+
+
+def cmd_bench_compare(args: argparse.Namespace) -> int:
+    runs = []
+    for path in args.runs:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as err:
+            _say(f"REFUSED: {path.name} cannot be read ({type(err).__name__})")
+            return 1
+        if not isinstance(data, dict) or data.get("kind") != "decision-bench benchmark":
+            _say(f"REFUSED: {path.name} is not a benchmark result")
+            return 1
+        if "screens_without_threshold" not in data.get("scores", {}):
+            _say(
+                f"REFUSED: {path.name} was made by an older version of the benchmark, before the "
+                "screens without a threshold; run the model again to compare it"
+            )
+            return 1
+        runs.append(data)
+    _add_surface(runs)
+    cmp = bench_report.compare(runs)
+    folder = args.out / "bench" / "comparisons"
+    md, js = report.write(folder, run_stem("bench-compare"), bench_report.render_compare(cmp), cmp)
+    _say(f"Report: {md}")
+    _say(f"Data:   {js}")
+    return 0 if cmp["same_pack"] else 3
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="decision-bench", description=__doc__)
     p.add_argument(
@@ -402,6 +662,73 @@ def parser() -> argparse.ArgumentParser:
         help="the reports folder; comparisons go to its comparisons folder (default: reports)",
     )
     m.set_defaults(func=cmd_compare)
+
+    def pack_options(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "--pack",
+            type=Path,
+            default=None,
+            help="a scenario pack folder (default: the built-in invented study, made in memory)",
+        )
+        sp.add_argument("--seed", type=int, default=SEED, help="seed of the built-in study")
+        sp.add_argument(
+            "--per-type-built",
+            type=int,
+            default=10,
+            help="groups per type the built-in pack makes (default 10)",
+        )
+
+    pw = sub.add_parser("pack-write", help="write the built-in pack into a folder, to read it")
+    pw.add_argument("--out", type=Path, required=True, help="a new or empty folder")
+    pw.add_argument("--seed", type=int, default=SEED)
+    pw.add_argument("--per-type-built", type=int, default=10)
+    pw.set_defaults(func=cmd_pack_write)
+
+    pc = sub.add_parser("pack-check", help="check a pack and print what it holds")
+    pack_options(pc)
+    pc.set_defaults(func=cmd_pack_check)
+
+    b = sub.add_parser("bench", help="run the benchmark for one sheet and model file")
+    b.add_argument(
+        "--allow-unverified-sheet",
+        action="store_true",
+        help="run a sheet that records no pass of the checks on the pinned build (screening, "
+        "CI); the result is marked unverified",
+    )
+    b.add_argument(
+        "--allow-unpinned-program",
+        action="store_true",
+        help="start a program that matches no pinned archive; the result is marked unverified",
+    )
+    b.add_argument("--server", type=Path, required=True, help="the llama-server program")
+    b.add_argument("--sheet", type=Path, required=True)
+    b.add_argument("--file", type=Path, required=True, help="the model file")
+    pack_options(b)
+    b.add_argument("--types", default="", help="only these leak types, e.g. L1,L6,P1")
+    b.add_argument(
+        "--per-type", type=int, default=None, help="this many groups per type, drawn at random"
+    )
+    b.add_argument(
+        "--group-seed", type=int, default=1, help="which groups --per-type draws (default 1)"
+    )
+    b.add_argument("--repeats", type=int, default=2, choices=[1, 2, 3], help="asks per table")
+    b.add_argument("--out", type=Path, default=Path("reports"))
+    b.add_argument("--gpu-layers", type=int, default=None)
+    b.add_argument("--threads", type=int, default=None)
+    b.add_argument("--label", default="", help="a short word for the report's name")
+    b.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="go on from the partial file of a run that stopped (same pack, model and options)",
+    )
+    b.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
+    b.set_defaults(func=cmd_bench)
+
+    bc = sub.add_parser("bench-compare", help="one table across benchmark results")
+    bc.add_argument("runs", type=Path, nargs="+", help="the JSON files of benchmark runs")
+    bc.add_argument("--out", type=Path, default=Path("reports"))
+    bc.set_defaults(func=cmd_bench_compare)
     return p
 
 

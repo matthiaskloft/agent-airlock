@@ -262,6 +262,18 @@ class RunningServer:
     build_info: str
     model_info: dict[str, Any]
     log_path: Path
+    process: subprocess.Popen[bytes] | None = None
+
+    def alive(self) -> bool:
+        """Whether the server program still runs and answers its health check."""
+        if self.process is not None and self.process.poll() is not None:
+            return False
+        try:
+            status, _ = self.client.call("GET", "/health", timeout=10)
+        except ServerError:
+            return False
+        return status == 200
+
     # Set when the server has stopped: where the model's weights were, or why that is not known.
     placement: dict[str, Any] = field(
         default_factory=lambda: {"shown": False, "reason": "the server has not stopped yet"}
@@ -463,7 +475,7 @@ def running_server(
             raise ServerError("the server does not report its build (/props build_info)")
         models = client.get("/v1/models")
         model_info = _first_model(models)
-        running = RunningServer(client, tuple(argv), endpoint, build, model_info, log_path)
+        running = RunningServer(client, tuple(argv), endpoint, build, model_info, log_path, process)
         holder.append(running)
         yield running
 

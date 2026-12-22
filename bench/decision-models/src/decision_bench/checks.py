@@ -218,11 +218,20 @@ def server_settings(s: Settings, *, cache_prompt: bool) -> ServerSettings:
     )
 
 
-def make_adapter(s: Settings, server: RunningServer, scoring: Scoring | None = None) -> Adapter:
+def make_adapter(
+    s: Settings,
+    server: RunningServer,
+    scoring: Scoring | None = None,
+    min_validity: float = 0.0,
+) -> Adapter:
+    """`min_validity` 0 for the checks, which record and grade validity themselves; the
+    benchmark refuses an answer whose letters got too little probability (a failure that
+    counts against the model) instead of renormalising it."""
     if s.sheet.kind == "native":
         return NativeAdapter(server.client)
-    # validity is recorded and graded by the checks, so the adapter refuses nothing for it
-    return OrdinaryAdapter(server.client, server.n_vocab, s.seed, scoring, min_validity=0.0)
+    return OrdinaryAdapter(
+        server.client, server.n_vocab, s.seed, scoring, min_validity=min_validity
+    )
 
 
 def probabilities(answers: dict[str, Answer]) -> dict[str, float]:
