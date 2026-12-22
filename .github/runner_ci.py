@@ -82,20 +82,25 @@ log_size = "64k"
 [hosts]
 kit = "ci-kit"
 
-[hosts.linux]
-user = "airlock"
-
-[hosts.windows]
-agent_distribution = "airlock-agents-nodata"
-runner_distribution = "airlock-runner-offline"
-agent_user = "agent"
-runner_user = "runner"
-{image}
+{host}
 [image]
 # busybox 1.37.0 for linux/amd64, pinned before install as an owner pins it: the image ID
 # (the digest of its configuration), which `podman image inspect --format {{{{.Id}}}}` shows
 # after `podman pull docker.io/library/busybox@sha256:aa0fa572...` (the manifest digest).
 digests = ["sha256:6829467b9c16a1c6e24da47133fdfd63f0a297a39d39e3d642c3454b2d03ceb2"]
+"""
+# Each host's file has only the table of its own platform.
+LINUX_HOST = """\
+[hosts.linux]
+user = "airlock"
+"""
+WINDOWS_HOST = """\
+[hosts.windows]
+agent_distribution = "airlock-agents-nodata"
+runner_distribution = "airlock-runner-offline"
+agent_user = "agent"
+runner_user = "runner"
+image = "ubuntu-noble-wsl"
 """
 TEST_IMAGE_REF = (
     "docker.io/library/busybox@sha256:"
@@ -180,6 +185,7 @@ NAMES = {
         "runner_pins_are_installed",
         cli.OWNER_NAME,
         "runner_owner_settings_are_installed",
+        cli.CHANGE_NAME,
     ),
     "windows-selftest": (
         windows_selftest.WSL_HOST_NAME,
@@ -258,8 +264,7 @@ def main(argv: list[str]) -> int:
     host = RealHost()
     if command == "write-config":
         wheel = Path(args[0])
-        named = 'image = "ubuntu-noble-wsl"\n' if len(args) == 7 else ""
-        settings = OWNER.format(image=named)
+        settings = OWNER.format(host=WINDOWS_HOST if len(args) == 7 else LINUX_HOST)
         owner.parse(settings.encode())  # a mistake here shows now, not on the machine
         draft = PINS_KIT.format(
             wheel=wheel.name, sha=hashlib.sha256(wheel.read_bytes()).hexdigest()

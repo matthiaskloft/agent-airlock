@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import io
 import os
@@ -855,6 +856,113 @@ def test_a_sent_project_file_the_owner_does_not_allow_is_not_kept(
     assert keep(project, data, monkeypatch) == cli.EXIT_USAGE
     assert word in capsys.readouterr().err
     assert list((fixed / "projects_dir").iterdir()) == []
+
+
+def kept_request(project: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[str]]:
+    """As from Windows: the project's file is kept by the gate, then approve names the kept one."""
+    data = (project / "airlock.toml").read_bytes()
+    assert keep(project, data, monkeypatch) == cli.EXIT_OK
+    path = project / "zone" / "projects_dir" / f"{hashlib.sha256(data).hexdigest()}.toml"
+    shape_file, digest = make_shape(project)
+    return path, [
+        *("--config", str(path), "approve", shape_file, "--binding-hash", digest),
+        *("--commit", COMMIT, "--by", "tester", "--ledger", str(project / "zone/ledger.jsonl")),
+    ]
+
+
+@pytest.mark.parametrize("when", ["before", "at the prompt"])
+def test_an_approval_is_of_the_bytes_the_gate_checked_and_showed(
+    project: Path,
+    fixed: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    when: str,
+) -> None:
+    """The sender's file changes after it was sent, and the kept file between the check and the
+    yes: what is recorded is what was shown, or nothing is."""
+    path, args = kept_request(project, monkeypatch)
+    want = effective(project)
+    other = path.read_bytes().replace(b"pids = 64", b"pids = 63")
+    assert other != path.read_bytes()
+
+    def answer(*_: object) -> bool:
+        path.write_bytes(other)
+        return True
+
+    settingsfiles.write(project, CONFIG.replace("pids = 64", "pids = 63"))
+    (project / "owner.toml").write_bytes(settingsfiles.split(CONFIG)[0].encode())
+    if when == "before":
+        path.write_bytes(other)
+    monkeypatch.setattr(cli, "_confirmed", answer)
+    capsys.readouterr()
+    code = cli.main(args)
+    if when == "before":
+        assert code == cli.EXIT_USAGE and not (fixed / "ledger.jsonl").exists()
+        assert "does not have the hash" in capsys.readouterr().err
+        return
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    (entry,) = ledger.verify(fixed / "ledger.jsonl")
+    assert entry.run == hashlib.sha256(binding.run_bytes(want.run)).hexdigest()
+    assert f"\nrun {entry.run}\n" in out
+
+
+def test_the_gate_decides_by_its_own_owner_settings_at_the_approval(
+    project: Path, fixed: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A maximum lowered after the file was sent: approve refuses, whatever was checked before."""
+    _, args = kept_request(project, monkeypatch)
+    place = project / "owner.toml"
+    place.write_bytes(place.read_bytes().replace(b"pids = 64", b"pids = 63"))
+    monkeypatch.setattr(cli, "_confirmed", lambda *_: pytest.fail("nobody must be asked"))
+    assert cli.main(args) == cli.EXIT_USAGE
+    assert "run.pids is above the owner's maximum" in capsys.readouterr().err
+    assert not (fixed / "ledger.jsonl").exists()
+
+
+def test_the_projects_name_is_a_label_only(project: Path, tmp_path: Path) -> None:
+    """It is not bound, so nothing but the display may use it: not the binding, the ledger, the
+    container command and its name, the gate, or a check of an approved export."""
+    from agent_airlock import runner
+
+    class Nameless(Config):
+        def __getattribute__(self, attribute: str) -> object:
+            if attribute == "name":
+                raise AssertionError("the project's name was used")
+            return object.__getattribute__(self, attribute)
+
+    known = effective(project)
+    fields = {f.name: getattr(known, f.name) for f in dataclasses.fields(known)}
+    nameless = Nameless(**fields)
+    cells, _ = shape.parse_shape(
+        shape.shape_bytes(export.parse_export(REAL.encode(), known.export)[0])
+    )
+    assert binding.binding_of(nameless, "ab" * 32, COMMIT) == binding.binding_of(
+        known, "ab" * 32, COMMIT
+    )
+    path = tmp_path / "nameless.jsonl"
+    binding.approve(path, nameless, cells, commit=COMMIT, by="tester")
+    binding.record_run(
+        path, nameless, REAL.encode(), file="export.tsv", commit=COMMIT, image=IMAGE, approval=1,
+        by="runner",
+    )  # fmt: skip
+    real = write(project, "real.tsv", REAL)
+    args = argparse.Namespace(export=real, ledger=path, shape=None)
+    assert cli.cmd_check(nameless, args) == cli.EXIT_OK
+    places = runner.RunPaths("/srv/code", "/srv/data", "/srv/out")
+    commands = [
+        runner.podman_argv(c, places, IMAGE, "airlock-run-" + "0" * 16) for c in (known, nameless)
+    ]
+    assert commands[0] == commands[1] and known.name not in commands[0]
+    # Counter-test: showing the binding does use the name, and only shows it.
+    with pytest.raises(AssertionError, match="name was used"):
+        cli._print_binding(nameless, "ab" * 32)
+
+
+def test_an_approval_holds_when_only_the_name_changes(project: Path) -> None:
+    real = approved_run(project, REAL)
+    settingsfiles.write(project, CONFIG.replace('name = "example"', 'name = "other"'))
+    assert check(project, real) == cli.EXIT_OK
 
 
 def test_an_approval_dies_with_a_change_of_the_owners_part(

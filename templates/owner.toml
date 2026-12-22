@@ -59,7 +59,8 @@ log_size = "1m"
 digests = ["sha256:0000000000000000000000000000000000000000000000000000000000000000"]
 
 # The names of the instances and users. The kit goes to these and to no others; changing one later
-# needs a new installation. Both tables are required, also the one this host does not use.
+# needs a new installation. Keep the table of your platform, [hosts.windows] or [hosts.linux], and
+# delete the other. (If it stays it must be valid, but it is not used.)
 [hosts.windows]
 agent_distribution = "airlock-agents-nodata"
 runner_distribution = "airlock-runner-offline"

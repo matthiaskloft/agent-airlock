@@ -11,10 +11,19 @@ There is no fallback. A file that is missing, not trusted or not valid gives no 
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 from agent_airlock import pins
-from agent_airlock.config import ConfigError, OwnerSettings, decode, parse_owner
+from agent_airlock.config import (
+    NO_LINUX,
+    NO_WINDOWS,
+    ConfigError,
+    OwnerSettings,
+    decode,
+    parse_owner,
+)
 
 FILE_NAME = pins.OWNER_FILE_NAME
 LINUX_PATH = pins.LINUX_DIR + "/" + FILE_NAME
@@ -45,6 +54,26 @@ def parse(data: bytes) -> OwnerSettings:
     return parse_owner(decode(data, "owner settings"))
 
 
+def in_wsl() -> bool:
+    """Running under WSL 2's kernel (inside a Windows host's instance), not on a Linux machine
+    where a login of the same name may exist (GitHub's Ubuntu runner logs in as `runner`)."""
+    try:
+        release = Path("/proc/sys/kernel/osrelease").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+    return "microsoft" in release.lower()
+
+
+def host_problem(settings: OwnerSettings) -> str | None:
+    """Why the file does not name what this host needs, or None. Inside a Windows host's runner
+    instance the table is that of Windows: the file there is a copy of the Windows one."""
+    if sys.platform == "win32":
+        return NO_WINDOWS if settings.windows is None else None
+    if settings.linux is None and not (settings.windows is not None and in_wsl()):
+        return NO_LINUX
+    return None
+
+
 def state() -> OwnerState:
     """Read the owner's settings from their one place, only if they are trusted. Never raises."""
     try:
@@ -57,14 +86,19 @@ def state() -> OwnerState:
         code = str(err)
         return OwnerState(MISSING if code == "missing" else WRONG, code, path)
     try:
-        return OwnerState(OK, "", path, "", parse(data), data)
+        settings = parse(data)
     except ConfigError as err:
         return OwnerState(WRONG, "not_valid", path, str(err), None, data)
+    problem = host_problem(settings)
+    if problem is not None:
+        return OwnerState(WRONG, "not_valid", path, problem, None, data)
+    return OwnerState(OK, "", path, "", settings, data)
 
 
 def values(settings: OwnerSettings) -> list[tuple[str, str]]:
     """Every value of the file by its name there, in the order of the template."""
     top, win = settings.maximum, settings.windows
+    names = ("agent_distribution", "runner_distribution", "agent_user", "runner_user", "image")
     return [
         ("export.count_mask_below", str(settings.count_mask_below)),
         ("export.n_base", str(settings.n_base)),
@@ -81,12 +115,9 @@ def values(settings: OwnerSettings) -> list[tuple[str, str]]:
         ("maximum.log_size", top.log_size),
         ("image.digests", " ".join(sorted(settings.image_digests)) or "none"),
         ("hosts.kit", settings.kit or "none"),
-        ("hosts.linux.user", settings.linux.user),
-        ("hosts.windows.agent_distribution", win.agent_distribution),
-        ("hosts.windows.runner_distribution", win.runner_distribution),
-        ("hosts.windows.agent_user", win.agent_user),
-        ("hosts.windows.runner_user", win.runner_user),
-        ("hosts.windows.image", win.image or "none"),
+        ("hosts.linux.user", settings.linux.user if settings.linux is not None else "none"),
+        # getattr of None is None as well: a table that is not there has no value.
+        *((f"hosts.windows.{name}", getattr(win, name, None) or "none") for name in names),
     ]
 
 

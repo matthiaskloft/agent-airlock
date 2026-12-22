@@ -1,5 +1,10 @@
 # Install and self-test on a Windows host
 
+> **An installation made before the settings were split into two files must be made again.** It is
+> not changed in place: remove both instances (section 7), move your values
+> ([formats.md](formats.md#13-coming-from-one-single-airlocktoml)) and install again. Keep the
+> ledger file if it holds entries you need.
+
 For the owner of the machine. **An agent never runs `install` or `selftest`.** Read the whole
 page, and [install-linux.md](install-linux.md), before the first `--apply`.
 
@@ -104,8 +109,8 @@ uv run airlock settings --from owner-draft.toml --by me --apply
 
 **To change a setting later**, edit the draft and run the same two commands. They show old and new
 values; `--apply` records the change in the ledger and replaces both copies, this machine's and the
-one in the runner instance. If it stops part-way it says so, and running it again finishes the
-change. The names, the users, `output_size`, `output_entries` and the two pins entries cannot be
+one in the runner instance. If it stops part-way, `doctor` names it
+(`owner_settings_change_finished`), and running the command again finishes the change. The names, the users, `output_size`, `output_entries` and the two pins entries cannot be
 changed this way: the instances were made from them, so they need a new installation (section 7).
 Existing approvals no longer count where a value they bind changed.
 

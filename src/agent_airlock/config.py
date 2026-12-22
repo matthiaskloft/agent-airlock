@@ -56,6 +56,10 @@ class RunSettings:
     log_size: str
 
 
+NO_WINDOWS = "missing table [hosts.windows]"
+NO_LINUX = "missing table [hosts.linux]"
+
+
 @dataclass(frozen=True)
 class WindowsHost:
     agent_distribution: str = "airlock-agents-nodata"
@@ -100,8 +104,10 @@ class OwnerSettings:
     output_entries: int
     maximum: Maximum
     image_digests: tuple[str, ...]
-    windows: WindowsHost
-    linux: LinuxHost
+    # None: the file has no such table. At least one is there; which one a host needs is asked
+    # where the file is read for that host (agent_airlock/owner.py).
+    windows: WindowsHost | None
+    linux: LinuxHost | None
     kit: str | None
 
 
@@ -114,11 +120,22 @@ class Config:
     runs_per_day: int
     run: RunSettings
     image_digests: tuple[str, ...]
-    windows: WindowsHost
-    linux: LinuxHost = LinuxHost()
+    windows: WindowsHost | None
+    linux: LinuxHost | None = None
     # The entry of the owner's pins file naming the wheel of this kit that provisioning installs
     # in the runner host. None: none named; provisioning then refuses to install the kit.
     kit: str | None = None
+
+    def windows_host(self) -> WindowsHost:
+        """The names on a Windows host. Raises ConfigError: no name is ever made up."""
+        if self.windows is None:
+            raise ConfigError(NO_WINDOWS)
+        return self.windows
+
+    def linux_host(self) -> LinuxHost:
+        if self.linux is None:
+            raise ConfigError(NO_LINUX)
+        return self.linux
 
 
 # Ranges of the [export] settings. They are not policy: every value inside them is the owner's
@@ -374,8 +391,9 @@ def amount(key: str, value: int | str) -> int:
 
 def parse_owner(text: str) -> OwnerSettings:
     """Parse and validate the text of an owner settings file. Raises ConfigError. Every value is
-    required: nothing is filled in for the owner, but the two names of pins entries, without
-    which install and provision refuse."""
+    required: nothing is filled in for the owner. What may be left out is refused where it is
+    needed: the two names of pins entries, and the host table of a platform not in use (one of the
+    two must be there, and both are validated if they are)."""
     data = _parse(text, "owner settings")
     if set(data) - {"export", "limits", "run", "maximum", "image", "hosts"}:
         raise ConfigError("unknown table")
@@ -400,13 +418,8 @@ def parse_owner(text: str) -> OwnerSettings:
     assert hosts is not None
     if set(hosts) - {"windows", "linux", "kit"}:
         raise ConfigError("unknown table in [hosts]")
-    linux = _table(hosts, "linux", required=False)
-    if linux is None:
-        raise ConfigError("missing table [hosts.linux]")
-    _keys(linux, "hosts.linux", {"user"})
-    user = _str(linux, "hosts.linux", "user", _USER)
-    if user == "root":
-        raise ConfigError("hosts.linux: the user must not be root")
+    if not {"windows", "linux"} & set(hosts):
+        raise ConfigError("missing table [hosts.windows] or [hosts.linux]")
     return OwnerSettings(
         count_mask_below=mask,
         n_base=n_base,
@@ -418,7 +431,7 @@ def parse_owner(text: str) -> OwnerSettings:
         maximum=_lowered({"maximum": maximum}, "maximum"),
         image_digests=_str_list(image, "image", "digests", _DIGEST, non_empty=False, unique=True),
         windows=_windows_host(hosts),
-        linux=LinuxHost(user=user),
+        linux=_linux_host(hosts),
         kit=_pin_name(hosts, "hosts", "kit"),
     )
 
@@ -526,10 +539,21 @@ def project_text(config: Config) -> str:
     )
 
 
-def _windows_host(hosts: dict[str, Any]) -> WindowsHost:
+def _linux_host(hosts: dict[str, Any]) -> LinuxHost | None:
+    linux = _table(hosts, "linux", required=False)
+    if linux is None:
+        return None
+    _keys(linux, "hosts.linux", {"user"})
+    user = _str(linux, "hosts.linux", "user", _USER)
+    if user == "root":
+        raise ConfigError("hosts.linux: the user must not be root")
+    return LinuxHost(user=user)
+
+
+def _windows_host(hosts: dict[str, Any]) -> WindowsHost | None:
     win = _table(hosts, "windows", required=False)
     if win is None:
-        raise ConfigError("missing table [hosts.windows]")
+        return None
     where = "hosts.windows"
     names = {k: v for k, v in win.items() if k != "image"}
     _keys(

@@ -30,7 +30,7 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
-from agent_airlock import owner, selftest, zone
+from agent_airlock import cli, owner, selftest, zone
 from agent_airlock.config import Config, load_config
 from agent_airlock.hosts import linux
 from agent_airlock.hosts.windows import wsl_exec
@@ -314,23 +314,43 @@ def settings(m: Machine, draft: Path) -> None:
         fail("a wrong confirmation changed something")
     if m.ledger() != before:
         fail("the ledger changed without a confirmation")
+    print("== a change that stops: first after the ledger says begun, then after the runner's copy")
+    hashes = [hashlib.sha256(x).hexdigest() for x in (changed, start)]
+    begun = [*wsl_exec(m.runner, m.user), linux.LAUNCHER, "settings-record", "--by", "ci"]
+    begun += ["--sha256", hashes[0], "--size", str(len(changed)), "--previous", hashes[1]]
+    code, _ = run(begun)
+    if code != 0 or '"state":"begun"' not in m.root("tail", "-n", "1", zone.LEDGER_PATH):
+        fail("the change was not begun in the ledger")
+    if m.kit("check", EXPORT)[0] != 0:
+        fail("the old settings are not in force after a change that was only begun")
+    if doctor(m, cli.CHANGE_NAME) != "wrong":
+        fail("doctor does not name the change left open")
+    if run([*wsl_exec(m.runner, "root"), "dd", f"of={place}", "status=none"], changed)[0] != 0:
+        fail("the runner's copy could not be written")
+    if "refused: binding: limits_differs" not in m.kit("check", EXPORT)[1]:
+        fail("the gate does not use the runner's copy")
+    if doctor(m, "runner_owner_settings_are_installed") != "wrong":
+        fail("doctor does not name the two different files")
+    print("== the same command finishes it")
     if apply(changed, "owner.toml\n", "--apply")[0] != 0:
         fail("the owner could not change the settings")
     m.root("/usr/bin/stat", "-c", "%U %G %a %n", folder, place)
     last = m.root("tail", "-n", "1", zone.LEDGER_PATH)
-    if '"purpose":"settings"' not in last or hashlib.sha256(changed).hexdigest() not in last:
+    if '"state":"done"' not in last or hashlib.sha256(changed).hexdigest() not in last:
         fail("the change is not in the ledger")
     code, out = m.kit("check", EXPORT)
     if code != 1 or "refused: binding: limits_differs" not in out:
         fail("check accepted the export under changed owner settings")
     if doctor(m, "runner_owner_settings_are_installed") != "ok":
         fail("doctor finds two different owner settings")
+    if doctor(m, cli.CHANGE_NAME) != "ok":
+        fail("doctor finds a change that is still open")
     if m.write_as_ordinary(place):
         fail("the ordinary account can write the replaced file")
     if apply(start, "owner.toml\n", "--apply")[0] != 0:
         fail("the owner could not change the settings back")
     code, out = m.kit("ledger-verify")
-    if code != 0 or "4 entries; head " not in out:
+    if code != 0 or "6 entries; head " not in out:
         fail("the ledger does not hold both changes")
 
 

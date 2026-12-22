@@ -8,9 +8,13 @@ command again completes:
 
 1. everything that can refuse is asked first, and the new Windows file is written beside the old
    one (this is where a window that is not elevated fails);
-2. the change is recorded in the ledger;
+2. the ledger says that the change is begun;
 3. the runner's copy is replaced in one step (from here the gate uses the new settings);
-4. the Windows file is replaced in one step.
+4. the Windows file is replaced in one step;
+5. the ledger says that the change is done.
+
+Each file is always one whole file, the old or the new. After a stop the ledger holds `begun` only,
+which `airlock doctor` reports, beside the copies if they differ.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from agent_airlock import owner, pins, zone
-from agent_airlock.config import ConfigError, OwnerSettings
+from agent_airlock.config import NO_LINUX, NO_WINDOWS, ConfigError, OwnerSettings
 from agent_airlock.hosts import linux, windows
 from agent_airlock.hosts.command import Host
 from agent_airlock.hosts.linux import Target
@@ -61,6 +65,8 @@ def installed(target: Target, host: Host) -> Installed:
         if code not in (0, 1):
             raise CannotTellError("the runner host cannot be read")
         exists = code == 0
+        if not exists:  # one file, no ledger yet: it is simply replaced
+            return Installed(False)
     code = host.run(list(target.root("test", "-e", owner.LINUX_PATH))).returncode
     if code == 1:
         return Installed(exists)
@@ -136,7 +142,14 @@ def change(
     except ConfigError as err:
         out(f"refused: the draft: {err}")
         return EXIT_REFUSED
+    on_windows = sys.platform == "win32"
+    if (new.windows if on_windows else new.linux) is None:
+        out(f"refused: the draft: {NO_WINDOWS if on_windows else NO_LINUX}, which this host needs")
+        return EXIT_REFUSED
     here = owner.state()
+    if here.settings is not None and not on_windows and here.settings.linux is None:
+        out("refused: these are a Windows host's settings; change them there")
+        return EXIT_REFUSED
     if here.status == owner.WRONG:
         out("refused: " + here.note())
         out("nothing is overwritten or repaired: put it right by hand, as administrator")
@@ -155,6 +168,8 @@ def change(
         runner = Installed(False)
     if here.data == data and runner.data in (None, data):
         out(f"owner settings: {here.path} is in place with exactly this content; kept")
+        if apply and runner.exists and runner.data is not None:
+            return _close(host, target, by, out)  # a change that stopped before its last step
         return EXIT_OK
     if runner.exists:
         held = sorted(
@@ -248,7 +263,7 @@ def _apply(
         done = run_steps(replace_steps(target, data), host, out)
         if done.code != EXIT_OK:
             out(done.message)
-            out(f"the ledger holds the change, but the runner host was not changed; {AGAIN}")
+            out(f"the ledger says begun, not done: the runner host was not changed; {AGAIN}")
             return EXIT_USAGE
     elif not on_windows:
         done = run_steps(
@@ -268,6 +283,16 @@ def _apply(
             out(f"failed: {here.path} could not be replaced; the runner host has the new settings")
             out(AGAIN)
             return EXIT_USAGE
+    return EXIT_OK if runner.data is None else _close(host, target, by, out)
+
+
+def _close(host: Host, target: Target, by: str, out: Out) -> int:
+    """The last step: the runner host says in the ledger how the open change ended, if one is."""
+    closed = host.run(list(target.as_user(linux.LAUNCHER, "settings-close", "--by", by)))
+    _relay(closed, out)
+    if closed.returncode != EXIT_OK:
+        out(f"the ledger does not say yet that the change is done; {AGAIN}")
+        return EXIT_USAGE
     return EXIT_OK
 
 

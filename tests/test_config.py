@@ -318,16 +318,51 @@ def test_owner_refused(old: str, new: str) -> None:
         parse_owner(owner_with(old, new))
 
 
-TABLES = ["[export]", "[limits]", "[run]", "[maximum]", "[image]", "[hosts.linux]"]
+TABLES = ["[export]", "[limits]", "[run]", "[maximum]", "[image]"]
 
 
-@pytest.mark.parametrize("missing", [*TABLES, "[hosts.windows]"])
-def test_every_table_of_the_owner_file_is_required(missing: str) -> None:
-    """Nothing is filled in: not even the names of the instances and users."""
-    before, _, after = OWNER.partition(missing + "\n")
+def without(text: str, table: str) -> str:
+    before, _, after = text.partition(table + "\n")
     rest = after.partition("\n[")
+    return before + rest[1].lstrip("\n") + rest[2]
+
+
+@pytest.mark.parametrize("missing", TABLES)
+def test_every_table_of_the_owner_file_is_required(missing: str) -> None:
+    """Nothing is filled in."""
     with pytest.raises(ConfigError, match="missing table"):
-        parse_owner(before + rest[1].lstrip("\n") + rest[2])
+        parse_owner(without(OWNER, missing))
+
+
+def test_one_host_table_is_enough_and_no_name_is_made_up() -> None:
+    only_windows = without(OWNER, "[hosts.linux]")
+    only_linux = without(OWNER, "[hosts.windows]")
+    assert parse_owner(only_windows).linux is None and parse_owner(only_windows).windows
+    assert parse_owner(only_linux).windows is None and parse_owner(only_linux).linux
+    with pytest.raises(ConfigError, match=r"missing table \[hosts.linux\]"):
+        owner_config(parse_owner(only_windows)).linux_host()
+    with pytest.raises(ConfigError, match=r"missing table \[hosts.windows\]"):
+        owner_config(parse_owner(only_linux)).windows_host()
+    with pytest.raises(ConfigError, match="missing table"):
+        parse_owner(without(only_windows, "[hosts.windows]"))
+    with pytest.raises(ConfigError, match=r"\[hosts.windows\] or \[hosts.linux\]"):
+        parse_owner(without(only_windows, "[hosts.windows]") + '\n[hosts]\nkit = "kit-1.0"\n')
+
+
+@pytest.mark.parametrize(
+    ("keep", "bad"),
+    [
+        ("[hosts.windows]", '\n[hosts.linux]\nuser = "root"\n'),
+        ("[hosts.windows]", "\n[hosts.linux]\n"),
+        ("[hosts.linux]", '\n[hosts.windows]\nagent_user = "agent"\n'),
+    ],
+)
+def test_the_unused_host_table_is_validated_too(keep: str, bad: str) -> None:
+    other = {"[hosts.windows]": "[hosts.linux]", "[hosts.linux]": "[hosts.windows]"}[keep]
+    text = without(OWNER, other)
+    parse_owner(text)
+    with pytest.raises(ConfigError):
+        parse_owner(text + bad)
 
 
 @pytest.mark.parametrize("missing", ["[project]", "[export]", "[run]"])

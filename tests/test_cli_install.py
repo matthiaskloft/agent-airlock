@@ -353,6 +353,29 @@ def test_a_project_file_naming_another_instance_does_not_redirect_approve(
     assert [stdin for argv, stdin in host.calls if argv[-1] == "project-keep"] == [good]
 
 
+def test_launcher_sends_the_bytes_it_read_once(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The project's file changes right after the launcher's own check: what was checked is sent,
+    and the approval is asked for exactly the file the runner instance kept."""
+    good, later = config.read_bytes(), config.read_bytes().replace(b"pids = 64", b"pids = 63")
+    assert later != good
+    real = cli.parse_config
+
+    def then_change(text: str, settings: owner.OwnerSettings) -> object:
+        found = real(text, settings)
+        config.write_bytes(later)
+        return found
+
+    monkeypatch.setattr(cli, "parse_config", then_change)
+    host = FakeHost(responders=[runner_instance])  # type: ignore[list-item]
+    code, rec = launch(monkeypatch, ["--config", str(config), *APPROVE], host=host)
+    assert code == 0 and rec.argv is not None and config.read_bytes() == later
+    assert [stdin for argv, stdin in host.calls if argv[-1] == "project-keep"] == [good]
+    named = rec.argv[rec.argv.index("--config") + 1]
+    assert named == f"/var/lib/airlock/projects/{hashlib.sha256(good).hexdigest()}.toml"
+
+
 @pytest.mark.parametrize("code", ["missing", "others_can_write", "owner_is_not_administrators"])
 def test_launcher_starts_nothing_without_trusted_owner_settings(
     config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], code: str
@@ -429,6 +452,7 @@ def test_doctor_inside_the_runner_instance_checks_the_windows_runner_user(
         seen.append(user)
         return object()
 
+    monkeypatch.setattr(cli, "change_status", lambda *_: "ok")
     monkeypatch.setattr(cli.sys, "platform", "linux")
     monkeypatch.setattr(cli, "_caller", lambda: "bob")
     monkeypatch.setattr(cli, "_is_root", lambda: False)
@@ -575,6 +599,7 @@ def doctor(
     monkeypatch.setattr(cli, "_is_root", lambda: False)
     monkeypatch.setattr(linux, "caller_target", lambda *a, **k: object())
     monkeypatch.setattr(linux, "doctor", checks)
+    monkeypatch.setattr(cli, "change_status", lambda *_: "ok")
     code = cli.main(["--config", str(config), "doctor"])
     return code, capsys.readouterr().out.splitlines(), seen[0]
 
@@ -625,6 +650,8 @@ def test_windows_doctor_compares_the_copy_in_the_runner_instance(
     def respond(argv: tuple[str, ...], _: bytes | None) -> object:
         if argv[-2:] == ("cat", linux.OWNER_PATH):
             return ok(pins.read_trusted("owner.toml"))
+        if argv[-1] == "settings-open":
+            return ok(b"no change is open\n")
         return inside if argv[-2:] == ("cat", linux.PINS_PATH) else None
 
     host = FakeHost(responders=[respond])  # type: ignore[list-item]
@@ -687,6 +714,8 @@ def test_windows_doctor_compares_the_owner_settings_in_the_runner_instance(
     def respond(argv: tuple[str, ...], _: bytes | None) -> object:
         if argv[-1] == linux.PINS_PATH:
             return ok(PINS)
+        if argv[-1] == "settings-open":
+            return ok(b"no change is open\n")
         return fail(1) if inside is None else ok(pins.read_trusted("owner.toml") + inside)
 
     host = FakeHost(responders=[respond])  # type: ignore[list-item]

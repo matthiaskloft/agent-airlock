@@ -3,6 +3,8 @@ trusted is judged by the code of the pins file (test_pins.py); here, that it is 
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 from pathlib import Path
 
@@ -131,7 +133,11 @@ class Machine:
         *,
         installed: bool = True,
         fail_on: str = "",
+        ledger_file: Path | None = None,
     ) -> None:
+        """With `ledger_file` the kit's real commands answer inside the runner instance."""
+        self.patch, self.ledger_file = monkeypatch, ledger_file
+        self.killed_after = ""  # the program ends (Ctrl-C, power) right after this step
         self.windows = platform == "win32"
         self.here, self.runner = here, runner if self.windows else here
         self.installed, self.fail_on = installed, fail_on
@@ -142,15 +148,15 @@ class Machine:
         monkeypatch.setattr(cli.sys, "platform", platform)
         monkeypatch.setattr(cli, "_is_root", lambda: False)
         monkeypatch.setattr(cli, "RealHost", lambda: self.host)
-        monkeypatch.setattr(pins, "trusted_path", lambda name: "/place/" + name)
+        monkeypatch.setattr(pins, "trusted_path", lambda name="pins.toml": "/place/" + name)
         monkeypatch.setattr(pins, "read_trusted", self.read)
         monkeypatch.setattr(windows_pins, "create", self.create)
         monkeypatch.setattr(windows_pins, "stage", self.stage)
         monkeypatch.setattr(windows_pins, "commit", self.commit)
         monkeypatch.setattr(windows_pins, "discard", lambda _: self.log.append("discard"))
 
-    def read(self, _name: str) -> bytes:
-        if self.here is None:
+    def read(self, name: str = "pins.toml") -> bytes:
+        if self.here is None or name == "pins.toml":
             raise pins.PinsError("missing")
         return self.here
 
@@ -163,6 +169,24 @@ class Machine:
         self._step("create")
         self.here = data
 
+    def _killed(self, step: str) -> None:
+        if self.killed_after == step:
+            raise KeyboardInterrupt
+
+    def kit(self, *args: str) -> tuple[int, str]:
+        """The installed kit in the runner instance: the real command line, which reads the copy
+        of the owner's settings there."""
+        assert self.ledger_file is not None
+        said = io.StringIO()
+        with self.patch.context() as patch, contextlib.redirect_stdout(said):
+            patch.setattr(cli.sys, "platform", "linux")
+            patch.setattr(pins, "read_trusted", lambda _name: self.runner)
+            patch.setattr(zone, "LEDGER_PATH", str(self.ledger_file))
+            patch.setattr(zone, "check_ledger", lambda _path: None)
+            code = cli.main(["ledger-verify", str(self.ledger_file)] if "ledger-verify" in args
+                            else list(args))  # fmt: skip
+        return code, said.getvalue()
+
     def stage(self, data: bytes, _name: str) -> None:
         self._step("stage")
         self.staged = data
@@ -170,6 +194,7 @@ class Machine:
     def commit(self, _name: str) -> None:
         self._step("commit")
         self.here = self.staged
+        self._killed("commit")
 
     def respond(self, argv: tuple[str, ...], stdin: bytes | None) -> object:
         if argv == ("wsl.exe", "--list", "--quiet"):
@@ -177,7 +202,13 @@ class Machine:
         if linux.LAUNCHER in argv:
             command = argv[argv.index(linux.LAUNCHER) + 1]
             self.log.append(command)
-            return fail(1) if self.fail_on == command else ok(b"fine\n")
+            if self.fail_on == command:
+                return fail(1)
+            if self.ledger_file is None:
+                return ok(b"fine\n")
+            code, said = self.kit(*argv[argv.index(linux.LAUNCHER) + 1 :])
+            self._killed(command)
+            return ok(said.encode()) if code == 0 else fail(code, said.encode())
         if "test" in argv:
             known = self.installed if argv[-1] == linux.OUTPUT_UNIT_PATH else self.runner
             return ok() if known else fail(1)
@@ -195,6 +226,7 @@ class Machine:
             self.runner = self.new
             if not self.windows:
                 self.here = self.new
+            self._killed("mv")
         return ok()
 
 
@@ -242,8 +274,8 @@ def test_apply_records_first_then_replaces(
     machine = Machine(monkeypatch, platform, OLD, OLD)
     assert settings(tmp_path, monkeypatch, NEW, "--apply") == 0
     assert (machine.here, machine.runner) == (NEW, NEW)
-    on_linux = ["ledger-verify", "settings-record", "dd", "mv"]
-    in_order = ["ledger-verify", "stage", "settings-record", "dd", "mv", "commit"]
+    on_linux = ["ledger-verify", "settings-record", "dd", "mv", "settings-close"]
+    in_order = ["ledger-verify", "stage", "settings-record", "dd", "mv", "commit", "settings-close"]
     assert machine.log == (in_order if platform == "win32" else on_linux)
     record = next(argv for argv, _ in machine.host.calls if "settings-record" in argv)
     tail = record[record.index("settings-record") + 1 :]
@@ -354,7 +386,8 @@ def test_the_same_content_is_kept(
 ) -> None:
     machine = Machine(monkeypatch, platform, OLD, OLD)
     assert settings(tmp_path, monkeypatch, OLD, "--apply", typed=None) == 0
-    assert machine.log == [] and "kept" in capsys.readouterr().out
+    # Nothing is written; an entry left open by an earlier stop would be closed.
+    assert machine.log == ["settings-close"] and "kept" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -365,6 +398,7 @@ def test_the_same_content_is_kept(
         ("settings-record", 1, OLD, OLD),
         ("mv", 2, OLD, OLD),
         ("commit", 2, OLD, NEW),
+        ("settings-close", 2, NEW, NEW),
     ],
 )
 def test_a_change_that_stops_is_finished_by_running_it_again(
@@ -385,7 +419,150 @@ def test_a_change_that_stops_is_finished_by_running_it_again(
     assert settings(tmp_path, monkeypatch, NEW, "--apply") == 0
     assert (machine.here, machine.runner) == (NEW, NEW)
     # The runner already had it: the change is not recorded a second time.
-    assert ("settings-record" in machine.log) == (stop != "commit")
+    assert ("settings-record" in machine.log) == (stop not in ("commit", "settings-close"))
+    assert machine.log[-1] == "settings-close"
+
+
+def doctor(machine: Machine, monkeypatch: Patch, capsys: Out) -> dict[str, str]:
+    """The three lines of the real doctor about the owner's settings, on this machine."""
+    from agent_airlock.hosts import windows
+
+    monkeypatch.setattr(windows, "doctor", lambda *a, **k: ())
+    monkeypatch.setattr(linux, "doctor", lambda *a, **k: ())
+    monkeypatch.setattr(windows, "real_runner", lambda argv: machine.host.run(list(argv)))
+    monkeypatch.setattr(cli, "_caller", lambda: "someone")
+    capsys.readouterr()
+    cli.main(["doctor"])
+    lines = [line.split() for line in capsys.readouterr().out.splitlines()]
+    return {line[1]: line[0] for line in lines if len(line) == 2 and "owner_settings" in line[1]}
+
+
+@BOTH
+@pytest.mark.parametrize(
+    ("step", "here", "runner"),
+    [
+        ("settings-record", OLD, OLD),
+        ("mv", OLD, NEW),
+        ("commit", NEW, NEW),
+        ("settings-close", NEW, NEW),
+    ],
+)
+def test_a_change_killed_after_any_step_leaves_whole_files_and_is_named(
+    tmp_path: Path,
+    monkeypatch: Patch,
+    capsys: Out,
+    platform: str,
+    step: str,
+    here: bytes,
+    runner: bytes,
+) -> None:
+    """The kit's own commands answer here: the ledger, the gate's settings and doctor are real."""
+    if platform == "linux" and step == "commit":
+        pytest.skip("on Linux there is one file: no such step")
+    file = tmp_path / "ledger.jsonl"
+    machine = Machine(monkeypatch, platform, OLD, OLD, ledger_file=file)
+    machine.killed_after = step
+    assert (
+        settings(tmp_path, monkeypatch, NEW, "--apply") == 2
+    )  # Ctrl-C ends every command with a message
+    # One whole file each, the old or the new; the gate accepts the one it has.
+    assert (machine.here, machine.runner) == (here if machine.windows else runner, runner)
+    assert machine.kit("ledger-verify")[0] == 0
+    # The ledger says done only if it is, and doctor names what is not finished.
+    finished = step == "settings-close"
+    states = ["begun", "done"] if finished else ["begun"]
+    assert [e.state for e in ledger.verify(file)] == states
+    found = doctor(machine, monkeypatch, capsys)
+    assert found["owner_settings_change_finished"] == ("ok" if finished else "wrong")
+    if machine.windows:
+        same = "ok" if here == runner else "wrong"
+        assert found["runner_owner_settings_are_installed"] == same
+    # The same command finishes it, with one line more and no second begun.
+    machine.killed_after = ""
+    assert settings(tmp_path, monkeypatch, NEW, "--apply") == 0
+    assert (machine.here, machine.runner) == (NEW, NEW)
+    assert [e.state for e in ledger.verify(file)] == ["begun", "done"]
+    assert doctor(machine, monkeypatch, capsys)["owner_settings_change_finished"] == "ok"
+
+
+def test_before_provisioning_the_file_is_replaced_without_a_ledger(
+    tmp_path: Path, monkeypatch: Patch
+) -> None:
+    machine = Machine(monkeypatch, "linux", OLD, installed=False)
+    assert settings(tmp_path, monkeypatch, NEW, "--apply") == 0
+    assert machine.here == NEW and machine.log == ["dd", "mv"]
+
+
+def test_an_open_change_is_not_read_from_a_ledger_others_can_write(
+    ledger_path: Path, monkeypatch: Patch, capsys: Out
+) -> None:
+    def loose(_path: Path) -> None:
+        raise zone.ZoneError("file_open_to_others")
+
+    assert cli.main(["settings-open"]) == 0
+    assert capsys.readouterr().out == "no change is open\n"
+    monkeypatch.setattr(zone, "check_ledger", loose)
+    assert cli.main(["settings-open"]) == 1
+    assert "file_open_to_others" in capsys.readouterr().out
+
+
+@BOTH
+def test_a_change_given_up_is_recorded_as_dropped(
+    tmp_path: Path, monkeypatch: Patch, capsys: Out, platform: str
+) -> None:
+    file = tmp_path / "ledger.jsonl"
+    machine = Machine(monkeypatch, platform, OLD, OLD, ledger_file=file)
+    machine.killed_after = "settings-record"
+    assert (
+        settings(tmp_path, monkeypatch, NEW, "--apply") == 2
+    )  # Ctrl-C ends every command with a message
+    machine.killed_after = ""
+    assert settings(tmp_path, monkeypatch, OLD, typed=None) == 0  # a dry run records nothing
+    assert len(ledger.verify(file)) == 1
+    assert settings(tmp_path, monkeypatch, OLD, "--apply", typed=None) == 0
+    assert [e.state for e in ledger.verify(file)] == ["begun", "dropped"]
+    assert doctor(machine, monkeypatch, capsys)["owner_settings_change_finished"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("platform", "table"), [("linux", b"[hosts.linux]"), ("win32", b"[hosts.windows]")]
+)
+def test_only_the_table_of_this_platform_is_needed(
+    tmp_path: Path, monkeypatch: Patch, capsys: Out, platform: str, table: bytes
+) -> None:
+    head, *hosts = OLD.split(b"\n[hosts.")
+    one = {b"[hosts." + h.split(b"]")[0] + b"]": head + b"\n[hosts." + h for h in hosts}
+    (other,) = set(one) - {table}
+    monkeypatch.setattr(owner, "in_wsl", lambda: False)
+    machine = Machine(monkeypatch, platform, None, installed=False)
+    # The other platform's table alone: refused as a draft, and as a file already in place.
+    assert settings(tmp_path, monkeypatch, one[other], "--apply", typed=None) == 1
+    needed = f"missing table {table.decode()}"
+    assert f"refused: the draft: {needed}" in capsys.readouterr().out and machine.log == []
+    machine.here = one[other]
+    assert (owner.state().status, owner.state().detail) == ("wrong", needed)
+    assert cli.main(["ledger-verify", "x"]) == 1
+    assert needed in capsys.readouterr().out
+    # This platform's table alone is enough.
+    machine.here = None
+    assert settings(tmp_path, monkeypatch, one[table], "--apply") == 0
+    assert owner.state().status == "ok"
+
+
+def test_the_runner_instance_reads_a_file_with_the_windows_table_only(
+    monkeypatch: Patch, tmp_path: Path, capsys: Out
+) -> None:
+    data = OLD[: OLD.index(b"\n[hosts.linux]")]
+    machine = Machine(monkeypatch, "linux", data)
+    monkeypatch.setattr(owner, "in_wsl", lambda: True)
+    state = owner.state()
+    assert state.status == "ok" and state.settings is not None
+    assert cli.runner_user(cli.owner_config(state.settings), "root") == "runner"
+    # There it is neither changed nor used to provision: that is done from Windows.
+    assert settings(tmp_path, monkeypatch, OLD, "--apply", typed=None) == 1
+    assert "change them there" in capsys.readouterr().out
+    assert cli.main(["provision"]) == 1
+    assert "missing table [hosts.linux]" in capsys.readouterr().out and machine.log == []
 
 
 def test_a_file_that_is_not_trusted_is_not_repaired(
@@ -440,9 +617,20 @@ def record(previous: bytes) -> int:
     )
 
 
-def test_a_change_is_one_ledger_entry(ledger_path: Path) -> None:
-    assert record(OLD) == 0
+def test_a_change_is_begun_once_and_closed_by_what_is_in_force(
+    ledger_path: Path, monkeypatch: Patch, capsys: Out
+) -> None:
+    close = ["settings-close", "--by", "tester"]
+    assert cli.main(close) == 0 and not ledger_path.exists()  # nothing open: nothing written
+    assert record(OLD) == record(OLD) == 0
     (entry,) = ledger.verify(ledger_path)
+    assert entry.state == "begun"
+    monkeypatch.setattr(pins, "read_trusted", lambda _name: OLD + b"# other\n")
+    assert cli.main(close) == 1  # neither the old nor the new file is in force
+    assert len(ledger.verify(ledger_path)) == 1
+    monkeypatch.setattr(pins, "read_trusted", lambda _name: NEW)
+    assert cli.main(close) == cli.main(close) == 0
+    assert [e.state for e in ledger.verify(ledger_path)] == ["begun", "done"]
     assert (entry.purpose, entry.direction, entry.file) == ("settings", "internal", "owner.toml")
     assert (entry.sha256, entry.previous) == (pins.digest(NEW), pins.digest(OLD))
     assert (entry.size, entry.by, entry.decision) == (len(NEW), "tester", "approved")
@@ -459,6 +647,9 @@ def test_a_change_from_settings_not_in_force_is_not_recorded(ledger_path: Path) 
         ("previous", ""),
         ("previous", None),
         ("previous", "ab"),
+        ("state", None),
+        ("state", "finished"),
+        ("state", "done"),  # of another change than the open one: see `size` below
         ("direction", "inbound"),
         ("commit", "ab" * 20),
         ("decision", "refused"),
@@ -471,9 +662,10 @@ def test_other_forms_of_the_entry_are_refused(
     fields: dict[str, object] = {
         "direction": "internal", "purpose": "settings", "file": "owner.toml", "size": 1,
         "sha256": "ab" * 32, "commit": "", "image": "", "decision": "approved", "by": "tester",
-        "previous": "cd" * 32,
+        "previous": "cd" * 32, "state": "begun",
     }  # fmt: skip
     ledger.append(ledger_path, **fields)  # type: ignore[arg-type]
+    fields["size"] = 2
     fields[field] = value
     with pytest.raises((ledger.LedgerError, ValueError)):
         ledger.append(ledger_path, **fields)  # type: ignore[arg-type]

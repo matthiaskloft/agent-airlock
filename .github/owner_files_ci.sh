@@ -154,10 +154,12 @@ after() {
   expect 0 $'owner.toml\n' "${settings[@]}" --apply
   show "$owner"; sudo -n cmp "$new" "$owner"
   test ! -e "$owner.new" || fail "the temporary file is left"
-  sudo -n tail -n 1 "$ledger" | grep -F '"purpose":"settings"' | grep -F "$(sha256sum "$new" | cut -d' ' -f1)"
-  expect 0 "" kit ledger-verify "$ledger"; has "1 entries;"
+  sudo -n tail -n 1 "$ledger" | grep -F '"purpose":"settings"' | grep -F '"state":"done"' | grep -F "$(sha256sum "$new" | cut -d' ' -f1)"
+  expect 0 "" kit ledger-verify "$ledger"; has "2 entries;"
+  expect 0 $'' "${settings[@]}" --apply; has "no change of the owner settings is open"
   refused_to runner
   expect 0 "" air doctor; has "ok      owner_settings_owner_only"
+  has "ok      owner_settings_change_finished"
   echo "== owner's files: every refusal and every counter-test was shown"
 }
 

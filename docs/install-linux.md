@@ -1,5 +1,10 @@
 # The runner host: the Linux half of install
 
+> **An installation made before the settings were split into two files must be made again.** It is
+> not changed in place: remove it (section 7), move your values
+> ([formats.md](formats.md#13-coming-from-one-single-airlocktoml)) and provision again. Keep the
+> ledger file if it holds entries you need.
+
 For the owner of the machine. **An agent never runs `provision`, `install` or `selftest`.**
 
 The kit, the ledger and the output area live on the runner host. On a Windows host that is the
@@ -261,6 +266,7 @@ issues only read commands.
 | `install_files_owned` | each file and folder provisioning writes has exactly its owner and mode: the delegate drop-in folder `0755` and file `0644`, the output unit `0644`, `/opt/airlock` and its `wheels` folder `0755`, the wheel `0644`, `/etc/airlock` `0755`, the pin in it `0644`, `/etc/agent-airlock` `0755` and the pins file and the owner's settings in it `0644`, the launcher `0755` (all `root:root`), and the ledger folder `/var/lib/airlock` with its folders `shapes`, `projects` and `approved` the runner user's, `0700` |
 | `pins_owner_only` | (printed by `airlock doctor` after the checks above; the kit reads it itself, without `sudo`) `/etc/agent-airlock/pins.toml` is a regular file, root's, not writable by group or others, and so is every folder from `/` down to its own. `missing` means there is none. With `wrong`, a `note` line gives the reason. Without trusted pins `kit_installed` has nothing to compare with and is not `ok` either |
 | `owner_settings_owner_only` | (printed there too) the same for `/etc/agent-airlock/owner.toml`, which must also be valid. If it is not `ok`, `doctor` prints only this line and the reason: it does not know which host to check |
+| `owner_settings_change_finished` | (printed there too) the ledger holds no change of the owner's settings that was begun and not finished ([formats.md](formats.md#14-changing-the-owners-settings-airlock-settings)); `missing` if the installed kit cannot be asked |
 | `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o ( ! -type l -perm /022 ) ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone; a symbolic link's own mode means nothing, so a link is checked for its owner and its target: `find` never follows links, so a link must be relative without `..` (it stays in the kit, which the same `find` checks) or absolute into `/usr` (the system's Python); any other link is reported. The full expression is `linux.find_loose()`), and the entry point the launcher runs, `/opt/airlock/venv/bin/airlock`, is there and executable (a file test; nothing of the kit is run). With the pin in place but the entry point missing, provisioning refuses (never repaired in place). The venv's contents are not compared with the wheel: a file changed by root inside the venv is not found |
 
 ## 6 Self-test of the runner host

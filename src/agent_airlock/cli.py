@@ -14,7 +14,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from agent_airlock import pins as pins_file
 from agent_airlock import selftest as selftest_checks
 from agent_airlock.config import (
     MAX_CONFIG_BYTES,
+    NO_LINUX,
     Config,
     ConfigError,
     OwnerSettings,
@@ -215,7 +216,7 @@ def runner_copy(config: Config, data: bytes | None, path: str) -> str:
     read."""
     if data is None:
         return windows.MISSING
-    win = config.windows
+    win = config.windows_host()
     done = RealHost().run(
         [*windows.wsl_exec(win.runner_distribution, win.runner_user), "cat", path], timeout=60
     )
@@ -230,7 +231,9 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
     settings = owner.state()
     extra = [("pins_owner_only", state.status), (OWNER_NAME, settings.status)]
     if sys.platform == "win32":
-        checks = windows.doctor(config.windows, windows.real_runner, _expected(config, state))
+        checks = windows.doctor(
+            config.windows_host(), windows.real_runner, _expected(config, state)
+        )
         extra.append(
             ("runner_pins_are_installed", runner_copy(config, state.data, linux.PINS_PATH))
         )
@@ -238,6 +241,9 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
         extra.append(("runner_owner_settings_are_installed", installed))
         if installed != windows.OK:
             notes.append(DRIFT_TEXT)
+        win = config.windows_host()
+        target = linux.wsl_target(win.runner_distribution, win.runner_user)
+        change = change_status(target, lambda argv: RealHost().run(list(argv)))
     else:
         caller = _caller()
         if caller is None:
@@ -246,6 +252,10 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
         # Inside a Windows host's runner instance: its runner user, as for the self-test.
         target = linux.caller_target(runner_user(config, caller), caller, is_root=_is_root())
         checks = linux.doctor(target, windows.real_runner, _expected(config, state))
+        change = change_status(target, windows.real_runner)
+    extra.append((CHANGE_NAME, change))
+    if change == windows.WRONG:
+        notes.append(OPEN_TEXT)
     for check in checks:
         print(f"{check.status:<8}{check.name}")
     for name, status in extra:
@@ -292,7 +302,7 @@ def cmd_install(config: Config, args: argparse.Namespace) -> int:
         print("install: LOCALAPPDATA is not set; pass --instances-dir", file=sys.stderr)
         return EXIT_USAGE
     return windows_install.install(
-        config.windows,
+        config.windows_host(),
         RealHost(),
         print,
         input,
@@ -300,7 +310,7 @@ def cmd_install(config: Config, args: argparse.Namespace) -> int:
         image_file=args.image_file,
         instances_dir=instances_dir,
         settings=settings,
-        image=state.pins.image(config.windows.image),
+        image=state.pins.image(config.windows_host().image),
     )
 
 
@@ -309,10 +319,14 @@ def cmd_provision(config: Config, args: argparse.Namespace) -> int:
     if sys.platform == "win32":
         print("provision: Linux only; on Windows `airlock install` runs it", file=sys.stderr)
         return EXIT_USAGE
+    if config.linux is None:  # inside a Windows host's instance: `install` provisions that one
+        print(f"refused: owner settings: {NO_LINUX}")
+        return EXIT_REFUSED
+    user = config.linux.user
     settings = _linux_settings(config, args, pins_state())
     if isinstance(settings, int):
         return settings
-    target = linux.local_target(config.linux.user, is_root=_is_root())
+    target = linux.local_target(user, is_root=_is_root())
     return linux_install.provision(target, RealHost(), settings, print, input, apply=args.apply)
 
 
@@ -323,7 +337,7 @@ def _forward(config: Config, command: Sequence[str]) -> int:
     if any(_FORWARD_ARG.fullmatch(a) is None for a in command[1:]):
         print("refused: an argument holds a character the launcher does not pass on")
         return EXIT_USAGE
-    win = config.windows
+    win = config.windows_host()
     argv = [*windows.wsl_exec(win.runner_distribution, win.runner_user), linux.LAUNCHER, *command]
     try:
         code = subprocess.run(argv, check=False).returncode
@@ -389,7 +403,9 @@ def cmd_agent(config: Config, args: argparse.Namespace) -> int:
     given = list(args.agent_command)
     command = given[1:] if given[:1] == ["--"] else given
     # The kit's own lines go to stderr: stdout is the session's alone.
-    return windows.start_agent(config.windows, windows.real_runner, _session, _to_stderr, command)
+    return windows.start_agent(
+        config.windows_host(), windows.real_runner, _session, _to_stderr, command
+    )
 
 
 def _to_stderr(line: str) -> None:
@@ -400,19 +416,15 @@ def runner_user(config: Config, caller: str) -> str:
     """The runner user whose host doctor and the self-test check: [hosts.linux] user, or inside
     the runner instance of a Windows host (WSL's kernel, where the launcher runs as
     [hosts.windows] runner_user) that user."""
-    if caller == config.windows.runner_user and caller != config.linux.user and _in_wsl():
-        return config.windows.runner_user
-    return config.linux.user
+    win, plain = config.windows, config.linux
+    if plain is None:  # only a Windows host's runner instance is read without it (owner.state)
+        return config.windows_host().runner_user
+    if win is not None and caller == win.runner_user and caller != plain.user and _in_wsl():
+        return win.runner_user
+    return plain.user
 
 
-def _in_wsl() -> bool:
-    """Running under WSL 2's kernel (inside a Windows host's instance), not on a Linux machine
-    where a login of the same name may exist (GitHub's Ubuntu runner logs in as `runner`)."""
-    try:
-        release = Path("/proc/sys/kernel/osrelease").read_text(encoding="ascii", errors="replace")
-    except OSError:
-        return False
-    return "microsoft" in release.lower()
+_in_wsl = owner.in_wsl
 
 
 # The self-test's checks of the pins file: on Windows, and on the runner host (a Linux machine,
@@ -420,6 +432,12 @@ def _in_wsl() -> bool:
 PINS_NAME = "pins_owner_only"
 RUNNER_PINS_NAME = "runner_pins_owner_only"
 OWNER_NAME = "owner_settings_owner_only"
+CHANGE_NAME = "owner_settings_change_finished"
+OPEN_TEXT = (
+    "owner settings: the ledger holds a change that was begun and not finished; `airlock settings"
+    " --apply` with the same draft finishes it, with the settings now in force it is recorded as"
+    " dropped (docs/formats.md, section 1.4)"
+)
 RUNNER_OWNER_NAME = "runner_owner_settings_owner_only"
 
 
@@ -459,7 +477,7 @@ def cmd_selftest(config: Config, args: argparse.Namespace) -> int:
         ]
         for result in results:
             print(f"{result.status:<8}{result.name}: {result.reason}")
-        print(f"then, inside {config.windows.runner_distribution}: airlock selftest")
+        print(f"then, inside {config.windows_host().runner_distribution}: airlock selftest")
         inner = _forward(config, ["selftest", "--image", args.image])
         outer = selftest_checks.exit_code(results)
         if EXIT_REFUSED in (outer, inner):
@@ -815,26 +833,99 @@ def cmd_project_keep(_config: Config, _args: argparse.Namespace) -> int:
 
 
 def cmd_settings_record(args: argparse.Namespace) -> int:
-    """Called by `airlock settings` on the runner host, as the runner user: record the change
-    about to be made. Refused unless the file in force is the one the owner was shown."""
+    """Called by `airlock settings` on the runner host, as the runner user: record that a change
+    is begun, before it is made. Refused unless the file in force is the one the owner was
+    shown. A change already open is not recorded twice."""
     state = owner.state()
     if state.data is None or pins_file.digest(state.data) != args.previous:
         print("refused: the owner settings in force are not the ones that were shown")
         return EXIT_REFUSED
+
+    def entry(entries: Sequence[ledger.Entry]) -> tuple[ledger.Entry, str] | None:
+        begun = ledger.open_change(entries)
+        if begun is not None and (begun.sha256, begun.previous) == (args.sha256, args.previous):
+            print(f"the change is begun in entry {begun.seq} of the ledger already")
+            return None
+        return _change(args.sha256, args.size, args.previous), "begun"
+
+    return _record_change(entry, args.by)
+
+
+def cmd_settings_close(args: argparse.Namespace) -> int:
+    """Called by `airlock settings` on the runner host: say in the ledger how the open change
+    ended. What is in force decides, never the caller: done, or dropped."""
+    state = owner.state()
+    if state.data is None:
+        print("refused: " + state.note())
+        return EXIT_REFUSED
+    now = pins_file.digest(state.data)
+
+    def entry(entries: Sequence[ledger.Entry]) -> tuple[ledger.Entry, str] | None:
+        begun = ledger.open_change(entries)
+        if begun is None:
+            print("no change of the owner settings is open in the ledger")
+            return None
+        ended = {begun.sha256: "done", begun.previous: "dropped"}.get(now)
+        if ended is None:
+            raise ledger.LedgerError("no_open_change")
+        return begun, ended
+
+    return _record_change(entry, args.by)
+
+
+def _change(sha256: str, size: int, previous: str) -> ledger.Entry:
+    return ledger.Entry(0, "", "", "settings", "", size, sha256, "", "", "", "", "",
+                        previous=previous)  # fmt: skip
+
+
+def _record_change(
+    choose: Callable[[Sequence[ledger.Entry]], tuple[ledger.Entry, str] | None], by: str
+) -> int:
     path = Path(zone.LEDGER_PATH)
     try:
         zone.check_ledger(path)
+        chosen = choose(ledger.verify(path))
+        if chosen is None:
+            return EXIT_OK
+        change, state = chosen
         entry = ledger.append(
-            path, direction="internal", purpose="settings", file=owner.FILE_NAME, size=args.size,
-            sha256=args.sha256, commit="", image="", decision="approved", by=args.by,
-            previous=args.previous,
+            path, direction="internal", purpose="settings", file=owner.FILE_NAME,
+            size=change.size, sha256=change.sha256, commit="", image="", decision="approved",
+            by=by, previous=change.previous, state=state,
         )  # fmt: skip
     except zone.ZoneError as err:
         return _place_refusal(err)
     except ledger.LedgerError as err:
         return _ledger_refusal(err)
-    print(f"the change is entry {entry.seq} of the ledger")
+    print(f"the change is {state}: entry {entry.seq} of the ledger")
     return EXIT_OK
+
+
+OPEN_NONE, OPEN_ONE = "no change is open", "a change is open"
+
+
+def cmd_settings_open(_args: argparse.Namespace) -> int:
+    """Called by `airlock doctor`: whether the ledger holds a change begun and not closed."""
+    path = Path(zone.LEDGER_PATH)
+    try:
+        zone.check_ledger(path)
+        begun = ledger.open_change(ledger.verify(path))
+    except zone.ZoneError as err:
+        return _place_refusal(err)
+    except ledger.LedgerError as err:
+        return _ledger_refusal(err)
+    print(OPEN_NONE if begun is None else OPEN_ONE)
+    return EXIT_OK
+
+
+def change_status(target: linux.Target, run: windows.Runner) -> str:
+    """ok: no change of the owner settings is open in the ledger; wrong: one is; missing: it
+    could not be asked."""
+    done = run(target.as_user(linux.LAUNCHER, "settings-open"))
+    if done.returncode != EXIT_OK:
+        return windows.MISSING
+    known = {OPEN_NONE: windows.OK, OPEN_ONE: windows.WRONG}
+    return known.get(done.stdout.decode("ascii", "replace").strip(), windows.MISSING)
 
 
 def cmd_settings(args: argparse.Namespace) -> int:
@@ -847,10 +938,11 @@ def cmd_settings(args: argparse.Namespace) -> int:
         return data
 
     def target(settings: OwnerSettings) -> linux.Target:
+        config = owner_config(settings)
         if sys.platform == "win32":
-            win = settings.windows
+            win = config.windows_host()
             return linux.wsl_target(win.runner_distribution, win.runner_user)
-        return linux.local_target(settings.linux.user, is_root=_is_root())
+        return linux.local_target(config.linux_host().user, is_root=_is_root())
 
     return change_settings(RealHost(), target, data, args.by, print, input, apply=args.apply)
 
@@ -1038,6 +1130,9 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
         for name in ("--sha256", "--previous", "--by"):
             p.add_argument(name, required=True)
         p.add_argument("--size", type=int, required=True)
+        p = sub.add_parser("settings-close", help="(internal) record how that change ended")
+        p.add_argument("--by", required=True)
+        sub.add_parser("settings-open", help="(internal) say whether a change is open")
 
     p = sub.add_parser(
         "install",
@@ -1146,7 +1241,7 @@ def _launch(args: argparse.Namespace) -> int:
 def _send_project(config: Config, data: bytes) -> str | int:
     """Keep the project's file in the runner instance, where the gate checks it against the
     settings installed there. Its path inside, or the exit code."""
-    win = config.windows
+    win = config.windows_host()
     done = RealHost().run(
         [
             *windows.wsl_exec(win.runner_distribution, win.runner_user),
@@ -1196,7 +1291,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _main(args: argparse.Namespace) -> int:
     # These read the owner's files themselves, or need no settings.
-    alone = {"pins": cmd_pins, "settings": cmd_settings, "settings-record": cmd_settings_record}
+    alone = {
+        "pins": cmd_pins,
+        "settings": cmd_settings,
+        "settings-record": cmd_settings_record,
+        "settings-close": cmd_settings_close,
+        "settings-open": cmd_settings_open,
+    }
     if args.command in alone:
         return alone[args.command](args)
     state = owner.state()

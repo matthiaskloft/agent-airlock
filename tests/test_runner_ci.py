@@ -106,11 +106,12 @@ def test_the_linux_selftest_set_is_what_runner_selftest_returns() -> None:
         cli.RUNNER_PINS_NAME,
         cli.RUNNER_OWNER_NAME,
     )
-    assert ci.NAMES["windows-doctor"][-4:] == (
+    assert ci.NAMES["windows-doctor"][-5:] == (
         "pins_owner_only",
         "runner_pins_are_installed",
         "owner_settings_owner_only",
         "runner_owner_settings_are_installed",
+        "owner_settings_change_finished",
     )
 
 
@@ -140,5 +141,6 @@ def test_write_config_gives_files_the_kit_accepts(tmp_path: Path) -> None:
         settings = owner.parse(Path(out[1]).read_bytes())
         config = load_config(Path(out[0]), settings)
         found = pins.parse_pins(Path(out[2]).read_bytes())
-        assert (config.windows.image is not None) == bool(more)
+        # Each platform's file has only its own table.
+        assert (config.windows is not None) == bool(more) == (config.linux is None)
         assert found.kit(config.kit) is not None

@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Set
+from collections.abc import Sequence, Set
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,8 +63,12 @@ _EXTRA_FIELDS: dict[str, frozenset[str]] = {
     "approval": frozenset(BINDING_FIELDS),
     "run": frozenset((*BINDING_FIELDS, "approval")),
     # A change of the owner settings: `sha256` is the new file, `previous` the one replaced.
-    "settings": frozenset({"previous"}),
+    # `state` says whether it took effect: `begun` does not.
+    "settings": frozenset({"previous", "state"}),
 }
+# A change of the owner settings is recorded before it is made (begun) and closed afterwards: done,
+# or dropped when the old settings stayed in force.
+SETTINGS_STATES = ("begun", "done", "dropped")
 # Why a run does not follow from the approval it names, in the order they are tested.
 BIND_CODES = (
     "approval_refused",
@@ -104,6 +108,7 @@ class Entry:
     limits: str = ""
     approval: int = 0  # run only: the seq of the approval the run claims, 0 for none
     previous: str = ""  # settings only: the hash of the owner settings file replaced
+    state: str = ""  # settings only: one of SETTINGS_STATES
 
 
 def _fields_for(purpose: object) -> frozenset[str]:
@@ -176,6 +181,8 @@ def _validate_settings(obj: dict[str, Any]) -> str | None:
     previous = obj["previous"]
     if not _is_str(previous) or _HEX64.fullmatch(previous) is None:
         return "bad_previous"
+    if not _is_str(obj["state"]) or obj["state"] not in SETTINGS_STATES:
+        return "bad_state"
     if obj["direction"] != "internal":
         return "bad_direction"
     if obj["file"] == "":
@@ -237,9 +244,24 @@ def _same_binding(a: Entry, b: Entry) -> bool:
     return all(getattr(a, name) == getattr(b, name) for name in ("commit", *BINDING_FIELDS))
 
 
+def open_change(entries: Sequence[Entry]) -> Entry | None:
+    """The change of the owner settings that was begun and is neither done nor dropped, or None.
+    A change begun later takes the place of one left open."""
+    last = next((e for e in reversed(entries) if e.purpose == "settings"), None)
+    return last if last is not None and last.state == "begun" else None
+
+
 def _order(entry: Entry, entries: list[Entry] | tuple[Entry, ...], used: Set[int]) -> str | None:
     """The rules between lines: an approval may not repeat one still unused; a run's claim and
-    its decision."""
+    its decision; a change of the owner settings is closed only if it is open."""
+    if entry.purpose == "settings":
+        if entry.state == "begun":
+            return None
+        begun = open_change(entries)
+        same = ("sha256", "size", "previous")
+        if begun is None or any(getattr(begun, n) != getattr(entry, n) for n in same):
+            return "no_open_change"
+        return None
     if entry.purpose == "approval":
         if entry.decision == "approved" and any(
             e.purpose == "approval"
@@ -399,13 +421,14 @@ def append(
     limits: str | None = None,
     approval: int | None = None,
     previous: str | None = None,
+    state: str | None = None,
 ) -> Entry:
     """Verify the ledger, validate the fields and append one line.
 
     The binding fields (`shape`, `settings`, `images`, `run`, `limits`, and `approval` for a run)
     are given
-    exactly for the purposes `approval` and `run`, and left out otherwise; `previous` exactly for
-    `settings`.
+    exactly for the purposes `approval` and `run`, and left out otherwise; `previous` and
+    `state` exactly for `settings`.
     Raises LedgerError and nothing else, whatever the argument values.
     """
     if not isinstance(path, Path):
@@ -446,6 +469,7 @@ def append(
         "limits": limits,
         "approval": approval,
         "previous": previous,
+        "state": state,
     }
     obj.update({key: value for key, value in extra.items() if value is not None})
     if set(obj) != _fields_for(purpose):

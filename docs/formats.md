@@ -130,7 +130,7 @@ class Maximum:
 class OwnerSettings:
     count_mask_below: int; n_base: int; count_base: int; estimate_digits: int; runs_per_day: int
     output_size: str; output_entries: int; maximum: Maximum; image_digests: tuple[str, ...]
-    windows: WindowsHost; linux: LinuxHost; kit: str | None
+    windows: WindowsHost | None; linux: LinuxHost | None; kit: str | None  # None: no such table
 
 @dataclass(frozen=True)
 class Config:                                   # the effective settings
@@ -337,8 +337,10 @@ image = "invented-linux"              # optional; names an [image.<name>] entry 
 user = "runner"
 ```
 
-Every table and every key is required, except the two names of pins entries. **Nothing has a
-built-in replacement:** without a file that is there, trusted and valid, every command but `pins`
+Every table and every key is required, except the two names of pins entries and one host table:
+the file needs `[hosts.windows]` on a Windows host (its runner instance reads a copy of the same
+file) and `[hosts.linux]` on a plain Linux machine. The other may be left out; if it is there it is
+validated like the rest. **Nothing has a built-in replacement:** without a file that is there, trusted and valid, every command but `pins`
 and `settings` refuses. `count_mask_below` must be a multiple of `count_base` and of `n_base`, so
 that a count at or above it cannot round to a number below it. The two distribution names must
 differ also when case is ignored (WSL ignores it), and no user may be `root`. `kit` and `image` are
@@ -353,7 +355,8 @@ from nowhere else. The gate inside applies the copy there. `doctor` compares the
 
 **Reported** by `doctor` as `owner_settings_owner_only`, and by the self-test as
 `owner_settings_owner_only` (Windows) and `runner_owner_settings_owner_only` (the runner host),
-like the pins file (section 1.1).
+like the pins file (section 1.1). `doctor` also asks the ledger whether a change was begun and not
+finished (`owner_settings_change_finished`, section 1.4).
 
 Interface, module `agent_airlock.owner`: `state() -> OwnerState` (`status` is `ok`, `missing` or
 `wrong`; it holds settings only with `ok`), `parse(data)`, `values(settings)`, `changed(old, new)`
@@ -366,7 +369,7 @@ names them. Then:
 
 1. Copy `templates/owner.toml` to a draft. Move into it, from the old file: `[export]` without
    `max_lines`, `[limits]`, `output_size` and `output_entries` of `[run]`, `[image]` and all
-   `[hosts...]` tables. Fill in both `[hosts.windows]` and `[hosts.linux]`.
+   `[hosts...]` tables. Only the table of your platform is needed.
 2. In the draft's `[maximum]`, set the most any project may ask for; the old values are a start.
 3. Delete what you moved from `airlock.toml`. What stays: `[project]`, `max_lines` in `[export]`,
    and `entry`, `steps`, `memory`, `pids`, `cpus`, `time_limit`, `log_size` in `[run]`.
@@ -384,8 +387,8 @@ airlock settings --from <draft.toml> --by <name> --apply    after the typed conf
 ```
 
 Run by the owner, on Windows from a window started as administrator. The draft is the whole new
-file. The first use creates the file, before `install` or `provision`; there is no ledger yet, so
-that is not recorded. On an installed host the command changes the settings in this order:
+file. The first use creates the file, before `install` or `provision`; until there is an
+installation there is no ledger, and nothing is recorded. On an installed host the command changes the settings in this order:
 
 1. It reads both copies. It refuses if either is not trusted or not valid, if it cannot tell
    whether there is an installation, or if a value changes that **the installation was made
@@ -394,15 +397,26 @@ that is not recorded. On an installed host the command changes the settings in t
 2. It shows every value that changes, old and new. Only `owner.toml`, typed, goes on.
 3. It verifies the ledger. On Windows it writes the new file beside the old one, where a window
    that is not elevated fails.
-4. It records the change in the ledger (purpose `settings`, section 6). This is refused unless the
-   file in force there is the one that was shown.
+4. It records in the ledger that the change is **`begun`** (purpose `settings`, section 6). This is
+   refused unless the file in force there is the one that was shown.
 5. It replaces the runner host's copy in one step (a rename), then the Windows file in one step.
    The new file has its owner and mode or access list before it takes the place.
+6. It records that the change is **`done`**. The runner host looks at the file in force there; the
+   caller does not say how the change ended.
 
-If it stops after step 4, it says so: the ledger holds a change that is not in force yet, or not on
-both sides. Running the same command again finishes it. If only the Windows file was left, the
-change is not recorded twice; otherwise there is a second entry. A file with exactly the draft's
-bytes on both sides is kept.
+**If it stops**, each file is one whole file, the old or the new, and the gate uses the runner
+host's:
+
+| Stopped after | In force at the gate | Windows file | Ledger | `doctor` |
+|---|---|---|---|---|
+| step 4 | old | old | `begun` | `owner_settings_change_finished` is `wrong` |
+| the runner host's copy | new | old | `begun` | the same, and `runner_owner_settings_are_installed` is `wrong` |
+| the Windows file | new | new | `begun` | `owner_settings_change_finished` is `wrong` |
+
+`begun` alone never says that a change took effect. Running the same command again finishes it and
+adds `done`, not a second `begun`. To give the change up after step 4, run the command with the
+settings now in force: the ledger then says `dropped`. A file with exactly the draft's bytes on both
+sides is kept, and only an open entry is closed, without a question.
 
 An approval binds values, not the moment. After a change of a bound value `check` refuses with
 `<part>_differs`. If the owner sets the old value again, the approval holds again. A change of a
@@ -615,8 +629,11 @@ of keys is `bad_keys`):
 | `run` | `approval`, `run` | SHA-256 of the run settings, all of `[run]` (section 9) |
 | `approval` | `run` | the `seq` of the approval the run claims, an integer from 1 to `seq - 1`; 0 for none |
 
-An entry with purpose `settings` records a change of the owner's settings (section 1.4). It has one
-more field, and only it has it: `previous`, the SHA-256 of the file replaced (`bad_previous`).
+An entry with purpose `settings` records a change of the owner's settings (section 1.4). It has two
+more fields, and only it has them: `previous`, the SHA-256 of the file replaced (`bad_previous`), and
+`state`: `begun`, `done` or `dropped` (`bad_state`). `begun` is written before anything changes and
+does not say that the change took effect. `done` and `dropped` must have the hashes and the size of
+the last `settings` entry, which must be `begun` (`no_open_change`).
 `file` is `owner.toml`, `size` and `sha256` are the new file's, the direction is `internal`, the
 decision `approved`, and `commit` and `image` are empty. A ledger from before this purpose existed
 is read unchanged and its lines are never rewritten; a kit from before it refuses a ledger that
@@ -656,9 +673,11 @@ def append(path: Path, *, direction: str, purpose: str, file: str, size: int, sh
            commit: str, image: str, decision: str, by: str, now: datetime | None = None,
            shape: str | None = None, settings: str | None = None, images: str | None = None,
            run: str | None = None, limits: str | None = None,
-           approval: int | None = None, previous: str | None = None) -> Entry: ...
+           approval: int | None = None, previous: str | None = None,
+           state: str | None = None) -> Entry: ...
     # shape, settings, images, run, limits: for `approval` and `run` only; approval: `run` only;
-    # previous: `settings` only
+    # previous, state: `settings` only
+def open_change(entries: Sequence[Entry]) -> Entry | None: ...  # begun, not done or dropped
 def verify(path: Path) -> tuple[Entry, ...]: ...     # raises LedgerError naming the first bad line
 def verify_with_head(path: Path) -> tuple[tuple[Entry, ...], str]: ...  # both from one read
 def bind_code(run: Entry, approval: Entry, used: Set[int]) -> str | None: ...  # section 9
@@ -1219,8 +1238,8 @@ number of runs or a time is open: the maintainer decides.
 - **The rest of the settings.** The approval binds the effective settings: `[export]`,
   `[image] digests`, all of `[run]` and `[limits]`, whichever file a value came from. It does not
   bind:
-  - the project's name, a label. It is shown, and marked when it changed. It changes nothing a run
-    does or an export may contain.
+  - the project's name, a label. It is shown, and marked when it changed. Nothing else uses it: no
+    path, container name, ledger entry or check. A test holds that.
   - `[hosts]`: which instances, users and pins entries the kit uses (section 8). Only the owner sets
     them. They describe the host, which the doctor checks each time.
   - `[maximum]`: it only decides which project files are accepted.
@@ -1265,6 +1284,11 @@ bytes to the runner instance (`project-keep`, an internal command). The kit ther
 against the owner settings installed there, keeps the file under its SHA-256 and answers with that
 hash. The command then runs with `--config` naming the kept file, which is refused if it no longer
 has that hash. So the instance, the user and the rules never come from the project's file.
+
+What the person sees at `approve` comes from the gate: it reads the kept file once, checks those
+bytes, shows the settings they give and records the hashes of the same settings. The launcher's own
+check is only an early error message. If the project's file changes on Windows after it was sent, the
+request is still about the bytes that were sent.
 
 The typed `yes` goes through to the question asked inside. The export's path is still the
 caller's: it is only read, and one that starts with `-` is refused. On Linux the commands keep
