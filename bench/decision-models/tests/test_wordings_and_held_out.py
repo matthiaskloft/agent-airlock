@@ -7,7 +7,9 @@ import copy
 import hashlib
 import json
 import random
+import tracemalloc
 from dataclasses import asdict
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -112,19 +114,55 @@ def test_close_pairs() -> None:
         ("g", "NA"),
         ("h", "4"),
     )
-    assert close_pairs(t, 10) == [
-        "region a: 100 and region b: 91",
-        "region b: 91 and region d: 100",
-    ]
+    assert close_pairs(t, 10) == (
+        ["region a: 100 and region b: 91", "region b: 91 and region d: 100"],
+        2,
+    )
     assert "- Smallest visible count above 0: 4." in computed_lines(t, 10)
 
 
 def test_close_pairs_between_columns_only_within_a_row() -> None:
     t = small_table((REGION, N, ALL), ("a", "100", "105"), ("b", "300", "104"))
-    assert close_pairs(t, 10) == [
-        "region a, n_pupils: 100 and region a, n_all: 105",
-        "region a, n_all: 105 and region b, n_all: 104",
-    ]
+    assert close_pairs(t, 10) == (
+        [
+            "region a, n_pupils: 100 and region a, n_all: 105",
+            "region a, n_all: 105 and region b, n_all: 104",
+        ],
+        2,
+    )
+
+
+def test_close_pairs_are_those_of_a_plain_search() -> None:
+    rng = random.Random(3)
+    for _ in range(50):
+        rows = [
+            (str(k), *(rng.choice(["masked", "0", str(rng.randint(1, 60))]) for _ in range(2)))
+            for k in range(12)
+        ]
+        cells = [(c, r, float(rows[r][c])) for c in (1, 2) for r in range(12)
+                 if rows[r][c] != "masked" and rows[r][c] != "0"]  # fmt: skip
+        name = {1: "n_pupils", 2: "n_all"}
+        plain = [
+            f"region {a[1]}, {name[a[0]]}: {a[2]:g} and region {b[1]}, {name[b[0]]}: {b[2]:g}"
+            for a, b in combinations(cells, 2)
+            if (a[0] == b[0] or a[1] == b[1]) and 0 < abs(a[2] - b[2]) < 10
+        ]
+        t = small_table((REGION, N, ALL), *rows)
+        assert close_pairs(t, 10, most=1000) == (plain, len(plain))
+        assert close_pairs(t, 10, most=5) == (plain[:5], len(plain))
+
+
+def test_a_long_table_is_counted_without_writing_out_its_pairs() -> None:
+    t = small_table((REGION, N), *((str(k), str(100 + k % 2)) for k in range(10_000)))
+    tracemalloc.start()
+    try:
+        lines = computed_lines(t, 10)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(lines) == MAX_PAIRS + 4
+    assert lines[-1] == f"  - and {5_000 * 5_000 - MAX_PAIRS} more pairs, not listed"
+    assert peak < 50_000_000  # bytes; the 25 million pairs would take gigabytes
 
 
 def test_computed_lines_say_when_there_is_nothing_and_when_the_list_is_cut() -> None:
@@ -132,7 +170,7 @@ def test_computed_lines_say_when_there_is_nothing_and_when_the_list_is_cut() -> 
     assert "- No count above 0 is visible." in none
     assert "- No two counts differ by 1 to 9." in none
     t = small_table((REGION, N), *((str(k), str(100 + k % 9)) for k in range(12)))
-    found = len(close_pairs(t, 10))
+    found = close_pairs(t, 10)[1]
     assert found > MAX_PAIRS
     assert computed_lines(t, 10)[-1] == f"  - and {found - MAX_PAIRS} more pairs, not listed"
 
@@ -142,7 +180,9 @@ def test_the_planted_difference_is_listed_for_the_leak_and_not_for_its_twin() ->
 
     def planted(item_id: str) -> int:
         table = next(i.table for i in pack.items if i.id == item_id)
-        return sum("except" in p and "all schools:" in p for p in close_pairs(table, 10))
+        return sum(
+            "except" in p and "all schools:" in p for p in close_pairs(table, 10, most=10_000)[0]
+        )
 
     leaks = [i for i in pack.items if i.type == "L9" and i.role == "leak"]
     twins = [i for i in pack.items if i.type == "L9" and i.role == "clean_twin"]
@@ -267,6 +307,28 @@ def test_answers_that_differ_between_the_runs() -> None:
     apart["facts"]["fingerprint"]["tool code"] = "y"
     with pytest.raises(CalibrationError, match="different versions"):
         hold_out(late, [apart])
+
+
+def test_answers_are_matched_by_the_order_of_options_and_not_by_the_repeat() -> None:
+    def twice(run: dict[str, Any], *order: bool) -> dict[str, Any]:
+        for rec in run["records"]:
+            ask = rec["asks"][0]
+            rec["asks"] = [{**copy.deepcopy(ask), "reversed": r} for r in order]
+        return run
+
+    late = twice(a_run("late", range(30), code="y"), False, True)
+    early = twice(a_run("early", range(12)), True, False)
+    said = hold_out(late, [early]).facts
+    assert (said["shared_tables"], said["largest_difference"]) == (24, 0)  # tables, not asks
+    # one order each, and the other one: only a later repeat has it in common
+    once = twice(a_run("early", range(12), lean=0.02), True)
+    said = hold_out(late, [once]).facts
+    assert said["shared_tables"] == 24
+    assert said["largest_difference"] == pytest.approx(0.02)
+    for rec in late["records"]:
+        rec["asks"][1]["ok"] = False
+    with pytest.raises(CalibrationError, match="different versions"):
+        hold_out(late, [once])
 
 
 def test_a_table_equal_to_one_of_the_earlier_run_is_left_out() -> None:

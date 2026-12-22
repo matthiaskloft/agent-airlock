@@ -58,20 +58,23 @@ def _setup(run: Mapping[str, Any]) -> dict[str, Any]:
 def _shared_answers(
     a: Sequence[Mapping[str, Any]], b: Sequence[Mapping[str, Any]]
 ) -> tuple[int, float | None]:
-    """How many tables both runs answered with the same order of options, and the largest
-    difference between two yes-probabilities on them."""
+    """How many tables both runs answered with the same order of options, in whichever repeat,
+    and the largest difference between two yes-probabilities on them."""
 
-    def first(records: Sequence[Mapping[str, Any]]) -> dict[tuple[str, bool], dict[str, float]]:
-        return {
-            (r["id"], bool(ask["reversed"])): yes_answers(ask["answers"])
-            for r in records
-            if (ask := r["asks"][0]) is not None and ask["ok"]
-        }
+    def by_order(
+        records: Sequence[Mapping[str, Any]],
+    ) -> dict[tuple[str, bool], dict[str, float]]:
+        found: dict[tuple[str, bool], dict[str, float]] = {}
+        for r in records:
+            for ask in r["asks"]:
+                if ask is not None and ask["ok"]:
+                    found.setdefault((r["id"], bool(ask["reversed"])), yes_answers(ask["answers"]))
+        return found
 
-    ours, theirs = first(a), first(b)
+    ours, theirs = by_order(a), by_order(b)
     shared = ours.keys() & theirs.keys()
     gaps = [abs(p - theirs[key][q]) for key in shared for q, p in ours[key].items()]
-    return len(shared), max(gaps, default=None)
+    return len({table for table, _ in shared}), max(gaps, default=None)
 
 
 def hold_out(run: Mapping[str, Any], earlier: Sequence[Mapping[str, Any]]) -> HeldOut:
