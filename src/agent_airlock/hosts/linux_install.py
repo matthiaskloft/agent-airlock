@@ -220,11 +220,18 @@ def _user_state(target: Target, host: Host) -> int | None:
 
 
 def base_plan(
-    target: Target, host: Host, settings: Settings, *, fresh: bool, user_made: bool = False
+    target: Target,
+    host: Host,
+    settings: Settings,
+    *,
+    fresh: bool,
+    user_made: bool = False,
+    delegate: bool = True,
 ) -> Plan:
     """Phase A. With `fresh` the host does not exist yet (a WSL instance not yet imported):
     nothing is read and everything is assumed absent, except the user if `user_made` (the
-    Windows half creates it). Such a plan is only printed: before it runs it is made again
+    Windows half creates it). Without `delegate` the drop-in is left to the caller (`update`
+    replaces one that differs). Such a plan is only printed: before it runs it is made again
     from the host's own answers."""
     check_settings(settings)
     plan = Plan()
@@ -235,7 +242,9 @@ def base_plan(
     else:
         plan.notes += preflight(target, host)
         uid = _user_state(target, host)
-        delegate_missing = _read_state(host, target, linux.DELEGATE_PATH, linux.delegate_conf())
+        delegate_missing = delegate and _read_state(
+            host, target, linux.DELEGATE_PATH, linux.delegate_conf()
+        )
     user = target.user
     root = target.root
     where = target.instance
@@ -308,7 +317,7 @@ def base_plan(
             linux.delegate_conf(),
         )
         plan.steps.append(Step("reload systemd", root("systemctl", "daemon-reload"), where))
-    else:
+    elif delegate:
         plan.notes.append(f"{linux.DELEGATE_PATH} is in place; kept")
     plan.steps.append(
         Step(
@@ -432,7 +441,13 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         kit_missing = _read_state(host, target, linux.KIT_PIN_PATH, pin)
         owner_missing = _read_state(host, target, linux.OWNER_PATH, settings.owner_text)
         pins_missing = _read_state(host, target, linux.PINS_PATH, settings.pins_text)
-        launcher_missing = _read_state(host, target, linux.LAUNCHER, linux.launcher())
+        venv = linux.VENV
+        updated = linux.venv_path(settings.wheel_sha256)
+        if not kit_missing:
+            read = host.run(list(root("cat", linux.LAUNCHER)))
+            if read.returncode == 0 and read.stdout == linux.launcher(updated):
+                venv = updated
+        launcher_missing = _read_state(host, target, linux.LAUNCHER, linux.launcher(venv))
         wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
         code = host.run(list(root("test", "-e", wheel_path))).returncode
         if code not in (0, 1):
@@ -452,10 +467,11 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             if code == 0:
                 loose_paths = (linux.KIT_DIR,)
         if not kit_missing:
-            code = host.run(list(root("test", "-x", linux.KIT_ENTRY))).returncode
+            code = host.run(list(root("test", "-x", linux.entry_of(venv)))).returncode
             if code != 0:
                 raise InstallRefusedError(
-                    f"the pin is in place but {linux.KIT_ENTRY} is not; the kit is incomplete and"
+                    f"the pin is in place but {linux.entry_of(venv)} is not; the kit is"
+                    " incomplete and"
                     " is never repaired in place. Remove /opt/airlock, /etc/airlock and"
                     " /usr/local/bin/airlock by hand (docs/install-linux.md, removal) and"
                     " provision again"

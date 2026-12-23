@@ -1073,3 +1073,56 @@ def test_selftest_on_windows_reports_the_pins_file(
     monkeypatch.setattr(cli, "_forward", lambda *a: 0)
     assert cli.main(["--config", str(config), "selftest", "--image", IMAGE_ID]) == exit_code
     assert any(x.startswith(line) for x in capsys.readouterr().out.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("recorded", "said"),
+    [
+        (linux.kit_pin(WHEEL, hashlib.sha256(WHEEL_DATA).hexdigest()), ", as pinned"),
+        (linux.kit_pin(WHEEL, "cd" * 32), "`airlock update`"),
+        (b"something else\n", "cannot be read"),
+    ],
+)
+def test_doctor_says_the_installed_version_and_whether_it_is_the_pinned_one(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recorded: bytes,
+    said: str,
+) -> None:
+    def respond(argv: tuple[str, ...], _: bytes | None) -> object:
+        return ok(recorded) if argv[-2:] == ("cat", linux.KIT_PIN_PATH) else fail(1)
+
+    host = FakeHost(responders=[respond])  # type: ignore[list-item]
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    monkeypatch.setattr(windows, "doctor", lambda *a, **k: (windows.Check("kit", "ok"),))
+    cli.main(["--config", str(config), "doctor"])
+    notes = [x for x in capsys.readouterr().out.splitlines() if x.startswith("note    kit:")]
+    assert len(notes) == 1 and said in notes[0]
+    if recorded != b"something else\n":
+        assert "installed version 0.0.0" in notes[0]
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_update_takes_the_pinned_kit_to_the_host_of_this_platform(
+    config: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    got: list[tuple[str, bool, bool]] = []
+
+    def windows_side_update(*args: object, apply: bool, allow_older: bool) -> int:
+        got.append(("windows", apply, allow_older))
+        return 0
+
+    def linux_update_of(*args: object, apply: bool, allow_older: bool) -> int:
+        got.append(("linux", apply, allow_older))
+        return 0
+
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    monkeypatch.setattr(cli, "_is_root", lambda: False)
+    monkeypatch.setattr(cli, "RealHost", lambda: FakeHost())
+    monkeypatch.setattr(cli.windows_update, "update", windows_side_update)
+    monkeypatch.setattr(cli.linux_update, "update", linux_update_of)
+    wheel = str(config.parent / WHEEL)
+    assert cli.main(["update", "--wheel", wheel, "--apply", "--allow-older"]) == 0
+    assert got == [("windows" if platform == "win32" else "linux", True, True)]

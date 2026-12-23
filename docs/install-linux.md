@@ -27,7 +27,7 @@ not find `/usr/sbin` programs such as `useradd` otherwise; observed on WSL 3.0.5
 | cgroup v2 controllers `cpu memory pids` delegated to every user's systemd manager | `/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf` | root, 0644 |
 | the user's systemd manager runs without a login | `/var/lib/systemd/linger/<user>` | root |
 | the output area: a tmpfs with `size=` and `nr_inodes=` | mount unit `/etc/systemd/system/srv-airlock-out.mount`, mounted at `/srv/airlock/out` | the user, 0700 |
-| the kit, installed from the pinned wheel only | `/opt/airlock/wheels/<wheel>`, virtual environment `/opt/airlock/venv` | root, not writable by the user |
+| the kit, installed from the pinned wheel only | `/opt/airlock/wheels/<wheel>`, virtual environment `/opt/airlock/venv` (after `update`: `/opt/airlock/venv-<first 16 hex of the wheel's SHA-256>`) | root, not writable by the user |
 | the owner's settings and pins | `/etc/agent-airlock/owner.toml`, `/etc/agent-airlock/pins.toml` (on a plain Linux machine you create them; into a runner instance install copies them) | root, 0644 |
 | the launcher | `/usr/local/bin/airlock` | root, 0755 |
 | the ledger folder, and in it the shapes to approve, the project files sent from Windows and the settings of each approval, and the folder for the code of runs | `/var/lib/airlock`, and in it `shapes`, `projects`, `approved`, `code` | the user, 0700 |
@@ -183,7 +183,7 @@ Every file is first checked at plan time. If it is absent it is written. If it h
 the bytes provisioning would write it is kept. Anything else (other content, unreadable)
 refuses the whole provisioning before the first change. `dd conv=excl` opens with `O_EXCL`,
 so a file that appeared after the plan makes its step fail (exit 2) and stay untouched. An
-installed kit with a different pin is refused; upgrading the kit is not supported yet. An
+installed kit with a different pin is refused; `update` replaces it (section 6). An
 installed kit with a file that is not root's alone (the `find` of `kit_installed`) is refused
 too, never repaired: the runner user could have changed it, and the pin covers only the wheel.
 
@@ -277,7 +277,7 @@ issues only read commands.
 | `pins_owner_only` | (printed by `airlock doctor` after the checks above; the kit reads it itself, without `sudo`) `/etc/agent-airlock/pins.toml` is a regular file, root's, not writable by group or others, and so is every folder from `/` down to its own. `missing` means there is none. With `wrong`, a `note` line gives the reason. Without trusted pins `kit_installed` has nothing to compare with and is not `ok` either |
 | `owner_settings_owner_only` | (printed there too) the same for `/etc/agent-airlock/owner.toml`, which must also be valid. If it is not `ok`, `doctor` prints only this line and the reason: it does not know which host to check |
 | `owner_settings_change_finished` | (printed there too) the ledger holds no change of the owner's settings that was begun and not finished ([formats.md](formats.md#14-changing-the-owners-settings-airlock-settings)); `missing` if the installed kit cannot be asked |
-| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o ( ! -type l -perm /022 ) ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone; a symbolic link's own mode means nothing, so a link is checked for its owner and its target: `find` never follows links, so a link must be relative without `..` (it stays in the kit, which the same `find` checks) or absolute into `/usr` (the system's Python); any other link is reported. The full expression is `linux.find_loose()`), and the entry point the launcher runs, `/opt/airlock/venv/bin/airlock`, is there and executable (a file test; nothing of the kit is run). With the pin in place but the entry point missing, provisioning refuses (never repaired in place). The venv's contents are not compared with the wheel: a file changed by root inside the venv is not found |
+| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o ( ! -type l -perm /022 ) ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone; a symbolic link's own mode means nothing, so a link is checked for its owner and its target: `find` never follows links, so a link must be relative without `..` (it stays in the kit, which the same `find` checks) or absolute into `/usr` (the system's Python); any other link is reported. The full expression is `linux.find_loose()`), and the entry point the launcher runs (`/opt/airlock/venv/bin/airlock`, or the one in the folder `update` made for the pinned wheel), is there and executable (a file test; nothing of the kit is run). With the pin in place but the entry point missing, provisioning refuses (never repaired in place). The venv's contents are not compared with the wheel: a file changed by root inside the venv is not found |
 
 ## 6 Self-test of the runner host
 
@@ -327,6 +327,31 @@ old and new values, asks you to type `owner.toml`, records the change in the led
 file in one step. The runner user, `output_size`, `output_entries` and the names of the pins entries
 cannot be changed this way: the installation was made from them, so they need a new one
 ([formats.md](formats.md#14-changing-the-owners-settings-airlock-settings)).
+
+### Updating the installed kit: `airlock update`
+
+This replaces the kit and keeps the ledger, kept shapes, project files, approvals, the container
+images and the output area ([formats.md](formats.md#101-updating-an-installed-kit-airlock-update)).
+Run it from a checkout of version 0.1.0 or later (`uv run airlock ...`: the installed launcher runs
+the old kit), as the person who provisioned. No run or preview may be in progress.
+
+```sh
+git pull
+uv build --wheel --out-dir dist
+sha256sum dist/agent_airlock-0.1.0-py3-none-any.whl
+sudo nano /etc/agent-airlock/pins.toml    # wheel and sha256 of the entry your settings name
+uv run airlock update --wheel dist/agent_airlock-0.1.0-py3-none-any.whl
+uv run airlock update --apply --wheel dist/agent_airlock-0.1.0-py3-none-any.whl
+uv run airlock doctor
+```
+
+The second `update` asks you to type the installed and the new version, such as `0.0.0 0.1.0`.
+
+**If it fails.** A refusal says what to do and leaves the installed kit as it was. After a stop
+part-way, run the same `update --apply` again: it finishes; until then `doctor` shows
+`kit_installed` as `wrong` and `/usr/local/bin/airlock` refuses. If `doctor` is not all ok after
+the switch, the old environment is still in `/opt/airlock`: fix what it names and run `update
+--apply` again. To go back to an older kit, restore its pin and add `--allow-older`.
 
 ## 7 Removal (by hand; there is no command)
 

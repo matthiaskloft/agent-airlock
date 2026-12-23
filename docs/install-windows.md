@@ -605,8 +605,9 @@ unregisters, overwrites or removes anything.
 ### Getting git into an installation from before it was needed
 
 The runner instance needs git 2.32 or newer. An installed pair gets it without being set up
-anew. Update your checkout of the kit, and keep the pins file, the settings and the wheel file you
-installed with (an installed kit with another pin is refused). No image is needed. In your
+anew, and without replacing the kit (to replace it, see below; `update` gets git as well). Update
+your checkout, and keep the pins file, the settings and the wheel file you installed with (`install`
+refuses an installed kit with another pin). No image is needed. In your
 ordinary window:
 
 ```powershell
@@ -634,6 +635,69 @@ packages (which may also upgrade the ones named). No run may be in progress. The
 agent instance are not changed. Run `selftest` again afterwards (section 5). This does not replace
 the installed kit, so it brings nothing that needs a newer kit inside the instance. Tested
 against the fake host only.
+
+### Updating the installed kit: `airlock update`
+
+This replaces the kit in the runner instance and keeps the ledger, kept shapes, project files,
+approvals, the container images and the output area ([formats.md](formats.md#101-updating-an-installed-kit-airlock-update)).
+It works with a checkout of version 0.1.0 or later, whatever installed the kit that is there now.
+Do not unregister an instance to update. No run or preview may be in progress, and no agent session
+should be open in the agent instance: if its boot files changed, the instance is stopped.
+
+1. In your checkout, take the new version and build its wheel:
+
+```powershell
+git pull
+```
+
+```powershell
+uv build --wheel --out-dir C:\Airlock\dist
+```
+
+2. Take its SHA-256:
+
+```powershell
+(Get-FileHash C:\Airlock\dist\agent_airlock-0.1.0-py3-none-any.whl -Algorithm SHA256).Hash.ToLower()
+```
+
+3. In an **elevated** window, open the pins file and replace `wheel` and `sha256` of the `[kit.<name>]`
+   entry your settings name. Keep the entry's name, and keep the old values to go back to.
+
+```powershell
+notepad C:\ProgramData\agent-airlock\pins.toml
+```
+
+4. In your ordinary window, look first (nothing is changed), then apply. The second command asks you
+   to type the installed and the new version, such as `0.0.0 0.1.0`.
+
+```powershell
+uv run airlock update --wheel C:\Airlock\dist\agent_airlock-0.1.0-py3-none-any.whl
+```
+
+```powershell
+uv run airlock update --apply --wheel C:\Airlock\dist\agent_airlock-0.1.0-py3-none-any.whl
+```
+
+5. Check the installation (`selftest`, section 5):
+
+```powershell
+uv run airlock doctor
+```
+
+**If it fails.** Read the last lines; a refusal says what to do and leaves the installed kit as it
+was. After a stop part-way (Ctrl-C, a closed window, a stopped WSL, a power cut), run the same
+`update --apply` command again: it finishes. Until then `doctor` shows `runner_kit_installed` as
+`wrong` and the commands in the runner instance refuse. If `update` reports that `doctor` does not
+find every check ok, the new kit is in place and the old one is still on disk: fix what `doctor`
+names (`airlock clear` if the output area is not empty) and run `update --apply` again.
+
+**Going back** to an older kit: put its `wheel` and `sha256` back into the pins file and run the
+same commands with its wheel and `--allow-older`. The older kit must be able to read the ledger;
+`update` checks that first and refuses otherwise.
+
+**What was tested:** the update of kits built from earlier commits of this repository on GitHub's
+disposable machines (Linux and Windows), and every stop against a fake host. Not tested: an owner's
+machine, a kit older than the first commit the CI installs, a power cut.
 
 ## 7 Removal (by hand; there is no command)
 
