@@ -680,12 +680,13 @@ def run_runner(
         host = FakeHost(
             responders=[*first, LocalLinux(world).responder, Runner(prefix=()), launcher]
         )
-        real = st.runner_checks
+        real, real_code = st.runner_checks, st.code_check
         st.runner_checks = lambda *_a, **_k: list(runner_results or RUNNER_OK)  # type: ignore[assignment]
+        st.code_check = lambda *_a, **_k: st.ok(st.CODE_NAME, "stub")  # type: ignore[assignment]
         try:
             return st.runner_selftest(config, host, DIGEST, SECRET, PROVISIONED_TARGET, EXPECTED)
         finally:
-            st.runner_checks = real
+            st.runner_checks, st.code_check = real, real_code
 
 
 def test_runner_selftest_on_a_provisioned_host() -> None:
@@ -695,6 +696,7 @@ def test_runner_selftest_on_a_provisioned_host() -> None:
     assert list(statuses) == [
         "runner_host",
         *st.RUNNER_NAMES,
+        st.CODE_NAME,
         "container_no_network",
         "container_unprivileged",
         "container_secret_export",
@@ -726,6 +728,7 @@ def test_runner_selftest_on_an_empty_host_runs_no_container() -> None:
     statuses = {r.name: r.status for r in run_runner(world)}
     assert statuses["runner_host"] == "not_run"
     assert statuses["container_no_network"] == "not_run"
+    assert statuses[st.CODE_NAME] == "not_run"
     assert {statuses[n] for n in st.FLOW_NAMES} == {"not_run"}  # no kit: nothing to drive
 
 
@@ -1199,3 +1202,70 @@ def test_an_unreadable_wsl_version_leaves_the_launch_checks_not_run() -> None:
     )
     runner = ws.runner_programs_checks(host, "lab-runner", "bob", windows.OK, ENVIRON, [].append)
     assert (runner[0].status, runner[0].reason) == ("not_run", "the WSL version cannot be read")
+
+
+# --- the code of a commit, with real git; the container is stood in for ------------------------
+
+
+def code_results(
+    monkeypatch: pytest.MonkeyPatch,
+    parent: Path,
+    seen: Callable[[Path], CommandResult],
+) -> st.Result:
+    """code_check with a `podman run` that answers from the folder it would mount."""
+    mounted: list[Path] = []
+
+    def argv(_config: Config, paths: st.RunPaths, _digest: str, _name: str) -> list[str]:
+        mounted.append(Path(paths.code))  # not the runner's own: it takes no Windows path
+        return ["podman", "run"]
+
+    def respond(command: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return seen(mounted[-1]) if command == ("podman", "run") else ok()
+
+    monkeypatch.setattr(st, "podman_argv", argv)
+    monkeypatch.setattr(st.zone, "check_code_dir", lambda: None)
+    return st.code_check(CONFIG, FakeHost(responders=[respond]), DIGEST, parent=str(parent))
+
+
+def as_the_container(folder: Path) -> CommandResult:
+    names = "".join(f"{p.name}\n" for p in sorted(folder.iterdir()))
+    return ok((folder / "run" / "step.txt").read_bytes() + names.encode("ascii"))
+
+
+@pytest.fixture
+def code_parent(tmp_path: Path) -> Path:
+    parent = tmp_path / "code"
+    parent.mkdir(mode=0o700)
+    return parent
+
+
+def test_code_of_a_commit_arrives(monkeypatch: pytest.MonkeyPatch, code_parent: Path) -> None:
+    result = code_results(monkeypatch, code_parent, as_the_container)
+    assert result.status == "ok", result
+    assert [p.name for p in code_parent.iterdir()] == [".lock"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [(ok(b"something else\n"), "failed"), (fail(125), "not_run")],
+)
+def test_code_that_does_not_arrive_is_not_ok(
+    monkeypatch: pytest.MonkeyPatch, code_parent: Path, answer: CommandResult, status: str
+) -> None:
+    assert code_results(monkeypatch, code_parent, lambda _: answer).status == status
+
+
+def test_a_missing_code_folder_parent_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = code_results(monkeypatch, tmp_path / "absent", as_the_container)
+    assert result.status == "failed" and "bad_parent" in result.reason
+
+
+def test_a_refused_code_folder_place_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse() -> None:
+        raise st.zone.ZoneError("own_folder_open_to_others")
+
+    monkeypatch.setattr(st.zone, "check_code_dir", refuse)
+    result = st.code_check(CONFIG, FakeHost(), DIGEST)
+    assert result.status == "failed" and "own_folder_open_to_others" in result.reason

@@ -201,7 +201,7 @@ jobs:
             wsl.exe -d $d -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/wsl.conf /etc/agent-airlock /etc/agent-airlock-probe
           }
           wsl.exe -d airlock-agents-nodata -u root --exec /usr/bin/stat -c "%U:%G %a %n" /usr/local/sbin/airlock-agent-boot /etc/airlock-agent.nft
-          wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock /var/lib/airlock/projects /var/lib/airlock/approved /etc/agent-airlock /etc/agent-airlock/pins.toml /etc/agent-airlock/owner.toml
+          wsl.exe -d airlock-runner-offline -u root --exec /usr/bin/stat -c "%U:%G %a %n" /etc/systemd/system/srv-airlock-out.mount /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/kit.sha256 /usr/local/bin/airlock /var/lib/airlock /var/lib/airlock/projects /var/lib/airlock/approved /var/lib/airlock/code /etc/agent-airlock /etc/agent-airlock/pins.toml /etc/agent-airlock/owner.toml
       - name: The pinned test image into the runner user's store (the owner's step after install)
         shell: pwsh
         run: uv run python .github/runner_ci.py windows-pull-image

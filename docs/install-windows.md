@@ -602,6 +602,36 @@ cannot be once interop is off), and it does not need to be: a later Windows upda
 instance whose name differs only in case is refused as well (WSL ignores case). Install never
 unregisters, overwrites or removes anything.
 
+### Getting git into an installation from before it was needed
+
+The runner instance needs git 2.32 or newer. An installed pair gets it without being set up
+anew. Update your checkout of the kit, and keep the pins file, the settings and the wheel file you
+installed with (an installed kit with another pin is refused). No image is needed. In your
+ordinary window:
+
+```powershell
+uv run airlock doctor
+```
+
+```powershell
+uv run airlock install --wheel C:\Airlock\agent_airlock-0.1.0-py3-none-any.whl
+```
+
+```powershell
+uv run airlock install --apply --wheel C:\Airlock\agent_airlock-0.1.0-py3-none-any.whl
+```
+
+```powershell
+uv run airlock doctor
+```
+
+The first shows `runner_git_version` and `runner_install_files_owned` as `missing`, the last as
+`ok`. The second is the dry run. The third runs the Linux half in the kept runner instance:
+`apt-get update` and `apt-get install` of the packages (which may also upgrade the ones named),
+the removal of set-uid bits as on every run, and the folder `/var/lib/airlock/code`. The ledger
+and the agent instance are not changed. This does not replace the installed kit, so it brings
+nothing that needs a newer kit inside the instance. Tested against the fake host only.
+
 ## 7 Removal (by hand; there is no command)
 
 Removal destroys the instance and everything in it. There is no undo. Check the name twice.

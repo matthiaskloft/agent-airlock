@@ -25,6 +25,9 @@ SHAPES_DIR = LEDGER_DIR + "/shapes"
 PROJECTS_DIR = LEDGER_DIR + "/projects"  # project files as sent, each under its own hash
 APPROVED_DIR = LEDGER_DIR + "/approved"  # the settings of each approval, readable
 KEPT_DIRS = (SHAPES_DIR, PROJECTS_DIR, APPROVED_DIR)
+# The parent of the folders a run's code is written to (agent_airlock/code.py). On disk, so that
+# an interrupted call's leftover is found and removed by the next one.
+CODE_DIR = LEDGER_DIR + "/code"
 
 # Every reason the fixed place is refused, in words. The codes of the folders above it are
 # those of the pins file.
@@ -152,6 +155,12 @@ def keep(path: str, data: bytes) -> None:
     check_place(path, uid=_uid())
     folder, name = path.rsplit("/", 1)
     write_whole(folder, name, data)
+
+
+def check_code_dir() -> None:
+    """Before a code folder is made: CODE_DIR and the folders over it must be the caller's alone,
+    and so its lock file, if there is one. Raises ZoneError."""
+    check_place(CODE_DIR + "/.lock", uid=_uid())
 
 
 def kept_project(path: Path) -> bool:

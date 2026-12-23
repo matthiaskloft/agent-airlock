@@ -19,6 +19,7 @@ from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 
 MOUNTS = b"none / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid 0 0\n"
 NEW_PODMAN = b"podman version 4.9.3\n"
+NEW_GIT = b"git version 2.43.0\n"
 CGROUP_ROOT = "/sys/fs/cgroup/cgroup.controllers"
 
 
@@ -29,6 +30,7 @@ class LinuxWorld:
     apt: bool = True
     page: int = 4096
     podman_after_apt: bytes = NEW_PODMAN
+    git_after_apt: bytes = NEW_GIT
     sudo_present: bool = False
     fail_on: str | None = None  # a word: the first command holding it fails with 1
     grep_code: int | None = None  # the answer of every sub-id probe, if set
@@ -39,6 +41,7 @@ class LinuxWorld:
     subuid: dict[str, tuple[int, int]] = field(default_factory=dict)
     subgid: dict[str, tuple[int, int]] = field(default_factory=dict)
     podman: bytes | None = None  # `podman --version` output once installed
+    git: bytes | None = None  # `git --version` output once installed
     mounted: bool = False
     loose_umask: bool = False  # root's umask lets pip make group- or world-writable files
     loose: set[str] = field(default_factory=set)  # paths not root's alone
@@ -47,6 +50,7 @@ class LinuxWorld:
     # parents made by `install -d` take root's umask (022, or 0 with loose_umask).
     meta: dict[str, tuple[str, int]] = field(default_factory=dict)
     packages: bool = False  # every package installed (dpkg-query shows ii)
+    absent: set[str] = field(default_factory=set)  # but these
     nft_loaded: bool = False  # the agent's table is in the (shared) network namespace
     shells: dict[str, str] = field(default_factory=dict)
     homes: dict[str, str] = field(default_factory=dict)  # useradd --home-dir
@@ -181,11 +185,17 @@ class LinuxWorld:
             if "install" in cmd:
                 if "podman" in cmd:  # the agent instance's apt installs nft, not podman
                     self.podman = self.podman_after_apt
+                if "git" in cmd:
+                    self.git = self.git_after_apt
+                self.absent -= set(cmd)
                 self.packages = True
             return ok()
         if name == "dpkg-query":
             assert cmd[1:3] == ("-W", "-f=${db:Status-Abbrev}\\n"), cmd
-            return ok(b"ii \n" * len(cmd[3:])) if self.packages else fail(1)
+            present = self.packages and not self.absent & set(cmd[3:])
+            return ok(b"ii \n" * len(cmd[3:])) if present else fail(1)
+        if cmd == ("git", "--version"):
+            return ok(self.git) if self.git is not None else fail(127)
         if cmd == ("podman", "--version"):
             return ok(self.podman) if self.podman is not None else fail(127)
         if name == "grep":
