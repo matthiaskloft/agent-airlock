@@ -317,8 +317,8 @@ jobs:
           uv run python .github/runner_ci.py expect - windows-selftest -- uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest --image (uv run python .github/runner_ci.py image-id id)
       - name: The start-up gap after a cold start (round 8)
         # A program started as the agent user from the first moment (wsl --exec skips the
-        # waiting shell) must find no home and no credentials before the boot script's marker,
-        # and must not outlive its last step; after the marker: credentials there, shares gone.
+        # waiting shell) must find no home and no credentials while a share is mounted, and must
+        # not outlive the boot script's last step; after the marker: credentials there, shares gone.
         if: always()
         shell: pwsh
         run: uv run python .github/gap_probe.py gated airlock-agents-nodata agent

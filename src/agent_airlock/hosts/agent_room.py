@@ -21,7 +21,8 @@ instance closes them for itself alone, with no global `.wslconfig` change:
   of the agent user, bind-mounts DATA_PATH onto HOME_PATH and writes the marker. Mounts do not
   survive a stop of the instance, so at every start the home is closed again before anything
   runs; the agent user can neither mount nor pass the vault, so it can neither undo nor
-  anticipate that step.
+  anticipate that step. The home is mounted a moment before the marker is written: a program
+  started in between sees it, when the shares are gone and the rules are loaded.
 """
 
 from __future__ import annotations

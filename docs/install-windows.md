@@ -929,9 +929,11 @@ Real hosts (CI):
   argument.
   The start-up gap (`.github/gap_probe.py`, after `wsl --shutdown`): a dummy credentials file
   is planted in the agent's home; from the first moment one long-lived program and four
-  threads of short programs run as the agent user with `wsl.exe --exec` for 25 s. Each look
-  reads the home first, then the marker (so a look without the marker was made before the boot
-  script's last step), then the marker again, then the credentials and the shares. Observed:
+  threads of short programs run as the agent user with `wsl.exe --exec` for 25 s. Each short
+  program reads the shares, then the home, then the marker. The boot script mounts the home a
+  moment before it writes the marker, so a look without the marker may see the home, but it
+  fails if a share was still mounted when it began. The long-lived program must never see the
+  home. Observed (with an earlier order of reads, which counted any early sight of the home):
   303 looks, 10 before the marker, every one of them with WSL's shares still mounted and no
   home and no credentials; the long-lived program saw nothing in its 11 looks and was killed
   (`SIGKILL`) by the boot script; every look after the marker found the credentials and no
