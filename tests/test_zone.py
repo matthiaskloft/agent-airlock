@@ -153,6 +153,7 @@ def test_commands_refuse_the_fixed_ledger_in_a_place_others_can_write(
     argv = {
         "approve": [
             *("approve", shape_file, "--binding-hash", digest, "--commit", "0" * 40),
+            *("--vault", "real"),
             *("--ledger", zone.LEDGER_PATH, "--by", "alice"),
         ],
         "check": ["check", str(export), "--ledger", zone.LEDGER_PATH],
@@ -167,7 +168,7 @@ def test_commands_refuse_the_fixed_ledger_in_a_place_others_can_write(
 def test_another_ledger_is_used_as_before(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shape_file, digest = make_shape(project)
     refuse(monkeypatch, "own_folder_open_to_others")
-    monkeypatch.setattr(cli, "_confirmed", lambda: True)
+    monkeypatch.setattr(cli, "_confirmed", lambda _vault: True)
     assert approve(project, shape_file, digest) == 0
 
 

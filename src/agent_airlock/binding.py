@@ -2,10 +2,11 @@
 
 An approval is a ledger entry that binds a person's "yes" to six things: the commit, the shape
 of the export, the disclosure settings, the list of approved images, the run settings (the whole
-`[run]` section: entry command, steps and limits) and `[limits]`. A run
-is a ledger entry that records the same six things as they were when it ran, and claims one
-approval. An export passes `check` only if it is the export of a recorded run that follows from
-an approval which no earlier run used, and the configuration is still the approved one.
+`[run]` section: entry command, steps and limits) and `[limits]`; and to one vault label. A run
+is two ledger entries: a start, written before anything runs, which claims one approval and uses
+it up, and an end (the export, or why there is none). An export passes `check` only if it is the
+export of a run whose start followed from the approval, and the configuration is still the
+approved one.
 """
 
 from __future__ import annotations
@@ -32,9 +33,10 @@ _CONFIRMED = ("shape", "settings", "images", "run", "limits")
 # codes (section 6).
 CODES = (
     "export_refused",  # record_run only: the export does not pass the rules
-    "image_not_approved",  # the run's image is not in the configuration (record_run, check)
+    "image_not_approved",  # the image is not in the configuration (start_run, check)
+    "no_open_run",  # record_run only
     "not_recorded",
-    "no_approval",
+    "no_start",  # a run recorded before starts existed
     *ledger.BIND_CODES,
 )
 
@@ -148,10 +150,12 @@ def approve(
     approved: Sequence[Cell],
     *,
     commit: str,
+    vault: str,
     by: str,
     now: datetime | None = None,
 ) -> ledger.Entry:
-    """Append an approval of the shape `approved` under `config` for `commit`.
+    """Append an approval of the shape `approved` under `config` for `commit` and the vault
+    labelled `vault`.
 
     Raises LedgerError (the ledger refuses or cannot be read or written) or ValueError (a cell, the
     images or the run settings cannot be put in canonical form).
@@ -174,6 +178,57 @@ def approve(
         images=bound.images,
         run=bound.run,
         limits=bound.limits,
+        vault=vault,
+    )
+
+
+def start_run(
+    path: Path,
+    config: Config,
+    *,
+    commit: str,
+    image: str,
+    vault: str,
+    approval: int,
+    by: str,
+    now: datetime | None = None,
+) -> ledger.Entry:
+    """Append the start of a run on the real data, before anything of it runs. It uses up the
+    approval. **Start the container only if this returns.**
+
+    `config` is the configuration the run is started with. The ledger refuses the entry unless it
+    follows from the approval and no run is open. Raises BindingError (`image_not_approved`),
+    LedgerError or ValueError; a refusal uses nothing up (LedgerError `written_not_synced` is not
+    one: the entry is most likely written).
+    """
+    if image not in config.image_digests:
+        raise BindingError("image_not_approved")
+    entries = ledger.verify(path)
+    if type(approval) is not int or not 0 < approval <= len(entries):
+        raise ledger.LedgerError("bad_approval")
+    claimed = entries[approval - 1]
+    if claimed.purpose != "approval":
+        raise ledger.LedgerError("bad_approval_ref")
+    bound = binding_of(config, claimed.shape, commit)
+    return ledger.append(
+        path,
+        direction="internal",
+        purpose="run_started",
+        file="",
+        size=0,
+        sha256="",
+        commit=commit,
+        image=image,
+        decision="approved",
+        by=by,
+        now=now,
+        shape=bound.shape,
+        settings=bound.settings,
+        images=bound.images,
+        run=bound.run,
+        limits=bound.limits,
+        approval=approval,
+        vault=vault,
     )
 
 
@@ -183,36 +238,26 @@ def record_run(
     data: bytes,
     *,
     file: str,
-    commit: str,
-    image: str,
-    approval: int,
+    start: int,
     by: str,
     now: datetime | None = None,
 ) -> ledger.Entry:
-    """Append the entry of a run on the real data: what ran, the export it produced, and the
-    approval it claims (0 for none). `config` is the configuration the run was started with.
+    """Append the export of the open run that began with line `start`; this ends the run.
 
-    The decision is `approved` exactly when the run follows from the claimed approval; it is
-    computed here and checked again by the ledger. An export that does not pass the rules is not
-    recorded as a run. Raises BindingError (`export_refused`, `image_not_approved`), LedgerError
-    or ValueError.
+    Everything but the export comes from the start. The decision is `approved` exactly when the
+    export has the approved shape; it is computed here and checked again by the ledger. Raises
+    BindingError (`no_open_run`, `settings_differs`, `export_refused`), LedgerError or ValueError;
+    the run is then still open, and `end_run` ends it.
     """
+    begun = find_open_run(path)
+    if begun is None or begun.seq != start:
+        raise BindingError("no_open_run")
+    if settings_hash(config.export) != begun.settings:
+        raise BindingError("settings_differs")  # the export is read by these rules
     cells, findings = export.parse_export(data, config.export)
     if findings:
         raise BindingError("export_refused")
-    if image not in config.image_digests:
-        raise BindingError("image_not_approved")
-    entries = ledger.verify(path)
-    ran = binding_of(config, shape.shape_hash(cells), commit)
-    decision = "refused"
-    if type(approval) is int and 0 < approval < len(entries) + 1:
-        claimed = entries[approval - 1]
-        probe = _as_run(ran, approval)
-        if (
-            claimed.purpose == "approval"
-            and ledger.bind_code(probe, claimed, _used_before(entries, len(entries) + 1)) is None
-        ):
-            decision = "approved"
+    shape_hash = shape.shape_hash(cells)
     return ledger.append(
         path,
         direction="internal",
@@ -220,49 +265,49 @@ def record_run(
         file=file,
         size=len(data),
         sha256=_sha256(data),
-        commit=commit,
-        image=image,
-        decision=decision,
+        commit=begun.commit,
+        image=begun.image,
+        decision="approved" if shape_hash == begun.shape else "refused",
         by=by,
         now=now,
-        shape=ran.shape,
-        settings=ran.settings,
-        images=ran.images,
-        run=ran.run,
-        limits=ran.limits,
-        approval=approval,
+        shape=shape_hash,
+        settings=begun.settings,
+        images=begun.images,
+        run=begun.run,
+        limits=begun.limits,
+        approval=begun.approval,
+        vault=begun.vault,
+        start=begun.seq,
     )
 
 
-def _as_run(bound: Binding, approval: int) -> ledger.Entry:
-    """A run entry with only the fields `bind_code` compares; the others are placeholders."""
-    return ledger.Entry(
-        seq=0,
-        time="",
+def end_run(
+    path: Path, *, start: int, outcome: str, by: str, now: datetime | None = None
+) -> ledger.Entry:
+    """End the open run that began with line `start` without an export. `outcome` is one of
+    `ledger.OUTCOMES`; a person closing a run left open gives `closed_by_person`. The approval
+    stays used. Raises LedgerError."""
+    return ledger.append(
+        path,
         direction="internal",
-        purpose="run",
+        purpose="run_end",
         file="",
         size=0,
         sha256="",
-        commit=bound.commit,
+        commit="",
         image="",
-        decision="",
-        by="",
-        prev="",
-        shape=bound.shape,
-        settings=bound.settings,
-        images=bound.images,
-        run=bound.run,
-        limits=bound.limits,
-        approval=approval,
+        decision="refused",
+        by=by,
+        now=now,
+        start=start,
+        outcome=outcome,
     )
 
 
-def _used_before(entries: Sequence[ledger.Entry], seq: int) -> set[int]:
-    """Approvals claimed by an approved run before line `seq`."""
-    return {
-        e.approval for e in entries[: seq - 1] if e.purpose == "run" and e.decision == "approved"
-    }
+def find_open_run(path: Path) -> ledger.Entry | None:
+    """The start that nothing has ended, or None; while there is one, no other run starts.
+    Raises LedgerError."""
+    return ledger.open_run(ledger.verify(path))
 
 
 def check(
@@ -277,12 +322,12 @@ def check(
     if not runs:
         raise BindingError("not_recorded")
     run = runs[-1]  # the latest run that produced these bytes
-    if run.approval == 0:
-        raise BindingError("no_approval")
+    if not run.start:
+        raise BindingError("no_start")
+    # That the run matches its start, and the start its approval, is verified with the ledger.
+    if run.decision != "approved":
+        raise BindingError("shape_differs")
     approval = entries[run.approval - 1]
-    code = ledger.bind_code(run, approval, _used_before(entries, run.seq))
-    if code is not None:
-        raise BindingError(code)
     # The configuration now must still be the approved one: the rules just applied come from it.
     now = binding_of(config, shape.shape_hash(cells), run.commit)
     for name in ("settings", "images", "run", "limits", "shape"):
@@ -304,8 +349,11 @@ __all__ = [
     "binding_hash",
     "binding_of",
     "check",
+    "end_run",
+    "find_open_run",
     "images_bytes",
     "limits_bytes",
     "record_run",
     "run_bytes",
+    "start_run",
 ]
