@@ -38,6 +38,7 @@ runs_per_day = 2
 [run]
 entry = ["true"]
 steps = ["read", "export"]
+code = ["analysis.R", "R"]
 memory = "1g"
 pids = 64
 cpus = "1"
@@ -746,8 +747,9 @@ def test_approve_marks_what_changed_since_the_last_approval(
 ) -> None:
     assert approve_fixed(project) == cli.EXIT_OK
     assert changes(capsys.readouterr().out) == FIRST
-    # The project's part (entry, steps, pids, name) and the owner's (runs per day) change.
+    # The project's part (entry, steps, code, pids, name) and the owner's (runs per day) change.
     text = CONFIG.replace('entry = ["true"]', 'entry = ["true", "x"]').replace("= 64", "= 63")
+    text = text.replace('"analysis.R", "R"]', '"analysis.R"]')
     text = text.replace('"read", "export"', '"export"').replace(
         "runs_per_day = 2", "runs_per_day = 3"
     )
@@ -758,7 +760,8 @@ def test_approve_marks_what_changed_since_the_last_approval(
         capsys.readouterr().out
     ) == "changes since approval 1 (- then, + now):\n" + indented(
         f"- commit {COMMIT}\n+ commit {'89' * 20}\n- project example\n+ project other\n"
-        "+ entry: x\n- pids 64\n+ pids 63\n- steps: read\n- runs_per_day 2\n+ runs_per_day 3"
+        "- code: R\n+ entry: x\n- pids 64\n+ pids 63\n- steps: read\n"
+        "- runs_per_day 2\n+ runs_per_day 3"
     )
 
 

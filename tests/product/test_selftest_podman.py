@@ -51,6 +51,7 @@ def config(image_digest: str) -> Config:
         run=RunSettings(
             entry=("true",),
             steps=("run",),
+            code=("analysis.R",),
             memory="256m",
             pids=64,
             cpus="1",

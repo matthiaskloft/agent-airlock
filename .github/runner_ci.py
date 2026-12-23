@@ -50,6 +50,7 @@ max_lines = 100
 [run]
 entry = ["sh", "-c", "true"]
 steps = ["run"]
+code = ["analysis.R"]
 memory = "256m"
 pids = 64
 cpus = "1"

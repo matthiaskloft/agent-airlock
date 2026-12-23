@@ -15,6 +15,10 @@ max_lines = 2000
 [run]
 entry = ["Rscript", "analysis.R"]
 steps = ["read", "prepare", "analyse", "export"]
+# The files and folders of the repository a run sees, relative to its top folder; nothing else
+# of it reaches the run. No link or submodule inside them, and plain names (docs/formats.md,
+# section 11).
+code = ["analysis.R", "R"]
 # Limits of one run; each at most the owner's maximum. A value above it is refused, never lowered.
 # Memory of the container, no swap on top: a number followed by m or g, from 16m.
 memory = "2g"

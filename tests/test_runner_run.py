@@ -777,6 +777,7 @@ def config(**changes: object) -> Config:
     settings = RunSettings(
         entry=("tool",),
         steps=("a",),
+        code=("analysis.R",),
         memory="1g",
         pids=64,
         cpus="1",

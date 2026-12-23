@@ -129,6 +129,7 @@ def _all_argv() -> list[list[str]]:
         run=RunSettings(
             entry=("true",),
             steps=("run",),
+            code=("analysis.R",),
             memory="256m",
             pids=64,
             cpus="1",

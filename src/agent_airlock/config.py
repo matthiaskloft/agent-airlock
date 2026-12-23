@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_airlock.code import REASONS as _CODE_REASONS
+from agent_airlock.code import listed_problem
 from agent_airlock.files import ReadError, read_limited
 from agent_airlock.pins import NAME_PATTERN as _PIN_NAME
 
@@ -41,12 +43,15 @@ class ExportRules:
 
 @dataclass(frozen=True)
 class RunSettings:
-    """What runs, and the limits of a run. No defaults. `entry` and `steps` are the project's,
+    """What runs, and the limits of a run. No defaults. `entry`, `steps` and `code` are the
+    project's,
     `output_size` and `output_entries` the owner's, and the project sets the other limits up to
     the owner's maximums."""
 
     entry: tuple[str, ...]
     steps: tuple[str, ...]
+    # The files and folders of the repository a run sees (agent_airlock/code.py).
+    code: tuple[str, ...]
     memory: str
     pids: int
     cpus: str
@@ -189,6 +194,10 @@ _USER = "[a-z_][a-z0-9_-]{0,31}"
 _ENTRY_ARG = "[\\x20-\\x7e]{1,4096}"
 # A hash or a download address in the settings is refused with this: they only name an entry of
 # the owner's pins file (agent_airlock/pins.py).
+CODE_MISSING = (
+    "missing key in [run]: code (the files and folders of the repository a run may see;"
+    " docs/formats.md, section 1)"
+)
 PINS_MOVED = (
     " holds a pin; pins live in the owner's pins file now and this file only names an entry"
     " of it (docs/formats.md, section 1.1, has the migration)"
@@ -447,7 +456,12 @@ def _owner_only(data: dict[str, Any]) -> list[str]:
 
 
 def _effective(
-    owner: OwnerSettings, name: str, entry: tuple[str, ...], steps: tuple[str, ...], own: Maximum
+    owner: OwnerSettings,
+    name: str,
+    entry: tuple[str, ...],
+    steps: tuple[str, ...],
+    code: tuple[str, ...],
+    own: Maximum,
 ) -> Config:
     return Config(
         name=name,
@@ -462,6 +476,7 @@ def _effective(
         run=RunSettings(
             entry=entry,
             steps=steps,
+            code=code,
             memory=own.memory,
             pids=own.pids,
             cpus=own.cpus,
@@ -477,6 +492,14 @@ def _effective(
     )
 
 
+def _listed(run: dict[str, Any]) -> tuple[str, ...]:
+    listed = _str_list(run, "run", "code", _ENTRY_ARG, non_empty=True, unique=True)
+    problem = listed_problem(listed)
+    if problem is not None:
+        raise ConfigError(f"run.code: {_CODE_REASONS[problem]}")
+    return listed
+
+
 def parse_config(text: str, owner: OwnerSettings) -> Config:
     """Parse and validate the text of an `airlock.toml` under the owner's settings; return the
     effective settings. Raises ConfigError: also for a key of the owner's and for a value above
@@ -489,10 +512,15 @@ def parse_config(text: str, owner: OwnerSettings) -> Config:
         raise ConfigError("unknown table")
     project = _required(data, "project", {"name"})
     name = _str(project, "project", "name", _NAME)
+    run = _table(data, "run", required=True)
+    if run is not None and "code" not in run:
+        raise ConfigError(CODE_MISSING)
     tables = {
         "export": _required(data, "export", {"max_lines"}),
         "run": _required(
-            data, "run", {"entry", "steps", *(k for k, t in _LOWERED.items() if t == "run")}
+            data,
+            "run",
+            {"entry", "steps", "code", *(k for k, t in _LOWERED.items() if t == "run")},
         ),
     }
     own = _lowered(tables)
@@ -504,6 +532,7 @@ def parse_config(text: str, owner: OwnerSettings) -> Config:
         name,
         _str_list(tables["run"], "run", "entry", _ENTRY_ARG, non_empty=True, unique=False),
         _str_list(tables["run"], "run", "steps", _STEP, non_empty=True, unique=True),
+        _listed(tables["run"]),
         own,
     )
     problem = limit_problem(config.run)
@@ -515,7 +544,7 @@ def parse_config(text: str, owner: OwnerSettings) -> Config:
 def owner_config(owner: OwnerSettings) -> Config:
     """Settings for the commands that are not about a project (install, doctor, the self-test):
     the owner's file alone, each limit at its maximum. No project's file is read for them."""
-    return _effective(owner, "owner", ("true",), ("none",), owner.maximum)
+    return _effective(owner, "owner", ("true",), ("none",), ("none",), owner.maximum)
 
 
 def project_text(config: Config) -> str:
@@ -531,6 +560,7 @@ def project_text(config: Config) -> str:
         f"[project]\nname = {text(config.name)}\n"
         f"[export]\nmax_lines = {config.export.max_lines}\n"
         f"[run]\nentry = {text(run.entry)}\nsteps = {text(run.steps)}\n"
+        f"code = {text(run.code)}\n"
         + "".join(
             f"{key} = {text(getattr(run, key))}\n"
             for key, table in _LOWERED.items()

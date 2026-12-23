@@ -1,6 +1,7 @@
 """The two settings files: the owner's (`owner.toml`) and the project's (`airlock.toml`)."""
 
 import hashlib
+import re
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,7 @@ max_lines = 2000
 [run]
 entry = ["tool", "render", "main.qmd"]
 steps = ["read", "prepare", "export"]
+code = ["analysis.R", "R"]
 memory = "8g"
 pids = 512
 cpus = "2"
@@ -490,3 +492,29 @@ def test_shipped_configurations_load_and_are_complete(folder: str) -> None:
     assert len(config.image_digests) >= 1
     bound = binding.binding_of(config, "11" * 32, "0" * 40)
     assert all(len(getattr(bound, f)) == 64 for f in ("settings", "images", "run", "limits"))
+
+
+def test_a_project_without_code_is_refused_with_a_clear_message() -> None:
+    text = project_text(project(BASE))
+    without = "".join(line for line in text.splitlines(True) if not line.startswith("code = "))
+    with pytest.raises(ConfigError, match=r"missing key in \[run\]: code \(the files and folders"):
+        parse_config(without, SETTINGS)
+
+
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [
+        ("[]", "empty"),
+        ('["R", "R/a"]', "inside one another"),
+        ('["R", "r"]', "inside one another"),
+        ('["../R"]', "not a plain relative path"),
+        ('["R/"]', "not a plain relative path"),
+        ('["/R"]', "not a plain relative path"),
+        ('["R", "R"]', "duplicate"),
+        ('"R"', "not a list"),
+    ],
+)
+def test_code_entries_that_are_refused(value: str, why: str) -> None:
+    text = re.sub(r"(?m)^code = .*$", f"code = {value}", project_text(project(BASE)))
+    with pytest.raises(ConfigError, match=why):
+        parse_config(text, SETTINGS)

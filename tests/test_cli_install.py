@@ -36,6 +36,7 @@ runs_per_day = 2
 [run]
 entry = ["tool"]
 steps = ["read"]
+code = ["analysis.R", "R"]
 memory = "1g"
 pids = 64
 cpus = "1"

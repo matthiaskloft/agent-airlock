@@ -108,7 +108,7 @@ def test_podman_version_gate(out: bytes, expected: bool) -> None:
     [("64m", 1000, (64 * 1024 * 1024, 1000)), ("1k", 1, (1024, 1)), ("2g", 5, (2 * 1024**3, 5))],
 )
 def test_run_limits(size: str, entries: int, expected: tuple[int, int]) -> None:
-    run = RunSettings(("true",), ("run",), "256m", 64, "1", 60, size, entries, "64k")
+    run = RunSettings(("true",), ("run",), ("a",), "256m", 64, "1", 60, size, entries, "64k")
     assert li.run_limits(run) == expected
 
 
