@@ -403,7 +403,7 @@ def test_a_clean_up_that_fails_is_said(
     monkeypatch.setattr(code, "_remove", stuck)
     assert site.preview() == cli.EXIT_USAGE
     captured = capsys.readouterr()
-    assert captured.out.startswith(cli.NEVER_CONFIDENTIAL)
+    assert captured.out.startswith(cli.INVENTED_ONLY)
     assert "refused: podman_too_old\n" in captured.out
     assert "note: the code folder was not removed: cleanup_failed\n" in captured.err
 

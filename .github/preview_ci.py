@@ -220,7 +220,9 @@ def main(argv: list[str]) -> int:
 
     shape, bound = check(project, kit, _run, approve, image).split()
     code, out = kit(approve(shape, bound, project.good), "yes\n")
-    if code != 0 or not re.search(r"^approval [0-9]+$", out, re.MULTILINE):
+    # The answer follows the question on its line: the typed yes is not echoed into a pipe.
+    said = r"^record this approval for vault rehearsal\? type yes: approval [0-9]+$"
+    if code != 0 or not re.search(said, out, re.MULTILINE):
         fail("approve did not accept the recorded preview")
     if kit(["ledger-verify", LEDGER], "")[0] != 0:
         fail("the ledger does not verify")

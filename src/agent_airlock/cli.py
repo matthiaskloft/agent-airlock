@@ -827,7 +827,7 @@ MAX_MESSAGE_LINES = 200
 MESSAGE_WIDTH = 100
 PAYLOAD_HEADER = b"airlock-preview 1\n"
 MAX_PAYLOAD_BYTES = len(PAYLOAD_HEADER) + 32 + code.MAX_STREAM_BYTES + standin.MAX_STREAM_BYTES
-NEVER_CONFIDENTIAL = (
+INVENTED_ONLY = (
     "Never give confidential data as the stand-in folder: its files are copied to the runner"
     " host, and what the run prints is shown on the screen."
 )
@@ -852,7 +852,7 @@ def _preview_arguments(args: argparse.Namespace) -> str | None:
 
 def _invented() -> bool:
     """Ask before the stand-in folder is read; only the answer `yes` counts."""
-    print(NEVER_CONFIDENTIAL)
+    print(INVENTED_ONLY)
     print("Is everything in the folder invented? type yes: ", end="", flush=True)
     try:
         answer = sys.stdin.readline()
@@ -1446,7 +1446,7 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
         help="run a commit on invented stand-in data, show the shape of its export and record"
         " it for approve (never give confidential data)",
         description="Run a commit on INVENTED stand-in data in the approved image, without"
-        " network, and record the shape of its export for approve. " + NEVER_CONFIDENTIAL,
+        " network, and record the shape of its export for approve. " + INVENTED_ONLY,
     )
     p.add_argument("commit", help="the commit, 40 hex digits")
     p.add_argument(

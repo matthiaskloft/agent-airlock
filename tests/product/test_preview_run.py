@@ -90,7 +90,7 @@ def preview(host: Host, image: str, script: str) -> execute.Executed:
     )
     return execute.execute(
         settings, code.pack(host.repo, commit), commit, host.data, image,
-        work=host.work, out=host.out,
+        code_dir=host.work, out=host.out,
     )  # fmt: skip
 
 
