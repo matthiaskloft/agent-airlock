@@ -57,7 +57,7 @@ class LinuxWorld:
     ever_writable: set[str] = field(default_factory=set)  # created group- or world-writable
     pip_folder: tuple[str, int] | None = None  # owner and mode of the environment as pip ran
     pip_leaves_loose: bool = False  # pip leaves a file others can write, whatever the umask
-    links: dict[str, str] = field(default_factory=dict)  # symbolic links in the kit: target
+    links: dict[str, str] = field(default_factory=dict)  # symbolic links: target
     # Owner and mode of what provisioning creates, as the kernel would keep them: dd and
     # parents made by `install -d` take root's umask (022, or 0 with loose_umask).
     meta: dict[str, tuple[str, int]] = field(default_factory=dict)
@@ -123,6 +123,8 @@ class LinuxWorld:
     def _owned(self, cmd: tuple[str, ...]) -> CommandResult:
         """`find <path> -maxdepth 0 -type <k> -user <o> -group <o> -perm <mode> -print`."""
         path, kind, owner, mode = cmd[1], cmd[5], cmd[7], int(cmd[11], 8)
+        if path in self.links:  # find does not follow it: it is there, and it is no folder
+            return ok(f"{path}\n".encode() if kind == "l" else b"")
         exists = path in self.files or path in self.dirs
         if not exists:
             return fail(1)
@@ -144,6 +146,7 @@ class LinuxWorld:
         name = cmd[0]
         if name == "test":
             flag, path = cmd[1], cmd[2]
+            path = self.links.get(path, path)  # test follows links
             found = {
                 "-d": path in self.dirs,
                 "-e": path in self.dirs
@@ -250,6 +253,18 @@ class LinuxWorld:
             return ok()
         if cmd[:2] == ("loginctl", "enable-linger"):
             self.files[f"{linux.LINGER_DIR}/{cmd[2]}"] = b""
+            return ok()
+        if name in ("chown", "chmod", "install"):  # nothing of root's inside the ledger folder
+            assert not any(a.startswith(linux.LEDGER_DIR + "/") for a in cmd), cmd
+        if name == "mkdir":
+            assert cmd[1:4] == ("-m", "0700", "--") and user != "root", (user, cmd)
+            path = cmd[4]
+            if path in self.dirs or path in self.files or path in self.links:
+                return fail(1)
+            if self.meta.get(path.rsplit("/", 1)[0], ("root", 0))[0] != user:
+                return fail(1)
+            self.dirs.add(path)
+            self.meta[path] = (user, 0o700)
             return ok()
         if cmd[:2] == ("install", "-d"):  # makes missing parents too, under the umask
             assert cmd[2:8] == ("-m", cmd[3], "-o", cmd[5], "-g", cmd[5]), cmd

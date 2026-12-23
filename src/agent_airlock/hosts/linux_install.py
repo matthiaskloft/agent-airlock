@@ -43,7 +43,7 @@ from agent_airlock.hosts.plan import (
     under_umask,
     write_new,
 )
-from agent_airlock.hosts.windows import OK, WRONG
+from agent_airlock.hosts.windows import OK, WRONG, owned_probe
 
 APT_TIMEOUT = 1800
 PIP_TIMEOUT = 600
@@ -128,6 +128,54 @@ def _own(target: Target, path: str, mode: str, owner: str = "root") -> list[Step
         ),
         Step(
             f"set the mode of {path} to {mode}", target.root("chmod", mode, path), target.instance
+        ),
+    ]
+
+
+def user_folder_missing(target: Target, host: Host, folder: str) -> bool:
+    """Whether a folder of the runner user's is still to be made. Raises if something else is at
+    its place: a link (not followed), a file, another owner or mode."""
+    done = host.run(list(target.root(*owned_probe(folder, "0700", "d", target.user))))
+    if done.returncode == 1:
+        return True
+    if done.returncode == 0 and done.stdout == f"{folder}\n".encode("ascii"):
+        return False
+    raise InstallRefusedError(
+        f"{folder} is not a folder of {target.user}'s with mode 0700 (a link is not one); it is"
+        " left as it is"
+    )
+
+
+def user_folder_steps(target: Target, folder: str, what: str) -> list[Step]:
+    """Make a missing folder of the runner user's and check it. The ledger folder lies in a
+    folder of root's, so root makes it. The folders inside it are made by the runner user: root
+    creates and changes nothing in a folder that belongs to that user."""
+    title = f"make the {what}, owned by {target.user}"
+    if folder == linux.LEDGER_DIR:
+        make = Step(
+            title,
+            target.root(
+                "install", "-d", "-m", "0700", "-o", target.user, "-g", target.user, folder
+            ),
+            target.instance,
+            unless=target.root("test", "-d", folder),
+        )
+    else:
+        make = Step(
+            title,
+            target.as_user("mkdir", "-m", "0700", "--", folder),
+            target.instance,
+            unless=target.as_user("test", "-d", folder),
+        )
+    expected = f"{folder}\n".encode("ascii")
+    return [
+        make,
+        Step(
+            f"check {folder}",
+            target.as_user(*owned_probe(folder, "0700", "d", target.user)),
+            target.instance,
+            require=lambda out: out == expected,
+            require_text=f"a folder of {target.user}'s, mode 0700, and no link",
         ),
     ]
 
@@ -484,6 +532,16 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             f"output_size is below one page ({page} bytes); a tmpfs cannot be capped below it"
         )
     unit = linux.output_unit(size, settings.output_entries, uid, gid)
+    folders = (
+        (linux.LEDGER_DIR, "ledger folder"),
+        (zone.SHAPES_DIR, "folder of the shapes to approve"),
+        (zone.PROJECTS_DIR, "folder of the project files sent with a request"),
+        (zone.APPROVED_DIR, "folder of the settings of each approval"),
+        (zone.CODE_DIR, "folder of the code of runs"),
+    )
+    if not fresh and isinstance(uid, int):
+        for folder, _ in folders:
+            user_folder_missing(target, host, folder)  # refused here, before the first change
     if not fresh:
         # Every refusal is decided here, before the first change, even when the user does not
         # exist yet (provision creates it in phase A): only the unit depends on its uid.
@@ -630,21 +688,8 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         plan.steps += _write(
             target, "install the launcher", linux.LAUNCHER, linux.launcher(), "0755"
         )
-    plan.steps += [
-        Step(
-            f"make the {what}, owned by {target.user}",
-            root("install", "-d", "-m", "0700", "-o", target.user, "-g", target.user, folder),
-            where,
-            unless=root("test", "-d", folder),
-        )
-        for folder, what in (
-            (linux.LEDGER_DIR, "ledger folder"),
-            (zone.SHAPES_DIR, "folder of the shapes to approve"),
-            (zone.PROJECTS_DIR, "folder of the project files sent with a request"),
-            (zone.APPROVED_DIR, "folder of the settings of each approval"),
-            (zone.CODE_DIR, "folder of the code of runs"),
-        )
-    ]
+    for folder, what in folders:
+        plan.steps += user_folder_steps(target, folder, what)
     if kit_missing:
         plan.steps.append(loose_check(target))
         plan.steps += _write(target, "record the installed kit", linux.KIT_PIN_PATH, pin)

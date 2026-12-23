@@ -381,33 +381,14 @@ def _folder(target: Target, path: str, mode: str, owner: str, title: str) -> Ste
     )
 
 
-def _user_folder(target: Target, folder: str) -> list[Step]:
-    """A missing folder of the runner user's. The ledger folder lies in a folder of root's, so
-    root makes it; the folders inside it are made by their owner."""
-    title = f"make {folder}, {target.user}'s"
-    if folder == linux.LEDGER_DIR:
-        return [_folder(target, folder, "0700", target.user, title)]
-    expected = f"{folder}\n".encode("ascii")
-    return [
-        Step(title, target.as_user("mkdir", "-m", "0700", "--", folder), target.instance),
-        Step(
-            f"check {folder}",
-            target.as_user(*owned_probe(folder, "0700", "d", target.user)),
-            target.instance,
-            require=lambda out: out == expected,
-            require_text=f"a folder of {target.user}'s, mode 0700",
-        ),
-    ]
-
-
 def _file_steps(
     target: Target, host: Host, settings: linux_install.Settings, uid: int
 ) -> list[Step]:
     """The folders, unit files and copies of the owner's files that differ from the new kit's."""
     steps: list[Step] = []
     for folder in linux.USER_DIRS:
-        if not _exists(target, host, folder, "-d"):
-            steps += _user_folder(target, folder)
+        if linux_install.user_folder_missing(target, host, folder):
+            steps += linux_install.user_folder_steps(target, folder, f"folder {folder}")
     reload = Step("reload systemd", target.root("systemctl", "daemon-reload"), target.instance)
     conf = linux.delegate_conf()
     if _cat(target, host, linux.DELEGATE_PATH) != conf:

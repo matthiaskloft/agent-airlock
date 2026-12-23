@@ -382,7 +382,11 @@ def test_dry_run_prints_every_step_in_order_and_changes_nothing() -> None:
     assert f"  makes the folder {DIR} (and any missing parent)" in lines
     assert runs[: len(commands)] == [wi.display(list(step)) for step in commands]
     prefix = wi.display(list(RUNNER_ROOT))
-    assert all(r.startswith(prefix) for r in runs[len(commands) :])
+    # Root does all of it but the folders inside the ledger folder: their owner makes those.
+    theirs = prefix.replace("-u root", f"-u {RUNNER_U}")
+    assert all(r.startswith((prefix, theirs)) for r in runs[len(commands) :])
+    for r in runs[len(commands) :]:
+        assert r.startswith(theirs) or f" {linux.LEDGER_DIR}/" not in r, r
     assert len(runs) > len(commands) + 10  # the Linux half follows
     assert "  writes /etc/wsl.conf in lab-agents:" in lines
     assert "    | default = alice" in lines

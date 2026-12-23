@@ -78,13 +78,6 @@ class UpdateWorld(LinuxWorld):
         if name == "pgrep":
             assert cmd[1:3] == ("--full", "--")
             return ok() if cmd[3][1:].removesuffix("/bin/") in self.running_from else fail(1)
-        if name == "mkdir":
-            assert cmd[1:4] == ("-m", "0700", "--") and user != "root", (user, cmd)
-            if cmd[4] in self.dirs or cmd[4] in self.files:
-                return fail(1)
-            self.dirs.add(cmd[4])
-            self.meta[cmd[4]] = (user, 0o700)
-            return ok()
         if name == "flock":
             return fail(self.lock_code) if self.lock_code else ok()
         if name == "sync":
@@ -800,3 +793,10 @@ def test_the_checkout_and_the_pinned_wheel_must_be_the_same(tmp_path: Path) -> N
     ):
         assert "not built from this checkout" in str(problem(other))
     assert "cannot be read" in str(lu.checkout_problem(NEW_WHEEL, b"x", "0.1.0", package))
+
+
+def test_a_link_in_place_of_a_folder_of_the_runner_user_stops_the_update() -> None:
+    world = installed()
+    world.dirs.discard(zone.CODE_DIR)
+    world.links[zone.CODE_DIR] = "/etc"
+    refused(world, "a link is not one")

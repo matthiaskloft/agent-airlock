@@ -671,3 +671,75 @@ def test_a_host_provisioned_without_git_gets_it_and_the_code_folder_on_the_next_
     again = host.changing_calls()[before:]
     assert any("apt-get" in argv and "install" in argv and "git" in argv for argv in again)
     assert world.meta[zone.CODE_DIR] == (USER, 0o700)
+
+
+# --- the folders of the runner user ----------------------------------------------------------
+
+INSIDE = tuple(f for f in linux.USER_DIRS if f != linux.LEDGER_DIR)
+ELSEWHERE = "/etc/elsewhere"
+
+
+def linked(world: LinuxWorld, folder: str) -> None:
+    """A link to a folder of root's at the place of `folder`."""
+    world.dirs.add(ELSEWHERE)
+    world.meta[ELSEWHERE] = ("root", 0o755)
+    world.dirs.discard(folder)
+    world.meta.pop(folder, None)
+    world.links[folder] = ELSEWHERE
+
+
+def changes_nothing_there(host: FakeHost) -> bool:
+    changing = {"install", "mkdir", "chown", "chmod"}
+    return not any(changing & set(argv) and ELSEWHERE in argv for argv, _ in host.calls)
+
+
+@pytest.mark.parametrize("folder", INSIDE)
+def test_a_link_in_place_of_a_folder_of_the_runner_user_is_refused(folder: str) -> None:
+    world, _ = provisioned()
+    linked(world, folder)
+    before = dict(world.meta)
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 1 and folder in lines[-1] and "a link is not one" in lines[-1], lines
+    assert host.changing_calls() == [] and world.meta == before
+
+
+@pytest.mark.parametrize("meta", [("root", 0o700), (USER, 0o755)], ids=["owner", "mode"])
+def test_a_folder_of_the_runner_user_that_does_not_fit_is_refused(meta: tuple[str, int]) -> None:
+    world, _ = provisioned()
+    world.meta[zone.SHAPES_DIR] = meta
+    code, lines, _ = provision(make(world), apply=True)
+    assert code == 1 and zone.SHAPES_DIR in lines[-1], lines
+    assert world.meta[zone.SHAPES_DIR] == meta
+
+
+@pytest.mark.parametrize("command", ["test", "mkdir"])  # before the step, and during it
+def test_a_link_that_appears_after_the_plan_is_refused_and_its_target_kept(command: str) -> None:
+    world, _ = provisioned()
+    world.dirs.discard(zone.CODE_DIR)
+
+    def appears(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if command in argv and USER in argv and argv[-1] == zone.CODE_DIR:
+            linked(world, zone.CODE_DIR)
+        return LocalLinux(world).responder(argv, stdin)
+
+    host = FakeHost(responders=[appears])
+    code, lines, _ = provision(host, apply=True)
+    # The step fails, not only doctor at the end: mkdir itself, or the check after it.
+    failed = f"check {zone.CODE_DIR}" if command == "test" else "exit code"
+    assert code != 0 and failed in lines[-1], lines
+    assert changes_nothing_there(host) and world.meta[ELSEWHERE] == ("root", 0o755)
+
+
+def test_install_again_makes_a_missing_folder_as_its_owner() -> None:
+    world, _ = provisioned()
+    for folder in INSIDE:
+        world.dirs.discard(folder)
+        world.meta.pop(folder)
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    assert all(world.meta[f] == (USER, 0o700) for f in INSIDE)
+    for argv, _ in host.calls:
+        if "mkdir" in argv:
+            assert argv[:5] == ("sudo", "-n", "-H", "-u", USER)
