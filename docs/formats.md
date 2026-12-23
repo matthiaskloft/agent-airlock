@@ -1540,15 +1540,17 @@ branch, tag or abbreviation. A repository with another object format is refused.
 
 A git pack, version 2 or 3, holding the commit, all of its trees and all of its files, and nothing
 else: no history, no tag, no object of a submodule, and no object stored as a difference to
-another (delta). Limits, checked on both sides:
+another (delta). Limits:
 
 | Limit | Constant | Value |
 |---|---|---|
 | the stream | `MAX_STREAM_BYTES` | 64 MiB |
 | all objects, unpacked | `MAX_UNPACKED_BYTES` | 256 MiB |
 | objects | `MAX_OBJECTS` | 20000 |
+| entries of all trees together, each tree counted once | `MAX_TREE_ENTRIES` | 100000 |
 
-They are for the whole commit, also the files outside `[run] code`.
+They are for the whole commit, also the files outside `[run] code`. The first three are checked on
+both sides, the tree entries on the runner host.
 
 ### 11.2 Packing
 
@@ -1558,6 +1560,9 @@ The repository and its `.git/config` are written by an agent. Nothing they name 
   `--batch-check`, `rev-list --objects --no-walk`, `pack-objects --stdout --window=0 --depth=0
   --no-reuse-delta`. None of them checks out, compares, merges, signs, fetches or reads the
   index, so no filter, attribute, diff or merge driver, hook or signing program takes part.
+- A git older than 2.32 is refused on both sides (`git_too_old`, read from `git version`): it
+  would not heed `GIT_CONFIG_GLOBAL`. A git that does not know `GIT_NO_LAZY_FETCH` is held back
+  from fetching by the refusal of a partial clone and by `GIT_ALLOW_PROTOCOL` below.
 - `git` is looked up in the folders of `PATH` only, by its full path; relative entries and entries
   inside the repository are skipped, also a link there that points outside, and the path used is
   the one with links followed. Windows would otherwise also start a `git.exe` that lies in
@@ -1583,9 +1588,10 @@ In this order; the first failure ends it and nothing of the folder remains.
    (its parents are not sent). `git index-pack --strict --stdin` imports the stream from a file:
    git computes every object's ID from its content, checks each object's form and every link
    between them, and refuses bytes after the pack.
-4. The kit reads all objects back (`cat-file --batch --batch-all-objects`). The commit must be
-   there under exactly the requested ID, everything it reaches must be there with the right type
-   (submodule entries excepted), and there must be no other object.
+4. The kit reads all objects back (`cat-file --batch --batch-all-objects`) and removes the
+   repository. The commit must be there under exactly the requested ID, everything it reaches must
+   be there with the right type (submodule entries excepted), there must be no other object, and
+   the trees together must hold at most `MAX_TREE_ENTRIES` entries. Each tree is read once.
 5. The listed paths are looked up in the commit's trees and everything below them is collected.
    Outside the listed paths, links, submodules and unusual names are allowed (but for those
    git's strict import itself refuses anywhere, such as `..` and `.git`); they are not written.
@@ -1598,7 +1604,7 @@ In this order; the first failure ends it and nothing of the folder remains.
    characters.
 6. Limits of what is written: `MAX_FILES` 5000 files, `MAX_ENTRIES` 10000 files and folders,
    `MAX_FILE_BYTES` 16 MiB a file, `MAX_CODE_BYTES` 64 MiB in all.
-7. The repository is removed. The kit writes each file itself from the object's bytes: no
+7. The kit writes each file itself from the object's bytes: no
    checkout and no `git archive`, so no attribute, filter, line-ending setting or submodule takes
    effect. A file is `0500` if the commit has it as executable (`100755`), else `0400`; folders
    are `0500`. On Windows, where only tests write, this only marks files read-only.
@@ -1607,7 +1613,14 @@ In this order; the first failure ends it and nothing of the folder remains.
 caller gives, which must exist, be a plain folder and, on POSIX, be the caller's and not writable
 by group or others. The call holds a lock on a file in it. The folder is removed when the call
 ends, also after an error. A folder with that name whose lock nobody holds is a leftover of an
-interrupted call; every call removes such folders first (`remove_leftovers`).
+interrupted call; every call removes such folders first (`remove_leftovers`). No symbolic link
+and, on Windows, no junction or other reparse point is entered or changed: one inside a folder is
+removed as a link, and one with such a name is left alone. If the parent's lock cannot be had when
+a call ends, the folder stays as a leftover and the call raises `busy`; after an error inside the
+call, that error stays the one raised.
+
+The check of the parent looks at that folder only, not at the folders above it. `run` and
+`preview` must check the whole place as section 9.1 does (`agent_airlock.zone`).
 
 ```python
 def pack(repository: Path, commit: str) -> bytes: ...               # raises CodeError

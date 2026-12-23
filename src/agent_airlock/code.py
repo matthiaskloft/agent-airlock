@@ -28,15 +28,19 @@ MIB = 1024 * 1024
 MAX_STREAM_BYTES = 64 * MIB
 MAX_UNPACKED_BYTES = 256 * MIB
 MAX_OBJECTS = 20000
+MAX_TREE_ENTRIES = 100000  # over all trees of the commit
 MAX_FILES = 5000
 MAX_ENTRIES = 10000  # files and folders written
 MAX_FILE_BYTES = 16 * MIB
 MAX_CODE_BYTES = 64 * MIB
 MAX_PATH_CHARS = 200
 MAX_LISTED = 100
+# The oldest git that reads GIT_CONFIG_GLOBAL; an older one would read the caller's settings.
+MIN_GIT = (2, 32)
 GIT_TIMEOUT = 300
 _LOCK_WAIT = 30.0
 
+_GIT_VERSION = re.compile(rb"git version ([0-9]{1,4})\.([0-9]{1,4})\.")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _FOLDER = re.compile(r"airlock-code-[0-9a-f]{16}")
 _PLAIN = re.compile(r'(?:(?![\\/:*?"<>|])[\x20-\x7e])+')
@@ -56,6 +60,7 @@ REASONS: dict[str, str] = {
     "bad_commit": "a commit is named by its 40 lower-case hex digits",
     "git_not_found": "git was not found on PATH",
     "git_failed": "git could not read the repository",
+    "git_too_old": "git is older than 2.32",
     "alternates": "the repository takes objects from elsewhere (alternates)",
     "partial_clone": "the repository is a partial clone",
     "object_format": "the repository does not use SHA-1",
@@ -205,6 +210,12 @@ def _ok(git: str, folder: Path, *args: str, input_bytes: bytes | None = None) ->
     return out
 
 
+def _require_git_version(git: str, folder: Path) -> None:
+    found = _GIT_VERSION.match(_ok(git, folder, "version"))
+    if found is None or (int(found[1]), int(found[2])) < MIN_GIT:
+        raise CodeError("git_too_old")
+
+
 # --- packing -------------------------------------------------------------------------------
 
 
@@ -224,6 +235,7 @@ def pack(repository: Path, commit: str) -> bytes:
     if not repository.is_dir():
         raise CodeError("git_failed")
     git = find_git(avoid=_work_tree(repository))
+    _require_git_version(git, repository)
 
     common = os.fsdecode(_ok(git, repository, "rev-parse", "--git-common-dir").rstrip(b"\r\n"))
     objects = repository / common / "objects"
@@ -362,6 +374,7 @@ def _skip_compressed(data: bytes, at: int, end: int, size: int) -> int:
 def _import(git: str, data: bytes, commit: str, work: Path) -> dict[str, tuple[str, bytes]]:
     """Import the pack into a new repository under `work` and return its objects, by ID."""
     count = inspect_pack(data)
+    _require_git_version(git, work)
     repo = work / "repo"
     _ok(git, work, "init", "-q", "--bare", "--template=", "--object-format=sha1", "repo")
     # The parents of the commit are not sent; this tells git that they are meant to be absent.
@@ -387,10 +400,13 @@ def _import(git: str, data: bytes, commit: str, work: Path) -> dict[str, tuple[s
     return objects
 
 
-def _tree_entries(data: bytes) -> list[tuple[str, bytes, str]]:
-    """(mode, name, ID) of a raw tree object."""
-    found: list[tuple[str, bytes, str]] = []
-    names: set[bytes] = set()
+# A tree: name -> (mode, ID), in the order of the object.
+Tree = dict[bytes, tuple[str, str]]
+
+
+def _tree_entries(data: bytes, most: int) -> Tree:
+    """The entries of a raw tree object, refused above `most` of them."""
+    found: Tree = {}
     at = 0
     while at < len(data):
         space = data.find(b" ", at)
@@ -398,17 +414,19 @@ def _tree_entries(data: bytes) -> list[tuple[str, bytes, str]]:
         if space < 0 or nul < 0 or nul + 21 > len(data):
             raise CodeError("pack_refused")
         name = data[space + 1 : nul]
-        if name in names:
+        if name in found:
             raise CodeError("pack_refused")
-        names.add(name)
+        if len(found) >= most:
+            raise CodeError("too_large")
         mode = data[at:space].decode("ascii", errors="replace")
-        found.append((mode, name, data[nul + 1 : nul + 21].hex()))
+        found[name] = (mode, data[nul + 1 : nul + 21].hex())
         at = nul + 21
     return found
 
 
-def _closure(objects: dict[str, tuple[str, bytes]], commit: str) -> str:
-    """Check that the objects are exactly what `commit` reaches; return its tree's ID."""
+def _closure(objects: dict[str, tuple[str, bytes]], commit: str) -> tuple[str, dict[str, Tree]]:
+    """Check that the objects are exactly what `commit` reaches. Return the ID of its tree and
+    every tree, read once here, with no more than MAX_TREE_ENTRIES entries in all."""
     if objects.get(commit, ("", b""))[0] != "commit":
         raise CodeError("commit_missing")
     first = objects[commit][1].split(b"\n", 1)[0]
@@ -416,6 +434,8 @@ def _closure(objects: dict[str, tuple[str, bytes]], commit: str) -> str:
         raise CodeError("pack_refused")
     root = first[5:].decode("ascii", errors="replace")
     seen = {commit}
+    trees: dict[str, Tree] = {}
+    left = MAX_TREE_ENTRIES
     todo = [(root, "tree")]
     while todo:
         oid, kind = todo.pop()
@@ -425,12 +445,14 @@ def _closure(objects: dict[str, tuple[str, bytes]], commit: str) -> str:
             continue
         seen.add(oid)
         if kind == "tree":
-            for mode, _name, child in _tree_entries(objects[oid][1]):
+            trees[oid] = _tree_entries(objects[oid][1], left)
+            left -= len(trees[oid])
+            for mode, child in trees[oid].values():
                 if mode != _SUBMODULE:
                     todo.append((child, "tree" if mode == _TREE else "blob"))
     if len(seen) != len(objects):
         raise CodeError("extra_objects")
-    return root
+    return root, trees
 
 
 def _refuse_mode(mode: str, entry: int) -> None:
@@ -443,7 +465,10 @@ def _refuse_mode(mode: str, entry: int) -> None:
 
 
 def _plan(
-    objects: dict[str, tuple[str, bytes]], root: str, listed: Sequence[str]
+    objects: dict[str, tuple[str, bytes]],
+    trees: dict[str, Tree],
+    root: str,
+    listed: Sequence[str],
 ) -> list[tuple[str, str, str]]:
     """What to write, parents before what is in them: (relative path, mode, ID). Nothing is
     written before all of it has been checked."""
@@ -482,18 +507,16 @@ def _plan(
         for depth, part in enumerate(parts, start=1):
             if mode != _TREE:
                 raise CodeError("listed_missing", number)
-            for child_mode, found, child in _tree_entries(objects[oid][1]):
-                if found == part.encode("ascii"):
-                    mode, oid = child_mode, child
-                    break
-            else:
+            below = trees[oid].get(part.encode("ascii"))
+            if below is None:
                 raise CodeError("listed_missing", number)
+            mode, oid = below
             _refuse_mode(mode, number)
             add("/".join(parts[:depth]), mode, oid, number)
         todo = [(item, oid)] if mode == _TREE else []
         while todo:
             folder, tree = todo.pop()
-            for child_mode, raw, child in _tree_entries(objects[tree][1]):
+            for raw, (child_mode, child) in trees[tree].items():
                 _refuse_mode(child_mode, number)
                 name = raw.decode("ascii", errors="replace")
                 if not _plain_name(name):
@@ -579,6 +602,14 @@ def _check_parent(parent: Path) -> None:
         raise CodeError("bad_parent")
 
 
+def _is_link(path: str | Path) -> bool:
+    """A symbolic link, or on Windows any reparse point: a junction is one, and `os.path.islink`
+    does not see it."""
+    info = os.lstat(path)
+    reparse = getattr(info, "st_file_attributes", 0) & 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISLNK(info.st_mode) or bool(reparse)
+
+
 def _remove(folder: Path) -> None:
     """Remove a work folder, read-only parts included. No link is followed."""
     try:
@@ -586,9 +617,11 @@ def _remove(folder: Path) -> None:
             # A folder must be writable for its content to be removed; Windows also refuses to
             # remove a read-only file.
             os.chmod(current, 0o700)
+            # Not entered and not changed; rmtree removes the link itself.
+            folders[:] = [n for n in folders if not _is_link(os.path.join(current, n))]
             for name in (*folders, *files):
                 path = os.path.join(current, name)
-                if os.name == "nt" and not os.path.islink(path):
+                if os.name == "nt" and not _is_link(path):
                     os.chmod(path, 0o700)
         shutil.rmtree(folder)
     except OSError:
@@ -598,7 +631,7 @@ def _remove(folder: Path) -> None:
 def _sweep(parent: Path) -> int:
     removed = 0
     for found in sorted(parent.iterdir()):
-        if _FOLDER.fullmatch(found.name) is None or found.is_symlink() or not found.is_dir():
+        if _FOLDER.fullmatch(found.name) is None or _is_link(found) or not found.is_dir():
             continue
         try:
             fd = _try_lock(found / "lock")
@@ -635,10 +668,27 @@ def _work_folder(parent: Path) -> Iterator[Path]:
             raise CodeError("busy")
     try:
         yield work
-    finally:
+    except BaseException as error:
+        try:
+            _discard_work(parent, work, fd)
+        except CodeError as also:
+            error.add_note(f"the code folder was not removed: {also}")
+        raise
+    _discard_work(parent, work, fd)
+
+
+def _discard_work(parent: Path, work: Path, fd: int) -> None:
+    """Remove the work folder and give up its lock. If the parent's lock cannot be had, the
+    folder stays, unlocked, and a later call removes it as a leftover."""
+    held = True
+    try:
         with _parent_lock(parent):
-            os.close(fd)
+            os.close(fd)  # Windows does not remove an open file
+            held = False
             _remove(work)
+    finally:
+        if held:
+            os.close(fd)
 
 
 @contextlib.contextmanager
@@ -659,10 +709,10 @@ def code_folder(data: bytes, commit: str, listed: Sequence[str], parent: Path) -
             (work / "incoming.pack").unlink()
         except OSError:
             raise CodeError("write_failed") from None
-        root = _closure(objects, commit)
+        root, trees = _closure(objects, commit)
         target = work / "code"
-        _write(target, objects, _plan(objects, root, listed))
-        del objects
+        _write(target, objects, _plan(objects, trees, root, listed))
+        del objects, trees
         yield target
 
 

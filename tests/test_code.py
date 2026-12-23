@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import subprocess
+import tracemalloc
 import zlib
 from collections.abc import Iterator
 from pathlib import Path
@@ -146,7 +147,8 @@ def refused(
 def test_round_trip_writes_the_listed_files_byte_for_byte(repo: Path, parent: Path) -> None:
     git(repo, "config", "core.autocrlf", "true")
     git(repo, "config", "core.eol", "crlf")
-    oid = commit(repo, PROJECT)
+    # With a parent, as every real commit has one; it is not sent.
+    oid = commit(repo, PROJECT, parent=commit(repo, {"old": b""}))
     with code.code_folder(code.pack(repo, oid), oid, LISTED, parent) as folder:
         assert files_of(folder) == {
             "analysis.R": b"x <- 1\n",
@@ -557,8 +559,9 @@ def test_the_kit_refuses_those_names_also_without_git(name: str) -> None:
         "2" * 40: ("tree", tree_bytes([("100644", name, "3" * 40)])),
         "3" * 40: ("blob", b"x"),
     }
+    trees = {oid: code._tree_entries(objects[oid][1], 10) for oid in ("1" * 40, "2" * 40)}
     with pytest.raises(code.CodeError, match="name_not_allowed"):
-        code._plan(objects, "1" * 40, ("R",))
+        code._plan(objects, trees, "1" * 40, ("R",))
 
 
 def test_a_slash_in_a_name_of_a_tree(repo: Path, parent: Path) -> None:
@@ -687,3 +690,248 @@ def test_every_code_has_a_reason() -> None:
     used = set(re.findall(r'CodeError\(\s*"([a-z_]+)"', source))
     used |= set(re.findall(r'return "(listed_[a-z_]+)"', source))
     assert used <= set(code.REASONS)
+
+
+# --- the number of tree entries --------------------------------------------------------------
+
+
+def test_the_entries_of_all_trees_together_are_limited(
+    repo: Path, parent: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oid = commit(repo, {"a": {"x": b"", "y": b""}, "b": {"z": b"", "w": b""}})  # 2 + 2 + 2
+    stream = code.pack(repo, oid)
+    monkeypatch.setattr(code, "MAX_TREE_ENTRIES", 6)
+    with code.code_folder(stream, oid, ("a",), parent):
+        pass
+    monkeypatch.setattr(code, "MAX_TREE_ENTRIES", 5)
+    assert str(refused(stream, oid, parent, ("a",))) == "too_large"
+
+
+def test_each_tree_is_read_once_however_long_the_list(
+    repo: Path, parent: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = [f"f{n}" for n in range(20)]
+    oid = commit(repo, {"R": {name: name.encode() for name in names}})
+    stream = code.pack(repo, oid)
+    read: list[bytes] = []
+    real = code._tree_entries
+
+    def counting(data: bytes, most: int) -> code.Tree:
+        read.append(data)
+        return real(data, most)
+
+    monkeypatch.setattr(code, "_tree_entries", counting)
+    with code.code_folder(stream, oid, [f"R/{name}" for name in names], parent):
+        pass
+    assert len(read) == 2  # the root and R
+
+
+# --- the check of sizes on its own ----------------------------------------------------------
+
+
+def bomb(declared: int, real: int) -> bytes:
+    """A pack of one file that says `declared` bytes and unpacks to `real` zeros."""
+    squeeze = zlib.compressobj()
+    block = bytes(code.MIB)
+    parts = [squeeze.compress(block) for _ in range(real // code.MIB)]
+    body = b"".join([*parts, squeeze.flush()])
+    head = entry(3, declared, b"")
+    return pack_bytes([head[: -len(zlib.compress(b""))] + body])
+
+
+@pytest.mark.parametrize("declared", [1, 100 * code.MIB])
+def test_unpacking_to_check_needs_little_memory(declared: int) -> None:
+    data = bomb(declared, 100 * code.MIB)
+    tracemalloc.start()
+    try:
+        if declared == 1:
+            with pytest.raises(code.CodeError, match="pack_refused"):
+                code.inspect_pack(data)
+        else:
+            assert code.inspect_pack(data) == 1
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * code.MIB
+
+
+def test_the_check_of_sizes_refuses_trailing_bytes_and_deltas() -> None:
+    good = entry(3, 1, b"a")
+    assert code.inspect_pack(pack_bytes([good])) == 1
+    for data in (
+        pack_bytes([good + b"junk"], count=1),
+        pack_bytes([good, good], count=1),
+        pack_bytes([entry(6, 4, b"abcd")]),
+        pack_bytes([entry(7, 4, b"abcd")]),
+    ):
+        with pytest.raises(code.CodeError, match="pack_refused"):
+            code.inspect_pack(data)
+
+
+# --- settings outside the repository --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "where", ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"]
+)
+def test_settings_of_the_account_and_the_system_are_not_read(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """A setting outside the repository that would make `pack` refuse, if it were read."""
+    oid = commit(repo, {"a": b""})
+    hostile = tmp_path / "hostile"
+    (hostile / "git").mkdir(parents=True)
+    file = {"HOME": hostile / ".gitconfig", "XDG_CONFIG_HOME": hostile / "git" / "config"}.get(
+        where, hostile / "settings"
+    )
+    file.write_text('[remote "x"]\n\tpromisor = true\n')
+    monkeypatch.setenv(where, str(file if where.startswith("GIT_") else hostile))
+    if where == "XDG_CONFIG_HOME":
+        monkeypatch.setenv("HOME", str(tmp_path / "empty"))
+    # The trap works: git with these variables reads the setting.
+    seen = subprocess.run(
+        [GIT, "-C", str(repo), "config", "--get", "remote.x.promisor"],
+        capture_output=True,
+        check=False,
+    )
+    assert seen.stdout.strip() == b"true"
+    code.pack(repo, oid)
+
+
+def test_the_system_configuration_is_not_read(repo: Path, tmp_path: Path) -> None:
+    """A test cannot write the file git was installed with, so one stands in for it: put into the
+    kit's own environment, it is read only if system configuration were not switched off."""
+    file = tmp_path / "system"
+    file.write_text('[remote "x"]\n\tpromisor = true\n')
+    env = {**code.git_environment(), "GIT_CONFIG_SYSTEM": str(file)}
+    argv = [GIT, "-C", str(repo), "config", "--get", "remote.x.promisor"]
+    assert subprocess.run(argv, capture_output=True, env=env, check=False).stdout == b""
+    del env["GIT_CONFIG_NOSYSTEM"]
+    assert subprocess.run(argv, capture_output=True, env=env, check=False).stdout == b"true\n"
+
+
+def test_the_graft_file_is_not_read(repo: Path) -> None:
+    first = commit(repo, {"a": b"1"})
+    other = commit(repo, {"a": b"2"})
+    oid = commit(repo, {"a": b"3"}, parent=first)
+    info = repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "grafts").write_text(f"{oid} {other}\n", newline="\n")
+    argv = [GIT, "-C", str(repo), "rev-list", "--parents", "--max-count=1", oid]
+    env = code.git_environment()
+    guarded = subprocess.run(argv, capture_output=True, env=env, check=True)
+    assert guarded.stdout.split() == [oid.encode(), first.encode()]
+    del env["GIT_GRAFT_FILE"]
+    unguarded = subprocess.run(argv, capture_output=True, env=env, check=True)
+    assert unguarded.stdout.split() == [oid.encode(), other.encode()]
+
+
+def test_the_length_of_a_path_inside_a_listed_folder(repo: Path, parent: Path) -> None:
+    oid = commit(repo, {"R": {"a" * 100: {"b" * 97: b""}}})  # "R/" + 100 + "/" + 97 = 200
+    objects = objects_of(repo, oid)
+    root, trees = code._closure(objects, oid)
+    # Planned only: writing it could pass the longest path Windows takes.
+    assert max(len(path) for path, _, _ in code._plan(objects, trees, root, ("R",))) == 200
+    oid = commit(repo, {"R": {"a" * 100: {"b" * 98: b""}}})
+    assert str(refused(code.pack(repo, oid), oid, parent, ("R",))) == "name_not_allowed"
+
+
+# --- an old git ------------------------------------------------------------------------------
+
+
+def test_an_old_git_is_refused(repo: Path, parent: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    oid = commit(repo, {"a": b""})
+    stream = code.pack(repo, oid)
+    monkeypatch.setattr(code, "MIN_GIT", (99, 0))
+    with pytest.raises(code.CodeError, match="git_too_old"):
+        code.pack(repo, oid)
+    assert str(refused(stream, oid, parent, ("a",))) == "git_too_old"
+
+
+@pytest.mark.parametrize(
+    ("output", "passes"),
+    [
+        (b"git version 2.32.0\n", True),
+        (b"git version 2.56.1.windows.2\n", True),
+        (b"git version 3.0.0\n", True),
+        (b"git version 2.31.9\n", False),
+        (b"something else\n", False),
+    ],
+)
+def test_the_version_of_git(monkeypatch: pytest.MonkeyPatch, output: bytes, passes: bool) -> None:
+    monkeypatch.setattr(code, "_ok", lambda *args, **kwargs: output)
+    if passes:
+        code._require_git_version("git", Path())
+    else:
+        with pytest.raises(code.CodeError, match="git_too_old"):
+            code._require_git_version("git", Path())
+
+
+# --- links and junctions when cleaning up ---------------------------------------------------
+
+
+def link_folder(target: Path, link: Path) -> None:
+    """A junction on Windows, which needs no special right; else a symbolic link."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_cleaning_up_does_not_reach_through_a_link(tmp_path: Path, parent: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_bytes(b"x")
+    (outside / "kept").chmod(0o400)
+    left = parent / f"airlock-code-{'0' * 16}"
+    (left / "code").mkdir(parents=True)
+    link_folder(outside, left / "code" / "inside")
+    posing = parent / f"airlock-code-{'1' * 16}"
+    link_folder(outside, posing)
+    try:
+        assert code.remove_leftovers(parent) == 1
+        assert not left.exists()
+        assert [p.name for p in outside.iterdir()] == ["kept"]  # no lock file either
+        assert not (outside / "kept").stat().st_mode & stat.S_IWUSR
+    finally:
+        (outside / "kept").chmod(0o600)
+        if os.name == "nt":
+            os.rmdir(posing)
+        else:
+            posing.unlink()
+
+
+# --- the parent's lock cannot be had at the end ---------------------------------------------
+
+
+@pytest.mark.parametrize("failing", [True, False])
+def test_a_busy_parent_at_the_end(
+    repo: Path, parent: Path, monkeypatch: pytest.MonkeyPatch, failing: bool
+) -> None:
+    oid = commit(repo, {"a": b""})
+    stream = code.pack(repo, oid)
+    held: list[int] = []
+
+    def use() -> None:
+        with code.code_folder(stream, oid, ("a",), parent):
+            monkeypatch.setattr(code, "_LOCK_WAIT", 0.0)
+            fd = code._try_lock(parent / ".lock")
+            assert fd is not None
+            held.append(fd)
+            if failing:
+                raise ValueError("the block's own")
+
+    try:
+        if failing:
+            with pytest.raises(ValueError, match="own") as found:
+                use()
+            assert "busy" in found.value.__notes__[0]
+        else:
+            with pytest.raises(code.CodeError, match="busy"):
+                use()
+    finally:
+        os.close(held[0])
+    # The folder's lock was given up: a later call takes it for a leftover and removes it.
+    assert code.remove_leftovers(parent) == 1
