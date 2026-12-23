@@ -281,6 +281,112 @@ def test_an_approval_from_before_previews_still_verifies_and_starts_a_run(
     assert site.ledger.read_bytes().startswith(before)
 
 
+def two_images(site: Site) -> None:
+    settings = site.base / "owner.toml"
+    settings.write_bytes(
+        settings.read_bytes().replace(
+            f'["{IMAGE}"]'.encode(), f'["{IMAGE}", "{OTHER_IMAGE}"]'.encode()
+        )
+    )
+
+
+def start(site: Site, image: str, approval: int) -> ledger.Entry:
+    return binding.start_run(
+        site.ledger, site.config(), commit=site.commit, image=image, vault=VAULT,
+        approval=approval, by="x",
+    )  # fmt: skip
+
+
+def test_a_start_names_an_image_that_ran_this_commit(site: Site) -> None:
+    two_images(site)
+    assert site.preview("--image", IMAGE) == cli.EXIT_OK
+    config = site.config()
+    cells, _ = export.parse_export(EXPORT.encode(), config.export)
+    binding.approve(site.ledger, config, cells, commit=site.commit, vault=VAULT, by="x")
+    before = site.ledger.read_bytes()
+    with pytest.raises(ledger.LedgerError, match="image_not_previewed"):
+        start(site, OTHER_IMAGE, 2)
+    assert site.ledger.read_bytes() == before
+    assert site.preview("--image", OTHER_IMAGE) == cli.EXIT_OK  # recorded after the approval
+    assert start(site, OTHER_IMAGE, 2).image == OTHER_IMAGE
+
+
+def test_an_approval_from_before_previews_starts_on_any_approved_image(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    two_images(site)
+    config = site.config()
+    cells, _ = export.parse_export(EXPORT.encode(), config.export)
+    with monkeypatch.context() as old:
+        old.setattr(ledger, "_unpreviewed", lambda _entry, _entries: None)
+        binding.approve(site.ledger, config, cells, commit=site.commit, vault=VAULT, by="x")
+    assert site.preview("--image", IMAGE) == cli.EXIT_OK  # a later preview changes nothing
+    assert start(site, OTHER_IMAGE, 1).image == OTHER_IMAGE
+
+
+@pytest.mark.parametrize("name", ["check_ledger", "check_code_dir", "check_data_dir"])
+def test_a_preview_runs_nothing_where_a_place_is_refused(
+    name: str, site: Site, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def refuse(*_: object) -> None:
+        raise zone.ZoneError("own_folder_open_to_others")
+
+    monkeypatch.setattr(zone, name, refuse)
+    assert site.preview() == cli.EXIT_REFUSED
+    assert "own_folder_open_to_others" in capsys.readouterr().out
+    assert not ran(site) and not site.ledger.exists() and site.left() == []
+
+
+def test_a_preview_takes_a_closed_window_as_ctrl_c(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[bool] = []
+    monkeypatch.setattr(cli, "_interrupt_on_signals", lambda: called.append(True))
+    assert site.preview() == cli.EXIT_OK
+    assert called == [True]
+
+
+def test_the_run_lock_is_held_for_all_of_a_run(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    held: list[bool] = []
+    seen: list[tuple[str, bool]] = []
+
+    @contextlib.contextmanager
+    def lock() -> Iterator[None]:
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.pop()
+
+    def watch(module: object, name: str) -> None:
+        real = getattr(module, name)
+
+        def watched(*args: Any, **kwargs: Any) -> Any:
+            seen.append((name, bool(held)))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, watched)
+
+    monkeypatch.setattr(runner, "run_lock", lock)
+    watch(runner, "clear_leftovers")
+    watch(code, "code_folder")
+    watch(runner, "locked_run")
+    assert site.preview() == cli.EXIT_OK
+    assert {name for name, _ in seen} == {"clear_leftovers", "code_folder", "locked_run"}
+    assert all(locked for _, locked in seen) and seen[-1][0] == "clear_leftovers"
+
+
+def test_a_data_folder_that_cannot_be_made_is_named(
+    site: Site, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = str(site.base / "absent" / "data")
+    monkeypatch.setattr(zone, "DATA_DIR", missing)
+    assert site.preview() == cli.EXIT_USAGE
+    out = capsys.readouterr().out
+    assert f"refused: {missing}: bad_parent" in out and "refused: code:" not in out
+    assert not ran(site)
+
+
 @pytest.mark.parametrize(
     ("field", "value", "refusal"),
     [
@@ -312,17 +418,17 @@ def test_a_failed_run_shows_step_and_messages_and_records_nothing(
 ) -> None:
     monkeypatch.setenv("FAKE_PODMAN_CODE", "3")
     site.say("FAKE_PODMAN_STEP", "read\n", monkeypatch)
-    hostile = "plain\r\x1b[2Kbinding " + "0" * 64 + "\n" + "x" * 100 + "preview 9 recorded\t.\n"
+    hostile = "plain\r\x1b[2Kbinding " + "0" * 64 + "\n" + "x" * 76 + "preview 9 recorded\t.\n"
     site.say("FAKE_PODMAN_SAY", hostile, monkeypatch)
     assert site.preview() == cli.EXIT_REFUSED
     out = capsys.readouterr().out
     assert "preview: failed\nfailed step: read\n" in out
-    assert f"  plain??[2Kbinding {'0' * 64}"[:100] in out
+    assert f"  plain??[2Kbinding {'0' * 64}"[:78] in out
     assert "\x1b" not in out and "\r" not in out
     # Nothing the run printed reaches column 0, not even by wrapping a long line.
     assert not re.search(r"^(binding|preview 9)", out, re.MULTILINE)
     assert "  preview 9 recorded .\n" in out
-    assert max(len(line) for line in out.splitlines() if line.startswith("  ")) <= 102
+    assert max(len(line) for line in out.splitlines() if line.startswith("  ")) == 78
     assert not site.ledger.exists() and not list(site.shapes.iterdir())
     assert site.left() == []
 

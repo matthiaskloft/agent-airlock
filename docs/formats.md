@@ -703,6 +703,7 @@ Rules for the entries of approvals and runs, each with its code (`line <n>: <cod
 | `run_open` | a start while another run is open |
 | `approval_without_vault` | a start claims an approval that has no vault label (an entry written before labels existed) |
 | one of `approval_refused`, `vault_differs`, `commit_differs`, `settings_differs`, `images_differs`, `run_differs`, `limits_differs`, `shape_differs`, `approval_used` | a start does not follow from the approval it claims (section 9, `bind_code`); the first that applies, in this order |
+| `no_preview`, `image_not_previewed` | refused on writing only, not by `verify`: an approval without a preview, or a start on an image with none (below) |
 | `no_open_run` | a `run` or `run_end` names another line than the open run |
 | `start_differs` | a `run` differs from its start in the commit, image, approval, vault label, or the hash of the settings, image list, run settings or limits |
 | `shape_differs` | a `run` is `approved`, but the shape of its export is not the approved one of its start |
@@ -716,6 +717,13 @@ is not chosen by its writer: it is `approved` exactly when the export has the ap
 `preview` line has the same commit, `shape`, `settings`, `images`, `run` and `limits`. This rule
 is one of writing only: `verify` does not apply it, so approvals written before previews existed
 still verify, can still start a run and keep their meaning. A ledger is never rewritten.
+
+**A start needs a preview on its image.** If an approval had a preview when it was written,
+`append` refuses a start under it (`image_not_previewed`) unless some `preview` line has the same
+commit, `shape`, `settings`, `images`, `run` and `limits` and names the image of the start: with
+two approved images, the one that runs is one that ran this commit. A preview written after the
+approval counts. An approval from before previews is not held to this. This too is a rule of
+writing only.
 
 **Ledgers from before these fields.** They have approvals without `vault` and may have `run` lines
 without `vault` and `start`. Both are read unchanged, under the rules they were written under: such
@@ -1326,6 +1334,10 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
 
 ### Single use
 
+A start under an approval that rests on a preview names an image on which a preview of this
+commit, shape and settings is recorded (`image_not_previewed`, section 6); with one approved
+image that is always so.
+
 An approval is used by the first run **started** under it, whether that run succeeds, fails, times
 out or crashes. A second start is refused (`approval_used`) and writes nothing. So a person
 approves each real run. Reason: an approval is a person's look at one preview. If it could be
@@ -1759,7 +1771,8 @@ A refusal names a code and at most the position of a `[run] code` entry, never a
 - **SHA-1.** An object's ID is its SHA-1. Git's usual build detects the known kinds of collision
   attacks and refuses such an object; it cannot detect an unknown kind. Whether the installed git
   is built that way is not checked (`git version --build-options` shows it on newer versions).
-- **That this code ran on real data.** Only `preview` calls these functions, on stand-in data.
+- **That this code ran on real data.** Only `preview` and the self-test call these functions, on
+  invented data.
 - **That the commit is the reviewed one.** The kit fetches the commit that was named; who reviews
   it is the person approving.
 - **The git on the packing side.** It runs with the caller's rights. Settings that only make git
@@ -1831,15 +1844,20 @@ The folder is packed on the owner's side and the stream is checked again on the 
 | all files | 64 MiB (`MAX_BYTES`) |
 
 Only regular files and folders: a link (on Windows any reparse point), anything else, or a file
-with more than one hard link is refused. Count and size are checked before the bytes are read.
-Each file opened must be the one that was checked (device, file number, one hard link), and after
-the last read every folder must still be the one that was listed; otherwise the folder is refused
-(`changed`).
+with more than one hard link is refused. Count and size of each file are checked before it is
+read, so no more than the limits is ever held.
+
+**A folder that changes while it is packed.** The folder is read with the owner's rights, so
+nothing outside it may reach the stream, also while another process changes it. No path is
+resolved twice. On POSIX each folder and file is opened from its parent's descriptor without
+following a link, and folders are listed from their descriptor. On Windows the handle of each
+opened file is asked for its final path (`GetFinalPathNameByHandleW`), which must be the final
+path of the top folder plus the file's relative path. Each opened file must also be the one that
+was checked (file number, size, one hard link). Otherwise the folder is refused (`changed`).
 Every part of a path is a plain name (section 11.3, step 5), two paths do not differ only in case,
 no file is also a folder, and a path is at most 200 characters. The receiver refuses a stream that
 is not in exactly this form. It writes the files itself into a new folder, files 0400 and folders
-0500. A refusal is one code of `standin.REASONS`, without a file name. The folder is assumed not to
-change while it is read.
+0500. A refusal is one code of `standin.REASONS`, without a file name.
 
 ### 12.3 Clean-up, and what is left after a crash
 
@@ -1865,7 +1883,7 @@ The name is shown only if it is exactly one of `[run] steps`; otherwise, or if t
 file (the output area is emptied after a timeout), the step is `not reported`.
 
 The messages are shown so that they cannot imitate the kit's lines: only printable ASCII and line
-feeds (every other byte becomes `?`, a tab a space), cut into pieces of at most 100 characters,
+feeds (every other byte becomes `?`, a tab a space), cut into pieces of at most 76 characters (with the indent, less than an 80-column screen),
 each indented, and at most the last 200 pieces of each stream.
 
 **Exit codes.** 0: recorded. 1: the run failed, the gate refused the export, the stand-in folder or
@@ -1873,11 +1891,22 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 
 ### 12.5 What a preview does not establish
 
-- **A stand-in folder that someone else changes while it is packed.** The checks above refuse a
-  swapped file or folder that stays swapped. A folder exchanged for a link while it is listed and
-  put back before the last check is not ruled out. Give a folder that nothing else writes to.
 - That the stand-in data are invented, or that they look like the real data.
 - That the same commit gives the same shape on the real data. A run is checked against the shape.
 - That the approver read the code.
 - Who ran the preview; `--by` is a name as typed.
 - A WSL stop itself: the states it leaves are tested with containers made by hand.
+
+### 12.6 What `run` must not take over as it is
+
+`run` is to call `execute.execute`, but a preview's data are invented and a run's are not:
+
+- **What the code chooses can carry data.** The messages, `step.txt`, the exit code and the
+  outcome are all set by the code that reads the data. None of them may be shown or recorded for a
+  run as a preview shows them.
+- **Notes of exceptions** are printed to the person. Each has to be checked for what it can name.
+- **The clearing at the start** removes containers and the output area. After a crashed run that
+  would delete its output while the ledger still has no end entry for it.
+- **A failure after `before_start`.** If podman then fails, nothing writes the run's end.
+- **Signals.** Turning `SIGTERM` and `SIGHUP` into Ctrl-C is done in the preview command, not in
+  `execute`.

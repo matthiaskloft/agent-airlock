@@ -824,7 +824,7 @@ NO_PREVIEW_TEXT = (
 
 # The most lines of each stream shown after a failed preview, and their width.
 MAX_MESSAGE_LINES = 200
-MESSAGE_WIDTH = 100
+MESSAGE_WIDTH = 76  # with the indent, no line wraps on an 80-column screen
 PAYLOAD_HEADER = b"airlock-preview 1\n"
 MAX_PAYLOAD_BYTES = len(PAYLOAD_HEADER) + 32 + code.MAX_STREAM_BYTES + standin.MAX_STREAM_BYTES
 INVENTED_ONLY = (
@@ -865,6 +865,14 @@ def _print_notes(error: BaseException) -> None:
     """What the kit noted while cleaning up (`the code folder was not removed: ...`)."""
     for note in getattr(error, "__notes__", ()):
         print(f"note: {note}", file=sys.stderr)
+
+
+def _data_folder_refusal(err: code.CodeError) -> int:
+    """No folder for the stand-in data could be made: not a matter of the commit."""
+    name = str(err)
+    print(f"refused: {zone.DATA_DIR}: {name}: {code.REASONS.get(name, '')}")
+    _print_notes(err)
+    return EXIT_USAGE
 
 
 def _code_refusal(err: code.CodeError) -> int:
@@ -970,6 +978,7 @@ def _preview(
         print("refused: give --image with one of the approved image digests")
         return EXIT_REFUSED
     ledger_path = Path(zone.LEDGER_PATH)
+    in_data_folder = False
     try:
         standin.parse(data_stream)
         zone.check_ledger(ledger_path)
@@ -977,6 +986,7 @@ def _preview(
         zone.check_code_dir()
         zone.check_data_dir()
         with code.work_folder(Path(zone.DATA_DIR), "data") as holder:
+            in_data_folder = True
             data = holder / "data"
             standin.write(data_stream, data)
             done = execute.execute(
@@ -990,7 +1000,7 @@ def _preview(
     except standin.StandinError as err:
         return _standin_refusal(err)
     except code.CodeError as err:
-        return _code_refusal(err)
+        return _code_refusal(err) if in_data_folder else _data_folder_refusal(err)
     except runner.RunnerError as err:
         print(f"refused: {err}")
         _print_notes(err)

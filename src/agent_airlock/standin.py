@@ -3,6 +3,13 @@
 The data are invented; nothing here can tell invented data from real data. `pack` turns a folder
 into a byte stream on the owner's side, `write` checks the stream again on the runner host and
 writes the files itself into a new folder. The hash of the stream covers every name and byte.
+
+`pack` reads with the owner's rights, so nothing outside the folder may reach the stream, also
+while another process changes the folder. A path is therefore never resolved twice. On POSIX
+each folder and file is opened from its parent's descriptor without following a link, and
+folders are listed from their descriptor. Windows has no such call in Python: there the handle
+of each opened file is asked for its final path, which must be the top folder's plus the
+file's relative path.
 """
 
 from __future__ import annotations
@@ -10,11 +17,11 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from agent_airlock import code
-from agent_airlock.files import ReadError, read_limited
 
 MIB = 1024 * 1024
 MAX_FILES = 1000
@@ -74,58 +81,179 @@ def _paths_problem(paths: Sequence[str]) -> str | None:
 # --- packing -------------------------------------------------------------------------------
 
 
-_Found = tuple[str, Path, os.stat_result]
+_CHUNK = 1 << 16
 
 
-def _walk(top: Path) -> tuple[list[_Found], list[tuple[Path, os.stat_result]]]:
-    """Every file below `top` as (relative path, place, `lstat`), by path, and every folder
-    with its `lstat`. Count and sizes are refused here, before anything of a file is read."""
-    found: list[_Found] = []
-    folders = [(top, os.lstat(top))]
-    entries = 0
-    total = 0
-    todo: list[tuple[str, Path]] = [("", top)]
-    while todo:
-        prefix, folder = todo.pop()
-        with os.scandir(folder) as items:
+class _Tally:
+    """What the walk has seen. Every refusal that needs only `lstat` is made here, before
+    anything of the entry is opened."""
+
+    def __init__(self) -> None:
+        self.entries = 0
+        self.files = 0
+        self.total = 0
+
+    def folder(self, name: str, path: str, info: os.stat_result) -> bool:
+        """True for a folder, False for a file that may be read."""
+        self.entries += 1
+        if self.entries > MAX_ENTRIES:
+            raise StandinError("too_many_files")
+        if not code.plain_name(name) or len(path) > code.MAX_PATH_CHARS:
+            raise StandinError("name_not_allowed")
+        reparse = getattr(info, "st_file_attributes", 0) & 0x400  # as code.is_link
+        if stat.S_ISLNK(info.st_mode) or reparse:
+            raise StandinError("link")
+        if stat.S_ISDIR(info.st_mode):
+            return True
+        if not stat.S_ISREG(info.st_mode):
+            raise StandinError("not_regular")
+        if info.st_nlink > 1:
+            raise StandinError("hard_link")
+        if info.st_size > MAX_FILE_BYTES:
+            raise StandinError("file_too_large")
+        self.files += 1
+        self.total += info.st_size
+        if self.files > MAX_FILES:
+            raise StandinError("too_many_files")
+        if self.total > MAX_BYTES:
+            raise StandinError("too_large")
+        return False
+
+
+def _read(fd: int, checked: os.stat_result) -> bytes:
+    """The bytes of the open file, which must be the one `lstat` saw, with that size."""
+    opened = os.fstat(fd)
+    same = stat.S_ISREG(opened.st_mode) and os.path.samestat(opened, checked)
+    if not same or opened.st_nlink > 1:
+        raise StandinError("changed")
+    chunks: list[bytes] = []
+    left = checked.st_size + 1  # one more, to see a file that grew
+    while left > 0 and (chunk := os.read(fd, min(_CHUNK, left))):
+        chunks.append(chunk)
+        left -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) != checked.st_size:
+        raise StandinError("changed")
+    return data
+
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]  # fmt: skip
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+    ]  # fmt: skip
+    _kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    def _handle(path: str) -> int:
+        """A handle for reading. A link at the last part is opened itself, not followed."""
+        # GENERIC_READ; share read, write, delete; OPEN_EXISTING; OPEN_REPARSE_POINT and
+        # BACKUP_SEMANTICS (needed for a folder).
+        handle = _kernel32.CreateFileW(path, 0x80000000, 7, None, 3, 0x02200000, None)
+        if handle is None or handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return int(handle)
+
+    def _final_path(handle: int) -> str:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+        if not 0 < length < len(buffer):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return buffer.value
+
+    def _open_file(place: str, expected: str) -> int:
+        """A descriptor of the file at `place`, only if it really lies at `expected`."""
+        try:
+            handle = _handle(place)
+        except PermissionError:
+            raise StandinError("unreadable") from None
+        except OSError:
+            raise StandinError("changed") from None
+        try:
+            if _final_path(handle) != expected:
+                raise StandinError("changed")  # a folder on the way became a link
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            _kernel32.CloseHandle(handle)
+            raise
+
+    def _walk(top: Path) -> list[tuple[str, bytes]]:
+        """Every file below `top` as (relative path, bytes)."""
+        handle = _handle(str(top))
+        try:
+            real = _final_path(handle).rstrip("\\")
+        finally:
+            _kernel32.CloseHandle(handle)
+        found: list[tuple[str, bytes]] = []
+        tally = _Tally()
+        todo = [("", real + "\\")]
+        while todo:
+            prefix, folder = todo.pop()
+            with os.scandir(folder) as items:
+                for item in items:
+                    # lstat, not the entry's cached data: that has no link count on Windows.
+                    info = os.lstat(item.path)
+                    path = prefix + item.name
+                    expected = real + "\\" + path.replace("/", "\\")
+                    if tally.folder(item.name, path, info):
+                        todo.append((path + "/", expected))
+                        continue
+                    fd = _open_file(expected, expected)
+                    try:
+                        found.append((path, _read(fd, info)))
+                    finally:
+                        os.close(fd)
+        return found
+
+else:
+
+    def _open_at(name: str, parent: int, flags: int) -> int:
+        """Open `name` in the folder `parent`, without following a link."""
+        try:
+            return os.open(name, flags | os.O_NOFOLLOW, dir_fd=parent)
+        except PermissionError:
+            raise StandinError("unreadable") from None
+        except OSError:
+            raise StandinError("changed") from None
+
+    def _walk_folder(fd: int, prefix: str, found: list[tuple[str, bytes]], tally: _Tally) -> None:
+        with os.scandir(fd) as items:
             for item in items:
-                entries += 1
-                if entries > MAX_ENTRIES:
-                    raise StandinError("too_many_files")
-                if not code.plain_name(item.name):
-                    raise StandinError("name_not_allowed")
-                if code.is_link(item.path):
-                    raise StandinError("link")
-                # lstat, not the entry's cached data: that has no link count on Windows.
-                info = os.lstat(item.path)
+                info = os.stat(item.name, dir_fd=fd, follow_symlinks=False)
                 path = prefix + item.name
-                if len(path) > code.MAX_PATH_CHARS:
-                    raise StandinError("name_not_allowed")
-                if stat.S_ISDIR(info.st_mode):
-                    folders.append((Path(item.path), info))
-                    todo.append((path + "/", Path(item.path)))
+                if tally.folder(item.name, path, info):
+                    child = _open_at(item.name, fd, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        if not os.path.samestat(os.fstat(child), info):
+                            raise StandinError("changed")
+                        _walk_folder(child, path + "/", found, tally)
+                    finally:
+                        os.close(child)
                     continue
-                if not stat.S_ISREG(info.st_mode):
-                    raise StandinError("not_regular")
-                if info.st_nlink > 1:
-                    raise StandinError("hard_link")
-                if info.st_size > MAX_FILE_BYTES:
-                    raise StandinError("file_too_large")
-                total += info.st_size
-                if len(found) >= MAX_FILES:
-                    raise StandinError("too_many_files")
-                if total > MAX_BYTES:
-                    raise StandinError("too_large")
-                found.append((path, Path(item.path), info))
-    return sorted(found, key=lambda f: f[0]), folders
+                child = _open_at(item.name, fd, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    found.append((path, _read(child, info)))
+                finally:
+                    os.close(child)
 
-
-def _unchanged(folders: list[tuple[Path, os.stat_result]]) -> bool:
-    """Each folder is still the one that was listed, and no link."""
-    return all(
-        not code.is_link(place) and os.path.samestat(os.lstat(place), before)
-        for place, before in folders
-    )
+    def _walk(top: Path) -> list[tuple[str, bytes]]:
+        """Every file below `top` as (relative path, bytes)."""
+        found: list[tuple[str, bytes]] = []
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            _walk_folder(fd, "", found, _Tally())
+        finally:
+            os.close(fd)
+        return found
 
 
 def pack(folder: Path) -> bytes:
@@ -133,29 +261,18 @@ def pack(folder: Path) -> bytes:
     try:
         if not folder.is_dir() or code.is_link(folder):
             raise StandinError("not_a_folder")
-        found, folders = _walk(folder)
+        found = sorted(_walk(folder))
     except OSError:
         raise StandinError("unreadable") from None
     if not found:
         raise StandinError("empty")
-    problem = _paths_problem([path for path, _, _ in found])
+    problem = _paths_problem([path for path, _ in found])
     if problem is not None:
         raise StandinError(problem)
     parts = [HEADER]
-    for path, place, info in found:
-        try:
-            # Bound to what the walk checked: a file or a parent swapped for a link since then
-            # opens another file. One that grew is refused too.
-            data = read_limited(place, info.st_size, same=info)
-        except ReadError:
-            raise StandinError("changed") from None
+    for path, data in found:
         parts.append(f"{len(data)} {path}\n".encode("ascii"))
         parts.append(data)
-    try:
-        if not _unchanged(folders):
-            raise StandinError("changed")
-    except OSError:
-        raise StandinError("changed") from None
     return b"".join(parts)
 
 

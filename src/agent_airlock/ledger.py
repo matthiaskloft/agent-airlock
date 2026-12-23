@@ -334,22 +334,35 @@ def _same_binding(a: Entry, b: Entry) -> bool:
     return all(getattr(a, name) == getattr(b, name) for name in names)
 
 
-def find_preview(entries: Sequence[Entry], approval: Entry) -> Entry | None:
-    """The latest preview of the commit and shape of `approval` under its settings, image list,
-    run settings and limits, or None."""
+def _previews_of(entries: Sequence[Entry], approval: Entry) -> list[Entry]:
+    """The previews of the commit and shape of `approval` under its settings, image list, run
+    settings and limits, on any image."""
     names = ("commit", *BINDING_FIELDS)
-    for entry in reversed(entries):
-        if entry.purpose == "preview" and all(
-            getattr(entry, n) == getattr(approval, n) for n in names
-        ):
-            return entry
-    return None
+    return [
+        entry
+        for entry in entries
+        if entry.purpose == "preview"
+        and all(getattr(entry, n) == getattr(approval, n) for n in names)
+    ]
+
+
+def find_preview(entries: Sequence[Entry], approval: Entry) -> Entry | None:
+    """The latest preview that `approval` can rest on, or None."""
+    found = _previews_of(entries, approval)
+    return found[-1] if found else None
 
 
 def _unpreviewed(entry: Entry, entries: Sequence[Entry]) -> str | None:
-    """A rule for writing only, so that approvals from before previews still verify."""
+    """Rules for writing only, so that lines from before previews still verify. An approval needs
+    a preview. A start under an approval that had one needs a preview on the image it names; an
+    approval from before previews keeps its meaning."""
     if entry.purpose == "approval" and find_preview(entries, entry) is None:
         return "no_preview"
+    if entry.purpose == "run_started":
+        approval = entries[entry.approval - 1]  # `_order` has checked it
+        rests_on = _previews_of(entries[: approval.seq - 1], approval)
+        if rests_on and all(p.image != entry.image for p in _previews_of(entries, approval)):
+            return "image_not_previewed"
     return None
 
 

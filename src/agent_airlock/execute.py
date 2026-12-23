@@ -96,6 +96,10 @@ def execute(
     after every check, right before the container starts; if it raises, none starts.
 
     Raises CodeError, RunnerError and what `before_start` raises.
+
+    Written for invented data. Before `run` uses it for real data, see docs/formats.md, section
+    12.6: the code chooses the outcome, the step and the messages, and the clearing at the start
+    would delete the output of a crashed run that has no end entry yet.
     """
     with runner.run_lock():
         _clear(config, out, podman)
