@@ -603,8 +603,8 @@ def parse_request(data: bytes) -> Request: ...
 
 ## 6 Ledger
 
-One line per file that crosses, in either direction, per approval and per run. A text file of
-JSON lines.
+One line per file that crosses, in either direction, per approval, and per start and end of a
+run. A text file of JSON lines.
 
 Each line is one JSON object, serialised canonically: keys sorted, separators `,` and `:`, ASCII
 only, one line feed at the end. Fields, all required:
@@ -614,7 +614,7 @@ only, one line feed at the end. Fields, all required:
 | `seq` | running number, from 1 |
 | `time` | UTC, `YYYY-MM-DDTHH:MM:SSZ`; not earlier than the previous line's (`time_order`); equal is allowed |
 | `direction` | `in`, `out` or `internal` |
-| `purpose` | `code`, `request`, `shape`, `image`, `export`, `masked_log`, `form`, `selftest`, `approval`, `run`, `settings`; an entry with purpose `export` and decision `approved` must have a file and its hash (`export_without_hash`) |
+| `purpose` | `code`, `request`, `shape`, `image`, `export`, `masked_log`, `form`, `selftest`, `approval`, `run_started`, `run`, `run_end`, `settings`; an entry with purpose `export` and decision `approved` must have a file and its hash (`export_without_hash`) |
 | `file` | file name without folder, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, or `""` |
 | `size` | bytes, 0 to 2^53 |
 | `sha256` | 64 lower-case hex digits, or `""` when there is no file |
@@ -624,16 +624,43 @@ only, one line feed at the end. Fields, all required:
 | `by` | `[a-z0-9][a-z0-9_-]{0,39}` |
 | `prev` | SHA-256 (hex) of the bytes of the previous line including its line feed; 64 zeros in the first line |
 
-Entries with purpose `approval` or `run` have more fields, and only they have them (any other set
-of keys is `bad_keys`):
+Entries of approvals and runs have more fields, and only they have them (any other set of keys is
+`bad_keys`):
 
 | Field | On | Content |
 |---|---|---|
-| `shape` | `approval`, `run` | SHA-256 of the shape (section 9), 64 lower-case hex digits |
-| `settings` | `approval`, `run` | SHA-256 of the settings line (section 1) |
-| `images` | `approval`, `run` | SHA-256 of the image list (section 9) |
-| `run` | `approval`, `run` | SHA-256 of the run settings, all of `[run]` (section 9) |
-| `approval` | `run` | the `seq` of the approval the run claims, an integer from 1 to `seq - 1`; 0 for none |
+| `shape` | `approval`, `run_started`, `run` | SHA-256 of the shape (section 9), 64 lower-case hex digits |
+| `settings` | `approval`, `run_started`, `run` | SHA-256 of the settings line (section 1) |
+| `images` | `approval`, `run_started`, `run` | SHA-256 of the image list (section 9) |
+| `run` | `approval`, `run_started`, `run` | SHA-256 of the run settings, all of `[run]` (section 9) |
+| `limits` | `approval`, `run_started`, `run` | SHA-256 of `[limits]` (section 9) |
+| `vault` | `approval`, `run_started`, `run` | the label of the one vault the approval is for, `[a-z][a-z0-9-]{0,31}` (`bad_vault`) |
+| `approval` | `run_started`, `run` | the `seq` of the approval claimed, an integer below the line's own `seq` |
+| `start` | `run`, `run_end` | the `seq` of the `run_started` entry the line ends, an integer below the line's own `seq` (`bad_start`) |
+| `outcome` | `run_end` | why the run produced no record of an export, one of the list below (`bad_outcome`) |
+
+A run is two lines. `run_started` is written, and synced to disk, before the container starts.
+`run` (there is an export) or `run_end` (there is none) ends it. A start that no later line ends
+is an **open run**. There is at most one, because no start is accepted while one is open.
+
+The values of `outcome`. No text from the container, from a file or from an error message is ever
+written:
+
+| `outcome` | The run |
+|---|---|
+| `failed` | ended with a non-zero exit code |
+| `timed_out` | exceeded its time limit |
+| `output_refused` | left an output folder that did not pass the checks of section 7 |
+| `could_not_run` | did not start or could not be cleaned up (any `RunnerError`) |
+| `export_missing` | finished without an export |
+| `export_refused` | wrote an export that does not pass the rules |
+| `interrupted` | was stopped by the person, or the kit failed in between |
+| `closed_by_person` | was found open and closed by a person, who does not say what happened |
+
+A `run_started` or `run_end` entry names no file (`file` and `sha256` `""`, `size` 0), and its
+direction is `internal`. A `run_started` has the commit and image of the run and the decision
+`approved`: a refused start is not written. A `run_end` has no commit and no image and the decision
+`refused`: nothing is released.
 
 An entry with purpose `settings` records a change of the owner's settings (section 1.4). It has two
 more fields, and only it has them: `previous`, the SHA-256 of the file replaced (`bad_previous`), and
@@ -645,27 +672,43 @@ decision `approved`, and `commit` and `image` are empty. A ledger from before th
 is read unchanged and its lines are never rewritten; a kit from before it refuses a ledger that
 holds such an entry.
 
-Rules for the entries of approvals and runs, each with its code (`line <n>: <code>` from `verify`, `<code>` from
-`append`):
+Rules for the entries of approvals and runs, each with its code (`line <n>: <code>` from
+`verify`, `<code>` from `append`):
 
 | Code | When |
 |---|---|
-| `bad_binding` | one of `shape`, `settings`, `images`, `run` is not 64 lower-case hex digits |
+| `bad_binding` | one of `shape`, `settings`, `images`, `run`, `limits` is not 64 lower-case hex digits |
 | `bad_direction` | the direction is not `internal` |
-| `binding_without_commit` | `commit` is empty |
-| `bad_file`, `bad_image` | an approval has a file, a size other than 0 or an image (the hashes say what is approved) |
+| `binding_without_commit` | `commit` is empty (`run_end` excepted, which must have none: `bad_commit`) |
+| `bad_file`, `bad_image` | an approval, a start or an end names a file or a size other than 0; an approval or an end has an image |
 | `run_without_export` | a run has no file: it names the bytes of the export it produced |
-| `run_without_image` | a run has no image: it names the one image that ran |
-| `bad_approval` | `approval` is not an integer from 0 to `seq - 1` |
+| `run_without_image` | a start or a run has no image: it names the one image that runs |
+| `bad_decision` | a start is not `approved`, or an end is not `refused` |
+| `bad_approval` | `approval` is not an integer from 0 to `seq - 1` (from 1 for a start) |
 | `bad_approval_ref` | `approval` names a line that is not an approval |
-| `no_approval` | a run is `approved` but claims none |
-| `duplicate_approval` | an approved approval has the same commit and hashes as an earlier approval that no run has used yet, as after a retry of a write that had in fact reached the file |
-| one of `approval_refused`, `commit_differs`, `settings_differs`, `images_differs`, `run_differs`, `limits_differs`, `shape_differs`, `approval_used` | a run is `approved` but does not follow from the approval it claims (section 9, `bind_code`); the first that applies, in this order |
-| `run_decision` | a run is `refused` but follows from the approval it claims |
+| `duplicate_approval` | an approved approval has the same commit, hashes and vault label as an earlier approval that nothing has used yet, as after a retry of a write that had in fact reached the file |
+| `run_open` | a start while another run is open |
+| `approval_without_vault` | a start claims an approval that has no vault label (an entry written before labels existed) |
+| one of `approval_refused`, `vault_differs`, `commit_differs`, `settings_differs`, `images_differs`, `run_differs`, `limits_differs`, `shape_differs`, `approval_used` | a start does not follow from the approval it claims (section 9, `bind_code`); the first that applies, in this order |
+| `no_open_run` | a `run` or `run_end` names another line than the open run |
+| `start_differs` | a `run` differs from its start in the commit, image, approval, vault label, or the hash of the settings, image list, run settings or limits |
+| `shape_differs` | a `run` is `approved`, but the shape of its export is not the approved one of its start |
+| `run_decision` | a `run` is `refused`, but its shape is that of its start |
 
-A run's decision is not chosen by its writer: it is `approved` exactly when the run follows from
-the approval it claims. So a refused run never uses an approval, and a run cannot be marked
-refused to free its approval for another.
+A start **uses up** its approval, whatever follows: a run that fails, times out, crashes or is
+closed has used it. A refused start writes nothing and uses nothing up. The decision of a `run`
+is not chosen by its writer: it is `approved` exactly when the export has the approved shape.
+
+**Ledgers from before these fields.** They have approvals without `vault` and may have `run` lines
+without `vault` and `start`. Both are read unchanged, under the rules they were written under: such
+a run is `approved` exactly when it follows from the approval it claims, else `no_approval` (claims
+none), the codes of `bind_code`, or `run_decision`; only an approved one uses an approval. `append`
+writes neither form any more. An approval without a label cannot start a run
+(`approval_without_vault`), and `check` passes no export of a run without a start.
+
+**An older kit on a newer ledger** refuses the whole ledger at the first line with a new field or
+purpose (`line <n>: bad_keys`), so it neither reads nor writes it: every command that uses the
+ledger stops until the kit is updated.
 
 Module `agent_airlock.ledger`:
 
@@ -674,14 +717,16 @@ class LedgerError(Exception): ...
 
 @dataclass(frozen=True)
 class Entry: ...                       # the fields above
+def open_run(entries: Sequence[Entry]) -> Entry | None: ...  # the start that no line has ended
 
 def append(path: Path, *, direction: str, purpose: str, file: str, size: int, sha256: str,
            commit: str, image: str, decision: str, by: str, now: datetime | None = None,
            shape: str | None = None, settings: str | None = None, images: str | None = None,
            run: str | None = None, limits: str | None = None,
            approval: int | None = None, previous: str | None = None,
-           state: str | None = None) -> Entry: ...
-    # shape, settings, images, run, limits: for `approval` and `run` only; approval: `run` only;
+           state: str | None = None, vault: str | None = None, start: int | None = None,
+           outcome: str | None = None) -> Entry: ...
+    # each of the arguments that default to None is given exactly for the purposes above;
     # previous, state: `settings` only
 def open_change(entries: Sequence[Entry]) -> Entry | None: ...  # begun, not done or dropped
 def verify(path: Path) -> tuple[Entry, ...]: ...     # raises LedgerError naming the first bad line
@@ -697,14 +742,24 @@ refuses a time earlier than the last line's, and an entry that would take the fi
 `MAX_LEDGER_BYTES` (`would_exceed_limit`, nothing written), and applies the rules between lines
 (time order, and the rules for approvals and runs above) as `verify` does.
 
+One writer at a time: `append` holds an exclusive lock from before it reads the ledger until the
+line is synced, so what the rules were checked against is what the line is added to. The lock is on
+a file of its own beside the ledger, `<ledger name>.lock` (`flock`; on Windows a locked byte),
+which is created if missing, opened without following a link, and never removed. If another writer
+holds it for `LOCK_SECONDS` (10) the append is refused (`locked`); if it cannot be opened or locked
+at all, `lock_unavailable`. Nothing is written in either case. The system drops the lock when a
+process ends, also when it is killed. Readers take no lock: one that reads in the middle of a
+write can see an incomplete last line and refuses it, and works when tried again. The lock is
+advisory: it does not stop a program that writes the file without asking for it.
+
 Writing a line: `append` opens the file for appending (no symbolic link followed) and writes the
 whole line with one call. If only part of it reaches the file it raises `torn_write`; if the line
 was written but `fsync` fails it raises `written_not_synced`: the entry is then most likely in the
 file and counts, and a retry of the same approval is refused (`duplicate_approval`), so run
 `airlock ledger-verify` first. A last line without its line feed, as an interrupted write leaves,
 makes `verify` refuse with `line <n>: torn_last_line`; every later command refuses the ledger until
-a person looks at that line and removes it. Not handled yet: locking between writers (below), and
-a crash after the write that loses the line before it is on disk. A missing file is an empty ledger. The ledger is read
+a person looks at that line and removes it. Not handled yet: a crash that loses the folder entry
+of a ledger created just before. A missing file is an empty ledger. The ledger is read
 as described under "Regular files only", with a limit of `MAX_LEDGER_BYTES` (64 MiB); the read
 codes are `LedgerError` messages, and `airlock ledger-verify` reports them with exit code 2.
 
@@ -712,9 +767,9 @@ What `verify` establishes: it detects a changed, removed, inserted or reordered 
 as the lines after it were not recomputed. Whoever can write the file can rewrite the whole chain
 from the changed line on, or cut lines off the end, and the result verifies. Such a change is
 detectable only against a head stored where the writer cannot reach it; this version does not yet
-store one (`head` gives the value to store). There is no locking yet: two writers at the same time
-can interleave and break the chain. For the approval binding this means: cutting off a run entry
-frees the approval it used, and an appended approval verifies whoever wrote it (section 9).
+store one (`head` gives the value to store). For the approval binding this means: cutting off a
+start entry frees the approval it used, and an appended approval verifies whoever wrote it
+(section 9).
 
 ## 7 Runner command and run
 
@@ -1094,8 +1149,8 @@ What the checks establish, and what they do not:
 ## 9 Approval binding
 
 Module `agent_airlock.binding`. `airlock check` passes an export only if the ledger holds a run
-entry with exactly those bytes, and that entry follows from an approval no earlier run used, under
-the settings in force at the check.
+entry with exactly those bytes, that entry ends a start that followed from an approval nothing had
+used before, and the settings in force at the check are still the approved ones.
 
 **Precondition: the ledger path that `approve` and `check` use is fixed outside the agent's reach,
 and the agent cannot run `approve`.** It is not enough that the agent cannot write *the* ledger.
@@ -1104,7 +1159,7 @@ and the agent cannot run `approve`.** It is not enough that the agent cannot wri
 own folder, and `check --ledger <that file>` passes. The project's file (`--config`) may be the
 agent's: it can only stay within the owner's settings, and it is bound. The entries carry no secret and no signature. Whoever can
 write the ledger file can append an approval that verifies, rewrite the chain from any line on, or
-cut lines off the end. Cutting lines off the end also frees an approval that a run had used.
+cut lines off the end. Cutting lines off the end also frees an approval that a start had used.
 `airlock approve` does not check who runs it. Section 9.1 says how far the kit establishes the
 precondition: the ledger has a fixed place, and the launcher on Windows uses no other. Who runs
 `approve`, and where the ledger's head is stored, are not solved. Without the precondition,
@@ -1112,7 +1167,10 @@ precondition: the ledger has a fixed place, and the launcher on Windows uses no 
 
 ### What is bound
 
-An approval and a run each carry six values. The commit is the ledger's `commit` field. The five
+An approval, a start and a run each carry six values and a vault label. The label says which one
+vault the approval is for. It is a name the person types at `approve`; the kit has no list of
+vaults and does not check that one of that name exists. It has no hash and is not part of the
+binding hash. The commit is the ledger's `commit` field. The five
 hashes are SHA-256, in lower-case hex, of these byte forms. Each form is ASCII with line feeds
 only, built only from validated values, so the same input gives the same bytes on every platform:
 
@@ -1136,7 +1194,8 @@ field of `ExportRules` is missing from `settings_text`, or a field of `RunSettin
 ### Commands and functions
 
 ```python
-CODES = ("export_refused", "image_not_approved", "not_recorded", "no_approval", *ledger.BIND_CODES)
+CODES = ("export_refused", "image_not_approved", "no_open_run", "not_recorded", "no_start",
+         *ledger.BIND_CODES)
 
 class BindingError(Exception): ...                   # its message is one of CODES
 
@@ -1146,10 +1205,15 @@ def limits_bytes(runs_per_day: int) -> bytes: ...
 def binding_of(config: Config, shape_hash: str, commit: str) -> Binding: ...
 def binding_bytes(bound: Binding) -> bytes: ...
 def binding_hash(bound: Binding) -> str: ...         # SHA-256 of binding_bytes
-def approve(path: Path, config: Config, approved: Sequence[Cell], *, commit: str, by: str,
+def approve(path: Path, config: Config, approved: Sequence[Cell], *, commit: str, vault: str,
+            by: str, now: datetime | None = None) -> Entry: ...
+def start_run(path: Path, config: Config, *, commit: str, image: str, vault: str, approval: int,
+              by: str, now: datetime | None = None) -> Entry: ...
+def record_run(path: Path, config: Config, data: bytes, *, file: str, start: int, by: str,
+               now: datetime | None = None) -> Entry: ...
+def end_run(path: Path, *, start: int, outcome: str, by: str,
             now: datetime | None = None) -> Entry: ...
-def record_run(path: Path, config: Config, data: bytes, *, file: str, commit: str, image: str,
-               approval: int, by: str, now: datetime | None = None) -> Entry: ...
+def find_open_run(path: Path) -> Entry | None: ...
 def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence[Cell]) -> Entry: ...
 ```
 
@@ -1165,38 +1229,55 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
   `binding_bytes`: the line `binding`, then `shape <hash>`, `settings <hash>`, `images <hash>`,
   `run <hash>` and `limits <hash>`, each line ending in a line feed. The commit is not part of it,
   because the person types the commit.
-- `airlock approve <shape file> --binding-hash <hash> --commit <40 hex> --ledger <file> --by <name>`
+- `airlock approve <shape file> --binding-hash <hash> --commit <40 hex> --vault <label> --ledger <file>
+  --by <name>`
   checks its arguments, parses the shape file and verifies the ledger. It then shows what it is
   about to approve, derived from the shape file and the configuration as they are at that moment:
-  the same block as `shape`, then `commit <commit>`, then what changed since the last approval in
+  the same block as `shape`, then `commit <commit>`, `vault <label>`, then what changed since the last approval in
   this ledger (below). It refuses if the binding hash of what it
-  shows is not the one given. Otherwise it asks `record this approval? type yes:` and reads one
+  shows is not the one given. Otherwise it asks `record this approval for vault <label>? type yes:` and reads one
   line from standard input; only `yes` counts, anything else ends with
   `not approved: nothing was written`. So what is written is what `shape` showed for the bound
   tables (shape, `[export]`, `[image]`, `[run]`, `[limits]`), provided the person compared the
   binding hash; the project's name and `[hosts]` are not bound. It then appends an approval entry:
-  direction `internal`, purpose `approval`, decision `approved`, no file, no image, the commit, and
-  the five hashes, and prints `approval <seq>`. Exit code 2, with one line on stderr and no
-  `refused:`: a malformed hash, commit or name, or a ledger that cannot be read or written (the
+  direction `internal`, purpose `approval`, decision `approved`, no file, no image, the commit, the vault
+  label and the five hashes, and prints `approval <seq>`. Exit code 2, with one line on stderr and no
+  `refused:`: a malformed hash, commit, label or name, or a ledger that cannot be read or written (the
   messages of section 6). Exit code 1, with `refused: ...` on stdout: a shape file that is not
   valid, a binding hash that differs, no confirmation, or a ledger that does not verify or refuses
   the entry (`refused: ledger: <code>`, for example `duplicate_approval`).
   **Changes since the last approval.** `approve` marks each difference from the last approval entry:
   `- ` the value then, `+ ` the value now, one value per line and named, with the project's name,
-  `entry` and `steps`; or `none`. The commit and the shape hash are compared with the ledger entry
-  itself. The settings are compared with a readable copy that `approve` keeps when it uses the
+  `entry` and `steps`; or `none`. The commit, the shape hash and the vault label are compared with
+  the ledger entry itself. The settings are compared with a readable copy that `approve` keeps when it uses the
   fixed ledger (section 9.1). The copy is used only if each part has the hash the ledger holds for
   that approval, and if it names that approval (its number and time). It is written once the ledger has
   accepted the approval, so a refused one never replaces it; if the kit stops in between, or the copy
   cannot be written, the approval counts and the next one has no usable copy. The name has no hash, so a name altered in the copy would not be noticed. Without
   a usable copy the output says so and names the parts that differ by their hashes. It never says
   `none` for something it did not compare.
-- `record_run` is what the planned `airlock run` is to call once a run has ended. Nothing calls it
-  yet. It refuses an export that does not pass the rules (`export_refused`) and an image that is
-  not in the configuration (`image_not_approved`). Otherwise it appends a run entry: direction
-  `internal`, purpose `run`, the export's file name, size and hash, the commit, the image, the five
-  hashes of what the caller says ran, the approval claimed, and the decision that follows from them. There is no
-  command for it: a run is to be recorded by the program that ran it.
+- `start_run`, `record_run`, `end_run` and `find_open_run` are what the planned `airlock run` is
+  to call. Only the self-test calls any of them yet, on a temporary ledger, and there is no command
+  for them: a run is to be recorded by the program that runs it.
+  - `start_run`, **before** the container starts, refuses an image that is not in the configuration
+    (`image_not_approved`) and appends the `run_started` entry with the hashes of the configuration
+    it is given, the approved shape, and the image, commit, vault label and approval claimed. The
+    ledger accepts it only if it follows from that approval and no run is open (section 6).
+    **The container may be started only if `start_run` returned.** After `written_not_synced` the
+    entry counts: the approval is used and the run is open.
+  - `record_run`, when the run left an export, appends the `run` entry: the export's file name,
+    size and hash, the shape computed from the export, and everything else copied from the start.
+    The configuration must have the settings of the start (`settings_differs`), because the export
+    is read by its rules; an export that does not pass them is not recorded (`export_refused`); a
+    `start` that is not the open run is `no_open_run`. In these cases the run stays open, and the
+    caller ends it with `end_run`.
+  - `end_run`, when there is no export to record, appends the `run_end` entry with an outcome from
+    the list of section 6.
+  - **A run left open** (the kit was stopped, the machine went down) blocks every later start. A
+    person looks and closes it with `end_run(..., outcome="closed_by_person")`; `find_open_run`
+    finds it. The approval stays used. There is no command for this yet, as no command can leave a
+    run open; `airlock run` is to bring it, and it must hold the runner's run lock (section 7)
+    while it closes, so that a run that is still going is not closed.
 - `airlock check <export> --ledger <file> [--shape <file>]` reads the export, applies the rules
   (section 2) and verifies the ledger. Then it refuses with `refused: binding: <code>`, giving the
   first code that applies, in this order:
@@ -1204,13 +1285,15 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
 | Code | When |
 |---|---|
 | `not_recorded` | no run entry has the SHA-256 of the export's bytes. If several have, the latest counts |
-| `no_approval` | the run claims no approval |
-| `approval_refused` | the approval it claims was recorded as refused |
-| `commit_differs` | the run's commit is not the approved commit |
-| `settings_differs`, `images_differs`, `run_differs`, `limits_differs`, `shape_differs` | that hash of the run differs from the approval's |
-| `approval_used` | an earlier approved run claims the same approval |
+| `no_start` | the run entry has no start (written before starts existed; no command wrote runs then) |
+| `shape_differs` | the run was recorded as refused: its export does not have the approved shape |
 | `settings_differs`, `images_differs`, `run_differs`, `limits_differs`, `shape_differs` | the configuration now, or the shape of the export itself, differs from the approval's. The shape is computed from the export's bytes again, so a run entry that claims the approved shape for an export of another shape is refused |
 | `image_not_approved` | the image the run names is not in `[image] digests` now. The ledger holds only the hash of the list; equal list hashes do not show that the run's image is on the list, so `check` tests it |
+
+  That the run entry matches its start, and the start its approval (hashes, commit, vault label,
+  one use), is checked by `verify` (section 6): a ledger where it does not is refused as a whole.
+  `check` names the vault label of the run in its last line. It does not know which vault the
+  export should come from: whoever reads it has to see that an export of a rehearsal vault is one.
 
   With `--shape`, the shape file is read and parsed before anything else; one that cannot be
   read or is not valid ends with exit code 2. A refusal `shape_differs` is then followed by the
@@ -1219,12 +1302,14 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
 
 ### Single use
 
-An approval is used by the first run that follows from it. A later run that claims it is recorded
-as refused, and its export does not pass (`approval_used`). So a person approves each real run.
-Reason: an approval is a person's look at one preview. If it could be reused, any number of runs on
-the real data would go out under one look, and the differences between their exports carry
-information that no single export does. Whether an approval should instead be reusable for a
-number of runs or a time is open: the maintainer decides.
+An approval is used by the first run **started** under it, whether that run succeeds, fails, times
+out or crashes. A second start is refused (`approval_used`) and writes nothing. So a person
+approves each real run. Reason: an approval is a person's look at one preview. If it could be
+reused, any number of runs on the real data would go out under one look; the differences between
+their exports, and also which tries passed and which failed, carry information that no single
+export does. A refusal before the start entry uses nothing up. An approval for one vault label
+never starts a run with another (`vault_differs`), so a rehearsal approval does not start a run on
+the real vault.
 
 ### What the binding does not establish
 
@@ -1235,8 +1320,8 @@ number of runs or a time is open: the maintainer decides.
   accepted. Nothing checks that the commit exists, nor that it is the code that ran: `shape` shows
   no commit, and `check` compares only the commit of the run entry with that of the approval.
   Until a `run` command fetches the code by commit, the code is in practice outside the binding.
-- **That a run happened.** There is no `airlock run`, and nothing calls `record_run`; the
-  supervised run of section 7 does not write the ledger. A run entry
+- **That a run happened.** There is no `airlock run`, and only the self-test records runs; the
+  supervised run of section 7 does not write the ledger. A start or run entry
   says what ran only because whoever wrote it says so. `check` passing shows that the ledger is
   consistent, not that a run took place. In particular, nothing today binds:
   - which image digest was actually given to the runner;
@@ -1245,7 +1330,9 @@ number of runs or a time is open: the maintainer decides.
   - which folder was mounted as data;
   - the Podman command line and its flags (section 7), and the limits it was actually started
     with;
-  - that the export's bytes came from that run's output folder.
+  - that the export's bytes came from that run's output folder;
+  - that the vault mounted was the one the label names. There is no list of vaults yet: the label
+    is a word, and keeping a rehearsal away from real data is the job of the future `run`.
 - **What the images contain.** The image list names images by digest; the gate does not look
   inside them. That the image that ran has the content its digest stands for is up to the
   container engine.
@@ -1261,16 +1348,16 @@ number of runs or a time is open: the maintainer decides.
   there is no `airlock run`, so nothing counts.
 - **Who approved.** `--by` is a name, not an identity.
 - **Expiry or withdrawal.** An approval does not expire with time, and it cannot be withdrawn yet.
-- **That the record was made by a run.** `record_run` records what its caller says ran: the
-  configuration it passes is taken as the one the run was started with.
+- **That the record was made by a run.** `start_run` records what its caller says is about to run:
+  the configuration it passes is taken as the one the run is started with.
 
 ### Open items
 
 1. A signing identity of the approver's own, so that an approval shows who gave it, and a stored
    head of the ledger (section 9.1).
-2. A `run` command that fetches the code by commit, runs it, and records the run itself.
-3. Locking between writers of the ledger, and a line lost in a crash before it is on disk
-   (section 6).
+2. A `run` command that fetches the code by commit, runs it, and records the run itself; with it
+   a command that closes an open run.
+3. The vaults themselves: which labels exist and what each mounts.
 
 ### 9.1 The fixed ledger and what is kept beside it
 
@@ -1288,7 +1375,7 @@ builds the forwarded command itself from the parsed arguments. It has no `--ledg
 | Typed on Windows | Run in the runner instance |
 |---|---|
 | `airlock shape <export>` | `shape <export> --keep` |
-| `airlock approve <shape hash> --binding-hash <hash> --commit <id> --by <name>` | `approve <kept shape> ... --ledger <the fixed ledger>` |
+| `airlock approve <shape hash> --binding-hash <hash> --commit <id> --vault <label> --by <name>` | `approve <kept shape> ... --ledger <the fixed ledger>` |
 | `airlock check <export> [--shape <shape hash>]` | `check <export> --ledger <the fixed ledger> [--shape <kept shape>]` |
 | `airlock ledger-verify` | `ledger-verify <the fixed ledger>` |
 
