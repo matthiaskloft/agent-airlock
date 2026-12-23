@@ -23,12 +23,14 @@ from agent_airlock.config import Config
 pytestmark = pytest.mark.needs_podman
 __all__ = ["image_digest"]  # the fixture
 
-EXPORT = "table\\trow\\tcolumn\\tkind\\tvalue\\ntab1\\trow_a\\tn\\tn\\t120\\n"
+EXPORT = b"table\trow\tcolumn\tkind\tvalue\ntab1\trow_a\tn\tn\t120\n"
+# The same as `printf` reads it: tabs and line feeds written as escapes.
+PRINTF = EXPORT.decode("ascii").encode("unicode_escape").decode("ascii")
 GOOD = f"""\
 echo read > /out/step.txt
 grep -q invented /data/group/table.csv || exit 4
 touch /data/probe 2>/dev/null && exit 5
-printf '{EXPORT}' > /out/export.tsv
+printf '{PRINTF}' > /out/export.tsv
 """
 BAD = "echo export > /out/step.txt; echo invented failure >&2; exit 3\n"
 STALE = ("airlock-run-" + "c" * 16, "airlock-run-" + "d" * 16)
@@ -85,7 +87,9 @@ def preview(host: Host, image: str, script: str) -> execute.Executed:
     commit = host.commit(script)
     settings: Config = dataclasses.replace(
         config("true"),
-        run=dataclasses.replace(SETTINGS, entry=("sh", "analysis.sh"), code=("analysis.sh",)),
+        run=dataclasses.replace(
+            SETTINGS, entry=("sh", "analysis.sh"), code=("analysis.sh",), steps=("read", "export")
+        ),
         image_digests=(image,),
     )
     return execute.execute(
@@ -111,7 +115,7 @@ def left(host: Host) -> list[str]:
 def test_a_commit_runs_on_the_data_and_its_export_passes(image_digest: str, host: Host) -> None:
     done = preview(host, image_digest, GOOD)
     assert done.outcome == "finished", done.result.stderr
-    assert done.export == EXPORT.encode() and [c.row for c in done.cells] == ["row_a"]
+    assert done.export == EXPORT and [c.row for c in done.cells] == ["row_a"]
     assert left(host) == []
 
 
