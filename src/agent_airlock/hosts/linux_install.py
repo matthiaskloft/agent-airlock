@@ -4,7 +4,8 @@ It runs on a plain Debian-family Linux machine with systemd (`airlock provision`
 runner instance of a Windows host, called by the Windows half through `wsl.exe --exec`. Run by the
 owner, never by an agent.
 
-Like the Windows half it is a dry run by default, and it never removes or overwrites: every file
+Like the Windows half it is a dry run by default, and it never overwrites. The one thing it
+removes is a virtual environment that an unfinished run left, before a kit is recorded. Every file
 it would write must be absent or already hold exactly the bytes it would write; anything else
 refuses the whole provisioning before the first change. Files are written with `dd conv=excl`,
 which fails instead of overwriting if a file appeared after the plan was made.
@@ -130,6 +131,22 @@ def _own(target: Target, path: str, mode: str, owner: str = "root") -> list[Step
             f"set the mode of {path} to {mode}", target.root("chmod", mode, path), target.instance
         ),
     ]
+
+
+def leftover_venv(target: Target, host: Host, venv: str) -> bool:
+    """Whether an earlier run left an environment at `venv`, which no record names: venv_steps
+    removes it. Raises if something else than a folder of root's is there (a link is not
+    followed)."""
+    done = host.run(
+        list(target.root("find", venv, "-maxdepth", "0", "-type", "d", "-user", "root", "-print"))
+    )
+    if done.returncode == 1:
+        return False
+    if done.returncode == 0 and done.stdout == f"{venv}\n".encode("ascii"):
+        return True
+    raise InstallRefusedError(
+        f"{venv} is not a folder of root's (a link is not one); it is left as it is"
+    )
 
 
 def user_folder_missing(target: Target, host: Host, folder: str) -> bool:
@@ -632,6 +649,11 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
     if not kit_missing:
         plan.notes.append("the pinned kit is installed; kept")
     else:
+        if not fresh and leftover_venv(target, host, linux.VENV):
+            plan.notes.append(
+                f"{linux.VENV} is left from an unfinished run, with no kit recorded: it is removed"
+                " and built anew"
+            )
         wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
         plan.steps.append(
             Step(
@@ -780,7 +802,7 @@ def provision(
         return EXIT_REFUSED
     outcome = apply_both(target, host, settings, out, base=base)
     if outcome.code != EXIT_OK:
-        out("nothing was removed.")
+        out("nothing of an installed kit was removed.")
         out(outcome.message)
         return outcome.code
     return final_doctor(target, host, settings, out)

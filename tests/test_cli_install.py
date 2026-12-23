@@ -1163,3 +1163,18 @@ def test_doctor_does_not_say_as_pinned_of_a_half_updated_kit(
     cli.main(["--config", str(config), "doctor"])
     notes = [x for x in capsys.readouterr().out.splitlines() if x.startswith("note    kit:")]
     assert len(notes) == 1 and said in notes[0] and "as pinned" not in notes[0]
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_update_refuses_a_wheel_that_is_not_this_checkout(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform: str,
+) -> None:
+    got: list[str] = []
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    monkeypatch.setattr(cli.windows_update, "update", lambda *a, **k: got.append("w") or 0)
+    monkeypatch.setattr(cli.linux_update, "update", lambda *a, **k: got.append("l") or 0)
+    assert cli.main(["update", "--wheel", str(config.parent / WHEEL)]) == 1
+    assert "refused: the pinned" in capsys.readouterr().out and got == []

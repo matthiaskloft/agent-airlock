@@ -153,7 +153,8 @@ def error_tail(stderr: bytes) -> list[str]:
 def run_steps(
     steps: Sequence[Step], host: Host, out: Callable[[str], None], first: int = 1
 ) -> Outcome:
-    """Run the steps in order; stop at the first that fails. Never removes anything."""
+    """Run the steps in order; stop at the first that fails. Removes nothing by itself: only
+    what a step's command removes."""
     touched: list[str] = []
     for number, step in enumerate(steps, start=first):
         if step.image_check is not None:

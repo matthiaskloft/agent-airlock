@@ -604,7 +604,7 @@ def test_apply_stops_at_the_first_failing_step() -> None:
     update = (*agent_root, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update")
     first = WINDOWS_STEPS.index(update)
     assert host.changing_calls() == WINDOWS_STEPS[: first + 1]
-    assert any("nothing was removed" in line for line in lines)
+    assert any("was removed." in line for line in lines)
 
 
 def test_apply_refuses_an_image_that_changed_after_the_plan() -> None:

@@ -193,7 +193,9 @@ installed kit with a different pin is refused; `update` replaces it (section 6).
 installed kit with a file that is not root's alone (the `find` of `kit_installed`) is refused
 too, never repaired: the runner user could have changed it, and the pin covers only the wheel.
 
-Running provisioning again is safe: it writes nothing that exists. It runs `apt-get` only if a
+Running provisioning again is safe: it writes nothing that exists. The one thing it removes is
+`/opt/airlock/venv` when no kit is recorded (what a stopped run left there), and only if that is
+a folder of root's; the dry run says so. It runs `apt-get` only if a
 package of phase A is not installed, and may then upgrade the ones it names.
 
 **A machine provisioned before the runner host needed git** gets it from a newer checkout of the

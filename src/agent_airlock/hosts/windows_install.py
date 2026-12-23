@@ -9,7 +9,8 @@ output area, which all live in the runner instance.
 
 The default is a dry run: it reads the host, prints every command it would run and every file it
 would write, in order, and changes nothing. Only `apply=True` together with a typed confirmation
-naming both instances changes the host. It never removes, unregisters or overwrites anything: an
+naming both instances changes the host. It never unregisters an instance or overwrites a file (what
+the Linux half removes: hosts/linux_install.py). An
 instance that already exists is kept only if it carries this kit's marker and `doctor` finds what
 the Windows half made of it intact; otherwise the whole install is refused before the first
 change. In a kept runner instance the Linux half runs again; it changes only what is missing.
@@ -679,7 +680,7 @@ def install(
         touched += [t for t in done.touched if t not in touched]
     created = created_instances(plan, touched)
     if done.code != EXIT_OK:
-        out("nothing was removed.")
+        out("no instance and no installed kit was removed.")
         # Every instance this run keeps (no import step), whether or not a step on it ran:
         # never to be removed.
         kept = [n for n in planned if n not in created_instances(plan, planned)]

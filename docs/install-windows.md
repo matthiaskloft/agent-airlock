@@ -400,7 +400,7 @@ instance or another instance starts alone after a cold start, the table is absen
 agent instance starts: nothing for the agent user to reach in that time, since its instance is
 not running. CI tests a cold start with the agent instance first (section "What was tested").
 
-If a step fails, install stops, removes nothing and exits with code 2. What happens next
+If a step fails, install stops, removes no instance and no installed kit, and exits with code 2. What happens next
 depends on the instance:
 
 - An instance **this very run created** holds nothing yet. Install prints, for exactly those
@@ -600,7 +600,8 @@ The counter-test is not repeated in a kept agent instance (it
 cannot be once interop is off), and it does not need to be: a later Windows update of
 `whoami.exe` does not make the record stale (see the check's row above). An
 instance whose name differs only in case is refused as well (WSL ignores case). Install never
-unregisters, overwrites or removes anything.
+unregisters an instance or overwrites a file. It removes only a virtual environment that an
+unfinished run left in the runner instance before the kit was recorded.
 
 ### Getting git into an installation from before it was needed
 

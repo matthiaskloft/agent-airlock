@@ -1497,7 +1497,7 @@ compares; `owned_probe(path, mode, kind, owner)` is the `find -maxdepth 0 -type 
 
 Module `agent_airlock.hosts.plan`: `Step` (a command with optional standard input, a condition
 `unless` that must exit 1 for the step to run, a requirement on its output, or a folder to
-make), `Plan`, `print_plan`, `run_steps` (stops at the first failing step, never removes),
+make), `Plan`, `print_plan`, `run_steps` (stops at the first failing step, removes nothing by itself),
 `write_new(prefix, path)` (`dd of=<path> conv=excl status=none`), `InstallRefusedError`.
 
 Module `agent_airlock.hosts.linux`: the runner host's layout (`OUTPUT_AREA`, `LAUNCHER`,
@@ -1679,12 +1679,18 @@ is built afresh, and the agent instance is stopped again so that it starts with 
 
 **One version.** The files of the agent instance and the unit files come from the owner's
 checkout, the kit from the pinned wheel. `update` refuses unless the wheel has the checkout's
-version and, where the wheel is given, the same Python sources. So going back works only to a
+version and, where the wheel is given, the same Python sources; a dry run without `--wheel`
+compares only the version. So going back works only to a
 version that has `update` (0.1.0 or later), from its checkout.
 
 **What an older kit recorded** stays and verifies. A project file without `code` in `[run]` is
 refused until the list is added, and an approval made without it, or without a vault label, cannot
 start a run: approve the shape again.
+
+**The process check** of step 7 (`pgrep --full` on `^<old environment>/bin/`) reads command
+lines, which a process sets itself. It can miss a command of the old kit that runs under another
+command line, and it can take an unrelated process for one, which keeps the old environment. Only
+the removal of the old environment and wheel depends on it.
 
 **Not established:** a power loss inside `apt-get` (repaired as `apt` repairs itself); a command
 of the old kit that had started but not yet taken the run lock when the launcher was replaced (the

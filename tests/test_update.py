@@ -465,10 +465,25 @@ def test_a_failing_doctor_keeps_the_old_environment_and_a_rerun_removes_it() -> 
 # --- a stop at every place --------------------------------------------------------------------
 
 
-def test_a_stop_at_every_command_leaves_a_whole_kit_or_one_doctor_reports() -> None:
+_AGAIN_DATA = b"another invented wheel"
+AGAIN_BUILD = replace(
+    NEW,
+    wheel=OLD_WHEEL,
+    wheel_sha256=hashlib.sha256(_AGAIN_DATA).hexdigest(),
+    wheel_data=_AGAIN_DATA,
+)
+
+
+@pytest.mark.parametrize("new", [NEW, AGAIN_BUILD], ids=["next version", "same version"])
+def test_a_stop_at_every_command_leaves_a_whole_kit_or_one_doctor_reports(
+    new: li.Settings,
+) -> None:
+    version = linux.wheel_version(new.wheel)
+    venv = linux.venv_path(new.wheel_sha256)
     clean = installed()
     counted = Stop(LocalLinux(clean).responder, None)
-    assert update(FakeHost(responders=[counted]))[0] == 0
+    typed = f"0.0.0 {version}"
+    assert update(FakeHost(responders=[counted]), new, typed=typed)[0] == 0
     want = kit_of(clean)
     states = {"old": 0, "broken": 0, "new": 0}
     for at in range(1, counted.count + 1):
@@ -476,11 +491,11 @@ def test_a_stop_at_every_command_leaves_a_whole_kit_or_one_doctor_reports() -> N
         old = kit_of(world)
         stop = Stop(LocalLinux(world).responder, at)
         with pytest.raises(KeyboardInterrupt):
-            update(FakeHost(responders=[stop]))
+            update(FakeHost(responders=[stop]), new, typed=f"0.0.0 {version}")
         world.files.pop(linux.LAUNCHER + ".new", None)
         now = kit_of(world)
         is_old = all(now.get(p) == d for p, d in old.items()) and doctor_ok(world, OLD)
-        is_new = world.files[linux.LAUNCHER] == linux.launcher(NEW_VENV) and doctor_ok(world, NEW)
+        is_new = world.files[linux.LAUNCHER] == linux.launcher(venv) and doctor_ok(world, new)
         if is_old:
             states["old"] += 1
         elif is_new:
@@ -488,14 +503,14 @@ def test_a_stop_at_every_command_leaves_a_whole_kit_or_one_doctor_reports() -> N
         else:
             states["broken"] += 1
             # Broken for both kits, and nothing can be run through the launcher.
-            assert not doctor_ok(world, OLD) and not doctor_ok(world, NEW), at
+            assert not doctor_ok(world, OLD) and not doctor_ok(world, new), at
             assert world.files[linux.LAUNCHER] == lu.REFUSING, at
         assert recorded(world) == RECORDED, at
         # The same command again finishes, whatever it was stopped at.
         typed = f"{linux.wheel_version(linux.installed_kit(world.files[linux.KIT_PIN_PATH])[0])}"
-        code, lines = update(make(world), typed=f"{typed} 0.1.0")
+        code, lines = update(make(world), new, typed=f"{typed} {version}")
         assert code == 0, (at, lines)
-        assert doctor_ok(world, NEW), at
+        assert doctor_ok(world, new), at
         assert kit_of(world) == want, at
         assert recorded(world) == RECORDED, at
     assert all(states.values()), states
@@ -800,3 +815,19 @@ def test_a_link_in_place_of_a_folder_of_the_runner_user_stops_the_update() -> No
     world.dirs.discard(zone.CODE_DIR)
     world.links[zone.CODE_DIR] = "/etc"
     refused(world, "a link is not one")
+
+
+def test_a_link_that_appears_after_the_plan_leaves_the_old_kit_whole() -> None:
+    world = installed()
+    world.dirs.discard(zone.CODE_DIR)
+
+    def appears(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if "venv" in argv:  # the plan is made; the new environment is being built
+            world.links[zone.CODE_DIR] = "/etc"
+        return LocalLinux(world).responder(argv, stdin)
+
+    before = kit_of(world)
+    code, lines = update(FakeHost(responders=[appears]))
+    assert code == 1 and f"check {zone.CODE_DIR}" in lines[-1], lines
+    assert all(kit_of(world)[path] == data for path, data in before.items())
+    assert world.files[linux.LAUNCHER] != lu.REFUSING

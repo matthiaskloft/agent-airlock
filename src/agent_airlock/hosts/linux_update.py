@@ -384,11 +384,8 @@ def _folder(target: Target, path: str, mode: str, owner: str, title: str) -> Ste
 def _file_steps(
     target: Target, host: Host, settings: linux_install.Settings, uid: int
 ) -> list[Step]:
-    """The folders, unit files and copies of the owner's files that differ from the new kit's."""
+    """The unit files and copies of the owner's files that differ from the new kit's."""
     steps: list[Step] = []
-    for folder in linux.USER_DIRS:
-        if linux_install.user_folder_missing(target, host, folder):
-            steps += linux_install.user_folder_steps(target, folder, f"folder {folder}")
     reload = Step("reload systemd", target.root("systemctl", "daemon-reload"), target.instance)
     conf = linux.delegate_conf()
     if _cat(target, host, linux.DELEGATE_PATH) != conf:
@@ -421,6 +418,16 @@ def _file_steps(
         steps.append(_folder(target, linux.PINS_DIR, "0755", "root", "make the owner's folder"))
     for path, data, what in copies:
         steps += swap(target, path, data, "0644", what)
+    return steps
+
+
+def _folder_steps(target: Target, host: Host) -> list[Step]:
+    """Make the folders of the runner user that are missing. They run before the launcher
+    refuses: one that cannot be made leaves the installed kit whole."""
+    steps: list[Step] = []
+    for folder in linux.USER_DIRS:
+        if linux_install.user_folder_missing(target, host, folder):
+            steps += linux_install.user_folder_steps(target, folder, f"folder {folder}")
     return steps
 
 
@@ -477,7 +484,9 @@ def make_plan(
         check_ledger(target, host, state.live, uid, home)  # early: the dry run says it too
 
     if build:
+        linux_install.leftover_venv(target, host, venv)  # refused if it is not root's folder
         plan.build_steps = build_steps(target, settings, venv)
+    base.steps += _folder_steps(target, host)
     steps = _file_steps(target, host, settings, uid)
     steps += parts.agent_steps(state.unfinished)
     pin = linux.kit_pin(settings.wheel, settings.wheel_sha256)

@@ -326,6 +326,22 @@ class LinuxWorld:
             opts = self._unit_options()
             size, entries = int(opts["size"]), int(opts["nr_inodes"])
             return ok(f"{-(-size // self.page)} {self.page} {entries}\n".encode())
+        if name == "find" and cmd[2:] == (
+            "-maxdepth",
+            "0",
+            "-type",
+            "d",
+            "-user",
+            "root",
+            "-print",
+        ):
+            path = cmd[1]
+            if path in self.links:
+                return ok()
+            if path not in self.dirs and path not in self.files:
+                return fail(1)
+            mine = path in self.dirs and self.meta.get(path, ("root", 0))[0] == "root"
+            return ok(f"{path}\n".encode() if mine else b"")
         if name == "find" and cmd[1].startswith("/run/user/"):
             assert cmd[2:] == (
                 "-maxdepth",

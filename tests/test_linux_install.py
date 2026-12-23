@@ -296,7 +296,7 @@ def test_too_old_podman_stops_after_apt() -> None:
     code, lines, _ = provision(host, apply=True)
     assert code == 1 and "podman 4.3 or newer" in lines[-1]
     assert linux.DELEGATE_PATH not in world.files
-    assert any("nothing was removed" in line for line in lines)
+    assert any("was removed." in line for line in lines)
 
 
 def test_a_file_that_appears_after_the_plan_is_not_overwritten() -> None:
@@ -743,3 +743,30 @@ def test_install_again_makes_a_missing_folder_as_its_owner() -> None:
     for argv, _ in host.calls:
         if "mkdir" in argv:
             assert argv[:5] == ("sudo", "-n", "-H", "-u", USER)
+
+
+@pytest.mark.parametrize("what", ["link", "file", "another owner's folder"])
+def test_only_a_folder_of_roots_is_removed_as_a_left_environment(what: str) -> None:
+    world = LinuxWorld()
+    world.dirs.add(linux.KIT_DIR)
+    if what == "link":
+        world.links[linux.VENV] = "/usr/lib/x"
+    elif what == "file":
+        world.files[linux.VENV] = b""
+    else:
+        world.dirs.add(linux.VENV)
+        world.meta[linux.VENV] = (USER, 0o755)
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    # Another owner's is refused already as a file of the kit that is not root's alone.
+    why = "root's alone" if what == "another owner's folder" else "not a folder of root's"
+    assert code == 1 and why in lines[-1], lines
+    assert not any("rm" in argv for argv, _ in host.calls)
+
+
+def test_a_left_environment_is_named_in_the_plan() -> None:
+    world = LinuxWorld()
+    world.dirs |= {linux.KIT_DIR, linux.VENV}
+    code, lines, _ = provision(make(world))
+    assert code == 0, lines
+    assert any(a.startswith(f"checked: {linux.VENV} is left from") for a in lines)
