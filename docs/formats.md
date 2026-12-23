@@ -1119,8 +1119,8 @@ Every command inside a distribution starts with `windows.wsl_exec(name, user)`:
 `wsl.exe -d <name> -u <user> --exec /usr/bin/env PATH=<windows.FIXED_PATH>`.
 
 With `expected`, the checks of the runner host follow, each prefixed `runner_`:
-`systemd_running`, `podman_version`, `subids`, `linger`, `runtime_dir`, `cgroup_delegated`,
-`podman_rootless`, `output_area`, `kit_installed` (conditions in `docs/install-linux.md`, section 5). They are
+`systemd_running`, `podman_version`, `git_version`, `subids`, `linger`, `runtime_dir`, `cgroup_delegated`,
+`podman_rootless`, `output_area`, `kit_installed`, `install_files_owned` (conditions in `docs/install-linux.md`, section 5). They are
 `missing` without running anything if the runner distribution or its user is not `ok`.
 
 Rules: `wsl.exe` prints UTF-16 little endian, sometimes with a byte order mark and null bytes;
@@ -1377,8 +1377,9 @@ Module `agent_airlock.zone`. On the runner host (the runner instance of a Window
 machine) the ledger is `/var/lib/airlock/ledger.jsonl`, and shapes to approve are kept in
 `/var/lib/airlock/shapes/<shape hash>.shape`. Beside them lie the project files sent from Windows
 (`projects/<SHA-256>.toml`) and the settings of each approval in readable form
-(`approved/<binding hash>.json`). All these folders are the runner user's, mode `0700`; install or
-provision makes them.
+(`approved/<binding hash>.json`). Beside them is `code`, the parent of the folders a run's code is
+written to (section 11.3; `zone.CODE_DIR`). All these folders are the runner user's, mode `0700`;
+install or provision makes them.
 The first write to the ledger makes `ledger.jsonl.lock` beside it (section 6): empty, the runner
 user's, mode `0600`, and never removed. The place check below does not look at it; its folder is
 closed to others.
@@ -1421,7 +1422,7 @@ of the calling user's, closed to group and others:
 | `missing`, `unreadable` | a folder does not exist, or something cannot be examined |
 | `folder_is_not_a_plain_folder`, `folder_owner_is_not_root`, `folder_others_can_write` | a folder above |
 | `own_folder_is_not_a_plain_folder`, `own_folder_is_not_yours`, `own_folder_open_to_others` | the ledger folder or a folder in it |
-| `file_is_not_a_regular_file`, `file_is_not_yours`, `file_open_to_others` | the ledger |
+| `file_is_not_a_regular_file`, `file_is_not_yours`, `file_open_to_others` | the ledger, or the lock file of the code folders (`code/.lock`) |
 
 The check sees the state now. It does not show that nobody wrote while the place was open. A
 ledger given by another path is not checked: it is the caller's own affair.
@@ -1443,7 +1444,7 @@ answered `yes`. Not that it was the owner. In particular, on Windows:
   refuse an approval the owner did not sign, is not built.
 
 ```python
-LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str; PROJECTS_DIR: str; APPROVED_DIR: str
+LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str; PROJECTS_DIR: str; APPROVED_DIR: str; CODE_DIR: str
 REASONS: dict[str, str]                       # code -> reason
 class ZoneError(Exception): ...               # the message is one of the codes
 def shape_path(digest: str) -> str: ...       # and project_path, approved_path
@@ -1453,6 +1454,7 @@ def is_ledger(path: Path) -> bool: ...
 def check_ledger(path: Path) -> None: ...     # only if `path` is the fixed ledger
 def keep(path: str, data: bytes) -> None: ...  # one of those paths; written whole, mode 0600
 def check_kept(path: Path) -> None: ...        # before a kept project file is read
+def check_code_dir(*, ...) -> None: ...        # CODE_DIR and its lock file; raises ZoneError
 ```
 
 ## 10 Install, provision and self-test
@@ -1705,7 +1707,8 @@ In this order; the first failure ends it and nothing of the folder remains.
 
 **Cleaning up.** Each call has its own folder `airlock-code-<16 hex>` under the parent folder the
 caller gives, which must exist, be a plain folder and, on POSIX, be the caller's and not writable
-by group or others. The call holds a lock on a file in it. The folder is removed when the call
+by group or others. On the runner host that parent is `zone.CODE_DIR`
+(`/var/lib/airlock/code`), which `install` and `provision` make. The call holds a lock on a file in it. The folder is removed when the call
 ends, also after an error. A folder with that name whose lock nobody holds is a leftover of an
 interrupted call; every call removes such folders first (`remove_leftovers`). No symbolic link
 and, on Windows, no junction or other reparse point is entered or changed: one inside a folder is
@@ -1714,7 +1717,11 @@ a call ends, the folder stays as a leftover and the call raises `busy`; after an
 call, that error stays the one raised.
 
 The check of the parent looks at that folder only, not at the folders above it. `run` and
-`preview` must check the whole place as section 9.1 does (`agent_airlock.zone`).
+`preview` must check the whole place as section 9.1 does (`zone.check_code_dir()`, which raises
+`ZoneError`).
+
+`install` and `provision` give the runner host git (a Debian package) and refuse a version older
+than 2.32; `doctor` reports it as `git_version`.
 
 ```python
 def pack(repository: Path, commit: str) -> bytes: ...               # raises CodeError
@@ -1723,6 +1730,7 @@ def code_folder(data: bytes, commit: str, listed: Sequence[str], parent: Path)
     -> ContextManager[Path]: ...                                    # the folder to mount
 def remove_leftovers(parent: Path) -> int: ...                      # how many were removed
 def listed_problem(listed: Sequence[str]) -> str | None: ...        # for [run] code
+def git_new_enough(stdout: bytes) -> bool: ...                      # 2.32 or newer
 
 class CodeError(Exception):      # its message is a code of REASONS
     entry: int | None            # which entry of `listed`, counted from 1, or None
@@ -1742,5 +1750,5 @@ A refusal names a code and at most the position of a `[run] code` entry, never a
   read a file (`include.path`, `core.excludesFile` and the like) are not blocked, and on Windows
   a path to a network share makes Windows contact it. A repository owned by another account is
   refused by git itself (`git_failed`), also where the owner's own settings allow it.
-- **Git on the runner host.** `install` and `provision` do not install git yet (section 10).
-  Without it, `code_folder` refuses (`git_not_found`).
+- **A stream from Windows on the real host.** The self-test (`runner_code_of_commit`) packs an
+  invented commit on the runner host itself; nothing yet sends a stream into the instance.

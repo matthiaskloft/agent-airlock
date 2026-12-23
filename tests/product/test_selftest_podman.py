@@ -85,6 +85,18 @@ def test_selftest_container_and_gate_checks_pass(image_digest: str) -> None:
     assert [r for r in gate if r.status != selftest.OK] == []
 
 
+def test_selftest_code_of_a_commit_arrives(
+    image_digest: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real git, the kit's code folder and the runner's container command. The fixed folder and
+    its place check exist only on a provisioned host (CI's `runner host` job runs those)."""
+    monkeypatch.setattr(selftest.zone, "check_code_dir", lambda: None)
+    parent = tmp_path / "code"
+    parent.mkdir(mode=0o700)
+    result = selftest.code_check(config(image_digest), RealHost(), image_digest, parent=str(parent))
+    assert result.status == selftest.OK, result
+
+
 def test_selftest_network_check_fails_with_network(image_digest: str) -> None:
     """The network check must fail for a container that has a network: proof it can fail."""
     done = subprocess.run(

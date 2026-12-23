@@ -193,6 +193,7 @@ NAMES = {
         *windows_selftest.AGENT_NAMES,
         "runner_host",
         *selftest.RUNNER_NAMES,
+        selftest.CODE_NAME,
         *selftest.CONTAINER_NAMES,
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,
@@ -204,6 +205,7 @@ NAMES = {
     "linux-selftest": (
         "runner_host",
         *selftest.RUNNER_NAMES,
+        selftest.CODE_NAME,
         *selftest.CONTAINER_NAMES,
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,

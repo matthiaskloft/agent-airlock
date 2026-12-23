@@ -65,6 +65,7 @@ SHARE_CHECKS = ("runner_no_shared_mounts",)
 LINUX_CHECK_NAMES: tuple[str, ...] = (
     "systemd_running",
     "podman_version",
+    "git_version",
     "subids",
     "linger",
     "runtime_dir",
