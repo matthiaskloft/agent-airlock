@@ -29,7 +29,7 @@ class ReadError(Exception):
 READ_CODES = ("absent", "unreadable", "not_regular", "too_large")
 
 
-def _open_regular(path: Path, limit: int) -> int:
+def _open_regular(path: Path, limit: int, same: os.stat_result | None = None) -> int:
     """Open a regular file of at most `limit` bytes as `read_limited` does; return the fd."""
     try:
         before = os.lstat(path)
@@ -53,6 +53,10 @@ def _open_regular(path: Path, limit: int) -> int:
             raise ReadError("not_regular")
         if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
             raise ReadError("unreadable")  # the path was swapped between lstat and open
+        if same is not None and (
+            (after.st_dev, after.st_ino) != (same.st_dev, same.st_ino) or after.st_nlink > 1
+        ):
+            raise ReadError("unreadable")  # not the file the caller checked
         if after.st_size > limit:
             raise ReadError("too_large")
     except OSError:
@@ -75,9 +79,10 @@ def _chunks(fd: int, limit: int) -> Iterator[bytes]:
         yield chunk
 
 
-def read_limited(path: Path, limit: int) -> bytes:
-    """The bytes of a regular file of at most `limit` bytes. Raises ReadError."""
-    fd = _open_regular(path, limit)
+def read_limited(path: Path, limit: int, same: os.stat_result | None = None) -> bytes:
+    """The bytes of a regular file of at most `limit` bytes. With `same`, an earlier `lstat`,
+    the file opened must be that one and have one hard link. Raises ReadError."""
+    fd = _open_regular(path, limit, same)
     try:
         data = b"".join(_chunks(fd, limit))
     except OSError:

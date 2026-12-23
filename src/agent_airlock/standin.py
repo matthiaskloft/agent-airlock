@@ -29,6 +29,7 @@ MAX_STREAM_BYTES = len(HEADER) + MAX_BYTES + MAX_FILES * _LINE
 REASONS: dict[str, str] = {
     "not_a_folder": "the stand-in data are not a plain folder",
     "unreadable": "the stand-in folder cannot be read",
+    "changed": "the stand-in folder changed while it was read",
     "empty": "the stand-in folder holds no file",
     "link": "there is a link in the stand-in folder",
     "not_regular": "there is something in the stand-in folder that is not a file or a folder",
@@ -73,10 +74,14 @@ def _paths_problem(paths: Sequence[str]) -> str | None:
 # --- packing -------------------------------------------------------------------------------
 
 
-def _walk(top: Path) -> list[tuple[str, Path, int]]:
-    """Every file below `top` as (relative path, place, size), by path. Count and sizes are
-    refused here, from `lstat`, before anything of a file is read."""
-    found: list[tuple[str, Path, int]] = []
+_Found = tuple[str, Path, os.stat_result]
+
+
+def _walk(top: Path) -> tuple[list[_Found], list[tuple[Path, os.stat_result]]]:
+    """Every file below `top` as (relative path, place, `lstat`), by path, and every folder
+    with its `lstat`. Count and sizes are refused here, before anything of a file is read."""
+    found: list[_Found] = []
+    folders = [(top, os.lstat(top))]
     entries = 0
     total = 0
     todo: list[tuple[str, Path]] = [("", top)]
@@ -97,6 +102,7 @@ def _walk(top: Path) -> list[tuple[str, Path, int]]:
                 if len(path) > code.MAX_PATH_CHARS:
                     raise StandinError("name_not_allowed")
                 if stat.S_ISDIR(info.st_mode):
+                    folders.append((Path(item.path), info))
                     todo.append((path + "/", Path(item.path)))
                     continue
                 if not stat.S_ISREG(info.st_mode):
@@ -110,8 +116,16 @@ def _walk(top: Path) -> list[tuple[str, Path, int]]:
                     raise StandinError("too_many_files")
                 if total > MAX_BYTES:
                     raise StandinError("too_large")
-                found.append((path, Path(item.path), info.st_size))
-    return sorted(found)
+                found.append((path, Path(item.path), info))
+    return sorted(found, key=lambda f: f[0]), folders
+
+
+def _unchanged(folders: list[tuple[Path, os.stat_result]]) -> bool:
+    """Each folder is still the one that was listed, and no link."""
+    return all(
+        not code.is_link(place) and os.path.samestat(os.lstat(place), before)
+        for place, before in folders
+    )
 
 
 def pack(folder: Path) -> bytes:
@@ -119,7 +133,7 @@ def pack(folder: Path) -> bytes:
     try:
         if not folder.is_dir() or code.is_link(folder):
             raise StandinError("not_a_folder")
-        found = _walk(folder)
+        found, folders = _walk(folder)
     except OSError:
         raise StandinError("unreadable") from None
     if not found:
@@ -128,13 +142,20 @@ def pack(folder: Path) -> bytes:
     if problem is not None:
         raise StandinError(problem)
     parts = [HEADER]
-    for path, place, size in found:
+    for path, place, info in found:
         try:
-            data = read_limited(place, size)  # a file that grew since is refused
+            # Bound to what the walk checked: a file or a parent swapped for a link since then
+            # opens another file. One that grew is refused too.
+            data = read_limited(place, info.st_size, same=info)
         except ReadError:
-            raise StandinError("unreadable") from None
+            raise StandinError("changed") from None
         parts.append(f"{len(data)} {path}\n".encode("ascii"))
         parts.append(data)
+    try:
+        if not _unchanged(folders):
+            raise StandinError("changed")
+    except OSError:
+        raise StandinError("changed") from None
     return b"".join(parts)
 
 

@@ -165,3 +165,31 @@ def test_every_refusal_has_a_text() -> None:
     source = Path(standin.__file__).read_text(encoding="utf-8")
     used = set(re.findall(r'(?:StandinError\(|return )"([a-z_]+)"', source))
     assert used <= set(standin.REASONS)
+
+
+@pytest.mark.parametrize("how", ["replaced", "hard_linked", "folder_replaced"])
+def test_what_changes_after_the_walk_is_refused(
+    how: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder, other = tmp_path / "standin", tmp_path / "other"
+    (folder / "group").mkdir(parents=True)
+    (folder / "group" / "table.csv").write_bytes(b"invented")
+    other.mkdir()
+    (other / "table.csv").write_bytes(b"not this")  # the same size
+    walk = standin._walk
+
+    def then_change(top: Path) -> object:
+        walked = walk(top)
+        table = folder / "group" / "table.csv"
+        if how == "replaced":
+            os.replace(other / "table.csv", table)
+        elif how == "hard_linked":
+            os.link(table, tmp_path / "second")
+        else:
+            os.rename(folder / "group", tmp_path / "moved")
+            os.rename(other, folder / "group")
+        return walked
+
+    monkeypatch.setattr(standin, "_walk", then_change)
+    with pytest.raises(StandinError, match="changed"):
+        standin.pack(folder)

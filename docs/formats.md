@@ -1822,6 +1822,9 @@ The folder is packed on the owner's side and the stream is checked again on the 
 
 Only regular files and folders: a link (on Windows any reparse point), anything else, or a file
 with more than one hard link is refused. Count and size are checked before the bytes are read.
+Each file opened must be the one that was checked (device, file number, one hard link), and after
+the last read every folder must still be the one that was listed; otherwise the folder is refused
+(`changed`).
 Every part of a path is a plain name (section 11.3, step 5), two paths do not differ only in case,
 no file is also a folder, and a path is at most 200 characters. The receiver refuses a stream that
 is not in exactly this form. It writes the files itself into a new folder, files 0400 and folders
@@ -1860,6 +1863,9 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 
 ### 12.5 What a preview does not establish
 
+- **A stand-in folder that someone else changes while it is packed.** The checks above refuse a
+  swapped file or folder that stays swapped. A folder exchanged for a link while it is listed and
+  put back before the last check is not ruled out. Give a folder that nothing else writes to.
 - That the stand-in data are invented, or that they look like the real data.
 - That the same commit gives the same shape on the real data. A run is checked against the shape.
 - That the approver read the code.
