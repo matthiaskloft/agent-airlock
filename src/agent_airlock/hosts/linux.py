@@ -36,6 +36,9 @@ from agent_airlock.hosts.windows import (
     WRONG,
     Check,
     CommandResult,
+    folder_probe,
+    folder_refusal,
+    folders_to,
     owned_probe,
     owned_status,
     wsl_exec,
@@ -248,6 +251,21 @@ def find_loose(paths: tuple[str, ...] = KIT_PATHS) -> tuple[str, ...]:
             "-o", "(", "-type", "l", "(", "-lname", "/*", "!", "-lname", "/usr/*",
             "-o", "-lname", "*..*", ")", ")",
             ")", "-print", "-quit")  # fmt: skip
+
+
+# Every folder of the runner host that the kit writes into, and every folder above it.
+ROOT_FOLDERS = folders_to(
+    (
+        DELEGATE_PATH,
+        OUTPUT_UNIT_PATH,
+        PINS_PATH,
+        KIT_PIN_PATH,
+        LAUNCHER,
+        f"{WHEEL_DIR}/wheel",  # the wheel and, above it, the environments
+        LEDGER_DIR,  # root makes it for the runner user: only what lies above it is root's
+        OUTPUT_AREA,  # the mount point, likewise
+    )
+)
 
 
 def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:
@@ -605,7 +623,14 @@ def doctor(target: Target, run: Runner, expected: Expected) -> tuple[Check, ...]
         d.kit_installed(),
         d.install_files_owned(),
     ]
-    return tuple(Check(n, s) for n, s in zip(CHECK_NAMES, statuses, strict=True))
+    done = run(list(target.root(*folder_probe(ROOT_FOLDERS))))
+    problem = folder_refusal(done.returncode, done.stdout, target.instance)
+    checks = tuple(Check(n, s) for n, s in zip(CHECK_NAMES, statuses, strict=True))
+    if problem is None:
+        return checks
+    return tuple(
+        Check(c.name, WRONG, (problem,)) if c.name == "install_files_owned" else c for c in checks
+    )
 
 
 def caller_target(user: str, caller: str, *, is_root: bool) -> Target:

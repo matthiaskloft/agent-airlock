@@ -28,11 +28,12 @@ from wslprobe import (
 
 from agent_airlock import zone
 from agent_airlock.config import WindowsHost
-from agent_airlock.hosts import agent_room, linux
+from agent_airlock.hosts import agent_room, linux, windows
 from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import windows_install as wi
 from agent_airlock.hosts import windows_probe as wp
 from agent_airlock.hosts import windows_selftest as ws
+from agent_airlock.hosts import windows_update as wu
 from agent_airlock.hosts.plan import CLOSED, under_umask, write_new
 from agent_airlock.hosts.windows import (
     ALL_CHECK_NAMES,
@@ -369,9 +370,15 @@ def test_dry_run_prints_every_step_in_order_and_changes_nothing() -> None:
     assert asked == []
     assert host.changing_calls() == []
     runs = [line.removeprefix("  run: ") for line in lines if line.startswith("  run: ")]
+    # Right after each import, before anything is written: the folders root writes into.
+    for name, folders in ((AGENT_D, windows.AGENT_FOLDERS), (RUNNER_D, linux.ROOT_FOLDERS)):
+        inside = ("wsl.exe", "-d", name, "-u", "root", "--exec", ENV, FIXED)
+        probe = wi.display([*inside, *windows.folder_probe(folders)])
+        assert runs[runs.index(probe) - 1].startswith(f"wsl.exe --import {name} ")
+        runs.remove(probe)
     # The counter-test is an action of install, described rather than shown as commands.
     commands = [c for c in WINDOWS_STEPS[1:] if not is_counter(c)]
-    assert any(line.startswith("step 7: counter-test: start whoami.exe as alice") for line in lines)
+    assert any(line.startswith("step 8: counter-test: start whoami.exe as alice") for line in lines)
     assert any(
         line.startswith("  starts, as alice: wsl.exe -d lab-agents -u alice --exec")
         for line in lines
@@ -514,6 +521,47 @@ def test_existing_kit_instance_that_is_not_intact_is_refused() -> None:
     code, lines, _ = run_install(host, apply=True)
     assert code == 1 and "not intact" in lines[-1]
     assert host.changing_calls() == []
+
+
+@pytest.mark.parametrize(
+    ("name", "role", "user", "folder"),
+    [(AGENT_D, wi.AGENT, AGENT_U, "/usr/local/sbin"), (RUNNER_D, wi.RUNNER, RUNNER_U, "/opt")],
+)
+def test_an_existing_instance_with_a_loose_folder_is_refused_before_any_change(
+    name: str, role: str, user: str, folder: str
+) -> None:
+    world = World()
+    world.made_by_kit(name, user, role)
+    world.instances[name].dirs.add(folder)
+    world.instances[name].meta[folder] = ("root", 0o777)
+    host = make(world)
+    for apply in (False, True):
+        code, lines, _ = run_install(host, apply=apply)
+        assert code == 1 and f"{folder} in {name} is not a folder of root's" in lines[-1]
+    assert host.changing_calls() == []
+
+
+@pytest.mark.parametrize(("name", "folder"), [(AGENT_D, "/etc"), (RUNNER_D, "/usr/local/bin")])
+def test_a_new_instance_is_checked_after_its_import_and_before_any_write(
+    name: str, folder: str
+) -> None:
+    world = World()
+    original = world.new_instance
+
+    def loose(made_name: str) -> LinuxWorld:
+        made = original(made_name)
+        if made_name == name:
+            made.dirs.add(folder)
+            made.meta[folder] = ("root", 0o777)
+        return made
+
+    world.new_instance = loose  # type: ignore[method-assign]
+    host = make(world)
+    code, lines, _ = run_install(host, apply=True)
+    assert code == 1
+    assert any(f"{folder} in {name} is not a folder of root's" in line for line in lines)
+    # Nothing was done in that instance but its import.
+    assert [c for c in host.changing_calls() if "-d" in c and c[c.index("-d") + 1] == name] == []
 
 
 def test_instance_differing_only_in_case_is_refused() -> None:
@@ -855,6 +903,22 @@ def agent_results(world: World, host: FakeHost) -> dict[str, str]:
         port=40123,
     )
     return {r.name: r.status for r in results}
+
+
+def test_every_caller_of_doctor_gives_the_set_uid_listing_its_limit() -> None:
+    world = World()
+    host = make(world)
+    two = [windows.LISTING_TIMEOUT] * 2  # one per instance
+    assert run_install(host, apply=True)[0] == 0  # doctor at the end
+    assert host.listing_limits() == two
+    assert run_install(host)[0] == 0  # doctor of the instances that exist, before the plan
+    assert host.listing_limits() == two
+    agent_results(world, host)  # selftest
+    assert host.listing_limits() == two
+    wu.check_instances(HOST, host)  # update, before anything
+    assert host.listing_limits() == two
+    wu._Parts(HOST, host, SETTINGS.expected()).checks()  # update, after the change
+    assert host.listing_limits() == two
 
 
 def _with_probe(world: World, probe: ProbeInstance) -> Callable[[str], LinuxWorld]:

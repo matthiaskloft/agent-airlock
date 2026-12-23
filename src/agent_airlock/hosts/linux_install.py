@@ -44,7 +44,7 @@ from agent_airlock.hosts.plan import (
     under_umask,
     write_new,
 )
-from agent_airlock.hosts.windows import OK, WRONG, owned_probe
+from agent_airlock.hosts.windows import OK, WRONG, folder_probe, folder_refusal, owned_probe
 
 APT_TIMEOUT = 1800
 PIP_TIMEOUT = 600
@@ -342,6 +342,15 @@ def _user_state(target: Target, host: Host) -> int | None:
     raise InstallRefusedError("the user database cannot be read")
 
 
+def check_folders(target: Target, host: Host, folders: Sequence[str]) -> None:
+    """Raise unless each of these folders that exists is a folder (no link) of root's that no
+    other account may write to: root writes files into them by name."""
+    done = host.run(list(target.root(*folder_probe(folders))))
+    problem = folder_refusal(done.returncode, done.stdout, target.instance)
+    if problem is not None:
+        raise InstallRefusedError(problem)
+
+
 def base_plan(
     target: Target,
     host: Host,
@@ -364,6 +373,7 @@ def base_plan(
         delegate_missing = True
     else:
         plan.notes += preflight(target, host)
+        check_folders(target, host, linux.ROOT_FOLDERS)
         uid = _user_state(target, host)
         delegate_missing = delegate and _read_state(
             host, target, linux.DELEGATE_PATH, linux.delegate_conf()
@@ -813,6 +823,8 @@ def final_doctor(target: Target, host: Host, settings: Settings, out: Callable[[
     checks = linux.doctor(target, lambda argv: host.run(list(argv)), settings.expected())
     for check in checks:
         out(f"{check.status:<8}{check.name}")
+    for line in (line for c in checks for line in c.found):
+        out("note    " + line)
     if any(c.status != OK for c in checks):
         out("refused: doctor does not find every check ok")
         return EXIT_REFUSED

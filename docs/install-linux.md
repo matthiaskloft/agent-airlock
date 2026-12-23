@@ -285,7 +285,7 @@ issues only read commands.
 | `cgroup_delegated` | `cgroup.controllers` of `user@<uid>.service` lists `cpu`, `memory` and `pids` |
 | `podman_rootless` | `podman info` as the user, in a clean environment started in `/` (`env -i -C /` with only the search path, `HOME` from `getent passwd` and `XDG_RUNTIME_DIR`; Podman changes into the current folder, which the user may not enter), shows rootless, cgroup v2, the cgroup manager `systemd` (each container's scope is made under the user's systemd manager) and the controllers `cpu`, `memory`, `pids` |
 | `output_area` | `stat -f` shows blocks × block size above 0 and at most `output_size`, inodes above 0 and at most `output_entries`; the folder belongs to the user, mode 700, and is empty |
-| `install_files_owned` | each file and folder provisioning writes has exactly its owner and mode: the delegate drop-in folder `0755` and file `0644`, the output unit `0644`, `/opt/airlock` and its `wheels` folder `0755`, the wheel `0644`, `/etc/airlock` `0755`, the pin in it `0644`, `/etc/agent-airlock` `0755` and the pins file and the owner's settings in it `0644`, the launcher `0755` (all `root:root`), and the ledger folder `/var/lib/airlock` with its folders `shapes`, `projects`, `approved`, `code` and `data` the runner user's, `0700` |
+| `install_files_owned` | each file and folder provisioning writes has exactly its owner and mode: the delegate drop-in folder `0755` and file `0644`, the output unit `0644`, `/opt/airlock` and its `wheels` folder `0755`, the wheel `0644`, `/etc/airlock` `0755`, the pin in it `0644`, `/etc/agent-airlock` `0755` and the pins file and the owner's settings in it `0644`, the launcher `0755` (all `root:root`); every folder these lie in, up to `/`, is root's and writable by root alone ("A folder is refused", section 6); and the ledger folder `/var/lib/airlock` with its folders `shapes`, `projects`, `approved`, `code` and `data` the runner user's, `0700` |
 | `pins_owner_only` | (printed by `airlock doctor` after the checks above; the kit reads it itself, without `sudo`) `/etc/agent-airlock/pins.toml` is a regular file, root's, not writable by group or others, and so is every folder from `/` down to its own. `missing` means there is none. With `wrong`, a `note` line gives the reason. Without trusted pins `kit_installed` has nothing to compare with and is not `ok` either |
 | `owner_settings_owner_only` | (printed there too) the same for `/etc/agent-airlock/owner.toml`, which must also be valid. If it is not `ok`, `doctor` prints only this line and the reason: it does not know which host to check |
 | `owner_settings_change_finished` | (printed there too) the ledger holds no change of the owner's settings that was begun and not finished ([formats.md](formats.md#14-changing-the-owners-settings-airlock-settings)); `missing` if the installed kit cannot be asked |
@@ -369,11 +369,13 @@ its pin and add `--allow-older`. The ledger, approvals and project files stay; a
 without `code` in `[run]` needs it added, and an approval made without it or without a vault label
 cannot start a run.
 
-**A folder is refused** (`... is not a folder of root's that only root can write to`). `update`
-writes files as root and first checks `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`,
-`user@.service.d` in it, `/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`,
-`/usr/local/bin`, `/opt`, `/opt/airlock` and `/opt/airlock/wheels`: each must be a real folder,
-root's, that neither its group nor others may write to. Some systems ship one otherwise (older
+**A folder is refused** (`... is not a folder of root's that only root can write to`). `provision`
+and `update` write files as root and, before the first change and in the dry run, check `/`, `/etc`,
+`/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it, `/etc/agent-airlock`,
+`/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`, `/opt/airlock`,
+`/opt/airlock/wheels`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`: each that exists must be a real folder, root's, that neither its group nor
+others may write to. `doctor` checks the same and reports it as `install_files_owned` `wrong`, with
+a `note` line naming the folder. Some systems ship one otherwise (older
 Debian: `/usr/local` as `root:staff` with mode 2775). Find out first why it is so, since someone who
 could write there could have changed what lies below; then, for the folder the message names:
 
@@ -384,7 +386,7 @@ sudo chmod go-w <folder>
 
 A group that could install there without `sudo` no longer can. A link in place of one of these
 folders is not supported: there has to be a real folder (a disk can be mounted at that place; not
-tested). Then run `update` again. On a Windows host: [install-windows.md](install-windows.md).
+tested). Then run the command again. On a Windows host: [install-windows.md](install-windows.md).
 
 ## 7 Removal (by hand; there is no command)
 

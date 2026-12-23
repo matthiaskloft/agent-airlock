@@ -434,7 +434,7 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `*_automount_off`, `*_interop_off`, `runner_systemd_on` | the keys in `/etc/wsl.conf` say so (kept for a clear reason when one is wrong) |
 | `*_wsl_conf_exact` | `/etc/wsl.conf` is byte for byte the file install writes (above): no other section or key, `[user] default` is the instance's user, `mountFsTab = false`; a `[boot] command` only in the agent instance and only the fixed one |
 | `*_default_user` | a plain `wsl.exe -d <instance> --exec /usr/bin/id -u` (no `-u`) runs as the instance's user, not root: who a session actually is, not only what the file says |
-| `*_wsl_files_owned` | `/etc/wsl.conf` and the marker are regular files, `root:root`, mode exactly `0644`; the agent's probe record likewise when it exists |
+| `*_wsl_files_owned` | `/etc/wsl.conf` and the marker are regular files, `root:root`, mode exactly `0644`; the agent's probe record likewise when it exists. For the agent instance also: every folder the kit writes into there, up to `/`, is root's and writable by root alone ("A folder is refused") |
 | `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. For the agent user `agent_no_route_to_root` goes further |
 | `*_drives_not_mounted` | no `drvfs` mount and no `9p` mount with `aname=drvfs` in `/proc/mounts` (the old check, kept as its own line) |
 | `agent_uid_unique` | the agent user's uid is 47000, `/etc/subuid` and `/etc/subgid` hold no line for it (by name or number), and `getent passwd 47000` in the runner instance finds no one |
@@ -707,13 +707,17 @@ was. After a stop part-way (Ctrl-C, a closed window, a stopped WSL, a power cut)
 find every check ok, the new kit is in place and the old one is still on disk: fix what `doctor`
 names (`airlock clear` if the output area is not empty) and run `update --apply` again.
 
-**A folder is refused** (`... is not a folder of root's that only root can write to`). `update`
-writes files as root and first checks, in the runner instance, `/`, `/etc`, `/etc/systemd`,
-`/etc/systemd/system`, `user@.service.d` in it, `/etc/agent-airlock`, `/etc/airlock`, `/usr`,
-`/usr/local`, `/usr/local/bin`, `/opt`, `/opt/airlock` and `/opt/airlock/wheels`, and in the agent
-instance `/`, `/etc`, `/usr`, `/usr/local` and `/usr/local/sbin`: each must be a real folder,
-root's, that neither its group nor others may write to. Find out first why it is not, since someone
-who could write there could have changed what lies below. Then, in the instance the message names:
+**A folder is refused** (`... is not a folder of root's that only root can write to`). `install`
+and `update` write files as root and, before the first change and in the dry run, check, in the
+runner instance, `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it,
+`/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`,
+`/opt/airlock`, `/opt/airlock/wheels`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
+agent instance `/`, `/etc`, `/usr`, `/usr/local`, `/usr/local/sbin`, `/srv`, `/var`, `/var/lib` and
+`/var/lib/airlock-agent`: each that exists must be a real folder, root's, that neither its
+group nor others may write to. An instance that `install` creates is checked right after its import.
+`doctor` checks the same, under `runner_install_files_owned` and `agent_wsl_files_owned`. Find out
+first why it is not, since someone who could write there could have changed what lies below. Then,
+in the instance the message names:
 
 ```powershell
 wsl.exe -d <instance> -u root --exec chown root <folder>
@@ -721,7 +725,12 @@ wsl.exe -d <instance> -u root --exec chmod go-w <folder>
 ```
 
 A link in place of one of these folders is not supported: there has to be a real folder (a disk
-can be mounted at that place; not tested). Then run `update` again.
+can be mounted at that place; not tested). Then run the command again.
+
+**Refused right after the import** (`check the folders of <instance> ...`): changing the folder
+inside the instance and running `install` again does not help. The instance has no marker yet, so
+a later run does not take it, and the folder comes from the image. Remove the instances as `install`
+prints, and look at the image.
 
 **Going back** to an older kit works only to version 0.1.0 or later: check out its commit, build
 or take its wheel, put its `wheel` and `sha256` into the pins file and run the same commands with

@@ -48,6 +48,8 @@ class Step:
     # After running: the step counts as done only if this accepts its standard output.
     require: Callable[[bytes], bool] | None = None
     require_text: str = ""  # what `require` demands, for the person reading the plan
+    # With `require`: what to say instead, from the output it did not accept.
+    refusal: Callable[[bytes], str] | None = None
     shown_stdin: bool = True  # False for binary input (a wheel): only its size is printed
     # A folder of the machine running install to create instead of a command (argv is empty).
     make_folder: str | None = None
@@ -201,6 +203,12 @@ def run_steps(
             )
         if step.require is not None and not step.require(done.stdout):
             _touch(touched, step)
+            if step.refusal is not None:
+                return Outcome(
+                    EXIT_REFUSED,
+                    touched,
+                    f"refused: step {number}: {step.title}: {step.refusal(done.stdout)}",
+                )
             return Outcome(
                 EXIT_REFUSED,
                 touched,

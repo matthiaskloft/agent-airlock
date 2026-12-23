@@ -398,6 +398,8 @@ def windows_responder(
             return ok(cmd[2].encode() + b"\n")
         if cmd[0] == "id":
             return ok(b"1000\n")
+        if cmd[:3] == ("find", "/", "("):  # windows.folder_probe
+            return ok(b"")
         if cmd == ("sh", "-c", SUDO_PROBE):
             return ok(b"absent\n")
         if cmd == ("ls", "-A", "/mnt"):

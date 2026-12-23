@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from agent_airlock.hosts import agent_room
 from agent_airlock.hosts.windows import CommandResult
 
 Responder = Callable[[tuple[str, ...], bytes | None], CommandResult | None]
@@ -52,6 +53,7 @@ class FakeHost:
     hashes: dict[str, str] = field(default_factory=dict)
     files: dict[str, bytes] = field(default_factory=dict)
     calls: list[tuple[tuple[str, ...], bytes | None]] = field(default_factory=list)
+    limits: list[tuple[tuple[str, ...], int]] = field(default_factory=list)  # each call's timeout
 
     def run(
         self, argv: list[str], *, stdin: bytes | None = None, timeout: int = 60
@@ -59,6 +61,7 @@ class FakeHost:
         assert isinstance(argv, list) and all(type(a) is str for a in argv)
         key = tuple(argv)
         self.calls.append((key, stdin))
+        self.limits.append((key, timeout))
         for responder in self.responders:
             result = responder(key, stdin)
             if result is not None:
@@ -81,6 +84,16 @@ class FakeHost:
             return False
         self.paths.add(path)
         return True
+
+    def listing_limits(self) -> list[int]:
+        """The time limits of the set-uid listings made since the last call of this."""
+        found = [
+            limit
+            for argv, limit in self.limits
+            if agent_room.PRIVILEGED_SCRIPT in argv and "list" in argv
+        ]
+        self.limits.clear()
+        return found
 
     def changing_calls(self) -> list[tuple[str, ...]]:
         return [argv for argv, _ in self.calls if CHANGING & set(argv)]

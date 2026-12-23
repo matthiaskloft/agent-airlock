@@ -144,6 +144,7 @@ def test_a_folder_that_changed_before_it_was_entered(
     if what == "exchanged each time":
         assert raised is not None and "was not entered" in str(getattr(raised, "code", ""))
         assert "scanned" not in out
+        assert len(moved) == 2  # once in each of the two passes; there is no third
         return
     assert raised is None
     # "removed" leaves nothing at the path: nothing is left out, and there is no second pass.

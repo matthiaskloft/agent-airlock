@@ -203,6 +203,18 @@ def counter_test(name: str, user: str, probe: windows_probe.Probe) -> Step:
     )
 
 
+def folder_step(name: str, folders: Sequence[str]) -> Step:
+    """Right after the import, before the kit writes anything into the new instance."""
+    return Step(
+        f"check the folders of {name} that the kit writes into as root",
+        _inside(name, "root", *windows.folder_probe(folders)),
+        instance=name,
+        require=lambda out: out == b"",
+        require_text="no folder that others than root may write to",
+        refusal=lambda out: windows.folder_refusal(0, out, name) or "",
+    )
+
+
 def _instance_steps(
     name: str,
     user: str,
@@ -233,6 +245,7 @@ def _instance_steps(
             timeout=IMPORT_TIMEOUT,
             image_check=(image_file, image.sha256),
         ),
+        folder_step(name, windows.AGENT_FOLDERS if role == AGENT else linux.ROOT_FOLDERS),
         Step(
             f"create the unprivileged user {user} in {name}",
             _inside(
@@ -405,7 +418,7 @@ def _doctor(
     windows_host: WindowsHost, host: Host, expected: linux.Expected | None = None
 ) -> tuple[Check, ...]:
     def run(argv: Sequence[str]) -> CommandResult:
-        return host.run(list(argv))
+        return host.run(list(argv), timeout=windows.command_timeout(argv))
 
     return windows.doctor(windows_host, run, expected)
 
@@ -481,6 +494,12 @@ def make_plan(
                 " it is not touched. If you know it holds nothing you need,"
                 " docs/install-windows.md (removal) says how to remove it by hand"
             )
+        # Before doctor's own verdict, so that this refusal says what it is about.
+        linux_install.check_folders(
+            linux.Target(user, windows.wsl_exec(name, "root"), (), name),
+            host,
+            windows.AGENT_FOLDERS if role == AGENT else linux.ROOT_FOLDERS,
+        )
         if not _role_checks(checks, role):
             raise InstallRefusedError(
                 f"{name} was made by this kit but doctor finds it not intact; it is not touched."
@@ -696,6 +715,8 @@ def install(
     checks = _doctor(windows_host, host, settings.expected())
     for check in checks:
         out(f"{check.status:<8}{check.name}")
+    for line in (line for c in checks if c.name.endswith("files_owned") for line in c.found):
+        out("note    " + line)
     complete = tuple(c.name for c in checks) == ALL_CHECK_NAMES
     needed = [c for c in checks if c.name not in windows.SHARE_CHECKS]
     if not complete or any(c.status != windows.OK for c in needed):
