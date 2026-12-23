@@ -124,7 +124,17 @@ def test_a_failing_run_leaves_nothing(image_digest: str, host: Host) -> None:
 
 def test_containers_left_created_or_running_do_not_block(image_digest: str, host: Host) -> None:
     for name, start in zip(STALE, (["create"], ["run", "--detach"]), strict=True):
-        argv = ["podman", *start, "--name", name, "--pull=never", image_digest, "sleep", "600"]
+        argv = [
+            "podman",
+            *start,
+            "--name",
+            name,
+            "--pull=never",
+            "--network=none",
+            image_digest,
+            "sleep",
+            "600",
+        ]
         subprocess.run(argv, check=True, capture_output=True)
     (host.out / "export.tsv").write_bytes(b"left by a run that was stopped")
     assert len(left(host)) == 3

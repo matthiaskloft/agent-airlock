@@ -162,13 +162,19 @@ def check(project: Project, kit: Kit, inside: Inside, approve: Approve, image: s
         fail("a failed preview changed the ledger")
 
     print("== preview 2. containers left Created and running do not block the next preview")
-    for name, start in zip(STALE, ("create", "run --detach"), strict=True):
-        script = ON_HOST + f"podman {start} --name {name} --pull=never {image} sleep 600"
-        if inside(["/bin/sh", "-c", script])[0] != 0:
-            fail("a container could not be left behind (no counter-test)")
-    code, out = preview(project.other)
-    if code != 0 or "recorded for commit " + project.other not in out:
-        fail("the preview after leftover containers did not pass")
+    try:
+        for name, start in zip(STALE, ("create", "run --detach"), strict=True):
+            # No network, as the kit's own containers: the runner instance can set up none.
+            options = f"--name {name} --pull=never --network=none"
+            script = ON_HOST + f"podman {start} {options} {image} sleep 600"
+            if inside(["/bin/sh", "-c", script])[0] != 0:
+                fail("a container could not be left behind (no counter-test)")
+        code, out = preview(project.other)
+        if code != 0 or "recorded for commit " + project.other not in out:
+            fail("the preview after leftover containers did not pass")
+    finally:
+        # A failure here must not leave them: every later start would refuse.
+        inside(["/bin/sh", "-c", ON_HOST + "podman rm --force --ignore " + " ".join(STALE)])
     other_shape, other_bound = _last(out, "shape"), _last(out, "binding")
     nothing_left("a preview")
     code, out = preview(project.good)
