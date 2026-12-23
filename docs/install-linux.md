@@ -27,7 +27,7 @@ not find `/usr/sbin` programs such as `useradd` otherwise; observed on WSL 3.0.5
 | cgroup v2 controllers `cpu memory pids` delegated to every user's systemd manager | `/etc/systemd/system/user@.service.d/agent-airlock-delegate.conf` | root, 0644 |
 | the user's systemd manager runs without a login | `/var/lib/systemd/linger/<user>` | root |
 | the output area: a tmpfs with `size=` and `nr_inodes=` | mount unit `/etc/systemd/system/srv-airlock-out.mount`, mounted at `/srv/airlock/out` | the user, 0700 |
-| the kit, installed from the pinned wheel only | `/opt/airlock/wheels/<wheel>`, virtual environment `/opt/airlock/venv` | root, not writable by the user |
+| the kit, installed from the pinned wheel only | `/opt/airlock/wheels/<wheel>`, virtual environment `/opt/airlock/venv` (after `update`: `/opt/airlock/venv-<first 16 hex of the wheel's SHA-256>`) | root, not writable by the user |
 | the owner's settings and pins | `/etc/agent-airlock/owner.toml`, `/etc/agent-airlock/pins.toml` (on a plain Linux machine you create them; into a runner instance install copies them) | root, 0644 |
 | the launcher | `/usr/local/bin/airlock` | root, 0755 |
 | the ledger folder, and in it the shapes to approve, the project files sent from Windows and the settings of each approval, and the folders for the code of runs and the stand-in data of previews | `/var/lib/airlock`, and in it `shapes`, `projects`, `approved`, `code`, `data` | the user, 0700 |
@@ -38,8 +38,11 @@ What this means for the zones:
 - The runner user can run the kit but cannot change it, the owner's settings or the launcher.
   It can write only the output area and the ledger folder. Every file and folder provisioning
   writes gets its owner and mode explicitly (`install -d -m`, `chown`, `chmod` right after each
-  `dd`), never from the umask of the calling root process; `pip` writes the kit's venv, from
-  which write access for group and others is then taken (`chmod -R go-w`). `doctor` checks
+  `dd`), never from the umask of the calling root process. No file of the kit is writable by
+  others at any time, whatever root's umask is: each command that creates one runs under a umask
+  set for it (`dd` under `077`, `venv` and `pip` under `022`), and the venv's folder is closed to
+  everyone but root (mode 0700) while it is filled. Before the kit is recorded as installed,
+  nothing in `/opt/airlock` may be writable by others. `doctor` checks
   owner and mode of each file and folder (`install_files_owned`, below), and the real-host CI
   job proves it finds a loosened systemd drop-in (a world-writable drop-in would be root at the
   next start of the user manager).
@@ -169,13 +172,16 @@ shared range would let another user's containers and the runner's share ids.
 | 4 | `<root> install -d -m 0755 -o root -g root /opt/airlock/wheels` | the kit is not installed |
 | 5 | `<root> dd of=/opt/airlock/wheels/<wheel> conv=excl status=none` (the wheel) | the wheel is absent |
 | 6 | `<root> sha256sum --check --strict --quiet -` (the pin line on standard input) | the kit is not installed |
-| 7 | `<root> python3 -m venv /opt/airlock/venv`, only if `test -e /opt/airlock/venv` exits 1 | |
-| 8 | `<root> /opt/airlock/venv/bin/python -m pip install --no-index --no-deps --no-cache-dir /opt/airlock/wheels/<wheel>` | the kit is not installed |
+| 7 | `<root> rm -rf /opt/airlock/venv` (what a stopped run left), `install -d -m 0700 -o root -g root /opt/airlock/venv`, `python3 -I -m venv /opt/airlock/venv` | the kit is not installed |
+| 8 | `<root> /opt/airlock/venv/bin/python -I -m pip install --no-index --no-deps --no-cache-dir /opt/airlock/wheels/<wheel>`, then `chmod -R go-w /opt/airlock/venv` and `chmod 0755 /opt/airlock/venv` | the kit is not installed |
 | 9 | `<root> install -d -m 0700 -o root -g root /etc/agent-airlock` (only if `test -d` exits 1), `chown root:root` and `chmod 0700` on the folder, then for `pins.toml` and `owner.toml` in it `dd of=<file> conv=excl`, `chown root:root`, `chmod 0644`, and last `chmod 0755` on the folder (closed to others while a file is written) | the file is absent. That is the case inside the runner instance of a Windows host; on a plain Linux machine both are there, because they were read from there |
 | 10 | `<root> dd of=/usr/local/bin/airlock conv=excl`, then `<root> chmod 0755 /usr/local/bin/airlock` | the launcher is absent |
-| 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1; then the same for `shapes`, `projects`, `approved`, `code` and `data` in it | |
-| 12 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
-| 13 | `<root> chmod -R go-w /opt/airlock /etc/airlock`, last | the kit, config or launcher was just written |
+| 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1; then, **as the runner user**, `mkdir -m 0700` for `shapes`, `projects`, `approved`, `code` and `data` in it, each only if `test -d` on it exits 1. After each of the six, a `find` that follows no link must show a folder of the user's with mode 0700, or the step fails. Root creates and changes nothing inside a folder of the runner user's. A folder that is there already and does not fit is refused before the first change | |
+| 12 | `<root> find /opt/airlock ...` must print nothing (no file others can write) | the kit is not installed |
+| 13 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
+
+Each `dd` above, and `venv` and `pip`, run under a umask of their own, set by a few lines of
+Python (`python3 -I -c ... <umask> <command>`, no shell).
 
 ### Never overwritten
 
@@ -183,11 +189,13 @@ Every file is first checked at plan time. If it is absent it is written. If it h
 the bytes provisioning would write it is kept. Anything else (other content, unreadable)
 refuses the whole provisioning before the first change. `dd conv=excl` opens with `O_EXCL`,
 so a file that appeared after the plan makes its step fail (exit 2) and stay untouched. An
-installed kit with a different pin is refused; upgrading the kit is not supported yet. An
+installed kit with a different pin is refused; `update` replaces it (section 6). An
 installed kit with a file that is not root's alone (the `find` of `kit_installed`) is refused
 too, never repaired: the runner user could have changed it, and the pin covers only the wheel.
 
-Running provisioning again is safe: it writes nothing that exists. It runs `apt-get` only if a
+Running provisioning again is safe: it writes nothing that exists. The one thing it removes is
+`/opt/airlock/venv` when no kit is recorded (what a stopped run left there), and only if that is
+a folder of root's; the dry run says so. It runs `apt-get` only if a
 package of phase A is not installed, and may then upgrade the ones it names.
 
 **A machine provisioned before the runner host needed git, or before the `data` folder,** gets
@@ -197,8 +205,10 @@ file and the wheel you provisioned with (an installed kit with another pin is re
 airlock doctor` from the checkout shows `install_files_owned` as `missing` before (the folder
 `/var/lib/airlock/code` or `/var/lib/airlock/data`), and `git_version` too if the machine had
 no git; `apt-get` runs only then. The installed kit stays the one you have, so a command that
-the installed kit does not know, such as `preview`, stays unavailable. No run may be in
-progress; run `selftest` again afterwards.
+the installed kit does not know, such as `preview`, stays unavailable until `airlock update`
+has replaced it (section 6; `update` makes missing folders and installs missing packages itself,
+so it does not need this step first). No run may be in progress; run `selftest` again
+afterwards.
 
 ### Files it writes
 
@@ -279,7 +289,7 @@ issues only read commands.
 | `pins_owner_only` | (printed by `airlock doctor` after the checks above; the kit reads it itself, without `sudo`) `/etc/agent-airlock/pins.toml` is a regular file, root's, not writable by group or others, and so is every folder from `/` down to its own. `missing` means there is none. With `wrong`, a `note` line gives the reason. Without trusted pins `kit_installed` has nothing to compare with and is not `ok` either |
 | `owner_settings_owner_only` | (printed there too) the same for `/etc/agent-airlock/owner.toml`, which must also be valid. If it is not `ok`, `doctor` prints only this line and the reason: it does not know which host to check |
 | `owner_settings_change_finished` | (printed there too) the ledger holds no change of the owner's settings that was begun and not finished ([formats.md](formats.md#14-changing-the-owners-settings-airlock-settings)); `missing` if the installed kit cannot be asked |
-| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o ( ! -type l -perm /022 ) ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone; a symbolic link's own mode means nothing, so a link is checked for its owner and its target: `find` never follows links, so a link must be relative without `..` (it stays in the kit, which the same `find` checks) or absolute into `/usr` (the system's Python); any other link is reported. The full expression is `linux.find_loose()`), and the entry point the launcher runs, `/opt/airlock/venv/bin/airlock`, is there and executable (a file test; nothing of the kit is run). With the pin in place but the entry point missing, provisioning refuses (never repaired in place). The venv's contents are not compared with the wheel: a file changed by root inside the venv is not found |
+| `kit_installed` | `/etc/airlock/kit.sha256` is the pin, the launcher is exactly the one above, the wheel still has the pinned hash, and `find /opt/airlock /etc/airlock /usr/local/bin/airlock ( ! -user root -o ( ! -type l -perm /022 ) ) -print -quit` prints nothing (every file of the kit is root's and writable by root alone; a symbolic link's own mode means nothing, so a link is checked for its owner and its target: `find` never follows links, so a link must be relative without `..` (it stays in the kit, which the same `find` checks) or absolute into `/usr` (the system's Python); any other link is reported. The full expression is `linux.find_loose()`), and the entry point the launcher runs (`/opt/airlock/venv/bin/airlock`, or the one in the folder `update` made for the pinned wheel), is there and executable (a file test; nothing of the kit is run). With the pin in place but the entry point missing, provisioning refuses (never repaired in place). The venv's contents are not compared with the wheel: a file changed by root inside the venv is not found |
 
 ## 6 Self-test of the runner host
 
@@ -329,6 +339,52 @@ old and new values, asks you to type `owner.toml`, records the change in the led
 file in one step. The runner user, `output_size`, `output_entries` and the names of the pins entries
 cannot be changed this way: the installation was made from them, so they need a new one
 ([formats.md](formats.md#14-changing-the-owners-settings-airlock-settings)).
+
+### Updating the installed kit: `airlock update`
+
+This replaces the kit and keeps the ledger, kept shapes, project files, approvals, the container
+images and the output area ([formats.md](formats.md#101-updating-an-installed-kit-airlock-update)).
+Run it from a checkout of version 0.1.0 or later (`uv run airlock ...`: the installed launcher runs
+the old kit), as the person who provisioned. No run or preview may be in progress. The wheel
+must be built from that checkout.
+
+```sh
+git pull
+uv build --wheel --out-dir dist
+sha256sum dist/agent_airlock-0.1.0-py3-none-any.whl
+sudo nano /etc/agent-airlock/pins.toml    # wheel and sha256 of the entry your settings name
+uv run airlock update --wheel dist/agent_airlock-0.1.0-py3-none-any.whl
+uv run airlock update --apply --wheel dist/agent_airlock-0.1.0-py3-none-any.whl
+uv run airlock doctor
+```
+
+Then run the self-test (section 6, above). The second `update` asks you to type the installed and the new version, such as `0.0.0 0.1.0`.
+
+**If it fails.** A refusal says what to do and leaves the installed kit as it was. After a stop
+part-way, run the same `update --apply` again: it finishes; until then `doctor` shows
+`kit_installed` as `wrong` and `/usr/local/bin/airlock` refuses. If `doctor` is not all ok after
+the switch, the old environment is still in `/opt/airlock`: fix what it names and run `update
+--apply` again. To go back to an older kit (0.1.0 or later only), check out its commit, restore
+its pin and add `--allow-older`. The ledger, approvals and project files stay; a project file
+without `code` in `[run]` needs it added, and an approval made without it or without a vault label
+cannot start a run.
+
+**A folder is refused** (`... is not a folder of root's that only root can write to`). `update`
+writes files as root and first checks `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`,
+`user@.service.d` in it, `/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`,
+`/usr/local/bin`, `/opt`, `/opt/airlock` and `/opt/airlock/wheels`: each must be a real folder,
+root's, that neither its group nor others may write to. Some systems ship one otherwise (older
+Debian: `/usr/local` as `root:staff` with mode 2775). Find out first why it is so, since someone who
+could write there could have changed what lies below; then, for the folder the message names:
+
+```sh
+sudo chown root <folder>
+sudo chmod go-w <folder>
+```
+
+A group that could install there without `sudo` no longer can. A link in place of one of these
+folders is not supported: there has to be a real folder (a disk can be mounted at that place; not
+tested). Then run `update` again. On a Windows host: [install-windows.md](install-windows.md).
 
 ## 7 Removal (by hand; there is no command)
 

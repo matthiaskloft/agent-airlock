@@ -179,7 +179,18 @@ def output_unit(size: int, entries: int, uid: int | str, gid: int | str) -> byte
     ).encode("ascii")
 
 
-def launcher() -> bytes:
+def venv_path(sha256: str) -> str:
+    """The folder `update` builds the environment of the wheel with this hash in. A virtual
+    environment cannot be moved, so an update builds beside the installed one (VENV, or an
+    earlier one of these) and the launcher chooses."""
+    return f"{VENV}-{sha256[:16]}"
+
+
+def entry_of(venv: str) -> str:
+    return venv + "/bin/airlock"
+
+
+def launcher(venv: str = VENV) -> bytes:
     return (
         "#!/bin/sh\n"
         "# Written by agent-airlock install. Runs the kit in a clean\n"
@@ -191,8 +202,31 @@ def launcher() -> bytes:
         "uid=$(/usr/bin/id -u)\n"
         'home=$(/usr/bin/getent passwd "$uid" | /usr/bin/cut -d: -f6)\n'
         f'exec /usr/bin/env -i PATH={FIXED_PATH} HOME="$home" LANG=C.UTF-8 \\\n'
-        f'  XDG_RUNTIME_DIR="/run/user/$uid" {VENV}/bin/airlock "$@"\n'
+        f'  XDG_RUNTIME_DIR="/run/user/$uid" {entry_of(venv)} "$@"\n'
     ).encode("ascii")
+
+
+def live_venv(script: bytes, sha256: str) -> str | None:
+    """The environment the launcher runs, if the launcher is exactly one the kit writes for the
+    wheel with this hash: install's (VENV) or update's (venv_path). Otherwise None."""
+    return next((v for v in (VENV, venv_path(sha256)) if script == launcher(v)), None)
+
+
+_KIT_PIN = re.compile(r"([0-9a-f]{64})  " + WHEEL_DIR + r"/([^\n]{1,200})\n", re.ASCII)
+
+
+def installed_kit(data: bytes) -> tuple[str, str] | None:
+    """The wheel's file name and SHA-256 that KIT_PIN_PATH records, or None if it is not in the
+    form kit_pin writes."""
+    match = _KIT_PIN.fullmatch(data.decode("ascii", "replace"))
+    if match is None or WHEEL_NAME.fullmatch(match.group(2)) is None:
+        return None
+    return match.group(2), match.group(1)
+
+
+def wheel_version(wheel: str) -> str:
+    """The version in a wheel's file name (WHEEL_NAME)."""
+    return wheel.split("-")[1]
 
 
 KIT_PATHS = (KIT_DIR, CONFIG_DIR, LAUNCHER)  # root's alone: the runner user writes none
@@ -520,7 +554,8 @@ class _Doctor:
         if pin.stdout != kit_pin(exp.wheel, exp.wheel_sha256):
             return WRONG
         script = self._ok(self.t.root("cat", LAUNCHER))
-        if script.returncode != 0 or script.stdout != launcher():
+        venv = None if script.returncode != 0 else live_venv(script.stdout, exp.wheel_sha256)
+        if venv is None:
             return WRONG
         # The wheel on disk still has the pinned hash.
         check = self._ok(self.t.root("sha256sum", "--check", "--strict", "--quiet", KIT_PIN_PATH))
@@ -531,7 +566,7 @@ class _Doctor:
         if loose.returncode != 0 or loose.stdout != b"":
             return WRONG
         # The installed entry point the launcher runs (a file test: nothing of the kit is run).
-        entry = self._ok(self.t.root("test", "-x", KIT_ENTRY))
+        entry = self._ok(self.t.root("test", "-x", entry_of(venv)))
         return OK if entry.returncode == 0 else WRONG
 
     def install_files_owned(self) -> str:

@@ -9,7 +9,8 @@ output area, which all live in the runner instance.
 
 The default is a dry run: it reads the host, prints every command it would run and every file it
 would write, in order, and changes nothing. Only `apply=True` together with a typed confirmation
-naming both instances changes the host. It never removes, unregisters or overwrites anything: an
+naming both instances changes the host. It never unregisters an instance or overwrites a file (what
+the Linux half removes: hosts/linux_install.py). An
 instance that already exists is kept only if it carries this kit's marker and `doctor` finds what
 the Windows half made of it intact; otherwise the whole install is refused before the first
 change. In a kept runner instance the Linux half runs again; it changes only what is missing.
@@ -26,6 +27,7 @@ from agent_airlock.config import WindowsHost
 from agent_airlock.hosts import agent_room, linux, linux_install, windows, windows_probe
 from agent_airlock.hosts.command import Host, display
 from agent_airlock.hosts.plan import (
+    CLOSED,
     EXIT_OK,
     EXIT_REFUSED,
     EXIT_USAGE,
@@ -35,6 +37,8 @@ from agent_airlock.hosts.plan import (
     Step,
     print_plan,
     run_steps,
+    under_umask,
+    write_new,
 )
 from agent_airlock.hosts.windows import ALL_CHECK_NAMES, Check, CommandResult, wsl_exec
 from agent_airlock.pins import ImagePin
@@ -129,6 +133,12 @@ def _inside(name: str, user: str, *command: str) -> tuple[str, ...]:
     return (*wsl_exec(name, user), *command)
 
 
+def _write_inside(name: str, path: str) -> tuple[str, ...]:
+    """Root writes its standard input to `path` in the instance; a new file is root's alone
+    (plan.under_umask) until own_steps sets its mode."""
+    return _inside(name, "root", *under_umask((), CLOSED, "tee", path))
+
+
 def _role_checks(checks: Sequence[Check], role: str) -> bool:
     """For the agent: all its checks. For the runner: what the Windows half made of it (the
     Linux half runs again in a kept runner instance)."""
@@ -157,16 +167,7 @@ def counter_test(name: str, user: str, probe: windows_probe.Probe) -> Step:
             out("  warning: the probe's folder in /tmp could not be removed")
         verdict = found.verdict
         wrote = host.run(
-            list(
-                _inside(
-                    name,
-                    "root",
-                    "dd",
-                    f"of={windows_probe.RECORD_PATH}",
-                    "conv=excl",
-                    "status=none",
-                )
-            ),
+            list(write_new(wsl_exec(name, "root"), windows_probe.RECORD_PATH)),
             stdin=windows_probe.record(verdict, probe),
         )
         owned = wrote.returncode == 0 and all(
@@ -260,7 +261,7 @@ def _instance_steps(
     steps += [
         Step(
             f"write {CONF_PATH} in {name}",
-            _inside(name, "root", "tee", CONF_PATH),
+            _write_inside(name, CONF_PATH),
             stdin=wsl_conf(
                 user,
                 systemd=role == RUNNER,
@@ -272,7 +273,7 @@ def _instance_steps(
         *own_steps(name, CONF_PATH),
         Step(
             f"mark {name} as made by agent-airlock",
-            _inside(name, "root", "tee", MARKER_PATH),
+            _write_inside(name, MARKER_PATH),
             stdin=marker(name, role),
             writes=f"{MARKER_PATH} in {name}",
             instance=name,
@@ -375,7 +376,7 @@ def hardening_steps(name: str) -> list[Step]:
         ),
         Step(
             f"write {agent_room.NFT_PATH} in {name}: the agent user's network rules",
-            _inside(name, "root", "tee", agent_room.NFT_PATH),
+            _write_inside(name, agent_room.NFT_PATH),
             stdin=agent_room.NFT_RULES,
             writes=f"{agent_room.NFT_PATH} in {name}",
             instance=name,
@@ -383,7 +384,7 @@ def hardening_steps(name: str) -> list[Step]:
         *own_steps(name, agent_room.NFT_PATH),
         Step(
             f"write {agent_room.BOOT_PATH} in {name}: closes WSL's shared channels at every start",
-            _inside(name, "root", "tee", agent_room.BOOT_PATH),
+            _write_inside(name, agent_room.BOOT_PATH),
             stdin=agent_room.BOOT_SCRIPT,
             writes=f"{agent_room.BOOT_PATH} in {name}",
             instance=name,
@@ -391,7 +392,7 @@ def hardening_steps(name: str) -> list[Step]:
         *own_steps(name, agent_room.BOOT_PATH, "0755"),
         Step(
             f"write {agent_room.SHELL_PATH} in {name}: the agent user's shell, which waits for it",
-            _inside(name, "root", "tee", agent_room.SHELL_PATH),
+            _write_inside(name, agent_room.SHELL_PATH),
             stdin=agent_room.SHELL_SCRIPT,
             writes=f"{agent_room.SHELL_PATH} in {name}",
             instance=name,
@@ -679,7 +680,7 @@ def install(
         touched += [t for t in done.touched if t not in touched]
     created = created_instances(plan, touched)
     if done.code != EXIT_OK:
-        out("nothing was removed.")
+        out("no instance and no installed kit was removed.")
         # Every instance this run keeps (no import step), whether or not a step on it ran:
         # never to be removed.
         kept = [n for n in planned if n not in created_instances(plan, planned)]

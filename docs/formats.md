@@ -1524,7 +1524,7 @@ compares; `owned_probe(path, mode, kind, owner)` is the `find -maxdepth 0 -type 
 
 Module `agent_airlock.hosts.plan`: `Step` (a command with optional standard input, a condition
 `unless` that must exit 1 for the step to run, a requirement on its output, or a folder to
-make), `Plan`, `print_plan`, `run_steps` (stops at the first failing step, never removes),
+make), `Plan`, `print_plan`, `run_steps` (stops at the first failing step, removes nothing by itself),
 `write_new(prefix, path)` (`dd of=<path> conv=excl status=none`), `InstallRefusedError`.
 
 Module `agent_airlock.hosts.linux`: the runner host's layout (`OUTPUT_AREA`, `LAUNCHER`,
@@ -1644,6 +1644,93 @@ The launcher: `airlock` (`agent_airlock.cli:entry`) on Windows forwards the subc
 <runner> -u <runner user> --exec /usr/local/bin/airlock <subcommand> <args>`. `cli.main` itself
 never forwards. The check names and their conditions are listed in the two guides. The container
 scripts are fixed texts in `agent_airlock.selftest`; no configuration value enters them.
+
+### 10.1 Updating an installed kit: `airlock update`
+
+`install` and `provision` never overwrite, so they cannot replace a kit. `update` is a command of
+its own for that, run by the owner: on Windows from the checkout (it works in the runner instance
+and, for its boot files, the agent instance), on a Linux runner host on the machine itself
+(`hosts/linux_update.py`, `hosts/windows_update.py`). Kits from version 0.1.0 have it; it is driven
+by the new checkout, so the kit already installed needs no part in it.
+
+**What it replaces:** the virtual environment, the wheel, `/etc/airlock/kit.sha256`, the launcher,
+the two unit files, the runner instance's copy of the pins file, and in the agent instance the boot
+script, the network rules and the agent user's shell where they differ. It adds what the new kit
+needs and the host lacks: packages, set-uid clean-up as after an install, user folders, and the
+copy of the owner settings if there is none.
+
+**What it never writes:** the ledger and its lock file, kept shapes, project files, approvals, the
+runner user's Podman store and the output area. It records no ledger entry: an older kit could not
+read a new kind of line.
+
+**Trust** is that of install: the wheel must have the SHA-256 of the `[kit.<name>]` entry that the
+owner settings name, in the pins file only the administrator can write. The owner changes `wheel`
+and `sha256` of that entry by hand; a new entry name would be a change of `hosts.kit` (section 1.4),
+which needs a new installation.
+
+Before the first change, `update` refuses if a folder it writes into as root, or any folder above
+it up to `/`, is not root's or others may write to it, in the runner instance (or host) and, on
+Windows, in the agent instance. `install` and `provision` do not check the folders above their own.
+
+**Versions** are those in the wheel's file name. A lower one than the installed one, or one that
+cannot be compared, is refused without `--allow-older`: an older kit may not understand newer ledger
+entries. Two builds of one version cannot be ordered; `update` says so and goes on.
+
+**Dry run by default.** `--apply` asks to type the installed and the new version, separated by a
+space (`0.0.0 0.1.0`).
+
+**Refused, nothing of the installed kit changed:** no installed kit; the wheel does not have the
+pinned SHA-256; a lower version without `--allow-older`; a file of the installed kit that others
+may write; the runner host's owner settings differ from this machine's (finish with `airlock
+settings`); the parts made from the settings (users, `wsl.conf`, marker of each instance) are not
+intact; a run or preview is in progress (the run lock is held, or a run's container exists); the
+ledger holds a run or a change of the settings that is open; the **new** kit cannot verify the
+ledger.
+
+**Order, and what an interruption leaves:**
+
+| Step | What happens | A stop here leaves |
+|---|---|---|
+| 1 | the new environment is built beside the old one, in `/opt/airlock/venv-<first 16 hex of the wheel's SHA-256>` | the old kit, complete |
+| 2 | the new environment verifies the ledger and says whether a run or change is open; if it cannot, the new environment is removed | the old kit, complete |
+| 3 | packages, sub-ids, lingering and set-uid clean-up, only what is missing: the first changes to the host outside `/opt/airlock` | the old kit, complete |
+| 4 | the launcher is replaced by one that only refuses; then runs are looked for once more, and if there is one the old launcher is put back | broken: `kit_installed` |
+| 5 | `sync`, folders, unit files, copies, agent instance files (the instance is then stopped), wheel, `kit.sha256` | broken: `kit_installed` |
+| 6 | the new launcher replaces the refusing one, `sync` | the new kit, complete |
+| 7 | `doctor`; only if every check is ok and no run is going and no process runs from the old environment, the old environment and wheel are removed | the new kit, complete, the old one kept |
+
+Every file is replaced by writing a new file beside it, root's alone, and renaming it over the old
+one. Root writes only into folders that no other account may write. No file of the kit is writable
+by others at any time, whatever root's umask is, here as at `install` and `provision`: each command
+that creates one runs under a umask set for it, the new environment's folder is closed to everyone
+but root while it is filled, and nothing is switched or recorded if a file others can write is
+found. Running the same command
+again finishes an interrupted update: while the refusing launcher is in place the new environment
+is built afresh, and the agent instance is stopped again so that it starts with the new files.
+
+**One version.** The files of the agent instance and the unit files come from the owner's
+checkout, the kit from the pinned wheel. `update` refuses unless the wheel has the checkout's
+version and, where the wheel is given, the same Python sources; a dry run without `--wheel`
+compares only the version. So going back works only to a
+version that has `update` (0.1.0 or later), from its checkout.
+
+**What an older kit recorded** stays and verifies. A project file without `code` in `[run]` is
+refused until the list is added, and an approval made without it, or without a vault label, cannot
+start a run: approve the shape again.
+
+**The process check** of step 7 (`pgrep --full` on `^<old environment>/bin/`) reads command
+lines, which a process sets itself. It can miss a command of the old kit that runs under another
+command line, and it can take an unrelated process for one, which keeps the old environment. Only
+the removal of the old environment and wheel depends on it.
+
+**Not established:** a power loss inside `apt-get` (repaired as `apt` repairs itself); a command
+of the old kit that had started but not yet taken the run lock when the launcher was replaced (the
+old environment stays while it runs, but it goes on under the old kit);
+an update of a real host is tested only on CI's disposable machines, from two older kits
+(docs/install-windows.md, updating).
+
+`doctor` prints the installed version and whether the pin names the same wheel and hash
+(`note    kit: ...`); the check `kit_installed` is `ok` only if they match.
 
 ## 11 The code of a run
 

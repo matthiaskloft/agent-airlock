@@ -14,9 +14,18 @@ Both plant a dummy credentials file in the agent's home, `wsl --shutdown` (gated
 - one long-lived program (the lurker) that looks again and again; and
 - SAMPLERS threads that start short programs, one after another, for WINDOW seconds.
 
-Each look reads the credentials and the home first, then the marker; then, in a second look,
-the marker first, then the credentials and the shares. A first look that saw no marker was
-made before the boot script's last step; a second look that saw it was made after.
+A short program reads the shares first, then the credentials and the home, then the marker;
+then the marker, the credentials and the shares once more. A look that saw no marker was made
+before the boot script was done; one that saw it was made after.
+
+The boot script mounts the home a moment before it writes the marker, so an early look may see
+the home, but only with every share already gone. The boot script unmounts the shares, checks
+rules and mounts, stops every process of the agent user and only then mounts the home: a program
+that saw a share mounted does not live to see the home. So the shares are read first.
+
+Not noticed by the short programs: a home mounted before the agent user's processes are
+stopped, when the shares are gone already. A program that saw no home and lives to see it may
+just as well have started after that stop. Only the long-lived program shows it.
 """
 
 from __future__ import annotations
@@ -40,11 +49,11 @@ LOOK = (
     f"c=0; [ -e {HOME}/{CREDENTIALS} ] && c=1; h=$(ls -A {HOME} 2>/dev/null | wc -l);"
     f" m=0; [ -e {agent_room.READY_PATH} ] && m=1;"
 )
+MOUNTED = f"for x in {SHARES}; do mountpoint -q $x && s=$s,$x; done;"
 SAMPLE = (
-    LOOK + f" m2=0; [ -e {agent_room.READY_PATH} ] && m2=1;"
-    f" c2=0; [ -e {HOME}/{CREDENTIALS} ] && c2=1; s=;"
-    f" for x in {SHARES}; do mountpoint -q $x && s=$s,$x; done;"
-    ' echo "sample c=$c h=$h m=$m m2=$m2 c2=$c2 s=${s:-none} end"'
+    f"s=; {MOUNTED} " + LOOK + f" m2=0; [ -e {agent_room.READY_PATH} ] && m2=1;"
+    f" c2=0; [ -e {HOME}/{CREDENTIALS} ] && c2=1; t=$s; s=; {MOUNTED}"
+    ' echo "sample s=${t:-none} c=$c h=$h m=$m m2=$m2 c2=$c2 s2=${s:-none} end"'
 )
 LURKER = f'while :; do {LOOK} echo "lurker c=$c h=$h m=$m end"; sleep 0.05; done'
 
@@ -75,6 +84,11 @@ class Result:
     lurker_code: int | None = None
 
 
+def between(samples: list[Look]) -> list[Look]:
+    """The early looks that saw the home: made after its mount and before the marker."""
+    return [s for s in samples if s["m"] == "0" and (s["c"] != "0" or s["h"] != "0")]
+
+
 def judge_gated(result: Result) -> list[str]:
     """Every failure of the rules for the installed agent instance; empty if all hold."""
     bad = []
@@ -85,13 +99,13 @@ def judge_gated(result: Result) -> list[str]:
     if not late:
         bad.append("no look after the marker: the boot script never finished")
     bad += [
-        f"before the marker, the home was seen: {s.fields}"
-        for s in early
-        if s["c"] != "0" or s["h"] != "0"
+        f"the home was seen while a share was mounted: {s.fields}"
+        for s in result.samples
+        if s["s"] != "none" and (s["c"], s["h"], s["c2"]) != ("0", "0", "0")
     ]
     bad += [f"after the marker, no credentials: {s.fields}" for s in late if s["c2"] != "1"]
     bad += [
-        f"after the marker, a share still mounted: {s.fields}" for s in late if s["s"] != "none"
+        f"after the marker, a share still mounted: {s.fields}" for s in late if s["s2"] != "none"
     ]
     seen = [x for x in result.lurker if x["c"] != "0" or x["h"] != "0"]
     if not result.lurker or result.lurker[0]["m"] != "0":
@@ -176,6 +190,9 @@ def main(argv: list[str]) -> int:
     if mode == "gated":
         result = probe(instance, user, agent_room.DATA_PATH, ["--shutdown"])
         bad = judge_gated(result)
+        print(
+            f"== {len(between(result.samples))} looks fell between the home's mount and the marker"
+        )
         rules = root(instance, "nft list table inet airlock_agent >/dev/null && echo loaded")
         print(f"== after the probe, as root: rules {rules.stdout.decode().strip() or 'missing'}")
         if rules.returncode != 0:

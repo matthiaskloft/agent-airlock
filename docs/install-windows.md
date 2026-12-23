@@ -381,9 +381,11 @@ What the other ways do instead:
   in the gap, the session is ended by the boot script's last step (it stops every process of
   the agent user); after the marker it works like `airlock agent`, without the check.
 - `wsl.exe -d <agent> -u <user> --exec <program>` skips the shell. In the gap the program
-  runs with WSL's shares mounted and no rules, but finds no home, no workspace and no
-  credentials, and is stopped by the boot script's last step (CI shows both, section "What was
-  tested"). After the marker it runs like any session.
+  runs with WSL's shares mounted and no rules, but while they are mounted it finds no home, no
+  workspace and no credentials, and it is stopped before the home is mounted (CI shows this,
+  section "What was tested"). The home is mounted a moment before the marker is written, when
+  the shares are gone and the rules are loaded. After the marker a program runs like any
+  session.
 
 Where the rules live, and who can remove them: all WSL 2 instances share one network namespace,
 so the table is there for every instance (it narrows only uid 47000). **Any root in any WSL
@@ -400,7 +402,7 @@ instance or another instance starts alone after a cold start, the table is absen
 agent instance starts: nothing for the agent user to reach in that time, since its instance is
 not running. CI tests a cold start with the agent instance first (section "What was tested").
 
-If a step fails, install stops, removes nothing and exits with code 2. What happens next
+If a step fails, install stops, removes no instance and no installed kit, and exits with code 2. What happens next
 depends on the instance:
 
 - An instance **this very run created** holds nothing yet. Install prints, for exactly those
@@ -417,8 +419,8 @@ depends on the instance:
 
 Every file install writes inside an instance (`/etc/wsl.conf`, the marker, the probe record)
 is given owner and mode explicitly (`chown root:root`, `chmod 0644`) right after it is
-written; root's umask under `wsl.exe --exec` was `0022` on GitHub's machine, but nothing relies
-on it. `doctor` checks owner and mode of each (`*_wsl_files_owned`).
+written; it is made under a umask of its own, so it is never writable by others, whatever root's
+umask is. `doctor` checks owner and mode of each (`*_wsl_files_owned`).
 
 The runner instance starts systemd: the output area is a systemd mount unit, and rootless
 Podman needs the user's systemd manager for cgroup delegation. With systemd, `/etc/fstab` is read
@@ -600,13 +602,15 @@ The counter-test is not repeated in a kept agent instance (it
 cannot be once interop is off), and it does not need to be: a later Windows update of
 `whoami.exe` does not make the record stale (see the check's row above). An
 instance whose name differs only in case is refused as well (WSL ignores case). Install never
-unregisters, overwrites or removes anything.
+unregisters an instance or overwrites a file. It removes only a virtual environment that an
+unfinished run left in the runner instance before the kit was recorded.
 
 ### Getting git into an installation from before it was needed
 
 The runner instance needs git 2.32 or newer. An installed pair gets it without being set up
-anew. Update your checkout of the kit, and keep the pins file, the settings and the wheel file you
-installed with (an installed kit with another pin is refused). No image is needed. In your
+anew, and without replacing the kit (to replace it, see below; `update` gets git as well). Update
+your checkout, and keep the pins file, the settings and the wheel file you installed with (`install`
+refuses an installed kit with another pin). No image is needed. In your
 ordinary window:
 
 ```powershell
@@ -634,8 +638,103 @@ folder and, only if a package is not installed, `apt-get update` and `apt-get in
 packages (which may also upgrade the ones named). No run may be in progress. The ledger and the
 agent instance are not changed. Run `selftest` again afterwards (section 5). This does not replace
 the installed kit, so it brings nothing that needs a newer kit inside the instance: it makes the
-folders, but `preview` stays unavailable there until the kit inside is a newer one. Tested
-against the fake host only.
+folders, but `preview` stays unavailable there until `airlock update` has replaced the kit (below;
+`update` makes missing folders itself, so it does not need this step first). Tested against the
+fake host only.
+
+### Updating the installed kit: `airlock update`
+
+This replaces the kit in the runner instance and keeps the ledger, kept shapes, project files,
+approvals, the container images and the output area ([formats.md](formats.md#101-updating-an-installed-kit-airlock-update)).
+It works with a checkout of version 0.1.0 or later. Kits installed before that have no `update`
+command; the new checkout does it for them. The wheel must be built from the checkout you run it
+from.
+Do not unregister an instance to update. No run or preview may be in progress, and no agent session
+should be open in the agent instance: if its boot files changed, the instance is stopped.
+
+1. In your checkout, take the new version and build its wheel:
+
+```powershell
+git pull
+```
+
+```powershell
+uv build --wheel --out-dir C:\Airlock\dist
+```
+
+2. Take its SHA-256:
+
+```powershell
+(Get-FileHash C:\Airlock\dist\agent_airlock-0.1.0-py3-none-any.whl -Algorithm SHA256).Hash.ToLower()
+```
+
+3. In an **elevated** window, open the pins file and replace `wheel` and `sha256` of the `[kit.<name>]`
+   entry your settings name. Keep the entry's name, and keep the old values to go back to.
+
+```powershell
+notepad C:\ProgramData\agent-airlock\pins.toml
+```
+
+4. In your ordinary window, look first (nothing is changed), then apply. The second command asks you
+   to type the installed and the new version, such as `0.0.0 0.1.0`.
+
+```powershell
+uv run airlock update --wheel C:\Airlock\dist\agent_airlock-0.1.0-py3-none-any.whl
+```
+
+```powershell
+uv run airlock update --apply --wheel C:\Airlock\dist\agent_airlock-0.1.0-py3-none-any.whl
+```
+
+5. Check the installation, then run the self-test with the pinned image's ID (section 5):
+
+```powershell
+uv run airlock doctor
+```
+
+```powershell
+uv run airlock selftest --image sha256:<pinned image ID>
+```
+
+**Your records.** The ledger, approvals and project files stay. A project file from before `[run]`
+had `code` needs that list added, and an approval made without it, or without a vault label,
+cannot start a run: approve the shape again.
+
+**If it fails.** Read the last lines; a refusal says what to do and leaves the installed kit as it
+was. After a stop part-way (Ctrl-C, a closed window, a stopped WSL, a power cut), run the same
+`update --apply` command again: it finishes. Until then `doctor` shows `runner_kit_installed` as
+`wrong` and the commands in the runner instance refuse. If `update` reports that `doctor` does not
+find every check ok, the new kit is in place and the old one is still on disk: fix what `doctor`
+names (`airlock clear` if the output area is not empty) and run `update --apply` again.
+
+**A folder is refused** (`... is not a folder of root's that only root can write to`). `update`
+writes files as root and first checks, in the runner instance, `/`, `/etc`, `/etc/systemd`,
+`/etc/systemd/system`, `user@.service.d` in it, `/etc/agent-airlock`, `/etc/airlock`, `/usr`,
+`/usr/local`, `/usr/local/bin`, `/opt`, `/opt/airlock` and `/opt/airlock/wheels`, and in the agent
+instance `/`, `/etc`, `/usr`, `/usr/local` and `/usr/local/sbin`: each must be a real folder,
+root's, that neither its group nor others may write to. Find out first why it is not, since someone
+who could write there could have changed what lies below. Then, in the instance the message names:
+
+```powershell
+wsl.exe -d <instance> -u root --exec chown root <folder>
+wsl.exe -d <instance> -u root --exec chmod go-w <folder>
+```
+
+A link in place of one of these folders is not supported: there has to be a real folder (a disk
+can be mounted at that place; not tested). Then run `update` again.
+
+**Going back** to an older kit works only to version 0.1.0 or later: check out its commit, build
+or take its wheel, put its `wheel` and `sha256` into the pins file and run the same commands with
+`--allow-older`. The older kit must be able to read the ledger; `update` checks that first and
+refuses otherwise.
+
+**What is tested:** each refusal and a stop at every command of the switch, against a fake host.
+On GitHub's disposable machines CI installs the kit of an older commit, records an approval,
+updates, checks that the ledger, kept files and images stay byte for byte, and runs doctor and the
+self-test: on a Linux runner host on every change, on Windows when a change touches the WSL side.
+GitHub's Linux image leaves `/opt` and `/usr/local/bin` writable by all; CI closes them first.
+Measured at commit b9274ad: the step took 2 min 39 s on Windows (from a kit of 7a30ee4) and 16 s
+on Linux (from 43dc8b7). Not tested: an owner's machine, a power cut.
 
 ## 7 Removal (by hand; there is no command)
 
@@ -701,8 +800,8 @@ At the moment it ran, a self-test with every check `ok` shows:
 - A set-uid program does not raise the agent's session (`agent_no_new_privileges`), and
   (`doctor`) the agent instance has no set-uid or set-gid file and no file capability.
 - (From `doctor`, not the self-test.) The agent's home is behind the boot script
-  (`agent_home_gated`). That a program started in the start-up gap finds no home and does not
-  outlive the boot script is shown by CI after a cold start, not by the self-test: it needs
+  (`agent_home_gated`). That a program started in the start-up gap finds no home while WSL's
+  shares are mounted and does not outlive the boot script is shown by CI after a cold start, not by the self-test: it needs
   `wsl --shutdown`, which would stop the owner's other distributions.
 - Both instances' `wsl.conf` are exactly what install wrote, a plain session runs as the
   instance's user, the files install wrote are root's with the expected modes.
@@ -852,9 +951,11 @@ Real hosts (CI):
   argument.
   The start-up gap (`.github/gap_probe.py`, after `wsl --shutdown`): a dummy credentials file
   is planted in the agent's home; from the first moment one long-lived program and four
-  threads of short programs run as the agent user with `wsl.exe --exec` for 25 s. Each look
-  reads the home first, then the marker (so a look without the marker was made before the boot
-  script's last step), then the marker again, then the credentials and the shares. Observed:
+  threads of short programs run as the agent user with `wsl.exe --exec` for 25 s. Each short
+  program reads the shares, then the home, then the marker. The boot script mounts the home a
+  moment before it writes the marker, so a look without the marker may see the home, but it
+  fails if a share was still mounted when it began. The long-lived program must never see the
+  home. Observed (with an earlier order of reads, which counted any early sight of the home):
   303 looks, 10 before the marker, every one of them with WSL's shares still mounted and no
   home and no credentials; the long-lived program saw nothing in its 11 looks and was killed
   (`SIGKILL`) by the boot script; every look after the marker found the credentials and no

@@ -64,13 +64,29 @@ class Plan:
     manual: list[str] = field(default_factory=list)
 
 
+# The umasks root's writing commands run under, whatever the host's own is: a file or folder of
+# the kit is never writable by another account, not even before its mode is set.
+CLOSED = "077"  # one file: root's alone until its owner and mode are set
+SHARED = "022"  # many files that others must read
+
+
+# Sets the umask given first, then becomes the command that follows. No shell is involved.
+UMASK_SCRIPT = "import os,sys;os.umask(int(sys.argv[1],8));os.execvp(sys.argv[2],sys.argv[2:])"
+
+
+def under_umask(prefix: Sequence[str], umask: str, *command: str) -> tuple[str, ...]:
+    """`command` run under `umask`."""
+    return (*prefix, "python3", "-I", "-c", UMASK_SCRIPT, umask, *command)
+
+
 def write_new(prefix: Sequence[str], path: str) -> tuple[str, ...]:
     """A command that writes its standard input to a file that must not exist yet.
 
     `dd conv=excl` opens the file with O_EXCL: if anything appeared at the path since the plan
-    was made, the step fails and nothing is overwritten. No shell is involved.
+    was made, the step fails and nothing is overwritten. The file is made root's alone
+    (under_umask); the caller sets its owner and mode.
     """
-    return (*prefix, "dd", f"of={path}", "conv=excl", "status=none")
+    return under_umask(prefix, CLOSED, "dd", f"of={path}", "conv=excl", "status=none")
 
 
 def print_steps(steps: Sequence[Step], out: Callable[[str], None], first: int = 1) -> None:
@@ -137,7 +153,8 @@ def error_tail(stderr: bytes) -> list[str]:
 def run_steps(
     steps: Sequence[Step], host: Host, out: Callable[[str], None], first: int = 1
 ) -> Outcome:
-    """Run the steps in order; stop at the first that fails. Never removes anything."""
+    """Run the steps in order; stop at the first that fails. Removes nothing by itself: only
+    what a step's command removes."""
     touched: list[str] = []
     for number, step in enumerate(steps, start=first):
         if step.image_check is not None:

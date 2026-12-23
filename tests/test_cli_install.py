@@ -15,6 +15,9 @@ from wslprobe import ENVIRON, PROBE_DATA, PROBE_SRC, windows_side
 from agent_airlock import cli, owner, pins
 from agent_airlock import selftest as st
 from agent_airlock.hosts import linux, windows
+from agent_airlock.hosts import linux_update as lu
+from agent_airlock.hosts.command import display
+from agent_airlock.hosts.plan import write_new
 
 pytestmark = pytest.mark.usefixtures("approvals_without_preview")
 
@@ -928,7 +931,8 @@ def test_pins_dry_run_shows_everything_and_changes_nothing(
     assert "compare it with the vendor's own list before you go on:" in out
     assert "https://images.example.org/SHA256SUMS" in out
     assert f"kit lab-kit: {WHEEL}" in out
-    assert "run: sudo -n dd of=/etc/agent-airlock/pins.toml conv=excl status=none" in out
+    shown = display(list(write_new(("sudo", "-n"), "/etc/agent-airlock/pins.toml")))
+    assert f"run: {shown}" in out
     assert out.splitlines()[-1].startswith("pins: dry run; nothing is changed.")
 
 
@@ -968,7 +972,7 @@ def test_pins_apply_on_linux_writes_roots_file(
         # the file has its owner and mode: no other account can open the file in between.
         (*sudo, "chown", "root:root", "/etc/agent-airlock"),
         (*sudo, "chmod", "0700", "/etc/agent-airlock"),
-        (*sudo, "dd", "of=/etc/agent-airlock/pins.toml", "conv=excl", "status=none"),
+        write_new(sudo, "/etc/agent-airlock/pins.toml"),
         (*sudo, "chown", "root:root", "/etc/agent-airlock/pins.toml"),
         (*sudo, "chmod", "0644", "/etc/agent-airlock/pins.toml"),
         (*sudo, "chmod", "0755", "/etc/agent-airlock"),
@@ -1078,3 +1082,104 @@ def test_selftest_on_windows_reports_the_pins_file(
     monkeypatch.setattr(cli, "_forward", lambda *a: 0)
     assert cli.main(["--config", str(config), "selftest", "--image", IMAGE_ID]) == exit_code
     assert any(x.startswith(line) for x in capsys.readouterr().out.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("recorded", "said"),
+    [
+        (linux.kit_pin(WHEEL, hashlib.sha256(WHEEL_DATA).hexdigest()), ", as pinned"),
+        (linux.kit_pin(WHEEL, "cd" * 32), "`airlock update`"),
+        (b"something else\n", "cannot be read"),
+    ],
+)
+def test_doctor_says_the_installed_version_and_whether_it_is_the_pinned_one(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recorded: bytes,
+    said: str,
+) -> None:
+    def respond(argv: tuple[str, ...], _: bytes | None) -> object:
+        return ok(recorded) if argv[-2:] == ("cat", linux.KIT_PIN_PATH) else fail(1)
+
+    host = FakeHost(responders=[respond])  # type: ignore[list-item]
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    monkeypatch.setattr(windows, "doctor", lambda *a, **k: (windows.Check("kit", "ok"),))
+    cli.main(["--config", str(config), "doctor"])
+    notes = [x for x in capsys.readouterr().out.splitlines() if x.startswith("note    kit:")]
+    assert len(notes) == 1 and said in notes[0]
+    if recorded != b"something else\n":
+        assert "installed version 0.0.0" in notes[0]
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_update_takes_the_pinned_kit_to_the_host_of_this_platform(
+    config: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    got: list[tuple[str, bool, bool]] = []
+
+    def windows_side_update(*args: object, apply: bool, allow_older: bool) -> int:
+        got.append(("windows", apply, allow_older))
+        return 0
+
+    def linux_update_of(*args: object, apply: bool, allow_older: bool) -> int:
+        got.append(("linux", apply, allow_older))
+        return 0
+
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    monkeypatch.setattr(cli, "_is_root", lambda: False)
+    monkeypatch.setattr(cli, "RealHost", lambda: FakeHost())
+    monkeypatch.setattr(cli.windows_update, "update", windows_side_update)
+    monkeypatch.setattr(cli.linux_update, "update", linux_update_of)
+    monkeypatch.setattr(cli.linux_update, "checkout_problem", lambda *a: None)
+    wheel = str(config.parent / WHEEL)
+    assert cli.main(["update", "--wheel", wheel, "--apply", "--allow-older"]) == 0
+    assert got == [("windows" if platform == "win32" else "linux", True, True)]
+
+
+@pytest.mark.parametrize(
+    ("script", "check", "said"),
+    [
+        (lu.REFUSING, "ok", "stopped before its end"),
+        (b"#!/bin/sh\n", "wrong", "the installation of it is not ok"),
+    ],
+)
+def test_doctor_does_not_say_as_pinned_of_a_half_updated_kit(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: bytes,
+    check: str,
+    said: str,
+) -> None:
+    pin = linux.kit_pin(WHEEL, hashlib.sha256(WHEEL_DATA).hexdigest())
+
+    def respond(argv: tuple[str, ...], _: bytes | None) -> object:
+        if argv[-2:] == ("cat", linux.KIT_PIN_PATH):
+            return ok(pin)
+        return ok(script) if argv[-2:] == ("cat", linux.LAUNCHER) else fail(1)
+
+    host = FakeHost(responders=[respond])  # type: ignore[list-item]
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    found = (windows.Check("runner_kit_installed", check),)
+    monkeypatch.setattr(windows, "doctor", lambda *a, **k: found)
+    cli.main(["--config", str(config), "doctor"])
+    notes = [x for x in capsys.readouterr().out.splitlines() if x.startswith("note    kit:")]
+    assert len(notes) == 1 and said in notes[0] and "as pinned" not in notes[0]
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_update_refuses_a_wheel_that_is_not_this_checkout(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform: str,
+) -> None:
+    got: list[str] = []
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    monkeypatch.setattr(cli.windows_update, "update", lambda *a, **k: got.append("w") or 0)
+    monkeypatch.setattr(cli.linux_update, "update", lambda *a, **k: got.append("l") or 0)
+    assert cli.main(["update", "--wheel", str(config.parent / WHEEL)]) == 1
+    assert "refused: the pinned" in capsys.readouterr().out and got == []

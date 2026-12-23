@@ -4,7 +4,8 @@ It runs on a plain Debian-family Linux machine with systemd (`airlock provision`
 runner instance of a Windows host, called by the Windows half through `wsl.exe --exec`. Run by the
 owner, never by an agent.
 
-Like the Windows half it is a dry run by default, and it never removes or overwrites: every file
+Like the Windows half it is a dry run by default, and it never overwrites. The one thing it
+removes is a virtual environment that an unfinished run left, before a kit is recorded. Every file
 it would write must be absent or already hold exactly the bytes it would write; anything else
 refuses the whole provisioning before the first change. Files are written with `dd conv=excl`,
 which fails instead of overwriting if a file appeared after the plan was made.
@@ -31,6 +32,7 @@ from agent_airlock.hosts.linux import Target
 from agent_airlock.hosts.plan import (
     EXIT_OK,
     EXIT_REFUSED,
+    SHARED,
     USER_TIMEOUT,
     InstallRefusedError,
     Outcome,
@@ -39,9 +41,10 @@ from agent_airlock.hosts.plan import (
     print_plan,
     print_steps,
     run_steps,
+    under_umask,
     write_new,
 )
-from agent_airlock.hosts.windows import OK, WRONG
+from agent_airlock.hosts.windows import OK, WRONG, owned_probe
 
 APT_TIMEOUT = 1800
 PIP_TIMEOUT = 600
@@ -104,8 +107,7 @@ def _read_state(host: Host, target: Target, path: str, content: bytes) -> bool:
 
 
 def _write(target: Target, title: str, path: str, content: bytes, mode: str = "0644") -> list[Step]:
-    """Write a new file, then set its owner and mode explicitly: dd creates it under root's
-    umask, which install never relies on."""
+    """Write a new file, root's alone (plan.write_new), then set its owner and mode."""
     return [
         Step(
             title,
@@ -131,6 +133,127 @@ def _own(target: Target, path: str, mode: str, owner: str = "root") -> list[Step
     ]
 
 
+def leftover_venv(target: Target, host: Host, venv: str) -> bool:
+    """Whether an earlier run left an environment at `venv`, which no record names: venv_steps
+    removes it. Raises if something else than a folder of root's is there (a link is not
+    followed)."""
+    done = host.run(
+        list(target.root("find", venv, "-maxdepth", "0", "-type", "d", "-user", "root", "-print"))
+    )
+    if done.returncode == 1:
+        return False
+    if done.returncode == 0 and done.stdout == f"{venv}\n".encode("ascii"):
+        return True
+    raise InstallRefusedError(
+        f"{venv} is not a folder of root's (a link is not one); it is left as it is"
+    )
+
+
+def user_folder_missing(target: Target, host: Host, folder: str) -> bool:
+    """Whether a folder of the runner user's is still to be made. Raises if something else is at
+    its place: a link (not followed), a file, another owner or mode."""
+    done = host.run(list(target.root(*owned_probe(folder, "0700", "d", target.user))))
+    if done.returncode == 1:
+        return True
+    if done.returncode == 0 and done.stdout == f"{folder}\n".encode("ascii"):
+        return False
+    raise InstallRefusedError(
+        f"{folder} is not a folder of {target.user}'s with mode 0700 (a link is not one); it is"
+        " left as it is"
+    )
+
+
+def user_folder_steps(target: Target, folder: str, what: str) -> list[Step]:
+    """Make a missing folder of the runner user's and check it. The ledger folder lies in a
+    folder of root's, so root makes it. The folders inside it are made by the runner user: root
+    creates and changes nothing in a folder that belongs to that user."""
+    title = f"make the {what}, owned by {target.user}"
+    if folder == linux.LEDGER_DIR:
+        make = Step(
+            title,
+            target.root(
+                "install", "-d", "-m", "0700", "-o", target.user, "-g", target.user, folder
+            ),
+            target.instance,
+            unless=target.root("test", "-d", folder),
+        )
+    else:
+        make = Step(
+            title,
+            target.as_user("mkdir", "-m", "0700", "--", folder),
+            target.instance,
+            unless=target.as_user("test", "-d", folder),
+        )
+    expected = f"{folder}\n".encode("ascii")
+    return [
+        make,
+        Step(
+            f"check {folder}",
+            target.as_user(*owned_probe(folder, "0700", "d", target.user)),
+            target.instance,
+            require=lambda out: out == expected,
+            require_text=f"a folder of {target.user}'s, mode 0700, and no link",
+        ),
+    ]
+
+
+def venv_steps(target: Target, venv: str, wheel: str, first: Sequence[Step] = ()) -> list[Step]:
+    """A virtual environment holding the kit from `wheel` alone, made anew. Its folder is closed
+    to everyone but root while root fills it and opened last; venv and pip run under a umask of
+    their own, so that nothing in it is ever writable by another account. -I: the caller's
+    folder and environment are not looked in for modules (a venv.py or pip.py there would
+    otherwise run as root). `first` runs in the new folder before anything else does."""
+    where = target.instance
+
+    def filling(*command: str) -> tuple[str, ...]:
+        return under_umask(target.root_prefix, SHARED, *command)
+
+    return [
+        Step(
+            f"remove what an earlier, unfinished run left at {venv}",
+            target.root("rm", "-rf", "--", venv),
+            where,
+        ),
+        Step(
+            "make the folder of the virtual environment, closed to everyone but root",
+            target.root("install", "-d", "-m", "0700", "-o", "root", "-g", "root", venv),
+            where,
+        ),
+        *first,
+        Step(
+            "make the kit's virtual environment",
+            filling("python3", "-I", "-m", "venv", venv),
+            where,
+        ),
+        Step(
+            "install the kit from the wheel only (no index, no other package)",
+            filling(
+                f"{venv}/bin/python", "-I", "-m", "pip", "install",
+                "--no-index", "--no-deps", "--no-cache-dir", wheel,
+            ),
+            where,
+            timeout=PIP_TIMEOUT,
+        ),
+        Step(
+            "take write access to the virtual environment from everyone but root",
+            target.root("chmod", "-R", "go-w", venv),
+            where,
+        ),
+        Step("open the finished environment", target.root("chmod", "0755", venv), where),
+    ]  # fmt: skip
+
+
+def loose_check(target: Target) -> Step:
+    """Stop unless every file of the kit is root's alone (linux.find_loose)."""
+    return Step(
+        "check that no file of the kit can be written by others",
+        target.root(*linux.find_loose((linux.KIT_DIR,))),
+        target.instance,
+        require=lambda out: out == b"",
+        require_text="no file",
+    )
+
+
 def pins_steps(target: Target, data: bytes, title: str) -> list[Step]:
     return trusted_steps(target, [(linux.PINS_PATH, data, title)])
 
@@ -142,7 +265,7 @@ def trusted_steps(target: Target, files: Sequence[tuple[str, bytes, str]]) -> li
 
     While a file is written the folder is closed to everyone but root (mode 0700), so that
     no other account can open the new file before its owner and mode are set: an open handle
-    would outlive the chmod. dd creates the file under root's umask, which is not relied on.
+    would outlive the chmod. dd makes the file under a umask of its own (plan.write_new).
     """
     folder = ("install", "-d", "-m", "0700", "-o", "root", "-g", "root", linux.PINS_DIR)
     return [
@@ -220,11 +343,18 @@ def _user_state(target: Target, host: Host) -> int | None:
 
 
 def base_plan(
-    target: Target, host: Host, settings: Settings, *, fresh: bool, user_made: bool = False
+    target: Target,
+    host: Host,
+    settings: Settings,
+    *,
+    fresh: bool,
+    user_made: bool = False,
+    delegate: bool = True,
 ) -> Plan:
     """Phase A. With `fresh` the host does not exist yet (a WSL instance not yet imported):
     nothing is read and everything is assumed absent, except the user if `user_made` (the
-    Windows half creates it). Such a plan is only printed: before it runs it is made again
+    Windows half creates it). Without `delegate` the drop-in is left to the caller (`update`
+    replaces one that differs). Such a plan is only printed: before it runs it is made again
     from the host's own answers."""
     check_settings(settings)
     plan = Plan()
@@ -235,7 +365,9 @@ def base_plan(
     else:
         plan.notes += preflight(target, host)
         uid = _user_state(target, host)
-        delegate_missing = _read_state(host, target, linux.DELEGATE_PATH, linux.delegate_conf())
+        delegate_missing = delegate and _read_state(
+            host, target, linux.DELEGATE_PATH, linux.delegate_conf()
+        )
     user = target.user
     root = target.root
     where = target.instance
@@ -308,7 +440,7 @@ def base_plan(
             linux.delegate_conf(),
         )
         plan.steps.append(Step("reload systemd", root("systemctl", "daemon-reload"), where))
-    else:
+    elif delegate:
         plan.notes.append(f"{linux.DELEGATE_PATH} is in place; kept")
     plan.steps.append(
         Step(
@@ -417,6 +549,17 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             f"output_size is below one page ({page} bytes); a tmpfs cannot be capped below it"
         )
     unit = linux.output_unit(size, settings.output_entries, uid, gid)
+    folders = (
+        (linux.LEDGER_DIR, "ledger folder"),
+        (zone.SHAPES_DIR, "folder of the shapes to approve"),
+        (zone.PROJECTS_DIR, "folder of the project files sent with a request"),
+        (zone.APPROVED_DIR, "folder of the settings of each approval"),
+        (zone.CODE_DIR, "folder of the code of runs"),
+        (zone.DATA_DIR, "folder of the stand-in data of previews"),
+    )
+    if not fresh and isinstance(uid, int):
+        for folder, _ in folders:
+            user_folder_missing(target, host, folder)  # refused here, before the first change
     if not fresh:
         # Every refusal is decided here, before the first change, even when the user does not
         # exist yet (provision creates it in phase A): only the unit depends on its uid.
@@ -432,7 +575,13 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         kit_missing = _read_state(host, target, linux.KIT_PIN_PATH, pin)
         owner_missing = _read_state(host, target, linux.OWNER_PATH, settings.owner_text)
         pins_missing = _read_state(host, target, linux.PINS_PATH, settings.pins_text)
-        launcher_missing = _read_state(host, target, linux.LAUNCHER, linux.launcher())
+        venv = linux.VENV
+        updated = linux.venv_path(settings.wheel_sha256)
+        if not kit_missing:
+            read = host.run(list(root("cat", linux.LAUNCHER)))
+            if read.returncode == 0 and read.stdout == linux.launcher(updated):
+                venv = updated
+        launcher_missing = _read_state(host, target, linux.LAUNCHER, linux.launcher(venv))
         wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
         code = host.run(list(root("test", "-e", wheel_path))).returncode
         if code not in (0, 1):
@@ -452,10 +601,11 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             if code == 0:
                 loose_paths = (linux.KIT_DIR,)
         if not kit_missing:
-            code = host.run(list(root("test", "-x", linux.KIT_ENTRY))).returncode
+            code = host.run(list(root("test", "-x", linux.entry_of(venv)))).returncode
             if code != 0:
                 raise InstallRefusedError(
-                    f"the pin is in place but {linux.KIT_ENTRY} is not; the kit is incomplete and"
+                    f"the pin is in place but {linux.entry_of(venv)} is not; the kit is"
+                    " incomplete and"
                     " is never repaired in place. Remove /opt/airlock, /etc/airlock and"
                     " /usr/local/bin/airlock by hand (docs/install-linux.md, removal) and"
                     " provision again"
@@ -500,6 +650,11 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
     if not kit_missing:
         plan.notes.append("the pinned kit is installed; kept")
     else:
+        if not fresh and leftover_venv(target, host, linux.VENV):
+            plan.notes.append(
+                f"{linux.VENV} is left from an unfinished run, with no kit recorded: it is removed"
+                " and built anew"
+            )
         wheel_path = f"{linux.WHEEL_DIR}/{settings.wheel}"
         plan.steps.append(
             Step(
@@ -539,30 +694,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                 where,
                 stdin=pin,
             ),
-            Step(
-                "make the kit's virtual environment",
-                # -I: the caller's folder and environment are not looked in for modules (a
-                # venv.py or pip.py there would otherwise run as root).
-                root("python3", "-I", "-m", "venv", linux.VENV),
-                where,
-                unless=root("test", "-e", linux.VENV),
-            ),
-            Step(
-                "install the kit from the wheel only (no index, no other package)",
-                root(
-                    f"{linux.VENV}/bin/python",
-                    "-I",
-                    "-m",
-                    "pip",
-                    "install",
-                    "--no-index",
-                    "--no-deps",
-                    "--no-cache-dir",
-                    wheel_path,
-                ),
-                where,
-                timeout=PIP_TIMEOUT,
-            ),
+            *venv_steps(target, linux.VENV, wheel_path),
         ]
     files = []
     for missing, path, data, what in (
@@ -579,33 +711,10 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         plan.steps += _write(
             target, "install the launcher", linux.LAUNCHER, linux.launcher(), "0755"
         )
-    plan.steps += [
-        Step(
-            f"make the {what}, owned by {target.user}",
-            root("install", "-d", "-m", "0700", "-o", target.user, "-g", target.user, folder),
-            where,
-            unless=root("test", "-d", folder),
-        )
-        for folder, what in (
-            (linux.LEDGER_DIR, "ledger folder"),
-            (zone.SHAPES_DIR, "folder of the shapes to approve"),
-            (zone.PROJECTS_DIR, "folder of the project files sent with a request"),
-            (zone.APPROVED_DIR, "folder of the settings of each approval"),
-            (zone.CODE_DIR, "folder of the code of runs"),
-            (zone.DATA_DIR, "folder of the stand-in data of previews"),
-        )
-    ]
+    for folder, what in folders:
+        plan.steps += user_folder_steps(target, folder, what)
     if kit_missing:
-        # venv and pip create files under the umask of the calling root process (observed on
-        # GitHub's Ubuntu machine: the kit's own script writable by the runner user). The
-        # doctor checks the result (find_loose, install_files_owned).
-        plan.steps.append(
-            Step(
-                "take write access to the virtual environment from everyone but root",
-                root("chmod", "-R", "go-w", linux.VENV),
-                where,
-            )
-        )
+        plan.steps.append(loose_check(target))
         plan.steps += _write(target, "record the installed kit", linux.KIT_PIN_PATH, pin)
     return plan
 
@@ -694,7 +803,7 @@ def provision(
         return EXIT_REFUSED
     outcome = apply_both(target, host, settings, out, base=base)
     if outcome.code != EXIT_OK:
-        out("nothing was removed.")
+        out("nothing of an installed kit was removed.")
         out(outcome.message)
         return outcome.code
     return final_doctor(target, host, settings, out)

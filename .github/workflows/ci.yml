@@ -113,11 +113,21 @@ jobs:
           sudo -n userdel -r airlock-probe || true
       - name: The owner's two files, their refusals and counter-tests (an ordinary account writes, the kit refuses)
         run: bash .github/owner_files_ci.sh before
+      - name: Root's umask loosened to 0002 for provisioning (disposable machine)
+        # sudo keeps 0022 unless told otherwise. No file of the kit may depend on it: doctor
+        # and `provision` itself check that none can be written by others.
+        run: |
+          echo 'Defaults umask=0002, umask_override' | sudo -n tee /etc/sudoers.d/zz-airlock-ci-umask
+          sudo -n chmod 0440 /etc/sudoers.d/zz-airlock-ci-umask
+          test "$(sudo -n sh -c umask)" = 0002
       - name: Provision (the Linux half, apply)
         # The owner's command; the typed confirmation is the runner user's name.
         run: echo "$RUNNER_USER" | uv run airlock --config "$RUNNER_TEMP/airlock.toml" provision --apply --wheel "$WHEEL"
       - name: Provision again changes nothing that exists
         run: echo "$RUNNER_USER" | uv run airlock --config "$RUNNER_TEMP/airlock.toml" provision --apply --wheel "$WHEEL"
+      - name: Root's umask as it was
+        if: always()
+        run: sudo -n rm -f /etc/sudoers.d/zz-airlock-ci-umask
       - name: Podman's view of cgroups, as the runner user (for the record)
         if: always()
         continue-on-error: true
@@ -209,3 +219,14 @@ jobs:
           sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
             HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
             python3 -I /tmp/preview_ci.py /tmp/airlock-preview "$image"
+      - name: An installed older kit is updated; ledger, shapes and images stay; then the self-test
+        # 43dc8b7 is from before the ledger recorded a run's start and end. Last in the job: it
+        # removes the kit the steps above checked (.github/update_ci.py).
+        run: |
+          # update refuses a folder above the kit that others may write to; GitHub's image makes
+          # /opt and /usr/local/bin such folders, which an installed distribution does not.
+          stat -c '%a %U %n' / /opt /usr /usr/local /usr/local/bin /etc
+          sudo -n chmod go-w /opt /usr/local/bin
+          git fetch --quiet --depth 1 origin 43dc8b79d8f637dcd6107d427c3187b1c984140d
+          git worktree add --quiet --detach "$RUNNER_TEMP/old" FETCH_HEAD
+          uv run python .github/update_ci.py "$RUNNER_TEMP/airlock.toml" "$RUNNER_TEMP/old"

@@ -33,6 +33,7 @@ from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import windows_install as wi
 from agent_airlock.hosts import windows_probe as wp
 from agent_airlock.hosts import windows_selftest as ws
+from agent_airlock.hosts.plan import CLOSED, under_umask, write_new
 from agent_airlock.hosts.windows import (
     ALL_CHECK_NAMES,
     SUDO_PROBE,
@@ -159,10 +160,6 @@ class World:
             answer = self.probes.setdefault(dist, ProbeInstance()).handle(user, cmd, stdin)
         if answer is not None:
             return answer
-        if cmd[0] == "tee":
-            assert stdin is not None
-            world.files[cmd[1]] = stdin
-            return ok(stdin)
         return world.handle(user, cmd, stdin)
 
     def made_by_kit(self, dist: str, user: str, role: str) -> LinuxWorld:
@@ -249,7 +246,7 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
         (*inside, "dd", f"of={PROBE_PATH}", "conv=excl", "status=none"),
         (*inside, "chmod", "0755", FOLDER, PROBE_PATH),
         (*inside, "rm", "-rf", "--", FOLDER),
-        (*inside, "dd", f"of={wp.RECORD_PATH}", "conv=excl", "status=none"),
+        write_new(inside, wp.RECORD_PATH),
         (*inside, "chown", "root:root", wp.RECORD_PATH),
         (*inside, "chmod", "0644", wp.RECORD_PATH),
     ]
@@ -259,13 +256,13 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
         (*apt, "upgrade", "--yes"),
         (*apt, "install", "--yes", "--no-install-recommends", *agent_room.AGENT_PACKAGES),
         (*inside, "python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "strip"),
-        (*inside, "tee", agent_room.NFT_PATH),
+        under_umask(inside, CLOSED, "tee", agent_room.NFT_PATH),
         (*inside, "chown", "root:root", agent_room.NFT_PATH),
         (*inside, "chmod", "0644", agent_room.NFT_PATH),
-        (*inside, "tee", agent_room.BOOT_PATH),
+        under_umask(inside, CLOSED, "tee", agent_room.BOOT_PATH),
         (*inside, "chown", "root:root", agent_room.BOOT_PATH),
         (*inside, "chmod", "0755", agent_room.BOOT_PATH),
-        (*inside, "tee", agent_room.SHELL_PATH),
+        under_umask(inside, CLOSED, "tee", agent_room.SHELL_PATH),
         (*inside, "chown", "root:root", agent_room.SHELL_PATH),
         (*inside, "chmod", "0755", agent_room.SHELL_PATH),
     ]
@@ -287,10 +284,10 @@ def _windows_steps(name: str, user: str) -> list[tuple[str, ...]]:
         ("wsl.exe", "--import", name, DIR + "\\" + name, IMAGE_FILE, "--version", "2"),
         (*inside, "useradd", *home, "--user-group", *uid, "--shell", shell, user),
         *(folders + counter + hardening if agent else upgrade),
-        (*inside, "tee", "/etc/wsl.conf"),
+        under_umask(inside, CLOSED, "tee", "/etc/wsl.conf"),
         (*inside, "chown", "root:root", "/etc/wsl.conf"),
         (*inside, "chmod", "0644", "/etc/wsl.conf"),
-        (*inside, "tee", wi.MARKER_PATH),
+        under_umask(inside, CLOSED, "tee", wi.MARKER_PATH),
         (*inside, "chown", "root:root", wi.MARKER_PATH),
         (*inside, "chmod", "0644", wi.MARKER_PATH),
         ("wsl.exe", "--terminate", name),
@@ -385,7 +382,11 @@ def test_dry_run_prints_every_step_in_order_and_changes_nothing() -> None:
     assert f"  makes the folder {DIR} (and any missing parent)" in lines
     assert runs[: len(commands)] == [wi.display(list(step)) for step in commands]
     prefix = wi.display(list(RUNNER_ROOT))
-    assert all(r.startswith(prefix) for r in runs[len(commands) :])
+    # Root does all of it but the folders inside the ledger folder: their owner makes those.
+    theirs = prefix.replace("-u root", f"-u {RUNNER_U}")
+    assert all(r.startswith((prefix, theirs)) for r in runs[len(commands) :])
+    for r in runs[len(commands) :]:
+        assert r.startswith(theirs) or f" {linux.LEDGER_DIR}/" not in r, r
     assert len(runs) > len(commands) + 10  # the Linux half follows
     assert "  writes /etc/wsl.conf in lab-agents:" in lines
     assert "    | default = alice" in lines
@@ -603,7 +604,7 @@ def test_apply_stops_at_the_first_failing_step() -> None:
     update = (*agent_root, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update")
     first = WINDOWS_STEPS.index(update)
     assert host.changing_calls() == WINDOWS_STEPS[: first + 1]
-    assert any("nothing was removed" in line for line in lines)
+    assert any("was removed." in line for line in lines)
 
 
 def test_apply_refuses_an_image_that_changed_after_the_plan() -> None:
@@ -686,6 +687,23 @@ def test_apply_reports_a_failing_doctor() -> None:
     code, lines, _ = run_install(host, apply=True)
     assert code == 1
     assert "wrong   runner_podman_rootless" in lines
+
+
+def test_no_file_of_an_instance_is_ever_writable_by_others_whatever_the_umask() -> None:
+    world = World()
+    original = world.new_instance
+
+    def loose(name: str) -> LinuxWorld:
+        made = original(name)
+        made.loose_umask = True
+        return made
+
+    world.new_instance = loose  # type: ignore[method-assign]
+    code, lines, _ = run_install(make(world), apply=True)
+    assert code == 0, lines
+    assert {d: w.ever_writable for d, w in world.instances.items()} == {
+        d: set() for d in world.instances
+    }
 
 
 def test_commands_are_lists_and_no_shell_is_used() -> None:

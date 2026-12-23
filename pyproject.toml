@@ -1,6 +1,6 @@
 [project]
 name = "agent-airlock"
-version = "0.0.0"
+version = "0.1.0"
 description = "Job submission for AI agents: the agent writes the code and never sees the data."
 readme = "README.md"
 license = { text = "MIT" }

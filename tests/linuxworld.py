@@ -15,12 +15,20 @@ from dataclasses import dataclass, field
 from fakehost import fail, ok
 
 from agent_airlock.hosts import agent_room, linux
+from agent_airlock.hosts.plan import UMASK_SCRIPT
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 
 MOUNTS = b"none / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid 0 0\n"
 NEW_PODMAN = b"podman version 4.9.3\n"
 NEW_GIT = b"git version 2.43.0\n"
 CGROUP_ROOT = "/sys/fs/cgroup/cgroup.controllers"
+
+
+def unwrapped(cmd: tuple[str, ...]) -> tuple[int | None, tuple[str, ...]]:
+    """The umask a command is run under (plan.under_umask) and the command itself."""
+    if tuple(cmd[:4]) != ("python3", "-I", "-c", UMASK_SCRIPT):
+        return None, cmd
+    return int(cmd[4], 8), cmd[5:]
 
 
 @dataclass
@@ -43,9 +51,14 @@ class LinuxWorld:
     podman: bytes | None = None  # `podman --version` output once installed
     git: bytes | None = None  # `git --version` output once installed
     mounted: bool = False
+    closed_umask: bool = False  # root's umask 0077
     loose_umask: bool = False  # root's umask lets pip make group- or world-writable files
     loose: set[str] = field(default_factory=set)  # paths not root's alone
-    links: dict[str, str] = field(default_factory=dict)  # symbolic links in the kit: target
+    umask: int | None = None  # the running command's own (plan.under_umask); None: root's
+    ever_writable: set[str] = field(default_factory=set)  # created group- or world-writable
+    pip_folder: tuple[str, int] | None = None  # owner and mode of the environment as pip ran
+    pip_leaves_loose: bool = False  # pip leaves a file others can write, whatever the umask
+    links: dict[str, str] = field(default_factory=dict)  # symbolic links: target
     # Owner and mode of what provisioning creates, as the kernel would keep them: dd and
     # parents made by `install -d` take root's umask (022, or 0 with loose_umask).
     meta: dict[str, tuple[str, int]] = field(default_factory=dict)
@@ -90,12 +103,31 @@ class LinuxWorld:
         return ok()
 
     def _new(self, path: str, *, folder: bool) -> None:
-        umask = 0 if self.loose_umask else 0o022
-        self.meta[path] = ("root", (0o777 if folder else 0o666) & ~umask)
+        self.meta[path] = ("root", (0o777 if folder else 0o666) & ~self.mask())
+        if self.meta[path][1] & 0o022:
+            self.ever_writable.add(path)
+
+    def mask(self) -> int:
+        if self.umask is not None:
+            return self.umask
+        if self.closed_umask:
+            return 0o077
+        return 0 if self.loose_umask else 0o022
+
+    def _installed(self, venv: str) -> None:
+        """What pip leaves behind in the environment `venv`."""
+        self.pip_folder = self.meta.get(venv)
+        for path in (f"{venv}/bin/airlock", f"{venv}/bin/python"):
+            self.files[path] = b""
+        self._new(f"{venv}/bin/airlock", folder=False)
+        if self.mask() & 0o022 != 0o022 or self.pip_leaves_loose:
+            self.loose.add(f"{venv}/bin/airlock")
 
     def _owned(self, cmd: tuple[str, ...]) -> CommandResult:
         """`find <path> -maxdepth 0 -type <k> -user <o> -group <o> -perm <mode> -print`."""
         path, kind, owner, mode = cmd[1], cmd[5], cmd[7], int(cmd[11], 8)
+        if path in self.links:  # find does not follow it: it is there, and it is no folder
+            return ok(f"{path}\n".encode() if kind == "l" else b"")
         exists = path in self.files or path in self.dirs
         if not exists:
             return fail(1)
@@ -107,12 +139,26 @@ class LinuxWorld:
     # --- the commands --------------------------------------------------------------------
 
     def handle(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        self.umask, cmd = unwrapped(cmd)
+        return self.command(user, cmd, stdin)
+
+    def command(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
         self.log.append(cmd)
         if self.fail_on is not None and self.fail_on in cmd:
             return fail(1)
         name = cmd[0]
+        if name == "find" and cmd[2:6] == ("-maxdepth", "0", "(", "!"):
+            path = cmd[1]  # prints a folder that is not root's alone (linux_update)
+            if path in self.links:
+                return ok(f"{path}\n".encode())
+            if path not in self.dirs:
+                return fail(1)
+            owner, mode = self.meta.get(path, ("root", 0o755))
+            loose = owner != "root" or mode & 0o022
+            return ok(f"{path}\n".encode() if loose else b"")
         if name == "test":
             flag, path = cmd[1], cmd[2]
+            path = self.links.get(path, path)  # test follows links
             found = {
                 "-d": path in self.dirs,
                 "-e": path in self.dirs
@@ -220,6 +266,18 @@ class LinuxWorld:
         if cmd[:2] == ("loginctl", "enable-linger"):
             self.files[f"{linux.LINGER_DIR}/{cmd[2]}"] = b""
             return ok()
+        if name in ("chown", "chmod", "install"):  # nothing of root's inside the ledger folder
+            assert not any(a.startswith(linux.LEDGER_DIR + "/") for a in cmd), cmd
+        if name == "mkdir":
+            assert cmd[1:4] == ("-m", "0700", "--") and user != "root", (user, cmd)
+            path = cmd[4]
+            if path in self.dirs or path in self.files or path in self.links:
+                return fail(1)
+            if self.meta.get(path.rsplit("/", 1)[0], ("root", 0))[0] != user:
+                return fail(1)
+            self.dirs.add(path)
+            self.meta[path] = (user, 0o700)
+            return ok()
         if cmd[:2] == ("install", "-d"):  # makes missing parents too, under the umask
             assert cmd[2:8] == ("-m", cmd[3], "-o", cmd[5], "-g", cmd[5]), cmd
             for named in cmd[8:]:
@@ -248,18 +306,31 @@ class LinuxWorld:
             source = stdin if cmd[-1] == "-" else self.files.get(cmd[-1])
             return fail(1) if source is None else self._sha_check(source)
         if cmd[:4] == ("python3", "-I", "-m", "venv"):
-            self.dirs.add(cmd[4])
-            self._new(cmd[4], folder=True)
-            if self.loose_umask:
-                self.loose.add(cmd[4])
+            if cmd[4] not in self.dirs:  # venv leaves a folder's mode as it is
+                self.dirs.add(cmd[4])
+                self._new(cmd[4], folder=True)
+                if self.mask() & 0o022 != 0o022:
+                    self.loose.add(cmd[4])
             return ok()
         if name == f"{linux.VENV}/bin/python":
             assert cmd[1:4] == ("-I", "-m", "pip")  # isolated: no module from the caller's folder
             if linux.VENV not in self.dirs or cmd[-1] not in self.files:
                 return fail(1)
-            self.files[f"{linux.VENV}/bin/airlock"] = b""
-            if self.loose_umask:
-                self.loose.add(f"{linux.VENV}/bin/airlock")
+            self._installed(linux.VENV)
+            return ok()
+        if name == "tee":
+            assert stdin is not None
+            if cmd[1] not in self.files:
+                self._new(cmd[1], folder=False)
+            self.files[cmd[1]] = stdin
+            return ok(stdin)
+        if cmd[:2] == ("rm", "-rf"):
+            gone = cmd[-1]
+            for held in (self.files, self.meta):
+                for path in [p for p in held if p == gone or p.startswith(gone + "/")]:
+                    del held[path]
+            for paths in (self.dirs, self.loose):
+                paths -= {p for p in paths if p == gone or p.startswith(gone + "/")}
             return ok()
         if cmd[:2] == ("stat", "--file-system"):
             if not self.mounted:
@@ -267,6 +338,22 @@ class LinuxWorld:
             opts = self._unit_options()
             size, entries = int(opts["size"]), int(opts["nr_inodes"])
             return ok(f"{-(-size // self.page)} {self.page} {entries}\n".encode())
+        if name == "find" and cmd[2:] == (
+            "-maxdepth",
+            "0",
+            "-type",
+            "d",
+            "-user",
+            "root",
+            "-print",
+        ):
+            path = cmd[1]
+            if path in self.links:
+                return ok()
+            if path not in self.dirs and path not in self.files:
+                return fail(1)
+            mine = path in self.dirs and self.meta.get(path, ("root", 0))[0] == "root"
+            return ok(f"{path}\n".encode() if mine else b"")
         if name == "find" and cmd[1].startswith("/run/user/"):
             assert cmd[2:] == (
                 "-maxdepth",

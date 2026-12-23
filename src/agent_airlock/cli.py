@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -49,7 +50,15 @@ from agent_airlock.config import (
 )
 from agent_airlock.export import Finding
 from agent_airlock.files import READ_CODES, ReadError, read_limited
-from agent_airlock.hosts import linux, linux_install, windows, windows_install, windows_selftest
+from agent_airlock.hosts import (
+    linux,
+    linux_install,
+    linux_update,
+    windows,
+    windows_install,
+    windows_selftest,
+    windows_update,
+)
 from agent_airlock.hosts.command import RealHost
 from agent_airlock.hosts.plan import Step, print_steps, run_steps
 from agent_airlock.hosts.settings import change as change_settings
@@ -270,6 +279,12 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
         checks = linux.doctor(target, windows.real_runner, _expected(config, state))
         change = change_status(target, windows.real_runner)
     extra.append((CHANGE_NAME, change))
+    if checks:
+        # On Windows the file is in the runner instance.
+        inside = target.root_prefix if sys.platform == "win32" else ()
+        notes.append(
+            kit_note(config, state, lambda argv: RealHost().run(list(argv)), inside, checks)
+        )
     if change == windows.WRONG:
         notes.append(OPEN_TEXT)
     for check in checks:
@@ -345,6 +360,70 @@ def cmd_provision(config: Config, args: argparse.Namespace) -> int:
         return settings
     target = linux.local_target(user, is_root=_is_root())
     return linux_install.provision(target, RealHost(), settings, print, input, apply=args.apply)
+
+
+def cmd_update(config: Config, args: argparse.Namespace) -> int:
+    """Owner only. Replace the installed kit and nothing it has recorded; a dry run unless
+    --apply (hosts/linux_update.py)."""
+    if sys.platform != "win32" and config.linux is None:
+        print(f"refused: owner settings: {NO_LINUX}")
+        return EXIT_REFUSED
+    settings = _linux_settings(config, args, pins_state())
+    if isinstance(settings, int):
+        return settings
+    problem = linux_update.checkout_problem(
+        settings.wheel,
+        settings.wheel_data,
+        importlib.metadata.version("agent-airlock"),
+        Path(__file__).parent,
+    )
+    if problem is not None:
+        print(f"refused: {problem}")
+        return EXIT_REFUSED
+    host = RealHost()
+    if sys.platform == "win32":
+        return windows_update.update(
+            config.windows_host(), host, settings, print, input,
+            apply=args.apply, allow_older=args.allow_older,
+        )  # fmt: skip
+    target = linux.local_target(config.linux_host().user, is_root=_is_root())
+    parts = linux_update.LocalParts(target, host, settings.expected())
+    return linux_update.update(
+        target, host, settings, parts, print, input,
+        apply=args.apply, allow_older=args.allow_older,
+    )  # fmt: skip
+
+
+def kit_note(
+    config: Config,
+    state: PinsState,
+    run: windows.Runner,
+    root: tuple[str, ...],
+    checks: Sequence[windows.Check],
+) -> str:
+    """For doctor: the installed kit's version and whether the pin names the same one."""
+    done = run((*root, "cat", linux.KIT_PIN_PATH))
+    found = linux.installed_kit(done.stdout) if done.returncode == 0 else None
+    if found is None:
+        return "kit: the installed version cannot be read"
+    text = f"kit: installed version {linux.wheel_version(found[0])} ({found[0]})"
+    script = run((*root, "cat", linux.LAUNCHER))
+    if script.returncode == 0 and script.stdout == linux_update.REFUSING:
+        return (
+            f"{text} is recorded, but an update was stopped before its end: run `airlock update"
+            " --apply` again"
+        )
+    pinned = state.pins.kit(config.kit) if state.pins is not None else None
+    if pinned is None:
+        return text + "; no pin to compare with"
+    if found == (pinned.wheel, pinned.sha256):
+        if any(c.name.endswith("kit_installed") and c.status != windows.OK for c in checks):
+            return text + "; the pin names it, but the installation of it is not ok"
+        return text + ", as pinned"
+    return (
+        text + f"; the pin names version {linux.wheel_version(pinned.wheel)}"
+        " with another hash or name: `airlock update`"
+    )
 
 
 def _forward(config: Config, command: Sequence[str], stdin: bytes | None = None) -> int:
@@ -1507,6 +1586,20 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_provision)
 
     p = sub.add_parser(
+        "update",
+        help="replace the installed kit, keeping the ledger and images; a dry run unless --apply"
+        " (owner only)",
+    )
+    p.add_argument(
+        "--apply", action="store_true", help="make the changes, after a typed confirmation"
+    )
+    p.add_argument("--wheel", type=Path, help="the new kit's wheel; must have the pinned SHA-256")
+    p.add_argument(
+        "--allow-older", action="store_true", help="also a version older than the installed one"
+    )
+    p.set_defaults(func=cmd_update)
+
+    p = sub.add_parser(
         "selftest", help="prove the installed rooms behave, with invented data (owner only)"
     )
     p.add_argument("--image", required=True, help="approved image digest, sha256:<64 hex>")
@@ -1533,8 +1626,8 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
 
 INTERRUPTED = (
     "interrupted: stopped by Ctrl-C; nothing more is changed, and what ran stays as it is."
-    " Run `airlock doctor` to see the state. install and provision may simply be run again"
-    " (they change only what is missing); after an interrupted run or self-test, `airlock clear`"
+    " Run `airlock doctor` to see the state. install, provision and update may simply be run"
+    " again; after an interrupted run or self-test, `airlock clear`"
     " removes its containers and empties the output area."
 )
 

@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 from fakehost import FakeHost, fail
-from linuxworld import CallerLinux, LinuxWorld, LocalLinux
+from linuxworld import CallerLinux, LinuxWorld, LocalLinux, unwrapped
 
 from agent_airlock import zone
 from agent_airlock.config import RunSettings
@@ -53,7 +53,8 @@ def provision(
 
 
 def written(host: FakeHost) -> list[str]:
-    return [argv[3].removeprefix("of=") for argv, _ in host.calls if argv[2:3] == ("dd",)]
+    commands = (unwrapped(argv[2:])[1] for argv, _ in host.calls)
+    return [c[1].removeprefix("of=") for c in commands if c[0] == "dd"]
 
 
 # --- the written files -----------------------------------------------------------------------
@@ -295,14 +296,14 @@ def test_too_old_podman_stops_after_apt() -> None:
     code, lines, _ = provision(host, apply=True)
     assert code == 1 and "podman 4.3 or newer" in lines[-1]
     assert linux.DELEGATE_PATH not in world.files
-    assert any("nothing was removed" in line for line in lines)
+    assert any("was removed." in line for line in lines)
 
 
 def test_a_file_that_appears_after_the_plan_is_not_overwritten() -> None:
     world = LinuxWorld()
 
     def race(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
-        if argv[2:3] == ("dd",) and linux.DELEGATE_PATH in argv[3]:
+        if f"of={linux.DELEGATE_PATH}" in argv:
             world.files[linux.DELEGATE_PATH] = b"written by someone else\n"
         return None
 
@@ -370,7 +371,8 @@ def test_no_shell_is_used() -> None:
     host = make(LinuxWorld())
     provision(host, apply=True)
     for argv, _ in host.calls:
-        assert not {"sh", "bash", "-c"} & set(argv), argv
+        command = unwrapped(argv[2:])[1]  # the umask's wrapper is python, not a shell
+        assert not {"sh", "bash", "-c"} & set(command), argv
 
 
 # --- the runner host's doctor ----------------------------------------------------------------
@@ -455,12 +457,45 @@ def test_install_takes_write_access_from_others_whatever_the_umask() -> None:
     assert statuses(host)["kit_installed"] == "ok"
 
 
+def test_nothing_is_ever_writable_by_others_whatever_the_umask() -> None:
+    """Not even between being made and having its mode set."""
+    world, host = provisioned(loose_umask=True)
+    assert world.ever_writable == set() and world.loose == set()
+    assert world.pip_folder == ("root", 0o700)  # closed to others while root fills it
+    assert world.meta[linux.VENV] == ("root", 0o755)
+    assert statuses(host)["install_files_owned"] == "ok"
+
+
+def test_a_kit_file_others_can_write_stops_install_before_the_kit_is_recorded() -> None:
+    world = LinuxWorld(pip_leaves_loose=True)
+    original = world.command
+
+    def keep_loose(user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if cmd[:3] == ("chmod", "-R", "go-w"):
+            return CommandResult(0, b"", b"")  # as if the file could not be tightened
+        return original(user, cmd, stdin)
+
+    world.command = keep_loose  # type: ignore[method-assign]
+    code, lines, _ = provision(make(world), apply=True)
+    assert code != 0 and any("no file of the kit can be written" in line for line in lines)
+    assert linux.KIT_PIN_PATH not in world.files
+
+
+def test_a_half_built_environment_is_made_anew() -> None:
+    world = LinuxWorld()
+    world.dirs |= {linux.KIT_DIR, linux.VENV}
+    left = f"{linux.VENV}/left-behind.py"
+    world.files[left] = b"of a run that stopped"
+    code, _, _ = provision(make(world), apply=True)
+    assert code == 0 and left not in world.files
+
+
 def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
-    """dd creates under root's umask; install never relies on it (review finding)."""
+    """The mode dd creates a file with is never relied on (review finding)."""
     world = LinuxWorld(loose_umask=True)
     host = make(world)
     assert provision(host, apply=True)[0] == 0
-    changes = [tuple(argv[2:]) for argv in host.changing_calls()]  # without sudo -n
+    changes = [unwrapped(argv[2:])[1] for argv in host.changing_calls()]  # without sudo -n
     for i, argv in enumerate(changes):
         if argv[0] != "dd":
             continue
@@ -640,3 +675,102 @@ def test_a_host_provisioned_without_git_gets_it_and_the_code_folder_on_the_next_
     assert any("apt-get" in argv and "install" in argv and "git" in argv for argv in again)
     assert world.meta[zone.CODE_DIR] == (USER, 0o700)
     assert world.meta[zone.DATA_DIR] == (USER, 0o700)
+
+
+# --- the folders of the runner user ----------------------------------------------------------
+
+INSIDE = tuple(f for f in linux.USER_DIRS if f != linux.LEDGER_DIR)
+ELSEWHERE = "/etc/elsewhere"
+
+
+def linked(world: LinuxWorld, folder: str) -> None:
+    """A link to a folder of root's at the place of `folder`."""
+    world.dirs.add(ELSEWHERE)
+    world.meta[ELSEWHERE] = ("root", 0o755)
+    world.dirs.discard(folder)
+    world.meta.pop(folder, None)
+    world.links[folder] = ELSEWHERE
+
+
+def changes_nothing_there(host: FakeHost) -> bool:
+    changing = {"install", "mkdir", "chown", "chmod"}
+    return not any(changing & set(argv) and ELSEWHERE in argv for argv, _ in host.calls)
+
+
+@pytest.mark.parametrize("folder", INSIDE)
+def test_a_link_in_place_of_a_folder_of_the_runner_user_is_refused(folder: str) -> None:
+    world, _ = provisioned()
+    linked(world, folder)
+    before = dict(world.meta)
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 1 and folder in lines[-1] and "a link is not one" in lines[-1], lines
+    assert host.changing_calls() == [] and world.meta == before
+
+
+@pytest.mark.parametrize("meta", [("root", 0o700), (USER, 0o755)], ids=["owner", "mode"])
+def test_a_folder_of_the_runner_user_that_does_not_fit_is_refused(meta: tuple[str, int]) -> None:
+    world, _ = provisioned()
+    world.meta[zone.SHAPES_DIR] = meta
+    code, lines, _ = provision(make(world), apply=True)
+    assert code == 1 and zone.SHAPES_DIR in lines[-1], lines
+    assert world.meta[zone.SHAPES_DIR] == meta
+
+
+@pytest.mark.parametrize("command", ["test", "mkdir"])  # before the step, and during it
+def test_a_link_that_appears_after_the_plan_is_refused_and_its_target_kept(command: str) -> None:
+    world, _ = provisioned()
+    world.dirs.discard(zone.CODE_DIR)
+
+    def appears(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if command in argv and USER in argv and argv[-1] == zone.CODE_DIR:
+            linked(world, zone.CODE_DIR)
+        return LocalLinux(world).responder(argv, stdin)
+
+    host = FakeHost(responders=[appears])
+    code, lines, _ = provision(host, apply=True)
+    # The step fails, not only doctor at the end: mkdir itself, or the check after it.
+    failed = f"check {zone.CODE_DIR}" if command == "test" else "exit code"
+    assert code != 0 and failed in lines[-1], lines
+    assert changes_nothing_there(host) and world.meta[ELSEWHERE] == ("root", 0o755)
+
+
+def test_install_again_makes_a_missing_folder_as_its_owner() -> None:
+    world, _ = provisioned()
+    for folder in INSIDE:
+        world.dirs.discard(folder)
+        world.meta.pop(folder)
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    assert all(world.meta[f] == (USER, 0o700) for f in INSIDE)
+    for argv, _ in host.calls:
+        if "mkdir" in argv:
+            assert argv[:5] == ("sudo", "-n", "-H", "-u", USER)
+
+
+@pytest.mark.parametrize("what", ["link", "file", "another owner's folder"])
+def test_only_a_folder_of_roots_is_removed_as_a_left_environment(what: str) -> None:
+    world = LinuxWorld()
+    world.dirs.add(linux.KIT_DIR)
+    if what == "link":
+        world.links[linux.VENV] = "/usr/lib/x"
+    elif what == "file":
+        world.files[linux.VENV] = b""
+    else:
+        world.dirs.add(linux.VENV)
+        world.meta[linux.VENV] = (USER, 0o755)
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    # Another owner's is refused already as a file of the kit that is not root's alone.
+    why = "root's alone" if what == "another owner's folder" else "not a folder of root's"
+    assert code == 1 and why in lines[-1], lines
+    assert not any("rm" in argv for argv, _ in host.calls)
+
+
+def test_a_left_environment_is_named_in_the_plan() -> None:
+    world = LinuxWorld()
+    world.dirs |= {linux.KIT_DIR, linux.VENV}
+    code, lines, _ = provision(make(world))
+    assert code == 0, lines
+    assert any(a.startswith(f"checked: {linux.VENV} is left from") for a in lines)
