@@ -444,16 +444,22 @@ def container_checks(
             and run("chmod", "644", f"{paths.data}/secret.txt")[0] == 0
         )
         if prepared:
-            planted = _run_containers(
-                config,
-                paths,
-                image_digest,
-                secret,
-                run,
-                run_both,
-                results,
-                [] if kept is None else kept,
-            )
+            try:
+                # A preview removes containers of a run when the lock is free.
+                with runner.run_lock():
+                    planted = _run_containers(
+                        config,
+                        paths,
+                        image_digest,
+                        secret,
+                        run,
+                        run_both,
+                        results,
+                        [] if kept is None else kept,
+                    )
+            except RunnerError as err:
+                reason = f"no container was started: {err}"
+                results += [not_run(n, reason) for n in CONTAINER_NAMES]
         else:
             reason = "the temporary folders could not be prepared"
             results += [not_run(n, reason) for n in CONTAINER_NAMES]
@@ -710,7 +716,10 @@ def code_check(
             with work_folder(Path(data_parent), "data") as holder:
                 data = holder / "data"
                 standin.write(sent, data)
-                with code_folder(stream, commit, CODE_LISTED, Path(parent)) as written:
+                with (
+                    code_folder(stream, commit, CODE_LISTED, Path(parent)) as written,
+                    runner.run_lock(),
+                ):
                     done = _read_in_container(
                         config,
                         host,
@@ -724,6 +733,8 @@ def code_check(
             return failed(CODE_NAME, reason)
         except standin.StandinError as err:
             return failed(CODE_NAME, f"the stand-in data were refused: {err}")
+        except RunnerError as err:
+            return not_run(CODE_NAME, f"no container was started: {err}")
         except OSError:
             return not_run(CODE_NAME, "the invented files could not be written")
     # 125 to 127 are podman's own: the container was not started or the command not found.

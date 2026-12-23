@@ -311,6 +311,18 @@ def test_a_start_names_an_image_that_ran_this_commit(site: Site) -> None:
     assert start(site, OTHER_IMAGE, 2).image == OTHER_IMAGE
 
 
+def test_a_preview_of_another_commit_on_the_image_does_not_count(site: Site) -> None:
+    two_images(site)
+    assert site.preview("--image", IMAGE) == cli.EXIT_OK
+    other = make_commit(site.repo, "echo other\n")
+    assert site.preview("--image", OTHER_IMAGE, commit=other) == cli.EXIT_OK
+    config = site.config()
+    cells, _ = export.parse_export(EXPORT.encode(), config.export)
+    binding.approve(site.ledger, config, cells, commit=site.commit, vault=VAULT, by="x")
+    with pytest.raises(ledger.LedgerError, match="image_not_previewed"):
+        start(site, OTHER_IMAGE, 3)
+
+
 def test_an_approval_from_before_previews_starts_on_any_approved_image(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:

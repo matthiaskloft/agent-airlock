@@ -1848,12 +1848,14 @@ with more than one hard link is refused. Count and size of each file are checked
 read, so no more than the limits is ever held.
 
 **A folder that changes while it is packed.** The folder is read with the owner's rights, so
-nothing outside it may reach the stream, also while another process changes it. No path is
-resolved twice. On POSIX each folder and file is opened from its parent's descriptor without
-following a link, and folders are listed from their descriptor. On Windows the handle of each
-opened file is asked for its final path (`GetFinalPathNameByHandleW`), which must be the final
-path of the top folder plus the file's relative path. Each opened file must also be the one that
-was checked (file number, size, one hard link). Otherwise the folder is refused (`changed`).
+nothing outside it may reach the stream, also while another process changes it. On POSIX no
+path is resolved twice: each folder and file is opened from its parent's descriptor without
+following a link, folders are listed from their descriptor, and each opened file must be the one
+that was checked (file number, size, one hard link). On Windows a path is resolved by name more
+than once, so what is read is checked through its handle: type, size and link count are taken
+from the handle, and its final path (`GetFinalPathNameByHandleW`) must be the final path of the
+top folder plus the file's relative path, when it is opened and again after it is read, with one
+hard link then too. Otherwise the folder is refused (`changed`).
 Every part of a path is a plain name (section 11.3, step 5), two paths do not differ only in case,
 no file is also a folder, and a path is at most 200 characters. The receiver refuses a stream that
 is not in exactly this form. It writes the files itself into a new folder, files 0400 and folders
@@ -1869,7 +1871,8 @@ A preview that was killed, or a WSL instance that was stopped, can leave contain
 running), output, code and data folders. The next preview, holding the run lock, removes every container
 named `airlock-run-<16 hex>` (each confirmed gone, as `airlock clear` does), empties the output area
 and removes the unlocked code and data folders. No kit can be supervising such a container then: a run holds
-the lock for as long as it lives.
+the lock for as long as it lives, and the self-test holds it around the containers it starts
+itself.
 
 ### 12.4 When it fails
 
@@ -1891,6 +1894,10 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 
 ### 12.5 What a preview does not establish
 
+- **On Windows, a stand-in folder on another file system than NTFS.** The check of section 12.2
+  relies on a handle whose name was removed no longer reporting that name, as NTFS does. On other
+  file systems, network shares among them, this is not tested: there, someone who can write to
+  the folder and may hard-link a file of yours could bring its content in.
 - That the stand-in data are invented, or that they look like the real data.
 - That the same commit gives the same shape on the real data. A run is checked against the shape.
 - That the approver read the code.
@@ -1910,3 +1917,13 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 - **A failure after `before_start`.** If podman then fails, nothing writes the run's end.
 - **Signals.** Turning `SIGTERM` and `SIGHUP` into Ctrl-C is done in the preview command, not in
   `execute`.
+- **The data are copied to disk.** A preview writes the stand-in data into a folder, and after a
+  crash that copy stays until the next call. `run` must mount the data, not copy them, and
+  `execute` never removes or changes `data`.
+- **`finished` means less than it sounds.** The gate could read the export; it does not say that
+  the export has the approved shape. The findings of a refused export carry line numbers, which
+  the code can choose.
+- **The bound for clearing** the output area comes from the current project's settings, not from
+  those of the run that left the output.
+- **Only the run lock** stands between the clearing and a live run, and where the lock file is
+  comes from `XDG_RUNTIME_DIR`: two processes with different values do not see each other.

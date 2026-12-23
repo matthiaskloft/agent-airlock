@@ -80,6 +80,23 @@ Respond = Callable[[tuple[str, ...], bytes | None], CommandResult | None]
 # --- outcomes and exit code ------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def lock_held(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """The run lock needs a runner host; here only whether it is held is noted."""
+    held: list[bool] = []
+
+    @contextlib.contextmanager
+    def lock() -> Iterator[None]:
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.pop()
+
+    monkeypatch.setattr(st.runner, "run_lock", lock)
+    return held
+
+
 def test_exit_code() -> None:
     assert st.exit_code([st.ok("a", "")]) == 0
     assert st.exit_code([st.ok("a", ""), st.not_run("b", "")]) == 2
@@ -1312,3 +1329,56 @@ def test_podman_without_git_runs_no_code_check() -> None:
     found = {r.name: r for r in run_runner(world)}
     assert found[st.CODE_NAME].status == "not_run" and "git" in found[st.CODE_NAME].reason
     assert found["container_no_network"].status == "ok"
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_the_code_check_runs_its_container_under_the_run_lock(
+    busy: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    code_parent: Path,
+    lock_held: list[bool],
+) -> None:
+    seen: list[bool] = []
+
+    def container(folder: Path) -> CommandResult:
+        seen.append(bool(lock_held))
+        return as_the_container(folder)
+
+    if busy:
+
+        def refuse() -> None:
+            raise st.runner.RunnerError("other_run_present")
+
+        monkeypatch.setattr(st.runner, "run_lock", refuse)
+    result = code_results(monkeypatch, code_parent, container)
+    if busy:
+        assert result.status == "not_run" and "other_run_present" in result.reason
+        assert seen == []
+    else:
+        assert result.status == "ok" and seen == [True]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_the_container_checks_run_under_the_run_lock(
+    busy: bool, monkeypatch: pytest.MonkeyPatch, lock_held: list[bool]
+) -> None:
+    seen: list[bool] = []
+
+    class Watching(Runner):
+        def __call__(self, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+            if cmd[: len(PREFIX) + 2] == (*PREFIX, "podman", "run"):
+                seen.append(bool(lock_held))
+            return super().__call__(cmd, stdin)
+
+    if busy:
+
+        def refuse() -> None:
+            raise st.runner.RunnerError("other_run_present")
+
+        monkeypatch.setattr(st.runner, "run_lock", refuse)
+    results, _ = containers(Watching())
+    if busy:
+        assert seen == []
+        assert [results[n] for n in st.CONTAINER_NAMES] == ["not_run"] * 3
+    else:
+        assert seen == [True] * 3

@@ -9,7 +9,8 @@ while another process changes the folder. A path is therefore never resolved twi
 each folder and file is opened from its parent's descriptor without following a link, and
 folders are listed from their descriptor. Windows has no such call in Python: there the handle
 of each opened file is asked for its final path, which must be the top folder's plus the
-file's relative path.
+file's relative path, before and after the read, and every fact about the file is taken from
+that handle.
 """
 
 from __future__ import annotations
@@ -84,9 +85,15 @@ def _paths_problem(paths: Sequence[str]) -> str | None:
 _CHUNK = 1 << 16
 
 
+def _linked(info: os.stat_result) -> bool:
+    """A symbolic link, or on Windows any reparse point (as `code.is_link`)."""
+    reparse = getattr(info, "st_file_attributes", 0) & 0x400
+    return stat.S_ISLNK(info.st_mode) or bool(reparse)
+
+
 class _Tally:
-    """What the walk has seen. Every refusal that needs only `lstat` is made here, before
-    anything of the entry is opened."""
+    """What the walk has seen. Every refusal that needs only the facts of an entry is made
+    here, before anything of it is read."""
 
     def __init__(self) -> None:
         self.entries = 0
@@ -100,8 +107,7 @@ class _Tally:
             raise StandinError("too_many_files")
         if not code.plain_name(name) or len(path) > code.MAX_PATH_CHARS:
             raise StandinError("name_not_allowed")
-        reparse = getattr(info, "st_file_attributes", 0) & 0x400  # as code.is_link
-        if stat.S_ISLNK(info.st_mode) or reparse:
+        if _linked(info):
             raise StandinError("link")
         if stat.S_ISDIR(info.st_mode):
             return True
@@ -200,16 +206,27 @@ if sys.platform == "win32":
             prefix, folder = todo.pop()
             with os.scandir(folder) as items:
                 for item in items:
-                    # lstat, not the entry's cached data: that has no link count on Windows.
-                    info = os.lstat(item.path)
                     path = prefix + item.name
                     expected = real + "\\" + path.replace("/", "\\")
-                    if tally.folder(item.name, path, info):
+                    seen = os.lstat(item.path)  # only to tell a folder or a link from a file
+                    if stat.S_ISDIR(seen.st_mode) or _linked(seen):
+                        tally.folder(item.name, path, seen)  # refuses a link
                         todo.append((path + "/", expected))
                         continue
                     fd = _open_file(expected, expected)
                     try:
-                        found.append((path, _read(fd, info)))
+                        # The facts of what is open: the path may have led elsewhere for `lstat`.
+                        info = os.fstat(fd)
+                        if tally.folder(item.name, path, info):
+                            raise StandinError("changed")
+                        data = _read(fd, info)
+                        # The count first: with one name left, the path asked after it says
+                        # whether that name is the one inside. A removed name is reported as
+                        # removed.
+                        links = os.fstat(fd).st_nlink
+                        if links != 1 or _final_path(msvcrt.get_osfhandle(fd)) != expected:
+                            raise StandinError("changed")
+                        found.append((path, data))
                     finally:
                         os.close(fd)
         return found

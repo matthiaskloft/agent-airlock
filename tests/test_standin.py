@@ -284,19 +284,75 @@ def before_the_file_is_opened(
     return done
 
 
-@pytest.mark.parametrize("how", ["replaced", "hard_linked", "grown", "shrunk"])
+@pytest.mark.parametrize("how", ["hard_linked", "grown", "shrunk"])
 def test_a_file_that_changes_after_its_check_is_refused(
     how: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    top, outside = with_outside(tmp_path)
+    top, _ = with_outside(tmp_path)
     table = top / "group" / "table.csv"
     changes = {
-        "replaced": lambda: os.replace(outside / "table.csv", table),
         "hard_linked": lambda: os.link(table, tmp_path / "second"),
         "grown": lambda: table.write_bytes(b"invented and more"),
         "shrunk": lambda: table.write_bytes(b"inv"),
     }
-    done = before_the_file_is_opened(monkeypatch, "table.csv", changes[how])
+    read = standin._read
+
+    def change_then_read(fd: int, checked: os.stat_result) -> bytes:
+        changes[how]()
+        return read(fd, checked)
+
+    monkeypatch.setattr(standin, "_read", change_then_read)
+    with pytest.raises(StandinError, match=r"^changed$"):
+        standin.pack(top)
+
+
+@posix_only
+def test_a_file_replaced_before_it_is_opened_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    top, outside = with_outside(tmp_path)
+    table = top / "group" / "table.csv"
+    done = before_the_file_is_opened(
+        monkeypatch, "table.csv", lambda: os.replace(outside / "table.csv", table)
+    )
+    with pytest.raises(StandinError, match=r"^changed$"):
+        standin.pack(top)
+    assert done
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs a junction and Windows handles")
+def test_a_hard_link_there_only_for_the_open_brings_nothing_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The folder leads outside while the file is looked at; then the folder is back, the name
+    is a hard link to the outside file while it is opened, and is removed right after."""
+    top, outside = with_outside(tmp_path)
+    group, aside = top / "group", tmp_path / "aside"
+    table = group / "table.csv"
+    listings: list[object] = []
+    done: list[bool] = []
+    scandir = os.scandir
+    opened = getattr(standin, "_open_file")  # noqa: B009 (exists on Windows only)
+
+    def swap_then_list(where: object) -> object:
+        listings.append(where)
+        if len(listings) == 2:
+            os.rename(group, aside)
+            link(group, outside)
+        return scandir(where)
+
+    def link_open_unlink(place: str, expected: str) -> int:
+        unlink(group)
+        os.rename(aside, group)
+        table.unlink()
+        os.link(outside / "table.csv", table)
+        fd = int(opened(place, expected))
+        table.unlink()
+        done.append(True)
+        return fd
+
+    monkeypatch.setattr(os, "scandir", swap_then_list)
+    monkeypatch.setattr(standin, "_open_file", link_open_unlink)
     with pytest.raises(StandinError, match=r"^changed$"):
         standin.pack(top)
     assert done
