@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_airlock import binding, cli, owner, pins
+from agent_airlock import binding, cli, ledger, owner, pins
 from agent_airlock.config import load_config
 from agent_airlock.export import parse_export
 from agent_airlock.shape import shape_hash
@@ -54,6 +54,7 @@ def approve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Path:
     assert len(re.findall(r"^binding ", out, re.MULTILINE)) == 1
     approve = ["approve", str(shape_file), "--binding-hash", shown.group(1)]
     approve += ["--commit", COMMIT, "--ledger", str(ledger_file), "--by", "maintainer"]
+    approve += ["--vault", "rehearsal"]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sys, "stdin", io.StringIO("yes\n"))  # the person confirms
         assert run(*approve) == cli.EXIT_OK
@@ -64,15 +65,17 @@ def approve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Path:
 def record(ledger_file: Path, data: bytes) -> str:
     """What the planned `airlock run` does once a run ends; returns the decision recorded."""
     config = load_config(CONFIG, OWNER)
-    entry = binding.record_run(
+    start = binding.start_run(
         ledger_file,
         config,
-        data,
-        file="export.tsv",
         commit=COMMIT,
         image=config.image_digests[0],
+        vault="rehearsal",
         approval=1,
         by="runner",
+    )
+    entry = binding.record_run(
+        ledger_file, config, data, file="export.tsv", start=start.seq, by="runner"
     )
     return entry.decision
 
@@ -85,7 +88,7 @@ def test_shape_approve_run_check_succeed(
     assert run("check", str(EXPORT), "--ledger", str(ledger_file)) == cli.EXIT_OK
     assert "matches approval 1" in capsys.readouterr().out
     assert run("ledger-verify", str(ledger_file)) == cli.EXIT_OK
-    assert capsys.readouterr().out.startswith("2 entries; head ")
+    assert capsys.readouterr().out.startswith("3 entries; head ")
 
 
 def test_check_refuses_a_changed_export(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -114,9 +117,10 @@ def test_check_refuses_a_second_run_on_one_approval(
     assert record(ledger_file, EXPORT.read_bytes()) == "approved"
     second = tmp_path / "export.tsv"
     second.write_bytes(EXPORT.read_bytes().replace(b"\t250\n", b"\t260\n"))
-    assert record(ledger_file, second.read_bytes()) == "refused"
+    with pytest.raises(ledger.LedgerError, match="approval_used"):
+        record(ledger_file, second.read_bytes())
     assert run("check", str(second), "--ledger", str(ledger_file)) == cli.EXIT_REFUSED
-    assert capsys.readouterr().out == "refused: binding: approval_used\n"
+    assert capsys.readouterr().out == "refused: binding: not_recorded\n"
 
 
 def test_check_refuses_after_the_settings_changed(

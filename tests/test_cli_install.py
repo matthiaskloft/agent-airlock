@@ -232,7 +232,10 @@ def launch(
 
 HEX = "5a" * 32
 BOUND = "6b" * 32
-APPROVE = ["approve", HEX, "--binding-hash", BOUND, "--commit", "7c" * 20, "--by", "alice"]
+APPROVE = [
+    *("approve", HEX, "--binding-hash", BOUND, "--commit", "7c" * 20),
+    *("--vault", "real", "--by", "alice"),
+]
 LEDGER = "/var/lib/airlock/ledger.jsonl"
 KEPT = f"/var/lib/airlock/shapes/{HEX}.shape"
 
@@ -250,7 +253,7 @@ KEPT = f"/var/lib/airlock/shapes/{HEX}.shape"
         ),
         (
             APPROVE,
-            ["approve", KEPT, *APPROVE[2:6], "--ledger", LEDGER, "--by", "alice"],
+            ["approve", KEPT, *APPROVE[2:8], "--ledger", LEDGER, "--by", "alice"],
         ),
     ],
 )

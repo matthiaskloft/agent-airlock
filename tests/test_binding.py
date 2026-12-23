@@ -7,6 +7,7 @@ import hashlib
 import json
 import random
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ IMAGE = "sha256:" + "5e" * 32
 OTHER_IMAGE = "sha256:" + "0a" * 32
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OTHER_COMMIT = "89abcdef0123456789abcdef0123456789abcdef"
+VAULT = "real"
 T0 = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 CONFIG = """
@@ -93,22 +95,38 @@ def clock() -> Clock:
 
 
 def approve(path: Path, clock: Clock, cfg: Config | None = None, **kw: Any) -> ledger.Entry:
-    fields: dict[str, Any] = {"commit": COMMIT, "by": "tester", **kw}
+    fields: dict[str, Any] = {"commit": COMMIT, "vault": VAULT, "by": "tester", **kw}
     return binding.approve(path, cfg or config(), cells(PREVIEW), now=clock(), **fields)
+
+
+def start(
+    path: Path, clock: Callable[[], datetime], cfg: Config | None = None, **kw: Any
+) -> ledger.Entry:
+    fields: dict[str, Any] = {
+        "commit": COMMIT,
+        "image": IMAGE,
+        "vault": VAULT,
+        "approval": 1,
+        "by": "runner",
+        **kw,
+    }
+    return binding.start_run(path, cfg or config(), now=clock(), **fields)
 
 
 def record(
     path: Path, clock: Clock, data: bytes = REAL, cfg: Config | None = None, **kw: Any
 ) -> ledger.Entry:
-    fields: dict[str, Any] = {
-        "file": "export.tsv",
-        "commit": COMMIT,
-        "image": IMAGE,
-        "approval": 1,
-        "by": "runner",
-        **kw,
-    }
-    return binding.record_run(path, cfg or config(), data, now=clock(), **fields)
+    """A whole run: its start, then the record of its export."""
+    begun = start(path, clock, cfg, **kw)
+    return binding.record_run(
+        path,
+        cfg or config(),
+        data,
+        file="export.tsv",
+        start=begun.seq,
+        by="runner",
+        now=clock(),
+    )
 
 
 def check(path: Path, data: bytes = REAL, cfg: Config | None = None) -> ledger.Entry:
@@ -322,14 +340,23 @@ def test_binding_of_uses_the_configuration() -> None:
 def test_approve_record_check(path: Path, clock: Clock) -> None:
     approval = approve(path, clock)
     assert approval.purpose == "approval" and approval.decision == "approved"
-    assert approval.shape == shape.shape_hash(cells(PREVIEW))
+    assert approval.shape == shape.shape_hash(cells(PREVIEW)) and approval.vault == VAULT
     assert approval.file == "" and approval.image == "" and approval.direction == "internal"
     run = record(path, clock)
-    assert run.decision == "approved" and run.approval == 1
+    assert run.decision == "approved" and run.approval == 1 and run.start == 2
     assert run.sha256 == hashlib.sha256(REAL).hexdigest() and run.size == len(REAL)
-    assert run.image == IMAGE
+    assert run.image == IMAGE and run.vault == VAULT
     assert check(path) == approval
-    assert [e.purpose for e in ledger.verify(path)] == ["approval", "run"]
+    assert [e.purpose for e in ledger.verify(path)] == ["approval", "run_started", "run"]
+
+
+def test_the_start_holds_what_was_approved_and_what_runs(path: Path, clock: Clock) -> None:
+    approval = approve(path, clock)
+    begun = start(path, clock)
+    assert (begun.approval, begun.commit, begun.image, begun.vault) == (1, COMMIT, IMAGE, VAULT)
+    for name in ledger.BINDING_FIELDS:
+        assert getattr(begun, name) == getattr(approval, name)
+    assert (begun.file, begun.size, begun.sha256, begun.decision) == ("", 0, "", "approved")
 
 
 def test_ledger_line_of_an_approval_is_canonical(path: Path, clock: Clock) -> None:
@@ -337,7 +364,7 @@ def test_ledger_line_of_an_approval_is_canonical(path: Path, clock: Clock) -> No
     obj = json.loads(path.read_bytes())
     assert set(obj) == {
         *("seq", "time", "direction", "purpose", "file", "size", "sha256", "commit", "image"),
-        *("decision", "by", "prev", "shape", "settings", "images", "run", "limits"),
+        *("decision", "by", "prev", "shape", "settings", "images", "run", "limits", "vault"),
     }
 
 
@@ -371,10 +398,15 @@ def test_not_recorded(path: Path, clock: Clock) -> None:
         check(path, OTHER_REAL)
 
 
-def test_no_approval(path: Path, clock: Clock) -> None:
-    assert record(path, clock, approval=0).decision == "refused"
-    with pytest.raises(BindingError, match=r"^no_approval$"):
-        check(path)
+# Every refusal of a start ----------------------------------------------------------------------
+
+
+def refused_start(path: Path, clock: Clock, code: str, **kw: Any) -> None:
+    """The start is refused with `code` and writes nothing, so it uses nothing up."""
+    before = path.read_bytes()
+    with pytest.raises((LedgerError, BindingError), match=rf"^{code}$"):
+        start(path, clock, **kw)
+    assert path.read_bytes() == before
 
 
 def test_approval_refused(path: Path, clock: Clock) -> None:
@@ -396,17 +428,30 @@ def test_approval_refused(path: Path, clock: Clock) -> None:
         images=bound.images,
         run=bound.run,
         limits=bound.limits,
+        vault=VAULT,
     )
-    assert record(path, clock).decision == "refused"
-    with pytest.raises(BindingError, match=r"^approval_refused$"):
-        check(path)
+    refused_start(path, clock, "approval_refused")
 
 
-def test_commit_differs(path: Path, clock: Clock) -> None:
+@pytest.mark.parametrize(
+    ("kw", "code"),
+    [
+        ({"vault": "rehearsal"}, "vault_differs"),
+        ({"vault": "Real"}, "bad_vault"),
+        ({"vault": ""}, "bad_vault"),
+        ({"commit": OTHER_COMMIT}, "commit_differs"),
+        ({"image": OTHER_IMAGE}, "image_not_approved"),
+        ({"approval": 0}, "bad_approval"),
+        ({"approval": 2}, "bad_approval"),
+        ({"approval": -1}, "bad_approval"),
+    ],
+)
+def test_a_refused_start_writes_nothing(
+    path: Path, clock: Clock, kw: dict[str, Any], code: str
+) -> None:
     approve(path, clock)
-    assert record(path, clock, commit=OTHER_COMMIT).decision == "refused"
-    with pytest.raises(BindingError, match=r"^commit_differs$"):
-        check(path)
+    refused_start(path, clock, code, **kw)
+    assert record(path, clock).decision == "approved"  # the approval is still unused
 
 
 @pytest.mark.parametrize(
@@ -418,16 +463,11 @@ def test_commit_differs(path: Path, clock: Clock) -> None:
         ("runs_per_day = 2", "runs_per_day = 3", "limits_differs"),
     ],
 )
-def test_run_under_another_configuration(
+def test_no_start_under_another_configuration(
     path: Path, clock: Clock, old: str, new: str, code: str
 ) -> None:
-    """The run ran under another configuration than the one approved."""
     approve(path, clock)
-    ran = config(old, new)
-    assert record(path, clock, cfg=ran).decision == "refused"
-    for cfg in (ran, config()):  # whatever the configuration at the check
-        with pytest.raises(BindingError, match=rf"^{code}$"):
-            check(path, cfg=cfg)
+    refused_start(path, clock, code, cfg=config(old, new))
 
 
 @pytest.mark.parametrize(
@@ -453,15 +493,14 @@ def test_shape_differs(path: Path, clock: Clock) -> None:
     assert record(path, clock, data=OTHER_SHAPE).decision == "refused"
     with pytest.raises(BindingError, match=r"^shape_differs$"):
         check(path, OTHER_SHAPE)
+    refused_start(path, clock, "approval_used")  # the refused run used it up all the same
 
 
 def test_approval_used(path: Path, clock: Clock) -> None:
-    """Single use: a second run on the same approval does not follow from it."""
+    """Single use: a second start on the same approval is refused."""
     approve(path, clock)
     assert record(path, clock).decision == "approved"
-    assert record(path, clock, data=OTHER_REAL).decision == "refused"
-    with pytest.raises(BindingError, match=r"^approval_used$"):
-        check(path, OTHER_REAL)
+    refused_start(path, clock, "approval_used")
     check(path)  # the first run's export still passes
 
 
@@ -469,53 +508,36 @@ def test_a_new_approval_allows_a_new_run(path: Path, clock: Clock) -> None:
     approve(path, clock)
     record(path, clock)
     approve(path, clock)
-    assert record(path, clock, data=OTHER_REAL, approval=3).decision == "approved"
-    assert check(path, OTHER_REAL).seq == 3
-
-
-def test_a_refused_run_does_not_use_the_approval(path: Path, clock: Clock) -> None:
-    approve(path, clock)
-    assert record(path, clock, commit=OTHER_COMMIT).decision == "refused"
-    assert record(path, clock).decision == "approved"
-    check(path)
-
-
-def test_latest_run_of_the_same_bytes_counts(path: Path, clock: Clock) -> None:
-    approve(path, clock)
-    record(path, clock)
-    record(path, clock)  # the same bytes again: a replayed run, refused
-    with pytest.raises(BindingError, match=r"^approval_used$"):
-        check(path)
+    assert record(path, clock, data=OTHER_REAL, approval=4).decision == "approved"
+    assert check(path, OTHER_REAL).seq == 4
 
 
 def test_record_run_refuses_an_export_that_breaks_a_rule(path: Path, clock: Clock) -> None:
     approve(path, clock)
     with pytest.raises(BindingError, match=r"^export_refused$"):
         record(path, clock, data=REAL.replace(b"3400", b"7"))
-    assert len(ledger.verify(path)) == 1
+    entries = ledger.verify(path)
+    assert len(entries) == 2 and ledger.open_run(entries) == entries[1]  # still to be ended
 
 
-def test_record_run_refuses_an_image_not_in_the_configuration(path: Path, clock: Clock) -> None:
+def test_record_run_needs_the_open_run_and_its_settings(path: Path, clock: Clock) -> None:
     approve(path, clock)
-    with pytest.raises(BindingError, match=r"^image_not_approved$"):
-        record(path, clock, image=OTHER_IMAGE)
-    assert len(ledger.verify(path)) == 1
+    begun = start(path, clock)
+    other = config("count_mask_below = 10", "count_mask_below = 20")
+    for cfg, seq, code in (
+        (config(), 1, "no_open_run"),
+        (config(), 3, "no_open_run"),
+        (other, begun.seq, "settings_differs"),
+    ):
+        with pytest.raises(BindingError, match=rf"^{code}$"):
+            binding.record_run(path, cfg, REAL, file="export.tsv", start=seq, by="runner")
+    assert len(ledger.verify(path)) == 2
 
 
-@pytest.mark.parametrize(("approval", "code"), [(2, "bad_approval"), (-1, "bad_approval")])
-def test_record_run_refuses_a_claim_out_of_range(
-    path: Path, clock: Clock, approval: int, code: str
-) -> None:
-    approve(path, clock)
-    with pytest.raises(LedgerError, match=rf"^{code}$"):
-        record(path, clock, approval=approval)
-
-
-def test_record_run_refuses_a_claim_of_a_run(path: Path, clock: Clock) -> None:
+def test_a_claim_of_a_line_that_is_no_approval(path: Path, clock: Clock) -> None:
     approve(path, clock)
     record(path, clock)
-    with pytest.raises(LedgerError, match=r"^bad_approval_ref$"):
-        record(path, clock, approval=2)
+    refused_start(path, clock, "bad_approval_ref", approval=2)
 
 
 def test_codes_are_listed() -> None:
@@ -543,6 +565,7 @@ def _fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         "images": "33" * 32,
         "run": "44" * 32,
         "limits": "66" * 32,
+        "vault": VAULT,
     }
     fields.update(changes)
     return {k: v for k, v in fields.items() if v is not ...}
@@ -556,12 +579,16 @@ def _fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         ({"images": 5}, "bad_binding"),
         ({"run": "4" * 63}, "bad_binding"),
         ({"limits": ""}, "bad_binding"),
+        ({"vault": "1vault"}, "bad_vault"),
+        ({"vault": "a_b"}, "bad_vault"),
+        ({"vault": "a" * 33}, "bad_vault"),
         ({"direction": "in"}, "bad_direction"),
         ({"commit": ""}, "binding_without_commit"),
         ({"file": "a.tsv", "sha256": "ab" * 32}, "bad_file"),
         ({"size": 1}, "bad_file"),
         ({"image": IMAGE}, "bad_image"),
         ({"shape": ...}, "bad_keys"),
+        ({"vault": ...}, "bad_keys"),  # the old form is read, never written
         ({"approval": 0}, "bad_keys"),
         ({"purpose": "code"}, "bad_keys"),  # binding fields on another purpose
     ],
@@ -572,6 +599,11 @@ def test_approval_entry_rules(path: Path, clock: Clock, changes: dict[str, Any],
     assert not path.exists()
 
 
+def _start_fields(clock: Clock, **changes: Any) -> dict[str, Any]:
+    base = {"purpose": "run_started", "image": IMAGE, "approval": 1}
+    return _fields(clock, **{**base, **changes})
+
+
 def _run_fields(clock: Clock, **changes: Any) -> dict[str, Any]:
     base = {
         "purpose": "run",
@@ -580,6 +612,7 @@ def _run_fields(clock: Clock, **changes: Any) -> dict[str, Any]:
         "sha256": "ab" * 32,
         "image": IMAGE,
         "approval": 1,
+        "start": 2,
     }
     return _fields(clock, **{**base, **changes})
 
@@ -587,42 +620,59 @@ def _run_fields(clock: Clock, **changes: Any) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("changes", "code"),
     [
-        ({"file": "", "sha256": "", "size": 0}, "run_without_export"),
+        ({"file": "a.tsv", "sha256": "ab" * 32}, "bad_file"),
         ({"image": ""}, "run_without_image"),
+        ({"decision": "refused"}, "bad_decision"),
+        ({"approval": 0}, "bad_approval"),
         ({"approval": 2}, "bad_approval"),
-        ({"approval": -1}, "bad_approval"),
         ({"approval": True}, "bad_approval"),
         ({"approval": "1"}, "bad_approval"),
         ({"approval": ...}, "bad_keys"),
-        ({"approval": 0}, "no_approval"),
+        ({"start": 1}, "bad_keys"),
+        ({"vault": "other"}, "vault_differs"),
         ({"commit": OTHER_COMMIT}, "commit_differs"),
         ({"shape": "55" * 32}, "shape_differs"),
         ({"settings": "55" * 32}, "settings_differs"),
         ({"images": "55" * 32}, "images_differs"),
         ({"run": "55" * 32}, "run_differs"),
         ({"limits": "55" * 32}, "limits_differs"),
+    ],
+)
+def test_start_entry_rules(path: Path, clock: Clock, changes: dict[str, Any], code: str) -> None:
+    ledger.append(path, **_fields(clock))
+    with pytest.raises(LedgerError, match=rf"^{code}$"):
+        ledger.append(path, **_start_fields(clock, **changes))
+    assert len(ledger.verify(path)) == 1
+
+
+@pytest.mark.parametrize(
+    ("changes", "code"),
+    [
+        ({"file": "", "sha256": "", "size": 0}, "run_without_export"),
+        ({"image": ""}, "run_without_image"),
+        ({"start": 0}, "bad_start"),
+        ({"start": 3}, "bad_start"),
+        ({"start": True}, "bad_start"),
+        ({"start": ...}, "bad_keys"),  # a run without a start cannot be written any more
+        ({"start": 1}, "no_open_run"),
+        ({"commit": OTHER_COMMIT}, "start_differs"),
+        ({"image": OTHER_IMAGE}, "start_differs"),
+        ({"approval": 0}, "start_differs"),
+        ({"vault": "other"}, "start_differs"),
+        ({"settings": "55" * 32}, "start_differs"),
+        ({"images": "55" * 32}, "start_differs"),
+        ({"run": "55" * 32}, "start_differs"),
+        ({"limits": "55" * 32}, "start_differs"),
+        ({"shape": "55" * 32}, "shape_differs"),
         ({"decision": "refused"}, "run_decision"),
     ],
 )
 def test_run_entry_rules(path: Path, clock: Clock, changes: dict[str, Any], code: str) -> None:
     ledger.append(path, **_fields(clock))
+    ledger.append(path, **_start_fields(clock))
     with pytest.raises(LedgerError, match=rf"^{code}$"):
         ledger.append(path, **_run_fields(clock, **changes))
-    assert len(ledger.verify(path)) == 1
-
-
-def test_a_refused_run_may_differ(path: Path, clock: Clock) -> None:
-    ledger.append(path, **_fields(clock))
-    ledger.append(path, **_run_fields(clock, decision="refused", settings="55" * 32))
-    ledger.append(path, **_run_fields(clock, decision="refused", approval=0))
-    assert [e.decision for e in ledger.verify(path)] == ["approved", "refused", "refused"]
-
-
-def test_append_refuses_a_second_approved_run(path: Path, clock: Clock) -> None:
-    ledger.append(path, **_fields(clock))
-    ledger.append(path, **_run_fields(clock))
-    with pytest.raises(LedgerError, match=r"^approval_used$"):
-        ledger.append(path, **_run_fields(clock))
+    assert len(ledger.verify(path)) == 2
 
 
 # Tampering ------------------------------------------------------------------------------------
@@ -645,6 +695,15 @@ def lines_of(path: Path) -> list[bytes]:
     return path.read_bytes().split(b"\n")[:-1]
 
 
+def changed(path: Path, index: int, **values: Any) -> None:
+    """Change one line and recompute the chain."""
+    lines = lines_of(path)
+    obj = json.loads(lines[index])
+    obj.update(values)
+    lines[index] = json.dumps(obj).encode()
+    rechain(path, lines)
+
+
 def test_edited_approval_breaks_the_chain(path: Path, clock: Clock) -> None:
     approve(path, clock)
     record(path, clock)
@@ -656,15 +715,17 @@ def test_edited_approval_breaks_the_chain(path: Path, clock: Clock) -> None:
         ledger.verify(path)
 
 
-def test_edited_approval_with_a_rewritten_chain_is_refused(path: Path, clock: Clock) -> None:
+@pytest.mark.parametrize(
+    ("values", "code"),
+    [({"settings": "55" * 32}, "settings_differs"), ({"vault": "rehearsal"}, "vault_differs")],
+)
+def test_edited_approval_with_a_rewritten_chain_is_refused(
+    path: Path, clock: Clock, values: dict[str, Any], code: str
+) -> None:
     approve(path, clock)
     record(path, clock)
-    lines = lines_of(path)
-    obj = json.loads(lines[0])
-    obj["settings"] = "55" * 32
-    lines[0] = json.dumps(obj).encode()
-    rechain(path, lines)
-    with pytest.raises(LedgerError, match=r"^line 2: settings_differs$"):
+    changed(path, 0, **values)
+    with pytest.raises(LedgerError, match=rf"^line 2: {code}$"):
         ledger.verify(path)
 
 
@@ -674,21 +735,9 @@ def test_swapped_approval_from_other_settings_is_refused(path: Path, clock: Cloc
     other = config("count_mask_below = 10", "count_mask_below = 20")
     approve(path, clock, cfg=other)  # seq 2: settings B
     assert record(path, clock, cfg=other, approval=2).decision == "approved"
-    lines = lines_of(path)
-    obj = json.loads(lines[2])
-    obj["approval"] = 1
-    lines[2] = json.dumps(obj).encode()
-    rechain(path, lines)
+    changed(path, 2, approval=1)
     with pytest.raises(LedgerError, match=r"^line 3: settings_differs$"):
         ledger.verify(path)
-
-
-def test_swapped_approval_without_a_rewrite_is_refused_by_check(path: Path, clock: Clock) -> None:
-    approve(path, clock)  # settings A
-    other = config("count_mask_below = 10", "count_mask_below = 20")
-    assert record(path, clock, cfg=other, approval=1).decision == "refused"
-    with pytest.raises(BindingError, match=r"^settings_differs$"):
-        check(path, cfg=other)
 
 
 def test_replayed_approval_line_is_refused(path: Path, clock: Clock) -> None:
@@ -697,88 +746,54 @@ def test_replayed_approval_line_is_refused(path: Path, clock: Clock) -> None:
     record(path, clock)
     lines = lines_of(path)
     path.write_bytes(path.read_bytes() + lines[0] + b"\n")
-    with pytest.raises(LedgerError, match=r"^line 3: bad_seq$"):
-        ledger.verify(path)
-
-
-def test_replayed_approval_with_a_rewritten_chain_is_refused(path: Path, clock: Clock) -> None:
-    """A second run marked approved on the used approval: the ledger refuses it."""
-    approve(path, clock)
-    record(path, clock)
-    record(path, clock, data=OTHER_REAL)  # refused: approval_used
-    lines = lines_of(path)
-    obj = json.loads(lines[2])
-    obj["decision"] = "approved"
-    lines[2] = json.dumps(obj).encode()
-    rechain(path, lines)
-    with pytest.raises(LedgerError, match=r"^line 3: approval_used$"):
+    with pytest.raises(LedgerError, match=r"^line 4: bad_seq$"):
         ledger.verify(path)
 
 
 def test_a_bound_run_flipped_to_refused_is_refused(path: Path, clock: Clock) -> None:
-    """Flipping the decision would free the approval for another run."""
     approve(path, clock)
     record(path, clock)
-    lines = lines_of(path)
-    obj = json.loads(lines[1])
-    obj["decision"] = "refused"
-    lines[1] = json.dumps(obj).encode()
-    rechain(path, lines)
-    with pytest.raises(LedgerError, match=r"^line 2: run_decision$"):
+    changed(path, 2, decision="refused")
+    with pytest.raises(LedgerError, match=r"^line 3: run_decision$"):
         ledger.verify(path)
 
 
-def test_a_run_pointing_at_a_later_line_is_refused(path: Path, clock: Clock) -> None:
-    record(path, clock, approval=0)
+def test_a_start_pointing_at_a_later_line_is_refused(path: Path, clock: Clock) -> None:
     approve(path, clock)
-    lines = lines_of(path)
-    obj = json.loads(lines[0])
-    obj["approval"] = 2
-    lines[0] = json.dumps(obj).encode()
-    rechain(path, lines)
-    with pytest.raises(LedgerError, match=r"^line 1: bad_approval$"):
+    start(path, clock)
+    changed(path, 1, approval=2)
+    with pytest.raises(LedgerError, match=r"^line 2: bad_approval$"):
         ledger.verify(path)
 
 
 def test_binding_fields_on_another_purpose_are_refused(path: Path, clock: Clock) -> None:
     approve(path, clock)
-    lines = lines_of(path)
-    obj = json.loads(lines[0])
-    obj["purpose"] = "shape"
-    lines[0] = json.dumps(obj).encode()
-    rechain(path, lines)
+    changed(path, 0, purpose="shape")
     with pytest.raises(LedgerError, match=r"^line 1: bad_keys$"):
         ledger.verify(path)
 
 
 def test_bind_codes_come_in_the_documented_order(path: Path, clock: Clock) -> None:
-    """Commit first, then settings, images, run, limits, shape: a run that differs in several
-    says the first."""
+    """Vault first, then commit, settings, images, run, limits, shape: a start that differs in
+    several says the first."""
     ledger.append(path, **_fields(clock))
-    every = {
-        "shape": "55" * 32,
+    changes: dict[str, Any] = {
+        "vault": "other",
+        "commit": OTHER_COMMIT,
         "settings": "55" * 32,
         "images": "55" * 32,
         "run": "55" * 32,
         "limits": "55" * 32,
+        "shape": "55" * 32,
     }
-    expected = [
-        "commit_differs",
-        "settings_differs",
-        "images_differs",
-        "run_differs",
-        "limits_differs",
-    ]
-    expected += ["shape_differs"]
-    changes: dict[str, Any] = {"commit": OTHER_COMMIT, **every}
-    for code, name in zip(
-        expected, ["commit", "settings", "images", "run", "limits", "shape"], strict=True
-    ):
-        with pytest.raises(LedgerError, match=rf"^{code}$"):
-            ledger.append(path, **_run_fields(clock, **changes))
+    seen = []
+    for name in list(changes):
+        with pytest.raises(LedgerError) as err:
+            ledger.append(path, **_start_fields(clock, **changes))
+        seen.append(str(err.value))
         del changes[name]
-    ledger.append(path, **_run_fields(clock))
-    assert list(ledger.BIND_CODES[1:7]) == expected
+    ledger.append(path, **_start_fields(clock))
+    assert seen == list(ledger.BIND_CODES[1:8])
 
 
 def test_binding_bytes_is_exact_and_leaves_out_the_commit() -> None:
@@ -810,16 +825,13 @@ def test_binding_bytes_is_exact_and_leaves_out_the_commit() -> None:
 
 
 def test_check_refuses_a_run_whose_image_is_not_in_the_list(path: Path, clock: Clock) -> None:
-    """The ledger keeps only the hash of the image list, so a rewritten run entry can name an
+    """The ledger keeps only the hash of the image list, so a rewritten start and run can name an
     image outside the list and still verify; check tests membership itself."""
     approve(path, clock)
     record(path, clock)
-    lines = lines_of(path)
-    obj = json.loads(lines[1])
-    obj["image"] = OTHER_IMAGE
-    lines[1] = json.dumps(obj).encode()
-    rechain(path, lines)
-    assert ledger.verify(path)[1].image == OTHER_IMAGE
+    changed(path, 1, image=OTHER_IMAGE)
+    changed(path, 2, image=OTHER_IMAGE)
+    assert ledger.verify(path)[2].image == OTHER_IMAGE
     with pytest.raises(BindingError, match=r"^image_not_approved$"):
         check(path)
 
@@ -831,6 +843,7 @@ def test_check_compares_the_export_itself_with_the_approval(path: Path, clock: C
     """A run entry may claim the approved shape for bytes of another shape (a writer other than
     record_run): check computes the shape of the export itself, not only the recorded one."""
     a = approve(path, clock)
+    start(path, clock)
     ledger.append(
         path,
         direction="internal",
@@ -849,6 +862,8 @@ def test_check_compares_the_export_itself_with_the_approval(path: Path, clock: C
         run=a.run,
         limits=a.limits,
         approval=1,
+        vault=VAULT,
+        start=2,
     )
     with pytest.raises(BindingError, match=r"^shape_differs$"):
         check(path, OTHER_SHAPE)
@@ -884,6 +899,8 @@ def test_a_second_unused_approval_of_the_same_binding_is_refused(path: Path, clo
     with pytest.raises(LedgerError, match=r"^duplicate_approval$"):
         approve(path, clock)
     approve(path, clock, commit=OTHER_COMMIT)  # another binding may be approved
+    approve(path, clock, vault="rehearsal")  # and the same for another vault
     record(path, clock)  # once the first is used, the same binding may be approved again
     approve(path, clock)
-    assert [e.purpose for e in ledger.verify(path)] == ["approval", "approval", "run", "approval"]
+    purposes = [e.purpose for e in ledger.verify(path)]
+    assert purposes == ["approval"] * 3 + ["run_started", "run", "approval"]

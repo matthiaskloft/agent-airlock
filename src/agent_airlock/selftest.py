@@ -12,8 +12,8 @@ a provisioned Linux machine, and the Linux product checks run the same code. The
 run the exact command of `runner.podman_argv`. The gate checks drive the installed launcher as the
 owner would (`shape`, `approve`, `check`, `ledger-verify`, with the installed configuration) on a
 temporary ledger in a folder the self-test makes; the run between approval and check is recorded
-with `binding.record_run`, as there is no command for a run yet. Everything they create is
-removed again.
+with `binding.start_run` and `record_run`, as there is no command for a run yet. Everything they
+create is removed again.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ FAILED = "failed"
 NOT_RUN = "not_run"
 HEADER = "table\trow\tcolumn\tkind\tvalue\n"
 BY = "selftest"
+VAULT = "selftest-vault"  # the label its approval names; no vault is opened
 CONTAINER_TIMEOUT = 300
 
 _TEMP_DIR = re.compile(r"/tmp/airlock-selftest\.[A-Za-z0-9]{8,32}\n?", re.ASCII)
@@ -138,7 +139,9 @@ FLOW_NAMES = (
 )
 _BINDING_LINE = re.compile(r"binding ([0-9a-f]{64})")
 # approve asks on the same line ("... type yes: ") before it prints the approval's number.
-_APPROVAL_LINE = re.compile(r"(?:record this approval\? type yes: )?approval ([1-9][0-9]{0,9})")
+_APPROVAL_LINE = re.compile(
+    rf"(?:record this approval for vault {VAULT}\? type yes: )?approval ([1-9][0-9]{{0,9}})"
+)
 
 
 def _line(stdout: bytes, pattern: re.Pattern[str]) -> str | None:
@@ -249,7 +252,7 @@ def _accept(
     path: Path,
     image_digest: str,
 ) -> Result:
-    """shape, approve (with a typed yes), record the run, then `check` accepts the export."""
+    """shape, approve (typed yes), record the run's start and export; then `check` accepts it."""
     name = FLOW_NAMES[1]
     code, out = kit("shape", str(good), "--out", str(shape_file))
     bound = _line(out, _BINDING_LINE) if code == 0 else None
@@ -257,16 +260,16 @@ def _accept(
         return not_run(name, "`airlock shape` showed no binding hash")
     code, out = kit(
         "approve", str(shape_file), "--binding-hash", bound, "--commit", COMMIT,
-        "--ledger", str(path), "--by", BY, stdin=b"yes\n",
+        "--vault", VAULT, "--ledger", str(path), "--by", BY, stdin=b"yes\n",
     )  # fmt: skip
     seq = _line(out, _APPROVAL_LINE) if code == 0 else None
     if seq is None:
         return not_run(name, "`airlock approve` recorded no approval")
     try:
-        binding.record_run(
-            path, config, good_data, file=good.name, commit=COMMIT, image=image_digest,
-            approval=int(seq), by=BY,
-        )  # fmt: skip
+        start = binding.start_run(
+            path, config, commit=COMMIT, image=image_digest, vault=VAULT, approval=int(seq), by=BY
+        )
+        binding.record_run(path, config, good_data, file=good.name, start=start.seq, by=BY)
     except (binding.BindingError, ledger.LedgerError, ValueError, OSError):
         return not_run(name, "the run could not be recorded")
     code, out = kit("check", str(good), "--ledger", str(path))
