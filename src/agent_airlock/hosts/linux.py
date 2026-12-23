@@ -262,6 +262,8 @@ ROOT_FOLDERS = folders_to(
         KIT_PIN_PATH,
         LAUNCHER,
         f"{WHEEL_DIR}/wheel",  # the wheel and, above it, the environments
+        LEDGER_DIR,  # root makes it for the runner user: only what lies above it is root's
+        OUTPUT_AREA,  # the mount point, likewise
     )
 )
 

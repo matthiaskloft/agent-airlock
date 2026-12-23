@@ -165,7 +165,9 @@ def test_existing_file_with_other_content_is_refused(path: str) -> None:
     assert host.changing_calls() == []
 
 
-@pytest.mark.parametrize("folder", ["/", "/etc", "/opt", "/usr/local/bin", "/etc/systemd/system"])
+@pytest.mark.parametrize(
+    "folder", ["/", "/etc", "/opt", "/usr/local/bin", "/etc/systemd/system", "/srv", "/var/lib"]
+)
 @pytest.mark.parametrize("apply", [False, True])
 def test_a_folder_others_may_write_to_is_refused_before_any_change(
     folder: str, apply: bool

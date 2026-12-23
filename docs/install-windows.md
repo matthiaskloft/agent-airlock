@@ -711,8 +711,9 @@ names (`airlock clear` if the output area is not empty) and run `update --apply`
 and `update` write files as root and, before the first change and in the dry run, check, in the
 runner instance, `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it,
 `/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`,
-`/opt/airlock` and `/opt/airlock/wheels`, and in the agent instance `/`, `/etc`, `/usr`,
-`/usr/local` and `/usr/local/sbin`: each that exists must be a real folder, root's, that neither its
+`/opt/airlock`, `/opt/airlock/wheels`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
+agent instance `/`, `/etc`, `/usr`, `/usr/local`, `/usr/local/sbin`, `/srv`, `/var`, `/var/lib` and
+`/var/lib/airlock-agent`: each that exists must be a real folder, root's, that neither its
 group nor others may write to. An instance that `install` creates is checked right after its import.
 `doctor` checks the same, under `runner_install_files_owned` and `agent_wsl_files_owned`. Find out
 first why it is not, since someone who could write there could have changed what lies below. Then,

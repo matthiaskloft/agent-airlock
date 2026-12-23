@@ -246,7 +246,14 @@ def folders_to(paths: Sequence[str]) -> tuple[str, ...]:
 
 # Every folder of the agent instance that the kit writes into, and every folder above it.
 AGENT_FOLDERS = folders_to(
-    (agent_room.BOOT_PATH, agent_room.NFT_PATH, agent_room.SHELL_PATH, "/etc/wsl.conf")
+    (
+        agent_room.BOOT_PATH,
+        agent_room.NFT_PATH,
+        agent_room.SHELL_PATH,
+        "/etc/wsl.conf",
+        agent_room.HOME_PATH,
+        agent_room.DATA_PATH,  # the agent user's own; the folders above it are root's
+    )
 )
 
 

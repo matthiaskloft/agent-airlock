@@ -839,8 +839,16 @@ def test_a_link_that_appears_after_the_plan_leaves_the_old_kit_whole() -> None:
 
 
 def test_every_folder_above_what_an_update_writes_is_checked() -> None:
-    assert {"/", "/etc", "/opt", "/usr", "/usr/local", "/usr/local/bin"} <= set(linux.ROOT_FOLDERS)
-    assert {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"} <= set(windows.AGENT_FOLDERS)
+    runner = {"/", "/etc", "/opt", "/usr", "/usr/local", "/usr/local/bin"}
+    assert runner | {"/srv", "/srv/airlock", "/var", "/var/lib"} <= set(linux.ROOT_FOLDERS)
+    agent = {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"}
+    assert agent | {"/srv", "/var", "/var/lib", "/var/lib/airlock-agent"} <= set(
+        windows.AGENT_FOLDERS
+    )
+    # What another account owns is not asked to be root's.
+    assert linux.LEDGER_DIR not in linux.ROOT_FOLDERS
+    assert linux.OUTPUT_AREA not in linux.ROOT_FOLDERS
+    assert agent_room.DATA_PATH not in windows.AGENT_FOLDERS
 
 
 @pytest.mark.parametrize("folder", linux.ROOT_FOLDERS)

@@ -891,7 +891,10 @@ def test_the_folders_of_the_agent_instance_are_part_of_its_files_owned() -> None
     checks = {c.name: c for c in doctor(HOST, found)}
     assert checks["agent_wsl_files_owned"].status == WRONG
     assert checks["agent_wsl_files_owned"].found[0].startswith(f"/usr/local/sbin in {AGENT_D} is")
-    assert {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"} == set(AGENT_FOLDERS)
+    assert set(AGENT_FOLDERS) == {
+        "/", "/etc", "/usr", "/usr/local", "/usr/local/sbin",
+        "/srv", "/var", "/var/lib", "/var/lib/airlock-agent",
+    }  # fmt: skip
     unread = Fake(agent_folders=fail(1))
     assert statuses(unread)["agent_wsl_files_owned"] == WRONG
 
