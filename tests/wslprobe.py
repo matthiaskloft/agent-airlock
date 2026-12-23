@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass, field
 
 from fakehost import ok
+from linuxworld import unwrapped
 
 from agent_airlock.hosts import agent_room, windows
 from agent_airlock.hosts import windows_probe as wp
@@ -92,6 +93,7 @@ class ProbeInstance:
             self.interop_on = False
 
     def handle(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        cmd = unwrapped(cmd)[1]
         if cmd == ("mktemp", "-d", "/tmp/airlock-probe.XXXXXXXXXX"):
             assert user == "root"
             self.folders.add(FOLDER)

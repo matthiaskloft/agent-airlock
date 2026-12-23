@@ -38,8 +38,11 @@ What this means for the zones:
 - The runner user can run the kit but cannot change it, the owner's settings or the launcher.
   It can write only the output area and the ledger folder. Every file and folder provisioning
   writes gets its owner and mode explicitly (`install -d -m`, `chown`, `chmod` right after each
-  `dd`), never from the umask of the calling root process; `pip` writes the kit's venv, from
-  which write access for group and others is then taken (`chmod -R go-w`). `doctor` checks
+  `dd`), never from the umask of the calling root process. No file of the kit is writable by
+  others at any time, whatever root's umask is: each command that creates one runs under a umask
+  set for it (`dd` under `077`, `venv` and `pip` under `022`), and the venv's folder is closed to
+  everyone but root (mode 0700) while it is filled. Before the kit is recorded as installed,
+  nothing in `/opt/airlock` may be writable by others. `doctor` checks
   owner and mode of each file and folder (`install_files_owned`, below), and the real-host CI
   job proves it finds a loosened systemd drop-in (a world-writable drop-in would be root at the
   next start of the user manager).
@@ -169,13 +172,16 @@ shared range would let another user's containers and the runner's share ids.
 | 4 | `<root> install -d -m 0755 -o root -g root /opt/airlock/wheels` | the kit is not installed |
 | 5 | `<root> dd of=/opt/airlock/wheels/<wheel> conv=excl status=none` (the wheel) | the wheel is absent |
 | 6 | `<root> sha256sum --check --strict --quiet -` (the pin line on standard input) | the kit is not installed |
-| 7 | `<root> python3 -m venv /opt/airlock/venv`, only if `test -e /opt/airlock/venv` exits 1 | |
-| 8 | `<root> /opt/airlock/venv/bin/python -m pip install --no-index --no-deps --no-cache-dir /opt/airlock/wheels/<wheel>` | the kit is not installed |
+| 7 | `<root> rm -rf /opt/airlock/venv` (what a stopped run left), `install -d -m 0700 -o root -g root /opt/airlock/venv`, `python3 -I -m venv /opt/airlock/venv` | the kit is not installed |
+| 8 | `<root> /opt/airlock/venv/bin/python -I -m pip install --no-index --no-deps --no-cache-dir /opt/airlock/wheels/<wheel>`, then `chmod -R go-w /opt/airlock/venv` and `chmod 0755 /opt/airlock/venv` | the kit is not installed |
 | 9 | `<root> install -d -m 0700 -o root -g root /etc/agent-airlock` (only if `test -d` exits 1), `chown root:root` and `chmod 0700` on the folder, then for `pins.toml` and `owner.toml` in it `dd of=<file> conv=excl`, `chown root:root`, `chmod 0644`, and last `chmod 0755` on the folder (closed to others while a file is written) | the file is absent. That is the case inside the runner instance of a Windows host; on a plain Linux machine both are there, because they were read from there |
 | 10 | `<root> dd of=/usr/local/bin/airlock conv=excl`, then `<root> chmod 0755 /usr/local/bin/airlock` | the launcher is absent |
 | 11 | `<root> install -d -m 0700 -o <user> -g <user> /var/lib/airlock`, only if `test -d /var/lib/airlock` exits 1; then the same for `shapes`, `projects`, `approved` and `code` in it | |
-| 12 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
-| 13 | `<root> chmod -R go-w /opt/airlock /etc/airlock`, last | the kit, config or launcher was just written |
+| 12 | `<root> find /opt/airlock ...` must print nothing (no file others can write) | the kit is not installed |
+| 13 | `<root> dd of=/etc/airlock/kit.sha256 conv=excl status=none` | the kit is not installed |
+
+Each `dd` above, and `venv` and `pip`, run under a umask of their own, set by a few lines of
+Python (`python3 -I -c ... <umask> <command>`, no shell).
 
 ### Never overwritten
 

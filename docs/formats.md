@@ -1669,7 +1669,11 @@ ledger.
 | 7 | `doctor`; only if every check is ok, the old environment and wheel are removed | the new kit, complete, the old one kept |
 
 Every file is replaced by writing a new file beside it, root's alone, and renaming it over the old
-one. Root writes only into folders that no other account may write. Running the same command
+one. Root writes only into folders that no other account may write. No file of the kit is writable
+by others at any time, whatever root's umask is, here as at `install` and `provision`: each command
+that creates one runs under a umask set for it, the new environment's folder is closed to everyone
+but root while it is filled, and nothing is switched or recorded if a file others can write is
+found. Running the same command
 again finishes an interrupted update: while the refusing launcher is in place the new environment
 is built afresh, and the agent instance is stopped again so that it starts with the new files.
 

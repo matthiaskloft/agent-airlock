@@ -15,12 +15,20 @@ from dataclasses import dataclass, field
 from fakehost import fail, ok
 
 from agent_airlock.hosts import agent_room, linux
+from agent_airlock.hosts.plan import UMASK_SCRIPT
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 
 MOUNTS = b"none / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid 0 0\n"
 NEW_PODMAN = b"podman version 4.9.3\n"
 NEW_GIT = b"git version 2.43.0\n"
 CGROUP_ROOT = "/sys/fs/cgroup/cgroup.controllers"
+
+
+def unwrapped(cmd: tuple[str, ...]) -> tuple[int | None, tuple[str, ...]]:
+    """The umask a command is run under (plan.under_umask) and the command itself."""
+    if tuple(cmd[:4]) != ("python3", "-I", "-c", UMASK_SCRIPT):
+        return None, cmd
+    return int(cmd[4], 8), cmd[5:]
 
 
 @dataclass
@@ -45,6 +53,10 @@ class LinuxWorld:
     mounted: bool = False
     loose_umask: bool = False  # root's umask lets pip make group- or world-writable files
     loose: set[str] = field(default_factory=set)  # paths not root's alone
+    umask: int | None = None  # the running command's own (plan.under_umask); None: root's
+    ever_writable: set[str] = field(default_factory=set)  # created group- or world-writable
+    pip_folder: tuple[str, int] | None = None  # owner and mode of the environment as pip ran
+    pip_leaves_loose: bool = False  # pip leaves a file others can write, whatever the umask
     links: dict[str, str] = field(default_factory=dict)  # symbolic links in the kit: target
     # Owner and mode of what provisioning creates, as the kernel would keep them: dd and
     # parents made by `install -d` take root's umask (022, or 0 with loose_umask).
@@ -90,8 +102,23 @@ class LinuxWorld:
         return ok()
 
     def _new(self, path: str, *, folder: bool) -> None:
-        umask = 0 if self.loose_umask else 0o022
-        self.meta[path] = ("root", (0o777 if folder else 0o666) & ~umask)
+        self.meta[path] = ("root", (0o777 if folder else 0o666) & ~self.mask())
+        if self.meta[path][1] & 0o022:
+            self.ever_writable.add(path)
+
+    def mask(self) -> int:
+        if self.umask is not None:
+            return self.umask
+        return 0 if self.loose_umask else 0o022
+
+    def _installed(self, venv: str) -> None:
+        """What pip leaves behind in the environment `venv`."""
+        self.pip_folder = self.meta.get(venv)
+        for path in (f"{venv}/bin/airlock", f"{venv}/bin/python"):
+            self.files[path] = b""
+        self._new(f"{venv}/bin/airlock", folder=False)
+        if self.mask() & 0o022 != 0o022 or self.pip_leaves_loose:
+            self.loose.add(f"{venv}/bin/airlock")
 
     def _owned(self, cmd: tuple[str, ...]) -> CommandResult:
         """`find <path> -maxdepth 0 -type <k> -user <o> -group <o> -perm <mode> -print`."""
@@ -107,6 +134,10 @@ class LinuxWorld:
     # --- the commands --------------------------------------------------------------------
 
     def handle(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        self.umask, cmd = unwrapped(cmd)
+        return self.command(user, cmd, stdin)
+
+    def command(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
         self.log.append(cmd)
         if self.fail_on is not None and self.fail_on in cmd:
             return fail(1)
@@ -248,18 +279,31 @@ class LinuxWorld:
             source = stdin if cmd[-1] == "-" else self.files.get(cmd[-1])
             return fail(1) if source is None else self._sha_check(source)
         if cmd[:4] == ("python3", "-I", "-m", "venv"):
-            self.dirs.add(cmd[4])
-            self._new(cmd[4], folder=True)
-            if self.loose_umask:
-                self.loose.add(cmd[4])
+            if cmd[4] not in self.dirs:  # venv leaves a folder's mode as it is
+                self.dirs.add(cmd[4])
+                self._new(cmd[4], folder=True)
+                if self.mask() & 0o022 != 0o022:
+                    self.loose.add(cmd[4])
             return ok()
         if name == f"{linux.VENV}/bin/python":
             assert cmd[1:4] == ("-I", "-m", "pip")  # isolated: no module from the caller's folder
             if linux.VENV not in self.dirs or cmd[-1] not in self.files:
                 return fail(1)
-            self.files[f"{linux.VENV}/bin/airlock"] = b""
-            if self.loose_umask:
-                self.loose.add(f"{linux.VENV}/bin/airlock")
+            self._installed(linux.VENV)
+            return ok()
+        if name == "tee":
+            assert stdin is not None
+            if cmd[1] not in self.files:
+                self._new(cmd[1], folder=False)
+            self.files[cmd[1]] = stdin
+            return ok(stdin)
+        if cmd[:2] == ("rm", "-rf"):
+            gone = cmd[-1]
+            for held in (self.files, self.meta):
+                for path in [p for p in held if p == gone or p.startswith(gone + "/")]:
+                    del held[path]
+            for paths in (self.dirs, self.loose):
+                paths -= {p for p in paths if p == gone or p.startswith(gone + "/")}
             return ok()
         if cmd[:2] == ("stat", "--file-system"):
             if not self.mounted:

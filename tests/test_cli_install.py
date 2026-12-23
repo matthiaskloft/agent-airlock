@@ -15,6 +15,8 @@ from wslprobe import ENVIRON, PROBE_DATA, PROBE_SRC, windows_side
 from agent_airlock import cli, owner, pins
 from agent_airlock import selftest as st
 from agent_airlock.hosts import linux, windows
+from agent_airlock.hosts.command import display
+from agent_airlock.hosts.plan import write_new
 
 WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
 WHEEL_DATA = b"invented wheel bytes"
@@ -923,7 +925,8 @@ def test_pins_dry_run_shows_everything_and_changes_nothing(
     assert "compare it with the vendor's own list before you go on:" in out
     assert "https://images.example.org/SHA256SUMS" in out
     assert f"kit lab-kit: {WHEEL}" in out
-    assert "run: sudo -n dd of=/etc/agent-airlock/pins.toml conv=excl status=none" in out
+    shown = display(list(write_new(("sudo", "-n"), "/etc/agent-airlock/pins.toml")))
+    assert f"run: {shown}" in out
     assert out.splitlines()[-1].startswith("pins: dry run; nothing is changed.")
 
 
@@ -963,7 +966,7 @@ def test_pins_apply_on_linux_writes_roots_file(
         # the file has its owner and mode: no other account can open the file in between.
         (*sudo, "chown", "root:root", "/etc/agent-airlock"),
         (*sudo, "chmod", "0700", "/etc/agent-airlock"),
-        (*sudo, "dd", "of=/etc/agent-airlock/pins.toml", "conv=excl", "status=none"),
+        write_new(sudo, "/etc/agent-airlock/pins.toml"),
         (*sudo, "chown", "root:root", "/etc/agent-airlock/pins.toml"),
         (*sudo, "chmod", "0644", "/etc/agent-airlock/pins.toml"),
         (*sudo, "chmod", "0755", "/etc/agent-airlock"),

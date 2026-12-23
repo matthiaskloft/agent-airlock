@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 from fakehost import FakeHost, fail
-from linuxworld import CallerLinux, LinuxWorld, LocalLinux
+from linuxworld import CallerLinux, LinuxWorld, LocalLinux, unwrapped
 
 from agent_airlock import zone
 from agent_airlock.config import RunSettings
@@ -53,7 +53,8 @@ def provision(
 
 
 def written(host: FakeHost) -> list[str]:
-    return [argv[3].removeprefix("of=") for argv, _ in host.calls if argv[2:3] == ("dd",)]
+    commands = (unwrapped(argv[2:])[1] for argv, _ in host.calls)
+    return [c[1].removeprefix("of=") for c in commands if c[0] == "dd"]
 
 
 # --- the written files -----------------------------------------------------------------------
@@ -302,7 +303,7 @@ def test_a_file_that_appears_after_the_plan_is_not_overwritten() -> None:
     world = LinuxWorld()
 
     def race(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
-        if argv[2:3] == ("dd",) and linux.DELEGATE_PATH in argv[3]:
+        if f"of={linux.DELEGATE_PATH}" in argv:
             world.files[linux.DELEGATE_PATH] = b"written by someone else\n"
         return None
 
@@ -370,7 +371,8 @@ def test_no_shell_is_used() -> None:
     host = make(LinuxWorld())
     provision(host, apply=True)
     for argv, _ in host.calls:
-        assert not {"sh", "bash", "-c"} & set(argv), argv
+        command = unwrapped(argv[2:])[1]  # the umask's wrapper is python, not a shell
+        assert not {"sh", "bash", "-c"} & set(command), argv
 
 
 # --- the runner host's doctor ----------------------------------------------------------------
@@ -455,12 +457,45 @@ def test_install_takes_write_access_from_others_whatever_the_umask() -> None:
     assert statuses(host)["kit_installed"] == "ok"
 
 
+def test_nothing_is_ever_writable_by_others_whatever_the_umask() -> None:
+    """Not even between being made and having its mode set."""
+    world, host = provisioned(loose_umask=True)
+    assert world.ever_writable == set() and world.loose == set()
+    assert world.pip_folder == ("root", 0o700)  # closed to others while root fills it
+    assert world.meta[linux.VENV] == ("root", 0o755)
+    assert statuses(host)["install_files_owned"] == "ok"
+
+
+def test_a_kit_file_others_can_write_stops_install_before_the_kit_is_recorded() -> None:
+    world = LinuxWorld(pip_leaves_loose=True)
+    original = world.command
+
+    def keep_loose(user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if cmd[:3] == ("chmod", "-R", "go-w"):
+            return CommandResult(0, b"", b"")  # as if the file could not be tightened
+        return original(user, cmd, stdin)
+
+    world.command = keep_loose  # type: ignore[method-assign]
+    code, lines, _ = provision(make(world), apply=True)
+    assert code != 0 and any("no file of the kit can be written" in line for line in lines)
+    assert linux.KIT_PIN_PATH not in world.files
+
+
+def test_a_half_built_environment_is_made_anew() -> None:
+    world = LinuxWorld()
+    world.dirs |= {linux.KIT_DIR, linux.VENV}
+    left = f"{linux.VENV}/left-behind.py"
+    world.files[left] = b"of a run that stopped"
+    code, _, _ = provision(make(world), apply=True)
+    assert code == 0 and left not in world.files
+
+
 def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
-    """dd creates under root's umask; install never relies on it (review finding)."""
+    """The mode dd creates a file with is never relied on (review finding)."""
     world = LinuxWorld(loose_umask=True)
     host = make(world)
     assert provision(host, apply=True)[0] == 0
-    changes = [tuple(argv[2:]) for argv in host.changing_calls()]  # without sudo -n
+    changes = [unwrapped(argv[2:])[1] for argv in host.changing_calls()]  # without sudo -n
     for i, argv in enumerate(changes):
         if argv[0] != "dd":
             continue

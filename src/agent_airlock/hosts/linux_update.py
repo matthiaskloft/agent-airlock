@@ -300,13 +300,7 @@ def build_steps(target: Target, settings: linux_install.Settings, venv: str) -> 
     where = target.instance
     staged = f"{venv}/{settings.wheel}"
     listing = f"{settings.wheel_sha256}  {staged}\n".encode("ascii")
-    return [
-        _remove_venv(target, venv, "remove what an earlier, unfinished update built there"),
-        Step(
-            "make the new kit's virtual environment beside the installed one",
-            target.root("python3", "-I", "-m", "venv", venv),
-            where,
-        ),
+    wheel = [
         Step(
             f"copy the pinned wheel {settings.wheel} into it",
             write_new(target.root_prefix, staged),
@@ -315,27 +309,18 @@ def build_steps(target: Target, settings: linux_install.Settings, venv: str) -> 
             writes=staged,
             shown_stdin=False,
         ),
+        Step(f"set the mode of {staged}", target.root("chmod", "0644", staged), where),
         Step(
             "check the copied wheel against the pin",
             target.root("sha256sum", "--check", "--strict", "--quiet", "-"),
             where,
             stdin=listing,
         ),
-        Step(
-            "install the kit from the wheel only (no index, no other package)",
-            target.root(
-                f"{venv}/bin/python", "-I", "-m", "pip", "install",
-                "--no-index", "--no-deps", "--no-cache-dir", staged,
-            ),
-            where,
-            timeout=linux_install.PIP_TIMEOUT,
-        ),
-        Step(
-            "take write access to the new environment from everyone but root",
-            target.root("chmod", "-R", "go-w", venv),
-            where,
-        ),
-    ]  # fmt: skip
+    ]
+    return [
+        *linux_install.venv_steps(target, venv, staged, wheel),
+        linux_install.loose_check(target),
+    ]
 
 
 def _folder(target: Target, path: str, mode: str, owner: str, title: str) -> Step:

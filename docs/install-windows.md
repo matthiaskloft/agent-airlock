@@ -417,8 +417,8 @@ depends on the instance:
 
 Every file install writes inside an instance (`/etc/wsl.conf`, the marker, the probe record)
 is given owner and mode explicitly (`chown root:root`, `chmod 0644`) right after it is
-written; root's umask under `wsl.exe --exec` was `0022` on GitHub's machine, but nothing relies
-on it. `doctor` checks owner and mode of each (`*_wsl_files_owned`).
+written; it is made under a umask of its own, so it is never writable by others, whatever root's
+umask is. `doctor` checks owner and mode of each (`*_wsl_files_owned`).
 
 The runner instance starts systemd: the output area is a systemd mount unit, and rootless
 Podman needs the user's systemd manager for cgroup delegation. With systemd, `/etc/fstab` is read

@@ -56,7 +56,7 @@ class UpdateWorld(LinuxWorld):
     open_change: bool = False
     unverifiable: set[str] = field(default_factory=set)  # environments that cannot verify
 
-    def handle(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+    def command(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
         if cmd[:4] == ("env", "-i", "-C", "/"):
             rest = tuple(a for a in cmd[4:] if re.match("[A-Z_]+=", a) is None)
             if rest[:2] == ("podman", "ps"):
@@ -75,7 +75,7 @@ class UpdateWorld(LinuxWorld):
             return fail(self.lock_code) if self.lock_code else ok()
         if name == "sync":
             return ok()
-        if cmd[:3] == ("rm", "-rf", "--") or cmd[:3] == ("rm", "-f", "--"):
+        if cmd[:3] == ("rm", "-f", "--"):
             gone = cmd[3]
             for path in [p for p in self.files if p == gone or p.startswith(gone + "/")]:
                 del self.files[path]
@@ -105,8 +105,7 @@ class UpdateWorld(LinuxWorld):
             venv = name.removesuffix("/bin/python")
             if venv not in self.dirs or cmd[-1] not in self.files:
                 return fail(1)
-            self.files[f"{venv}/bin/airlock"] = b""
-            self.files[f"{venv}/bin/python"] = b""
+            self._installed(venv)
             return ok()
         if name == "find" and cmd[1:3] == (linux.KIT_DIR, linux.WHEEL_DIR):
             every = self.dirs | set(self.files)
@@ -117,7 +116,7 @@ class UpdateWorld(LinuxWorld):
             assert cmd == linux.find_loose(paths)
             under = sorted(p for p in self.loose if p.startswith(paths))
             return ok("".join(f"{p}\n" for p in under[:1]).encode())
-        return super().handle(user, cmd, stdin)
+        return super().command(user, cmd, stdin)
 
 
 class Stop:
@@ -206,6 +205,33 @@ def test_update_replaces_the_kit_and_keeps_what_was_recorded() -> None:
     assert linux.VENV not in world.dirs
     assert f"{linux.WHEEL_DIR}/{OLD_WHEEL}" not in world.files
     assert f"version 0.0.0, {OLD_WHEEL}" in "\n".join(lines)
+
+
+def test_an_update_leaves_nothing_writable_by_others_whatever_the_umask() -> None:
+    world = installed()
+    world.loose_umask, world.ever_writable = True, set()
+    code, lines = update(make(world))
+    assert code == 0, lines
+    assert world.ever_writable == set() and world.loose == set()
+    assert world.pip_folder == ("root", 0o700)  # closed to others while root fills it
+    assert world.meta[NEW_VENV] == ("root", 0o755)
+
+
+def test_a_new_file_others_can_write_stops_the_update_before_the_switch() -> None:
+    world = installed()
+    world.pip_leaves_loose = True
+
+    def untightened(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if argv[-4:-1] == ("chmod", "-R", "go-w"):
+            return ok()  # as if the file could not be tightened
+        return LocalLinux(world).responder(argv, stdin)
+
+    before = kit_of(world)
+    host = FakeHost(responders=[untightened])
+    code, lines = update(host)
+    assert code != 0 and any("no file of the kit can be written" in line for line in lines)
+    assert not any("mv" in argv for argv, _ in host.calls)
+    assert all(kit_of(world)[path] == data for path, data in before.items())
 
 
 def test_nothing_recorded_is_named_by_a_command_that_changes() -> None:

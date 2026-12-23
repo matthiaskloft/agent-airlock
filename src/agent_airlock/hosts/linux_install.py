@@ -31,6 +31,7 @@ from agent_airlock.hosts.linux import Target
 from agent_airlock.hosts.plan import (
     EXIT_OK,
     EXIT_REFUSED,
+    SHARED,
     USER_TIMEOUT,
     InstallRefusedError,
     Outcome,
@@ -39,6 +40,7 @@ from agent_airlock.hosts.plan import (
     print_plan,
     print_steps,
     run_steps,
+    under_umask,
     write_new,
 )
 from agent_airlock.hosts.windows import OK, WRONG
@@ -104,8 +106,7 @@ def _read_state(host: Host, target: Target, path: str, content: bytes) -> bool:
 
 
 def _write(target: Target, title: str, path: str, content: bytes, mode: str = "0644") -> list[Step]:
-    """Write a new file, then set its owner and mode explicitly: dd creates it under root's
-    umask, which install never relies on."""
+    """Write a new file, root's alone (plan.write_new), then set its owner and mode."""
     return [
         Step(
             title,
@@ -131,6 +132,63 @@ def _own(target: Target, path: str, mode: str, owner: str = "root") -> list[Step
     ]
 
 
+def venv_steps(target: Target, venv: str, wheel: str, first: Sequence[Step] = ()) -> list[Step]:
+    """A virtual environment holding the kit from `wheel` alone, made anew. Its folder is closed
+    to everyone but root while root fills it and opened last; venv and pip run under a umask of
+    their own, so that nothing in it is ever writable by another account. -I: the caller's
+    folder and environment are not looked in for modules (a venv.py or pip.py there would
+    otherwise run as root). `first` runs in the new folder before anything else does."""
+    where = target.instance
+
+    def filling(*command: str) -> tuple[str, ...]:
+        return under_umask(target.root_prefix, SHARED, *command)
+
+    return [
+        Step(
+            f"remove what an earlier, unfinished run left at {venv}",
+            target.root("rm", "-rf", "--", venv),
+            where,
+        ),
+        Step(
+            "make the folder of the virtual environment, closed to everyone but root",
+            target.root("install", "-d", "-m", "0700", "-o", "root", "-g", "root", venv),
+            where,
+        ),
+        *first,
+        Step(
+            "make the kit's virtual environment",
+            filling("python3", "-I", "-m", "venv", venv),
+            where,
+        ),
+        Step(
+            "install the kit from the wheel only (no index, no other package)",
+            filling(
+                f"{venv}/bin/python", "-I", "-m", "pip", "install",
+                "--no-index", "--no-deps", "--no-cache-dir", wheel,
+            ),
+            where,
+            timeout=PIP_TIMEOUT,
+        ),
+        Step(
+            "take write access to the virtual environment from everyone but root",
+            target.root("chmod", "-R", "go-w", venv),
+            where,
+        ),
+        Step("open the finished environment", target.root("chmod", "0755", venv), where),
+    ]  # fmt: skip
+
+
+def loose_check(target: Target) -> Step:
+    """Stop unless every file of the kit is root's alone (linux.find_loose)."""
+    return Step(
+        "check that no file of the kit can be written by others",
+        target.root(*linux.find_loose((linux.KIT_DIR,))),
+        target.instance,
+        require=lambda out: out == b"",
+        require_text="no file",
+    )
+
+
 def pins_steps(target: Target, data: bytes, title: str) -> list[Step]:
     return trusted_steps(target, [(linux.PINS_PATH, data, title)])
 
@@ -142,7 +200,7 @@ def trusted_steps(target: Target, files: Sequence[tuple[str, bytes, str]]) -> li
 
     While a file is written the folder is closed to everyone but root (mode 0700), so that
     no other account can open the new file before its owner and mode are set: an open handle
-    would outlive the chmod. dd creates the file under root's umask, which is not relied on.
+    would outlive the chmod. dd makes the file under a umask of its own (plan.write_new).
     """
     folder = ("install", "-d", "-m", "0700", "-o", "root", "-g", "root", linux.PINS_DIR)
     return [
@@ -555,30 +613,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
                 where,
                 stdin=pin,
             ),
-            Step(
-                "make the kit's virtual environment",
-                # -I: the caller's folder and environment are not looked in for modules (a
-                # venv.py or pip.py there would otherwise run as root).
-                root("python3", "-I", "-m", "venv", linux.VENV),
-                where,
-                unless=root("test", "-e", linux.VENV),
-            ),
-            Step(
-                "install the kit from the wheel only (no index, no other package)",
-                root(
-                    f"{linux.VENV}/bin/python",
-                    "-I",
-                    "-m",
-                    "pip",
-                    "install",
-                    "--no-index",
-                    "--no-deps",
-                    "--no-cache-dir",
-                    wheel_path,
-                ),
-                where,
-                timeout=PIP_TIMEOUT,
-            ),
+            *venv_steps(target, linux.VENV, wheel_path),
         ]
     files = []
     for missing, path, data, what in (
@@ -611,16 +646,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
         )
     ]
     if kit_missing:
-        # venv and pip create files under the umask of the calling root process (observed on
-        # GitHub's Ubuntu machine: the kit's own script writable by the runner user). The
-        # doctor checks the result (find_loose, install_files_owned).
-        plan.steps.append(
-            Step(
-                "take write access to the virtual environment from everyone but root",
-                root("chmod", "-R", "go-w", linux.VENV),
-                where,
-            )
-        )
+        plan.steps.append(loose_check(target))
         plan.steps += _write(target, "record the installed kit", linux.KIT_PIN_PATH, pin)
     return plan
 

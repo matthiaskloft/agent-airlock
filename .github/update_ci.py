@@ -13,11 +13,13 @@ Usage: update_ci.py <project file> <checkout of the older commit> [options of th
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import NoReturn
 
@@ -140,6 +142,23 @@ def remove_kit(m: Machine) -> None:
         m.root("rm", "-f", "--", linux.PINS_PATH)  # the copy: the older install writes its own
 
 
+@contextlib.contextmanager
+def loose_umask(m: Machine) -> Iterator[None]:
+    """On Linux, root's commands through sudo run under umask 0002 meanwhile."""
+    if WINDOWS:
+        yield
+        return
+    place = "/etc/sudoers.d/zz-airlock-ci-umask"
+    m.root("tee", place, typed=b"Defaults umask=0002, umask_override\n")
+    m.root("chmod", "0440", place)
+    if m.root("sh", "-c", "umask").strip() != "0002":
+        fail("root's umask was not loosened")
+    try:
+        yield
+    finally:
+        m.root("rm", "-f", place)
+
+
 def old_approval(m: Machine) -> None:
     """A kept shape and an approval, made by the older kit's own commands."""
     # A project file of that time: it had no list of code.
@@ -201,8 +220,9 @@ def main(project: str, old_checkout: str, *install: str) -> int:
     versions = f"{linux.wheel_version(old_wheel.name)} {linux.wheel_version(new_wheel.name)}"
     if m.airlock(BRANCH, *update, "--apply", typed="yes\n")[0] != 1:
         fail("update went on without the two versions typed")
-    if m.airlock(BRANCH, *update, "--apply", typed=versions + "\n")[0] != 0:
-        fail("update did not succeed")
+    with loose_umask(m):
+        if m.airlock(BRANCH, *update, "--apply", typed=versions + "\n")[0] != 0:
+            fail("update did not succeed")
     if m.recorded() != before:
         fail("the ledger folder or the images are not what they were")
     if new_wheel.name not in m.root("cat", linux.KIT_PIN_PATH):
