@@ -29,6 +29,9 @@ from agent_airlock.hosts.windows import (
     CommandResult,
     command_timeout,
     doctor,
+    folder_probe,
+    folder_refusal,
+    folders_to,
     real_runner,
     unexpected_mounts,
     wsl_conf,
@@ -891,6 +894,36 @@ def test_the_folders_of_the_agent_instance_are_part_of_its_files_owned() -> None
     assert {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"} == set(AGENT_FOLDERS)
     unread = Fake(agent_folders=fail(1))
     assert statuses(unread)["agent_wsl_files_owned"] == WRONG
+
+
+def test_the_folder_probe_is_this_expression() -> None:
+    assert folder_probe(("/", "/etc")) == (
+        "find", "/", "(", "-path", "/", "-o", "-path", "/etc", ")",
+        "(", "(", "!", "-type", "d", "-o", "!", "-user", "root", "-o", "-perm", "/022", ")",
+        "-print", "-o", "-true", ")", "-o", "-prune",
+    )  # fmt: skip
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs GNU find")
+def test_the_folder_probe_finds_the_loose_folders_of_a_real_tree(tmp_path: Path) -> None:
+    """The real find, with this user in root's place: the tree is this user's."""
+    for name, mode in (("open", 0o777), ("closed", 0o755)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name).chmod(mode)
+    (tmp_path / "link").symlink_to(tmp_path / "closed")
+    names = ("open", "closed", "missing", "link")
+    probe = list(folder_probe(folders_to([f"{tmp_path / name}/file" for name in names])))
+    probe[probe.index("root")] = str(os.getuid())
+    done = subprocess.run(probe, capture_output=True, check=False)
+    assert done.returncode == 0, done.stderr
+    # The folders above tmp_path are root's and /tmp is open: they are not looked at here.
+    inside = [p for p in done.stdout.decode().splitlines() if p.startswith(f"{tmp_path}/")]
+    assert sorted(inside) == [f"{tmp_path}/link", f"{tmp_path}/open"]
+
+
+def test_the_refusal_names_the_first_folder_by_path() -> None:
+    said = folder_refusal(0, b"/usr/local/bin\n/opt\n")
+    assert said is not None and said.startswith("/opt is not")
 
 
 def test_the_set_uid_listing_alone_has_a_longer_limit() -> None:

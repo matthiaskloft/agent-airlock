@@ -269,7 +269,8 @@ def folder_refusal(returncode: int, stdout: bytes, instance: str = "") -> str | 
         return f"the folders root writes into cannot be looked at{where}"
     if stdout == b"":
         return None
-    folder = stdout.split(b"\n")[0].decode("ascii", "replace")
+    # find lists in the file system's own order: name the first by path, a parent before its own.
+    folder = min(stdout.splitlines()).decode("ascii", "replace")
     return (
         f"{folder}{where} is not a folder of root's that only root can write to; find out why"
         " before anything is written there as root (what to do: docs/install-linux.md and"

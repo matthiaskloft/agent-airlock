@@ -33,6 +33,7 @@ from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import windows_install as wi
 from agent_airlock.hosts import windows_probe as wp
 from agent_airlock.hosts import windows_selftest as ws
+from agent_airlock.hosts import windows_update as wu
 from agent_airlock.hosts.plan import CLOSED, under_umask, write_new
 from agent_airlock.hosts.windows import (
     ALL_CHECK_NAMES,
@@ -902,6 +903,22 @@ def agent_results(world: World, host: FakeHost) -> dict[str, str]:
         port=40123,
     )
     return {r.name: r.status for r in results}
+
+
+def test_every_caller_of_doctor_gives_the_set_uid_listing_its_limit() -> None:
+    world = World()
+    host = make(world)
+    two = [windows.LISTING_TIMEOUT] * 2  # one per instance
+    assert run_install(host, apply=True)[0] == 0  # doctor at the end
+    assert host.listing_limits() == two
+    assert run_install(host)[0] == 0  # doctor of the instances that exist, before the plan
+    assert host.listing_limits() == two
+    agent_results(world, host)  # selftest
+    assert host.listing_limits() == two
+    wu.check_instances(HOST, host)  # update, before anything
+    assert host.listing_limits() == two
+    wu._Parts(HOST, host, SETTINGS.expected()).checks()  # update, after the change
+    assert host.listing_limits() == two
 
 
 def _with_probe(world: World, probe: ProbeInstance) -> Callable[[str], LinuxWorld]:

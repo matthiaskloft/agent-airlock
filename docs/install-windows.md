@@ -726,6 +726,11 @@ wsl.exe -d <instance> -u root --exec chmod go-w <folder>
 A link in place of one of these folders is not supported: there has to be a real folder (a disk
 can be mounted at that place; not tested). Then run the command again.
 
+**Refused right after the import** (`check the folders of <instance> ...`): changing the folder
+inside the instance and running `install` again does not help. The instance has no marker yet, so
+a later run does not take it, and the folder comes from the image. Remove the instances as `install`
+prints, and look at the image.
+
 **Going back** to an older kit works only to version 0.1.0 or later: check out its commit, build
 or take its wheel, put its `wheel` and `sha256` into the pins file and run the same commands with
 `--allow-older`. The older kit must be able to read the ledger; `update` checks that first and
