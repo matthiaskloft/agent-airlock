@@ -1689,7 +1689,8 @@ start a run: approve the shape again.
 **Not established:** a power loss inside `apt-get` (repaired as `apt` repairs itself); a command
 of the old kit that had started but not yet taken the run lock when the launcher was replaced (the
 old environment stays while it runs, but it goes on under the old kit);
-`update` from kits older than those the CI installs (docs/install-windows.md, updating).
+an update of a real host from any older kit has not been shown to work yet
+(docs/install-windows.md, updating).
 
 `doctor` prints the installed version and whether the pin names the same wheel and hash
 (`note    kit: ...`); the check `kit_installed` is `ok` only if they match.

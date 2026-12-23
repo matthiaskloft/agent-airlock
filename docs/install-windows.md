@@ -706,9 +706,9 @@ or take its wheel, put its `wheel` and `sha256` into the pins file and run the s
 `--allow-older`. The older kit must be able to read the ledger; `update` checks that first and
 refuses otherwise.
 
-**What is tested:** CI updates a kit built from commit `43dc8b7` (Linux) and one from `7a30ee4`
-(Windows) on GitHub's disposable machines, and every stop runs against a fake host. Not tested: an
-owner's machine, other older kits, a power cut.
+**What is tested:** each refusal and a stop at every command of the switch, against a fake host.
+An update of a real host from an older kit is set up in CI and has not passed yet, so nothing is
+claimed for it. Not tested: an owner's machine, a power cut.
 
 ## 7 Removal (by hand; there is no command)
 
