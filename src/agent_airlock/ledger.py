@@ -48,6 +48,7 @@ PURPOSES = (
     "run_started",
     "run",
     "run_end",
+    "preview",
     "settings",
 )
 DECISIONS = ("approved", "refused")
@@ -74,6 +75,8 @@ _EXTRA_FIELDS: dict[str, frozenset[str]] = {
     "run_started": frozenset((*BINDING_FIELDS, "approval", "vault")),
     "run": frozenset((*BINDING_FIELDS, "approval", "vault", "start")),
     "run_end": frozenset({"start", "outcome"}),
+    # A run on stand-in data whose export passed: what an approval of it must match.
+    "preview": frozenset((*BINDING_FIELDS, "standin")),
     # A change of the owner settings: `sha256` is the new file, `previous` the one replaced.
     # `state` says whether it took effect: `begun` does not.
     "settings": frozenset({"previous", "state"}),
@@ -143,6 +146,7 @@ class Entry:
     vault: str = ""  # approval, start, run; empty on a line written before labels existed
     start: int = 0  # run and end: the seq of the start they end; 0 on an old run
     outcome: str = ""  # end only: one of OUTCOMES
+    standin: str = ""  # preview only: the hash of the stand-in data
 
 
 def _fields_for(purpose: object) -> frozenset[str]:
@@ -258,7 +262,7 @@ def _validate_binding(obj: dict[str, Any]) -> str | None:
         return "binding_without_commit"
     purpose = obj["purpose"]
     if purpose != "run" and (obj["file"] != "" or obj["size"] != 0):
-        return "bad_file"  # an approval and a start name no file
+        return "bad_file"  # an approval, a start and a preview name no file
     if purpose == "approval":
         # The shape field names what was approved; there is no single image.
         return "bad_image" if obj["image"] != "" else None
@@ -268,6 +272,11 @@ def _validate_binding(obj: dict[str, Any]) -> str | None:
         return "run_without_image"
     if purpose == "run_started" and obj["decision"] != "approved":
         return "bad_decision"  # a refused start is not written
+    if purpose == "preview":
+        standin = obj["standin"]
+        if not _is_str(standin) or _HEX64.fullmatch(standin) is None:
+            return "bad_standin"
+        return None if obj["decision"] == "approved" else "bad_decision"
     approval = obj["approval"]
     lowest = 1 if purpose == "run_started" else 0
     if not _is_int(approval) or not lowest <= approval < obj["seq"]:
@@ -323,6 +332,25 @@ def bind_code(run: Entry, approval: Entry, used: Set[int]) -> str | None:
 def _same_binding(a: Entry, b: Entry) -> bool:
     names = ("commit", "vault", *BINDING_FIELDS)
     return all(getattr(a, name) == getattr(b, name) for name in names)
+
+
+def find_preview(entries: Sequence[Entry], approval: Entry) -> Entry | None:
+    """The latest preview of the commit and shape of `approval` under its settings, image list,
+    run settings and limits, or None."""
+    names = ("commit", *BINDING_FIELDS)
+    for entry in reversed(entries):
+        if entry.purpose == "preview" and all(
+            getattr(entry, n) == getattr(approval, n) for n in names
+        ):
+            return entry
+    return None
+
+
+def _unpreviewed(entry: Entry, entries: Sequence[Entry]) -> str | None:
+    """A rule for writing only, so that approvals from before previews still verify."""
+    if entry.purpose == "approval" and find_preview(entries, entry) is None:
+        return "no_preview"
+    return None
 
 
 def open_run(entries: Sequence[Entry]) -> Entry | None:
@@ -631,6 +659,7 @@ def append(
     vault: str | None = None,
     start: int | None = None,
     outcome: str | None = None,
+    standin: str | None = None,
 ) -> Entry:
     """Verify the ledger, validate the fields and append one line, one writer at a time.
 
@@ -665,6 +694,7 @@ def append(
         "vault": vault,
         "start": start,
         "outcome": outcome,
+        "standin": standin,
     }
     fields.update({key: value for key, value in extra.items() if value is not None})
     with _writer_lock(path):
@@ -693,6 +723,7 @@ def _append_locked(path: Path, fields: dict[str, Any], now: datetime | None) -> 
     if entries and stamp < entries[-1].time:
         raise LedgerError("time_order")
     code = _order(Entry(**obj), entries, _used(entries))
+    code = code or _unpreviewed(Entry(**obj), entries)
     if code is not None:
         raise LedgerError(code)
     line = _serialise(obj)
@@ -733,6 +764,7 @@ __all__ = [
     "append",
     "bind_code",
     "file_sha256",
+    "find_preview",
     "head",
     "open_change",
     "open_run",

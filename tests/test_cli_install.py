@@ -16,6 +16,8 @@ from agent_airlock import cli, owner, pins
 from agent_airlock import selftest as st
 from agent_airlock.hosts import linux, windows
 
+pytestmark = pytest.mark.usefixtures("approvals_without_preview")
+
 WHEEL = "agent_airlock-0.0.0-py3-none-any.whl"
 WHEEL_DATA = b"invented wheel bytes"
 
@@ -203,10 +205,13 @@ class Recorder:
     def __init__(self, code: int = 0) -> None:
         self.code = code
         self.argv: list[str] | None = None
+        self.stdin: bytes | None = None
 
-    def __call__(self, argv: list[str], check: bool) -> subprocess.CompletedProcess[bytes]:
+    def __call__(
+        self, argv: list[str], check: bool, input: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
         assert check is False
-        self.argv = argv
+        self.argv, self.stdin = argv, input
         return subprocess.CompletedProcess(argv, self.code)
 
 

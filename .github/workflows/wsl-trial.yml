@@ -25,6 +25,7 @@ on:
       - ".github/pins_ci.py"
       - "src/agent_airlock/zone.py"
       - ".github/approve_ci.py"
+      - ".github/preview_ci.py"
   push:
     branches: [main]
   schedule:
@@ -222,6 +223,12 @@ jobs:
           uv run python .github/runner_ci.py expect - windows-selftest --
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" selftest
           --image (uv run python .github/runner_ci.py image-id id)
+      - name: git in the runner instance, for preview (install does not provide it yet; CI only)
+        if: always()
+        shell: pwsh
+        run: >-
+          wsl.exe -d airlock-runner-offline -u root --exec /bin/sh -c
+          "command -v git || { apt-get update && apt-get install -y git; }; git --version"
       - name: Approve from Windows, the owner's and the project's settings, and the set-uid cleanup, with counter-tests
         # After the self-test, whose containers show that podman still works in the cleaned
         # runner instance. Ends with the instance as it was; the steps below check it again.

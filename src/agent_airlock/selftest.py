@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_airlock import binding, export, ledger, runner
+from agent_airlock import binding, export, ledger, runner, shape, standin
 from agent_airlock.config import Config, ExportRules, cpu_hundredths, project_text, size_bytes
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows as doctor_status
@@ -252,12 +252,23 @@ def _accept(
     path: Path,
     image_digest: str,
 ) -> Result:
-    """shape, approve (typed yes), record the run's start and export; then `check` accepts it."""
+    """shape, approve (typed yes), record the run's start and export; then `check` accepts it.
+
+    `approve` needs a preview of the commit. The self-test's commit is invented and nothing of
+    it runs, so the preview is recorded with the library in the self-test's own ledger."""
     name = FLOW_NAMES[1]
     code, out = kit("shape", str(good), "--out", str(shape_file))
     bound = _line(out, _BINDING_LINE) if code == 0 else None
     if bound is None:
         return not_run(name, "`airlock shape` showed no binding hash")
+    cells, _ = export.parse_export(good_data, config.export)
+    try:
+        binding.record_preview(
+            path, config, commit=COMMIT, image=image_digest, shape_hash=shape.shape_hash(cells),
+            standin=standin.digest(good_data), by=BY,
+        )  # fmt: skip
+    except (binding.BindingError, ledger.LedgerError, ValueError, OSError):
+        return not_run(name, "a preview could not be recorded")
     code, out = kit(
         "approve", str(shape_file), "--binding-hash", bound, "--commit", COMMIT,
         "--vault", VAULT, "--ledger", str(path), "--by", BY, stdin=b"yes\n",

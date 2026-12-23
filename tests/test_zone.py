@@ -13,6 +13,8 @@ from test_cli import CONFIG, PREVIEW, approve, make_shape
 
 from agent_airlock import cli, zone
 
+pytestmark = pytest.mark.usefixtures("approvals_without_preview")
+
 posix = pytest.mark.skipif(sys.platform == "win32", reason="needs owners and modes")
 ME = 1001
 

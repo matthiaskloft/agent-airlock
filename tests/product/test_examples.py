@@ -52,13 +52,20 @@ def approve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Path:
     shown = re.fullmatch(r"binding ([0-9a-f]{64})", out.splitlines()[-1])
     assert shown is not None
     assert len(re.findall(r"^binding ", out, re.MULTILINE)) == 1
+    # approve needs a preview of the commit; here the library records what `airlock preview`
+    # does on a runner host (tests/product/test_preview_run.py runs that for real).
+    config = load_config(CONFIG, OWNER)
+    binding.record_preview(
+        ledger_file, config, commit=COMMIT, image=config.image_digests[0],
+        shape_hash=example_hash(), standin="0" * 64, by="maintainer",
+    )  # fmt: skip
     approve = ["approve", str(shape_file), "--binding-hash", shown.group(1)]
     approve += ["--commit", COMMIT, "--ledger", str(ledger_file), "--by", "maintainer"]
     approve += ["--vault", "rehearsal"]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sys, "stdin", io.StringIO("yes\n"))  # the person confirms
         assert run(*approve) == cli.EXIT_OK
-    assert capsys.readouterr().out.endswith("approval 1\n")
+    assert capsys.readouterr().out.endswith("approval 2\n")
     return ledger_file
 
 
@@ -71,7 +78,7 @@ def record(ledger_file: Path, data: bytes) -> str:
         commit=COMMIT,
         image=config.image_digests[0],
         vault="rehearsal",
-        approval=1,
+        approval=2,
         by="runner",
     )
     entry = binding.record_run(
@@ -86,9 +93,9 @@ def test_shape_approve_run_check_succeed(
     ledger_file = approve(tmp_path, capsys)
     assert record(ledger_file, EXPORT.read_bytes()) == "approved"
     assert run("check", str(EXPORT), "--ledger", str(ledger_file)) == cli.EXIT_OK
-    assert "matches approval 1" in capsys.readouterr().out
+    assert "matches approval 2" in capsys.readouterr().out
     assert run("ledger-verify", str(ledger_file)) == cli.EXIT_OK
-    assert capsys.readouterr().out.startswith("3 entries; head ")
+    assert capsys.readouterr().out.startswith("4 entries; head ")
 
 
 def test_check_refuses_a_changed_export(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

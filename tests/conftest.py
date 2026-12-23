@@ -27,3 +27,12 @@ def _no_ready_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_airlock.hosts import windows
 
     monkeypatch.setattr(windows, "PAUSE", lambda _seconds: None)
+
+
+@pytest.fixture
+def approvals_without_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For the tests of approvals and runs themselves: they write approvals without a preview
+    of the commit, which the ledger refuses. That rule has its own tests (test_preview.py)."""
+    from agent_airlock import ledger
+
+    monkeypatch.setattr(ledger, "find_preview", lambda _entries, approval: approval)
