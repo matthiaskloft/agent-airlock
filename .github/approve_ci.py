@@ -4,7 +4,8 @@ Shows, with the owner's own commands on Windows (`airlock ...`, which forwards i
 instance) and invented data:
 
 1. `shape` keeps a shape under its hash, `approve` asks and records it in the fixed ledger only
-   after a typed `yes`, and `check` accepts the export once a run is recorded there;
+   after a typed `yes`, and `check` accepts the export once a run is recorded there; a start with
+   another vault label and a second start on the used approval are refused and write nothing;
 2. a ledger, an output path or a shape path chosen by the caller is refused, and nothing appears;
 3. an ordinary account in the runner instance can neither read nor write the ledger or a shape,
    and the agent user's instance does not hold the folder at all;
@@ -40,17 +41,26 @@ ORDINARY = "ordinary"
 EXPORT = "/tmp/airlock-ci-export.tsv"
 CHOSEN = "/tmp/airlock-ci-chosen"
 KIT_PYTHON = "/opt/airlock/venv/bin/python"
+VAULT = "rehearsal"
+OTHER_VAULT = "other"
 # There is no `run` command yet: the run is recorded with the kit's own library, as the self-test
-# does. Arguments: ledger, export, commit, image, approval, the project's file as kept there.
+# does. Arguments: ledger, export, commit, image, approval, the project's file as kept there, the
+# vault label. A refused start prints its code and nothing else.
 RECORD_RUN = """\
 import sys
 from pathlib import Path
-from agent_airlock import binding, owner
+from agent_airlock import binding, ledger, owner
 from agent_airlock.config import load_config
-binding.record_run(
-    Path(sys.argv[1]), load_config(Path(sys.argv[6]), owner.state().settings),
-    Path(sys.argv[2]).read_bytes(), file='export.tsv', commit=sys.argv[3],
-    image=sys.argv[4], approval=int(sys.argv[5]), by='ci')
+path, export = Path(sys.argv[1]), Path(sys.argv[2])
+config = load_config(Path(sys.argv[6]), owner.state().settings)
+try:
+    start = binding.start_run(
+        path, config, commit=sys.argv[3], image=sys.argv[4], vault=sys.argv[7],
+        approval=int(sys.argv[5]), by='ci')
+except (binding.BindingError, ledger.LedgerError) as err:
+    print(f'refused: start: {err}')
+    raise SystemExit(1)
+binding.record_run(path, config, export.read_bytes(), file='export.tsv', start=start.seq, by='ci')
 """
 
 
@@ -128,7 +138,8 @@ def workflow(m: Machine) -> None:
     if code != 0 or shape is None or bound is None:
         fail("shape showed no hashes")
     m.approve_args = [
-        "approve", shape[1], "--binding-hash", bound[1], "--commit", COMMIT, "--by", "ci",
+        "approve", shape[1], "--binding-hash", bound[1], "--commit", COMMIT, "--vault", VAULT,
+        "--by", "ci",
     ]  # fmt: skip
     for typed in ("no\n", "", "y\n"):
         code, out = m.kit(*m.approve_args, typed=typed)
@@ -141,18 +152,31 @@ def workflow(m: Machine) -> None:
     code, out = m.kit("check", EXPORT)
     if code != 1 or "refused: binding: " not in out:
         fail("check accepted an export that no run produced")
-    code, _ = m.inside(
-        m.user, KIT_PYTHON, "-I", "-c", RECORD_RUN, zone.LEDGER_PATH, EXPORT, COMMIT,
-        m.config.image_digests[0], number[1], m.project(),
-    )  # fmt: skip
-    if code != 0:
+
+    def start_run(vault: str) -> tuple[int, str]:
+        return m.inside(
+            m.user, KIT_PYTHON, "-I", "-c", RECORD_RUN, zone.LEDGER_PATH, EXPORT, COMMIT,
+            m.config.image_digests[0], number[1], m.project(), vault,
+        )  # fmt: skip
+
+    def start_refused(vault: str, reason: str) -> None:
+        before = m.ledger()
+        code, out = start_run(vault)
+        if code != 1 or f"refused: start: {reason}\n" not in out or m.ledger() != before:
+            fail(f"a start was not refused with {reason}")
+
+    print("== counter-test: the approval is for one vault")
+    start_refused(OTHER_VAULT, "vault_differs")
+    if start_run(VAULT)[0] != 0:
         fail("the run could not be recorded")
+    print("== counter-test: the approval is used up")
+    start_refused(VAULT, "approval_used")
     code, out = m.kit("check", EXPORT, "--shape", shape[1])
-    if code != 0 or f"matches approval {number[1]} " not in out:
+    if code != 0 or f"matches approval {number[1]} " not in out or f"vault {VAULT})" not in out:
         fail("check did not accept the approved export")
     code, out = m.kit("ledger-verify")
-    if code != 0 or "2 entries; head " not in out:
-        fail("the fixed ledger does not hold the approval and the run")
+    if code != 0 or "3 entries; head " not in out:
+        fail("the fixed ledger does not hold the approval, the start and the run")
     m.root(
         "/usr/bin/stat", "-c", "%U %G %a %n", zone.LEDGER_DIR, zone.SHAPES_DIR,
         zone.LEDGER_PATH, zone.shape_path(shape[1]), zone.PROJECTS_DIR, m.project(),
@@ -214,7 +238,7 @@ def ordinary(m: Machine) -> None:
     m.root("chmod", "0600", ledger)
     print("== put back: the same ledger is accepted again")
     code, out = m.kit("ledger-verify")
-    if code != 0 or "2 entries; head " not in out:
+    if code != 0 or "3 entries; head " not in out:
         fail("the ledger is not accepted after it was put back")
 
 
@@ -357,7 +381,7 @@ def settings(m: Machine, draft: Path) -> None:
     if m.write_as_ordinary(place) or doctor(m, "runner_owner_settings_are_installed") != "ok":
         fail("the two copies are not as they were")
     code, out = m.kit("ledger-verify")
-    if code != 0 or "6 entries; head " not in out:
+    if code != 0 or "7 entries; head " not in out:
         fail("the ledger does not hold both changes")
 
 
