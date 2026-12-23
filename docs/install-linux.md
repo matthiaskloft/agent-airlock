@@ -142,8 +142,8 @@ Read-only checks before anything is planned, each refusing on failure:
 | # | Command | When |
 |---|---|---|
 | 1 | `<root> useradd --create-home --user-group --shell /bin/sh <user>` | the user does not exist (on Windows the Windows half made it) |
-| 2 | `<root> env DEBIAN_FRONTEND=noninteractive apt-get update` | always |
-| 3 | `<root> env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends podman uidmap dbus-user-session python3-venv git` | always |
+| 2 | `<root> env DEBIAN_FRONTEND=noninteractive apt-get update` | a package of row 3 is not installed |
+| 3 | `<root> env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends podman uidmap dbus-user-session python3-venv git` | a package is not installed |
 | 4 | `<root> podman --version`, which must show 4.3 or newer | always |
 | 4b | `<root> git --version`, which must show 2.32 or newer | always |
 | 5 | `<root> usermod --add-subuids <first>-<last> <user>`, only if `grep -q -e ^<user>: /etc/subuid` exits 1 | the user has no sub-uids |
@@ -187,13 +187,16 @@ installed kit with a different pin is refused; upgrading the kit is not supporte
 installed kit with a file that is not root's alone (the `find` of `kit_installed`) is refused
 too, never repaired: the runner user could have changed it, and the pin covers only the wheel.
 
-Running provisioning again is safe: it writes nothing that exists. It does run `apt-get`
-again, which may upgrade packages.
+Running provisioning again is safe: it writes nothing that exists. It runs `apt-get` only if a
+package of phase A is not installed, and may then upgrade the ones it names.
 
-**A machine provisioned before the runner host needed git** gets it by the same two commands of
-section 3, with the pins file and the wheel you provisioned with (an installed kit with another
-pin is refused). `doctor` shows `git_version` and `install_files_owned` as `missing` before, `ok`
-after. This adds git and `/var/lib/airlock/code`; the installed kit stays the one you have.
+**A machine provisioned before the runner host needed git** gets it from a newer checkout of the
+kit: update the checkout and run the two commands of section 3 from there, as `uv run airlock ...`
+(the installed launcher runs the old kit), with the pins file and the wheel you provisioned with
+(an installed kit with another pin is refused). `uv run airlock doctor` from the checkout shows
+`install_files_owned` as `missing` before (the folder `/var/lib/airlock/code`), and `git_version`
+too if the machine had no git; `apt-get` runs only then. The installed kit stays the one you
+have. No run may be in progress; run `selftest` again afterwards.
 
 ### Files it writes
 

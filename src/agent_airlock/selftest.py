@@ -36,6 +36,7 @@ from agent_airlock.config import Config, ExportRules, cpu_hundredths, project_te
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows as doctor_status
 from agent_airlock.hosts.command import Host
+from agent_airlock.hosts.windows import CommandResult
 from agent_airlock.runner import RunnerError, RunPaths, podman_argv
 
 # The fixed script of the run check: the container's own cgroup limits, as the kernel holds them.
@@ -686,7 +687,7 @@ def code_check(
                 return not_run(CODE_NAME, "no invented commit could be made")
             stream = pack(repository, commit)
             with code_folder(stream, commit, CODE_LISTED, Path(parent)) as written:
-                seen = _read_in_container(
+                done = _read_in_container(
                     config,
                     host,
                     image_digest,
@@ -699,9 +700,12 @@ def code_check(
             return failed(CODE_NAME, reason)
         except OSError:
             return not_run(CODE_NAME, "the invented files could not be written")
-    if seen is None:
+    # 125 to 127 are podman's own: the container was not started or the command not found.
+    if done is None or done.returncode in (125, 126, 127):
         return not_run(CODE_NAME, "the container did not run")
-    if seen != CODE_SEEN:
+    if done.returncode != 0:
+        return failed(CODE_NAME, "reading the code in the container ended with an error")
+    if done.stdout != CODE_SEEN:
         return failed(CODE_NAME, "the container does not see exactly the listed files")
     if written.exists():
         return failed(CODE_NAME, "the code folder is still there")
@@ -714,8 +718,8 @@ def code_check(
 
 def _read_in_container(
     config: Config, host: Host, image_digest: str, paths: RunPaths
-) -> bytes | None:
-    """What CODE_SCRIPT prints in the runner's own container command, or None."""
+) -> CommandResult | None:
+    """CODE_SCRIPT in the runner's own container command; None if that command is refused."""
     run_config = dataclasses.replace(
         config, run=dataclasses.replace(config.run, entry=("sh", "-c", CODE_SCRIPT))
     )
@@ -725,10 +729,9 @@ def _read_in_container(
     except RunnerError:
         return None
     try:
-        done = host.run(argv, timeout=CONTAINER_TIMEOUT)
+        return host.run(argv, timeout=CONTAINER_TIMEOUT)
     finally:
         host.run(["podman", "rm", "--force", "--time=0", "--ignore", name])
-    return done.stdout if done.returncode == 0 else None
 
 
 def runner_selftest(

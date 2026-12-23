@@ -40,9 +40,9 @@ REASONS = {
     "own_folder_is_not_a_plain_folder": "the folder is a link or not a folder",
     "own_folder_is_not_yours": "the folder does not belong to the user running this command",
     "own_folder_open_to_others": "another account may read or write the folder",
-    "file_is_not_a_regular_file": "the ledger is a link or not a regular file",
-    "file_is_not_yours": "the ledger does not belong to the user running this command",
-    "file_open_to_others": "another account may read or write the ledger",
+    "file_is_not_a_regular_file": "the ledger or lock file is a link or not a regular file",
+    "file_is_not_yours": "the ledger or lock file is not owned by the user running this command",
+    "file_open_to_others": "another account may read or write the ledger or lock file",
 }
 _OTHERS = stat.S_IRWXG | stat.S_IRWXO
 
@@ -157,10 +157,12 @@ def keep(path: str, data: bytes) -> None:
     write_whole(folder, name, data)
 
 
-def check_code_dir() -> None:
+def check_code_dir(*, base: str = LEDGER_DIR, top: str = "/", root: int = 0) -> None:
     """Before a code folder is made: CODE_DIR and the folders over it must be the caller's alone,
-    and so its lock file, if there is one. Raises ZoneError."""
-    check_place(CODE_DIR + "/.lock", uid=_uid())
+    and so its lock file, if there is one. Raises ZoneError. `base`, `top` and `root` differ
+    only in tests."""
+    folder = base + CODE_DIR.removeprefix(LEDGER_DIR)
+    check_place(folder + "/.lock", uid=_uid(), base=base, top=top, root=root)
 
 
 def kept_project(path: Path) -> bool:

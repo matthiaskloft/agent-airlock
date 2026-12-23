@@ -625,12 +625,15 @@ uv run airlock install --apply --wheel C:\Airlock\agent_airlock-0.1.0-py3-none-a
 uv run airlock doctor
 ```
 
-The first shows `runner_git_version` and `runner_install_files_owned` as `missing`, the last as
-`ok`. The second is the dry run. The third runs the Linux half in the kept runner instance:
-`apt-get update` and `apt-get install` of the packages (which may also upgrade the ones named),
-the removal of set-uid bits as on every run, and the folder `/var/lib/airlock/code`. The ledger
-and the agent instance are not changed. This does not replace the installed kit, so it brings
-nothing that needs a newer kit inside the instance. Tested against the fake host only.
+The first shows `runner_install_files_owned` as `missing` (the folder `/var/lib/airlock/code`),
+and `runner_git_version` too if the image brought no git; the last shows both as `ok`. The second
+is the dry run. The third asks for the typed confirmation as every install does, and runs the
+Linux half in the kept runner instance: the removal of set-uid bits as on every run, the new
+folder and, only if a package is not installed, `apt-get update` and `apt-get install` of the
+packages (which may also upgrade the ones named). No run may be in progress. The ledger and the
+agent instance are not changed. Run `selftest` again afterwards (section 5). This does not replace
+the installed kit, so it brings nothing that needs a newer kit inside the instance. Tested
+against the fake host only.
 
 ## 7 Removal (by hand; there is no command)
 

@@ -1120,7 +1120,7 @@ Every command inside a distribution starts with `windows.wsl_exec(name, user)`:
 
 With `expected`, the checks of the runner host follow, each prefixed `runner_`:
 `systemd_running`, `podman_version`, `git_version`, `subids`, `linger`, `runtime_dir`, `cgroup_delegated`,
-`podman_rootless`, `output_area`, `kit_installed` (conditions in `docs/install-linux.md`, section 5). They are
+`podman_rootless`, `output_area`, `kit_installed`, `install_files_owned` (conditions in `docs/install-linux.md`, section 5). They are
 `missing` without running anything if the runner distribution or its user is not `ok`.
 
 Rules: `wsl.exe` prints UTF-16 little endian, sometimes with a byte order mark and null bytes;
@@ -1422,7 +1422,7 @@ of the calling user's, closed to group and others:
 | `missing`, `unreadable` | a folder does not exist, or something cannot be examined |
 | `folder_is_not_a_plain_folder`, `folder_owner_is_not_root`, `folder_others_can_write` | a folder above |
 | `own_folder_is_not_a_plain_folder`, `own_folder_is_not_yours`, `own_folder_open_to_others` | the ledger folder or a folder in it |
-| `file_is_not_a_regular_file`, `file_is_not_yours`, `file_open_to_others` | the ledger |
+| `file_is_not_a_regular_file`, `file_is_not_yours`, `file_open_to_others` | the ledger, or the lock file of the code folders (`code/.lock`) |
 
 The check sees the state now. It does not show that nobody wrote while the place was open. A
 ledger given by another path is not checked: it is the caller's own affair.
@@ -1454,6 +1454,7 @@ def is_ledger(path: Path) -> bool: ...
 def check_ledger(path: Path) -> None: ...     # only if `path` is the fixed ledger
 def keep(path: str, data: bytes) -> None: ...  # one of those paths; written whole, mode 0600
 def check_kept(path: Path) -> None: ...        # before a kept project file is read
+def check_code_dir(*, ...) -> None: ...        # CODE_DIR and its lock file; raises ZoneError
 ```
 
 ## 10 Install, provision and self-test

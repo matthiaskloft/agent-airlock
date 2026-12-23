@@ -994,3 +994,17 @@ def test_an_installed_pair_without_git_gets_it_with_the_same_wheel_and_no_image(
     assert any("apt-get" in argv and "git" in argv for argv in again)
     assert not any("upgrade" in argv for argv in again)
     assert runner.git is not None and zone.CODE_DIR in runner.dirs
+
+
+def test_an_installed_pair_whose_image_brought_git_runs_no_apt() -> None:
+    world = World()
+    host = make(world)
+    assert run_install(host, apply=True)[0] == 0
+    runner = world.instances[RUNNER_D]
+    runner.dirs.remove(zone.CODE_DIR)
+    before = len(host.changing_calls())
+    code, lines, _ = run_install(host, apply=True, image_file=None)
+    assert code == 0, lines
+    again = host.changing_calls()[before:]
+    assert not any("apt-get" in argv for argv in again), again
+    assert zone.CODE_DIR in runner.dirs
