@@ -83,13 +83,13 @@ def execute(
     data: Path,
     image_digest: str,
     *,
-    work: Path,
+    code_dir: Path,
     out: Path,
     podman: Sequence[str] = ("podman",),
     before_start: Callable[[], None] | None = None,
 ) -> Executed:
     """Run the commit packed in `stream` on the data in `data` and pass its export through the
-    gate. Code folders are made under `work`; `out` is the output area.
+    gate. Code folders are made under `code_dir`; `out` is the output area.
 
     Holds the run lock throughout. What an interrupted run left is removed first, and the output
     area is emptied again at the end, also after an error or Ctrl-C. `before_start` is called
@@ -99,7 +99,7 @@ def execute(
     """
     with runner.run_lock():
         _clear(config, out, podman)
-        with code.code_folder(stream, commit, config.run.code, work) as folder:
+        with code.code_folder(stream, commit, config.run.code, code_dir) as folder:
             paths = RunPaths(str(folder), str(data), str(out))
             try:
                 result = runner.locked_run(

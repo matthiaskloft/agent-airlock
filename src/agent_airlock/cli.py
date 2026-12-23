@@ -974,13 +974,14 @@ def _preview(
         standin.parse(data_stream)
         zone.check_ledger(ledger_path)
         ledger.verify(ledger_path)  # a broken ledger is reported before anything runs
-        work = zone.work_folder()
-        with code.work_folder(work, "data") as holder:
+        zone.check_code_dir()
+        zone.check_data_dir()
+        with code.work_folder(Path(zone.DATA_DIR), "data") as holder:
             data = holder / "data"
             standin.write(data_stream, data)
             done = execute.execute(
                 config, commit_stream, args.commit, data, image,
-                work=work, out=Path(linux.OUTPUT_AREA),
+                code_dir=Path(zone.CODE_DIR), out=Path(linux.OUTPUT_AREA),
             )  # fmt: skip
     except zone.ZoneError as err:
         return _place_refusal(err)

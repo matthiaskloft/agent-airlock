@@ -122,10 +122,11 @@ class Site:
         return ledger.verify(self.ledger)
 
     def left(self) -> list[str]:
-        """What a preview left in the work folder and the output area (the lock file stays)."""
-        return sorted(p.name for p in self.work.iterdir() if p.name != ".lock") + sorted(
-            p.name for p in self.out.iterdir()
-        )
+        """What a preview left in the code, data and output folders (the lock files stay)."""
+        folders = (self.work, self.work.with_name("data"))
+        return sorted(
+            p.name for folder in folders for p in folder.iterdir() if p.name != ".lock"
+        ) + sorted(p.name for p in self.out.iterdir())
 
     def say(self, variable: str, data: str, patch: pytest.MonkeyPatch) -> None:
         source = self.base / variable
@@ -160,7 +161,9 @@ def make_portable(monkeypatch: pytest.MonkeyPatch) -> None:
 def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Site]:
     settingsfiles.write(tmp_path, CONFIG)
     settingsfiles.trust(monkeypatch, tmp_path)
-    folders = {n: tmp_path / n for n in ("repo", "standin", "work", "out", "shapes", "runtime")}
+    folders = {
+        n: tmp_path / n for n in ("repo", "standin", "work", "data", "out", "shapes", "runtime")
+    }
     for place in folders.values():
         place.mkdir(mode=0o700)
     repo = folders["repo"]
@@ -172,7 +175,10 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Site]:
     monkeypatch.setattr(zone, "SHAPES_DIR", folders["shapes"].as_posix())
     monkeypatch.setattr(zone, "check_ledger", lambda _path: None)
     monkeypatch.setattr(zone, "is_ledger", lambda _path: False)
-    monkeypatch.setattr(zone, "work_folder", lambda: folders["work"])
+    for name, constant in (("work", "CODE_DIR"), ("data", "DATA_DIR")):
+        monkeypatch.setattr(zone, constant, str(folders[name]))
+    monkeypatch.setattr(zone, "check_code_dir", lambda: None)
+    monkeypatch.setattr(zone, "check_data_dir", lambda: None)
     monkeypatch.setattr(zone, "keep", lambda path, data: Path(path).write_bytes(data))
     monkeypatch.setattr(linux, "OUTPUT_AREA", str(folders["out"]))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(folders["runtime"]))
@@ -370,7 +376,8 @@ def test_what_an_interrupted_preview_left_is_removed_by_the_next(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for kind in ("code", "data"):
-        left = site.work / f"airlock-{kind}-{'0' * 16}"
+        parent = site.work if kind == "code" else site.work.with_name("data")
+        left = parent / f"airlock-{kind}-{'0' * 16}"
         (left / kind).mkdir(parents=True)
         (left / kind / "file").write_bytes(b"old")
     (site.out / "export.tsv").write_bytes(b"old")
@@ -458,7 +465,7 @@ def shared(site: Site, tmp_path: Path, before_start: Any) -> execute.Executed:
     data.mkdir()
     stream = code.pack(site.repo, site.commit)
     return execute.execute(
-        site.config(), stream, site.commit, data, IMAGE, work=site.work, out=site.out,
+        site.config(), stream, site.commit, data, IMAGE, code_dir=site.work, out=site.out,
         podman=FAKE, before_start=before_start,
     )  # fmt: skip
 
@@ -552,28 +559,28 @@ def test_a_closed_window_ends_a_preview_like_ctrl_c() -> None:
             signal.signal(number, handler)
 
 
-# --- the fixed work folder --------------------------------------------------------------------
+# --- the fixed folders of code and data -------------------------------------------------------
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs owners and modes")
-def test_the_work_folder_is_made_only_in_a_closed_place(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("name", ["code", "data"])
+def test_code_and_data_folders_are_made_only_in_a_closed_place(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ledger_dir = tmp_path / "var" / "airlock"
     ledger_dir.mkdir(parents=True, mode=0o700)
     ledger_dir.parent.chmod(0o755)
-    monkeypatch.setattr(zone, "LEDGER_DIR", str(ledger_dir))
-    monkeypatch.setattr(zone, "WORK_DIR", str(ledger_dir / "work"))
+    folder = ledger_dir / name
+    monkeypatch.setattr(zone, f"{name.upper()}_DIR", str(folder))
     check = functools.partial(
         zone.check_place, base=str(ledger_dir), top=str(ledger_dir.parent), root=os.getuid()
     )
     monkeypatch.setattr(zone, "check_place", check)
-    ledger_dir.chmod(0o770)
+    checked = getattr(zone, f"check_{name}_dir")
+    with pytest.raises(zone.ZoneError):  # not made yet: install and provision make it
+        checked()
+    folder.mkdir(mode=0o700)
+    checked()
+    folder.chmod(0o750)
     with pytest.raises(zone.ZoneError, match="own_folder_open_to_others"):
-        zone.work_folder()
-    assert not (ledger_dir / "work").exists()
-    ledger_dir.chmod(0o700)
-    assert zone.work_folder() == ledger_dir / "work"
-    (ledger_dir / "work").chmod(0o750)
-    with pytest.raises(zone.ZoneError, match="own_folder_open_to_others"):
-        zone.work_folder()
+        checked()

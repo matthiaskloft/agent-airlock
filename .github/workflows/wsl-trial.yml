@@ -229,6 +229,12 @@ jobs:
         run: >-
           wsl.exe -d airlock-runner-offline -u root --exec /bin/sh -c
           "command -v git || { apt-get update && apt-get install -y git; }; git --version"
+      - name: Folders for code and stand-in data (install does not make them yet; CI only)
+        if: always()
+        shell: pwsh
+        run: >-
+          wsl.exe -d airlock-runner-offline -u root --exec /bin/sh -c
+          "cd /var/lib/airlock && install -d -m 0700 code data && chown --reference=. code data"
       - name: Approve from Windows, the owner's and the project's settings, and the set-uid cleanup, with counter-tests
         # After the self-test, whose containers show that podman still works in the cleaned
         # runner instance. Ends with the instance as it was; the steps below check it again.

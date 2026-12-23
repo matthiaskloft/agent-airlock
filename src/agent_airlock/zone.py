@@ -25,8 +25,10 @@ SHAPES_DIR = LEDGER_DIR + "/shapes"
 PROJECTS_DIR = LEDGER_DIR + "/projects"  # project files as sent, each under its own hash
 APPROVED_DIR = LEDGER_DIR + "/approved"  # the settings of each approval, readable
 KEPT_DIRS = (SHAPES_DIR, PROJECTS_DIR, APPROVED_DIR)
-# Where the code and data folders of a run are made. Not of provisioning: the kit makes it.
-WORK_DIR = LEDGER_DIR + "/work"
+# The parent of the folders a run's code is written to (agent_airlock/code.py). On disk, so that
+# an interrupted call's leftover is found and removed by the next one.
+CODE_DIR = LEDGER_DIR + "/code"
+DATA_DIR = LEDGER_DIR + "/data"  # the same for the stand-in data of a preview
 
 # Every reason the fixed place is refused, in words. The codes of the folders above it are
 # those of the pins file.
@@ -156,20 +158,15 @@ def keep(path: str, data: bytes) -> None:
     write_whole(folder, name, data)
 
 
-def work_folder() -> Path:
-    """The fixed place for code and data folders, made if it is missing, after the same check as
-    the ledger's place. Raises ZoneError."""
-    uid = _uid()
-    # The ledger folder first (the name stands for nothing), so nothing is made in an open one.
-    check_place(LEDGER_DIR + "/.none", uid=uid)
-    try:
-        os.mkdir(WORK_DIR, 0o700)
-    except FileExistsError:
-        pass
-    except OSError:
-        raise ZoneError("unreadable") from None
-    check_place(WORK_DIR + "/.lock", uid=uid)
-    return Path(WORK_DIR)
+def check_code_dir() -> None:
+    """Before a code folder is made: CODE_DIR and the folders over it must be the caller's alone,
+    and so its lock file, if there is one. Raises ZoneError."""
+    check_place(CODE_DIR + "/.lock", uid=_uid())
+
+
+def check_data_dir() -> None:
+    """The same for DATA_DIR, before a data folder is made. Raises ZoneError."""
+    check_place(DATA_DIR + "/.lock", uid=_uid())
 
 
 def kept_project(path: Path) -> bool:

@@ -34,7 +34,7 @@ Approve = Callable[[str, str, str], list[str]]
 
 ON_HOST = "export XDG_RUNTIME_DIR=/run/user/$(id -u); cd /tmp; "
 LEFT = (
-    ON_HOST + "find /var/lib/airlock/work -mindepth 1 ! -name .lock;"
+    ON_HOST + "find /var/lib/airlock/code /var/lib/airlock/data -mindepth 1 ! -name .lock;"
     " find /srv/airlock/out -mindepth 1;"
     " podman ps --all --quiet --filter name=^airlock-run-"
 )

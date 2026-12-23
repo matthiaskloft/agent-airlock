@@ -1456,7 +1456,7 @@ answered `yes`. Not that it was the owner. In particular, on Windows:
   refuse an approval the owner did not sign, is not built.
 
 ```python
-LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str; PROJECTS_DIR: str; APPROVED_DIR: str
+LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str; PROJECTS_DIR: str; APPROVED_DIR: str; CODE_DIR: str; DATA_DIR: str
 REASONS: dict[str, str]                       # code -> reason
 class ZoneError(Exception): ...               # the message is one of the codes
 def shape_path(digest: str) -> str: ...       # and project_path, approved_path
@@ -1727,8 +1727,9 @@ removed as a link, and one with such a name is left alone. If the parent's lock 
 a call ends, the folder stays as a leftover and the call raises `busy`; after an error inside the
 call, that error stays the one raised.
 
-The check of the parent looks at that folder only, not at the folders above it. `preview` checks
-the whole place first, as section 9.1 does (`zone.work_folder`), and `run` must too.
+The check of the parent looks at that folder only, not at the folders above it. `run` and
+`preview` must check the whole place as section 9.1 does (`zone.check_code_dir()`, which raises
+`ZoneError`).
 
 ```python
 def pack(repository: Path, commit: str) -> bytes: ...               # raises CodeError
@@ -1785,10 +1786,11 @@ owner approved more than one image.
    `airlock preview-receive <commit> --by <name> [--image <digest>]`, internal. The input is the
    line `airlock-preview 1`, the length of the code stream as a decimal line, the code stream and
    the stand-in stream.
-3. On the runner host: the fixed ledger is checked and verified. The work folder
-   `/var/lib/airlock/work` is made if it is missing (mode 0700) and checked as section 9.1 checks
-   the ledger's place; code and data folders are made only there.
-4. The stand-in data are written into a new folder there (12.2).
+3. On the runner host: the fixed ledger is checked and verified. Code folders are made only in
+   `/var/lib/airlock/code` (`zone.CODE_DIR`) and data folders only in `/var/lib/airlock/data`
+   (`zone.DATA_DIR`), both mode 0700 and both checked first as section 9.1 checks the ledger's
+   place. The kit does not make these two folders; a missing one is refused.
+4. The stand-in data are written into a new folder in `DATA_DIR` (12.2).
 5. Under the run lock (section 7): what an interrupted run left is removed (12.3); the code folder
    is made (section 11.3); the container runs with code and data read-only, no network, the
    project's limits and the approved image; the export `/out/export.tsv` is read and passed
@@ -1833,9 +1835,9 @@ and Ctrl-C (also `SIGTERM` and `SIGHUP`, which the command treats as Ctrl-C). If
 the message says so, also after another error (`the code folder was not removed: ...`).
 
 A preview that was killed, or a WSL instance that was stopped, can leave containers (`Created` or
-running), output and work folders. The next preview, holding the run lock, removes every container
+running), output, code and data folders. The next preview, holding the run lock, removes every container
 named `airlock-run-<16 hex>` (each confirmed gone, as `airlock clear` does), empties the output area
-and removes the unlocked work folders. No kit can be supervising such a container then: a run holds
+and removes the unlocked code and data folders. No kit can be supervising such a container then: a run holds
 the lock for as long as it lives.
 
 ### 12.4 When it fails

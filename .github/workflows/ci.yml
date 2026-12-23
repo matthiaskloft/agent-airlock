@@ -201,6 +201,8 @@ jobs:
         run: bash .github/owner_files_ci.sh after
       - name: git on this runner host, for preview (provision does not install it yet; CI only)
         run: command -v git || { sudo -n apt-get update && sudo -n apt-get install -y git; }
+      - name: Folders for code and stand-in data (provision does not make them yet; CI only)
+        run: sudo -n install -d -m 0700 -o "$RUNNER_USER" -g "$(id -gn "$RUNNER_USER")" /var/lib/airlock/code /var/lib/airlock/data
       - name: Preview of an invented project as the runner user, and what approve accepts
         run: |
           set -u
