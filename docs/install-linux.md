@@ -339,7 +339,8 @@ cannot be changed this way: the installation was made from them, so they need a 
 This replaces the kit and keeps the ledger, kept shapes, project files, approvals, the container
 images and the output area ([formats.md](formats.md#101-updating-an-installed-kit-airlock-update)).
 Run it from a checkout of version 0.1.0 or later (`uv run airlock ...`: the installed launcher runs
-the old kit), as the person who provisioned. No run or preview may be in progress.
+the old kit), as the person who provisioned. No run or preview may be in progress. The wheel
+must be built from that checkout.
 
 ```sh
 git pull
@@ -351,13 +352,16 @@ uv run airlock update --apply --wheel dist/agent_airlock-0.1.0-py3-none-any.whl
 uv run airlock doctor
 ```
 
-The second `update` asks you to type the installed and the new version, such as `0.0.0 0.1.0`.
+Then run the self-test (section 6, above). The second `update` asks you to type the installed and the new version, such as `0.0.0 0.1.0`.
 
 **If it fails.** A refusal says what to do and leaves the installed kit as it was. After a stop
 part-way, run the same `update --apply` again: it finishes; until then `doctor` shows
 `kit_installed` as `wrong` and `/usr/local/bin/airlock` refuses. If `doctor` is not all ok after
 the switch, the old environment is still in `/opt/airlock`: fix what it names and run `update
---apply` again. To go back to an older kit, restore its pin and add `--allow-older`.
+--apply` again. To go back to an older kit (0.1.0 or later only), check out its commit, restore
+its pin and add `--allow-older`. The ledger, approvals and project files stay; a project file
+without `code` in `[run]` needs it added, and an approval made without it or without a vault label
+cannot start a run.
 
 ## 7 Removal (by hand; there is no command)
 

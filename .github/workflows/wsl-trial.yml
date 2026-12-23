@@ -369,7 +369,7 @@ jobs:
         # the steps above checked (.github/update_ci.py).
         shell: pwsh
         run: |
-          git fetch --quiet --depth 1 origin 7a30ee4; if ($LASTEXITCODE) { exit 1 }
+          git fetch --quiet --depth 1 origin 7a30ee4ed1a209171c6fa0fff8de3d01dadc3e54; if ($LASTEXITCODE) { exit 1 }
           git worktree add --quiet --detach "$env:RUNNER_TEMP\old" FETCH_HEAD; if ($LASTEXITCODE) { exit 1 }
           uv run python .github/update_ci.py "$env:RUNNER_TEMP\airlock.toml" "$env:RUNNER_TEMP\old" --image-file "$env:RUNNER_TEMP\ubuntu.tar.gz" --instances-dir "$env:RUNNER_TEMP\airlock\wsl"
 

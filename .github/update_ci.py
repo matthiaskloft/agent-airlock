@@ -80,7 +80,9 @@ class Machine:
 
     def as_runner(self, *argv: str, typed: bytes = b"") -> tuple[int, str]:
         if WINDOWS:
-            return run([*wsl_exec(self.instance, self.user), *argv], typed)
+            inside = wsl_exec(self.instance, self.user)
+            uid = must([*inside, "id", "-u"]).strip()
+            return run([*inside, "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", *argv], typed)
         uid = must(["id", "-u", self.user]).strip()
         home = must(["getent", "passwd", self.user]).split(":")[5]
         env = ["env", "-i", "-C", "/", "PATH=/usr/local/bin:/usr/bin:/bin", f"HOME={home}",
@@ -92,17 +94,27 @@ class Machine:
         if self.as_runner("tee", path, typed=data)[0] != 0:
             fail(f"{path} could not be written")
 
-    def recorded(self) -> str:
-        """Everything an update keeps: each file of the ledger folder with its mode and owner,
-        and the images of the runner user's store."""
-        files = self.root(
-            "find", zone.LEDGER_DIR, "-type", "f", "-exec", "sha256sum", "{}", "+"
-        ).splitlines()
-        modes = self.root("find", zone.LEDGER_DIR, "-type", "f", "-printf", "%m %u %p\\n")
+    def recorded(self) -> set[str]:
+        """Everything an update keeps: each file, folder and link of the ledger folder and of the
+        output area with type, mode, owner, group and target, each file's hash, and the images of
+        the runner user's store."""
+        places = (zone.LEDGER_DIR, linux.OUTPUT_AREA)
+        entries = self.root("find", *places, "-printf", "%y %m %u %g %p %l\\n")
+        files = self.root("find", *places, "-type", "f", "-exec", "sha256sum", "{}", "+")
         code, images = self.as_runner("podman", "images", "--no-trunc", "--quiet")
         if code != 0 or not images.strip():
             fail("there is no image to keep")
-        return "\n".join([*sorted(files), *sorted(modes.splitlines()), images])
+        return {*entries.splitlines(), *files.splitlines(), *images.split()}
+
+    def kept(self, before: set[str]) -> None:
+        """Fail unless everything of `before` is as it was. The one thing an update may add is an
+        empty folder of the runner user's that the older kit did not have."""
+        after = self.recorded()
+        made = {f"d 700 {self.user} {self.user} {path} " for path in linux.USER_DIRS}
+        if before - after or (after - before) - made:
+            print(f"   gone or changed: {sorted(before - after)}")
+            print(f"   new: {sorted(after - before)}")
+            fail("the ledger folder, the output area or the images are not what they were")
 
     # --- the owner's commands ------------------------------------------------------------
 
@@ -113,7 +125,13 @@ class Machine:
 
     def set_pin(self, wheel: Path) -> None:
         """What the administrator does by hand: the wheel and hash of the kit's entry."""
-        text = pins.read_trusted().decode("utf-8").replace("\r\n", "\n")
+        if WINDOWS:
+            from agent_airlock.hosts import windows_pins
+
+            place = windows_pins.pins_path(pins.FILE_NAME)
+        else:
+            place = pins.LINUX_PATH
+        text = Path(place).read_bytes().decode("utf-8").replace("\r\n", "\n")
         sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
         new, count = re.subn(
             r'(\[kit\.[^\]]+\]\n)wheel = "[^"]*"\nsha256 = "[^"]*"',
@@ -123,9 +141,9 @@ class Machine:
         if count != 1:
             fail("the pins file does not hold one kit entry")
         if WINDOWS:  # this session is elevated; writing in place keeps the access list
-            Path(pins.trusted_path()).write_bytes(new.encode("utf-8"))
+            Path(place).write_bytes(new.encode("utf-8"))
         else:
-            self.root("tee", pins.trusted_path(), typed=new.encode("utf-8"))
+            self.root("tee", place, typed=new.encode("utf-8"))
 
 
 def build(checkout: Path, out: Path) -> Path:
@@ -208,7 +226,7 @@ def main(project: str, old_checkout: str, *install: str) -> int:
         fail("the older kit could not be installed")
     old_approval(m)
     before = m.recorded()
-    if "ledger.jsonl" not in before or ".shape" not in before:
+    if not any("ledger.jsonl" in x for x in before) or not any(".shape" in x for x in before):
         fail("the older kit recorded no approval or kept no shape")
 
     m.set_pin(new_wheel)
@@ -223,8 +241,7 @@ def main(project: str, old_checkout: str, *install: str) -> int:
     with loose_umask(m):
         if m.airlock(BRANCH, *update, "--apply", typed=versions + "\n")[0] != 0:
             fail("update did not succeed")
-    if m.recorded() != before:
-        fail("the ledger folder or the images are not what they were")
+    m.kept(before)
     if new_wheel.name not in m.root("cat", linux.KIT_PIN_PATH):
         fail("the new kit is not recorded")
     left = m.root("find", linux.KIT_DIR, "-mindepth", "1", "-maxdepth", "1").split()

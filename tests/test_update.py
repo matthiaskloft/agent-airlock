@@ -4,8 +4,11 @@ the kit has recorded is never touched."""
 from __future__ import annotations
 
 import hashlib
+import io
 import re
+import zipfile
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import pytest
 from fakehost import FakeHost, fail, ok
@@ -55,6 +58,7 @@ class UpdateWorld(LinuxWorld):
     open_run: bool = False
     open_change: bool = False
     unverifiable: set[str] = field(default_factory=set)  # environments that cannot verify
+    running_from: set[str] = field(default_factory=set)  # environments a process runs from
 
     def command(self, user: str, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
         if cmd[:4] == ("env", "-i", "-C", "/"):
@@ -71,6 +75,16 @@ class UpdateWorld(LinuxWorld):
                 change = "open" if self.open_change else "none"
                 return ok(f"run {run}\nsettings {change}\n".encode())
         name = cmd[0]
+        if name == "pgrep":
+            assert cmd[1:3] == ("--full", "--")
+            return ok() if cmd[3][1:].removesuffix("/bin/") in self.running_from else fail(1)
+        if name == "mkdir":
+            assert cmd[1:4] == ("-m", "0700", "--") and user != "root", (user, cmd)
+            if cmd[4] in self.dirs or cmd[4] in self.files:
+                return fail(1)
+            self.dirs.add(cmd[4])
+            self.meta[cmd[4]] = (user, 0o700)
+            return ok()
         if name == "flock":
             return fail(self.lock_code) if self.lock_code else ok()
         if name == "sync":
@@ -114,7 +128,14 @@ class UpdateWorld(LinuxWorld):
         if name == "find" and "-lname" in cmd:
             paths = cmd[1 : cmd.index("(")]
             assert cmd == linux.find_loose(paths)
-            under = sorted(p for p in self.loose if p.startswith(paths))
+            out_of_the_kit = {
+                p
+                for p, to in self.links.items()
+                if ".." in to or (to.startswith("/") and not to.startswith("/usr/"))
+            }
+            not_roots = {p for p, (owner, _) in self.meta.items() if owner != "root"}
+            found = self.loose | out_of_the_kit | not_roots
+            under = sorted(p for p in found if p.startswith(paths))
             return ok("".join(f"{p}\n" for p in under[:1]).encode())
         return super().command(user, cmd, stdin)
 
@@ -602,3 +623,180 @@ def test_windows_update_refuses_instances_it_did_not_make_or_that_are_not_intact
     code, lines, _ = windows_update(world)
     assert code == 1 and words in lines[-1], lines
     assert kit_of(runner) == before
+
+
+# --- what changes, and in which order --------------------------------------------------------
+
+
+def test_the_new_kit_verifies_the_ledger_before_the_host_is_touched() -> None:
+    world = installed()
+    world.absent = {"git"}  # a package the host is missing
+    world.unverifiable = {NEW_VENV}
+    host = make(world)
+    code, lines = update(host)
+    assert code == 1 and "cannot verify the ledger" in lines[-1], lines
+    assert not any("apt-get" in argv for argv, _ in host.calls)
+
+
+def test_a_run_opened_while_the_launcher_refuses_puts_the_old_launcher_back() -> None:
+    world = installed()
+
+    def opens(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if argv[-2:] == (linux.LAUNCHER + ".new", linux.LAUNCHER):
+            world.open_run = True
+        return LocalLinux(world).responder(argv, stdin)
+
+    before = kit_of(world)
+    code, lines = update(FakeHost(responders=[opens]))
+    assert code == 1 and "a run is open" in lines[-1], lines
+    assert kit_of(world) == before and doctor_ok(world, OLD)
+
+
+@pytest.mark.parametrize(
+    "meta", [("root", 0o775), ("root", 0o700), (USER, 0o755)], ids=["group", "closed", "owner"]
+)
+def test_a_kit_folder_that_is_not_roots_0755_is_refused(meta: tuple[str, int]) -> None:
+    world = installed()
+    world.meta[linux.KIT_DIR] = meta
+    refused(world, "not root's alone")
+
+
+def test_a_kit_file_of_another_owner_is_refused() -> None:
+    world = installed()
+    world.meta[f"{linux.WHEEL_DIR}/{OLD_WHEEL}"] = (USER, 0o644)
+    refused(world, "not root's alone")
+
+
+@pytest.mark.parametrize("target", ["/var/lib/airlock/code.py", "/usr/../var/x", "../../x"])
+def test_a_link_that_leads_out_of_the_kit_is_refused(target: str) -> None:
+    world = installed()
+    world.links[f"{linux.VENV}/lib/x.py"] = target
+    refused(world, "not root's alone")
+
+
+def test_doctor_does_not_take_a_launcher_for_another_wheels_environment() -> None:
+    world = installed()
+    assert update(make(world))[0] == 0
+    other = linux.venv_path("ab" * 32)
+    world.files[f"{other}/bin/airlock"] = b""
+    world.files[linux.LAUNCHER] = linux.launcher(other)
+    assert not doctor_ok(world, NEW)
+
+
+def test_a_launcher_and_an_environment_that_do_not_fit_are_repaired() -> None:
+    world = installed()
+    assert update(make(world))[0] == 0
+    want = kit_of(world)
+    world.files[linux.LAUNCHER] = linux.launcher(linux.venv_path("ab" * 32))  # not there
+    code, lines = update(make(world), typed="0.1.0 0.1.0")
+    assert code == 0, lines
+    assert kit_of(world) == want and doctor_ok(world, NEW)
+
+
+def test_missing_folders_of_the_runner_user_are_made_by_that_user() -> None:
+    world = installed()
+    world.dirs.discard(zone.CODE_DIR)
+    host = make(world)
+    assert update(host)[0] == 0
+    assert zone.CODE_DIR in world.dirs and world.meta[zone.CODE_DIR] == (USER, 0o700)
+    for argv, _ in host.calls:  # the folders inside the ledger folder are made by their owner
+        if argv[2:4] != ("-H", "-u"):
+            changing = {"install", "mkdir", "chown", "chmod"} & set(argv)
+            assert not (changing and any(a.startswith(zone.LEDGER_DIR + "/") for a in argv)), argv
+
+
+@pytest.mark.parametrize("path", [linux.OUTPUT_UNIT_PATH, linux.DELEGATE_PATH])
+def test_a_unit_file_of_another_kit_is_replaced(path: str) -> None:
+    world = installed()
+    want = world.files[path]
+    world.files[path] = b"# as an earlier kit wrote it\n"
+    host = make(world)
+    assert update(host)[0] == 0
+    assert world.files[path] == want
+    assert any("daemon-reload" in argv for argv, _ in host.calls)
+
+
+# --- runs, leftovers and versions ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("what", ["container", "process"])
+def test_the_old_environment_stays_while_something_still_runs(what: str) -> None:
+    world = installed()
+
+    def starts(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if argv[-1] == "sync":  # after the last check before the switch
+            if what == "container":
+                world.containers = b"0123456789ab\n"
+            else:
+                world.running_from = {linux.VENV}
+        return LocalLinux(world).responder(argv, stdin)
+
+    code, lines = update(FakeHost(responders=[starts]))
+    assert code == 0 and "old environment is kept" in lines[-1], lines
+    assert linux.VENV in world.dirs and world.files[linux.LAUNCHER] == linux.launcher(NEW_VENV)
+    world.containers, world.running_from = b"", set()
+    code, lines = update(make(world), typed="0.1.0 0.1.0")
+    assert code == 0 and linux.VENV not in world.dirs, lines
+
+
+def test_what_the_kit_did_not_put_under_its_folder_stays() -> None:
+    world = installed()
+    left = {f"{linux.KIT_DIR}/notes", f"{linux.KIT_DIR}/venv.bak", f"{linux.WHEEL_DIR}/other.whl"}
+    for path in left:
+        world.files[path] = b"someone's"
+    assert update(make(world))[0] == 0
+    assert left <= set(world.files)
+
+
+def test_the_same_version_with_other_content_is_said_and_replaced() -> None:
+    world = installed()
+    data = b"another invented wheel"
+    again = replace(
+        NEW, wheel=OLD_WHEEL, wheel_sha256=hashlib.sha256(data).hexdigest(), wheel_data=data
+    )
+    code, lines = update(make(world), again, typed="0.0.0 0.0.0")
+    assert code == 0, lines
+    assert any("which of two builds is older cannot be told" in line for line in lines)
+    assert doctor_ok(world, again)
+
+
+@pytest.mark.parametrize("version", ["1.0rc1", "1..0", "0.1.0+local", "1.0.0.0.0.0.0", "1.a"])
+def test_a_version_that_cannot_be_compared_needs_allow_older(version: str) -> None:
+    assert lu.release(version) is None
+    with pytest.raises(lu.InstallRefusedError, match="cannot be compared"):
+        lu.version_note("0.1.0", version, allow_older=False)
+    assert "--allow-older" in str(lu.version_note("0.1.0", version, allow_older=True))
+
+
+# --- one version of the checkout and the wheel ------------------------------------------------
+
+
+def _wheel(files: dict[str, bytes]) -> bytes:
+    held = io.BytesIO()
+    with zipfile.ZipFile(held, "w") as wheel:
+        for name, data in files.items():
+            wheel.writestr(name, data)
+    return held.getvalue()
+
+
+def test_the_checkout_and_the_pinned_wheel_must_be_the_same(tmp_path: Path) -> None:
+    package = tmp_path / "agent_airlock"
+    (package / "hosts").mkdir(parents=True)
+    (package / "__init__.py").write_bytes(b"one\r\ntwo\r\n")
+    (package / "hosts" / "linux.py").write_bytes(b"three\n")
+    same = {"agent_airlock/__init__.py": b"one\ntwo\n", "agent_airlock/hosts/linux.py": b"three\n"}
+
+    def problem(files: dict[str, bytes] | None, version: str = "0.1.0") -> str | None:
+        data = None if files is None else _wheel(files)
+        return lu.checkout_problem(NEW_WHEEL, data, version, package)
+
+    assert problem(same) is None and problem(None) is None
+    assert "this checkout is 0.2.0" in str(problem(same, "0.2.0"))
+    assert "this checkout is 0.2.0" in str(problem(None, "0.2.0"))
+    for other in (
+        {**same, "agent_airlock/hosts/linux.py": b"four\n"},
+        {**same, "agent_airlock/new.py": b""},
+        {"agent_airlock/__init__.py": b"one\ntwo\n"},
+    ):
+        assert "not built from this checkout" in str(problem(other))
+    assert "cannot be read" in str(lu.checkout_problem(NEW_WHEEL, b"x", "0.1.0", package))

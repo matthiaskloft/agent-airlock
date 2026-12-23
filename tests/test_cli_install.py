@@ -15,6 +15,7 @@ from wslprobe import ENVIRON, PROBE_DATA, PROBE_SRC, windows_side
 from agent_airlock import cli, owner, pins
 from agent_airlock import selftest as st
 from agent_airlock.hosts import linux, windows
+from agent_airlock.hosts import linux_update as lu
 from agent_airlock.hosts.command import display
 from agent_airlock.hosts.plan import write_new
 
@@ -1126,6 +1127,39 @@ def test_update_takes_the_pinned_kit_to_the_host_of_this_platform(
     monkeypatch.setattr(cli, "RealHost", lambda: FakeHost())
     monkeypatch.setattr(cli.windows_update, "update", windows_side_update)
     monkeypatch.setattr(cli.linux_update, "update", linux_update_of)
+    monkeypatch.setattr(cli.linux_update, "checkout_problem", lambda *a: None)
     wheel = str(config.parent / WHEEL)
     assert cli.main(["update", "--wheel", wheel, "--apply", "--allow-older"]) == 0
     assert got == [("windows" if platform == "win32" else "linux", True, True)]
+
+
+@pytest.mark.parametrize(
+    ("script", "check", "said"),
+    [
+        (lu.REFUSING, "ok", "stopped before its end"),
+        (b"#!/bin/sh\n", "wrong", "the installation of it is not ok"),
+    ],
+)
+def test_doctor_does_not_say_as_pinned_of_a_half_updated_kit(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: bytes,
+    check: str,
+    said: str,
+) -> None:
+    pin = linux.kit_pin(WHEEL, hashlib.sha256(WHEEL_DATA).hexdigest())
+
+    def respond(argv: tuple[str, ...], _: bytes | None) -> object:
+        if argv[-2:] == ("cat", linux.KIT_PIN_PATH):
+            return ok(pin)
+        return ok(script) if argv[-2:] == ("cat", linux.LAUNCHER) else fail(1)
+
+    host = FakeHost(responders=[respond])  # type: ignore[list-item]
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "RealHost", lambda: host)
+    found = (windows.Check("runner_kit_installed", check),)
+    monkeypatch.setattr(windows, "doctor", lambda *a, **k: found)
+    cli.main(["--config", str(config), "doctor"])
+    notes = [x for x in capsys.readouterr().out.splitlines() if x.startswith("note    kit:")]
+    assert len(notes) == 1 and said in notes[0] and "as pinned" not in notes[0]

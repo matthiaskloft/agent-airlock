@@ -1660,13 +1660,13 @@ ledger.
 
 | Step | What happens | A stop here leaves |
 |---|---|---|
-| 1 | packages and set-uid clean-up, only what is missing | the old kit, complete |
-| 2 | the new environment is built beside the old one, in `/opt/airlock/venv-<first 16 hex of the wheel's SHA-256>` | the old kit, complete |
-| 3 | the new environment verifies the ledger and says whether a run or change is open | the old kit, complete |
+| 1 | the new environment is built beside the old one, in `/opt/airlock/venv-<first 16 hex of the wheel's SHA-256>` | the old kit, complete |
+| 2 | the new environment verifies the ledger and says whether a run or change is open; if it cannot, the new environment is removed | the old kit, complete |
+| 3 | packages, sub-ids, lingering and set-uid clean-up, only what is missing: the first changes to the host outside `/opt/airlock` | the old kit, complete |
 | 4 | the launcher is replaced by one that only refuses; then runs are looked for once more, and if there is one the old launcher is put back | broken: `kit_installed` |
 | 5 | `sync`, folders, unit files, copies, agent instance files (the instance is then stopped), wheel, `kit.sha256` | broken: `kit_installed` |
 | 6 | the new launcher replaces the refusing one, `sync` | the new kit, complete |
-| 7 | `doctor`; only if every check is ok, the old environment and wheel are removed | the new kit, complete, the old one kept |
+| 7 | `doctor`; only if every check is ok and no run is going and no process runs from the old environment, the old environment and wheel are removed | the new kit, complete, the old one kept |
 
 Every file is replaced by writing a new file beside it, root's alone, and renaming it over the old
 one. Root writes only into folders that no other account may write. No file of the kit is writable
@@ -1677,8 +1677,18 @@ found. Running the same command
 again finishes an interrupted update: while the refusing launcher is in place the new environment
 is built afresh, and the agent instance is stopped again so that it starts with the new files.
 
+**One version.** The files of the agent instance and the unit files come from the owner's
+checkout, the kit from the pinned wheel. `update` refuses unless the wheel has the checkout's
+version and, where the wheel is given, the same Python sources. So going back works only to a
+version that has `update` (0.1.0 or later), from its checkout.
+
+**What an older kit recorded** stays and verifies. A project file without `code` in `[run]` is
+refused until the list is added, and an approval made without it, or without a vault label, cannot
+start a run: approve the shape again.
+
 **Not established:** a power loss inside `apt-get` (repaired as `apt` repairs itself); a command
-of the old kit that had started but not yet taken the run lock when the launcher was replaced;
+of the old kit that had started but not yet taken the run lock when the launcher was replaced (the
+old environment stays while it runs, but it goes on under the old kit);
 `update` from kits older than those the CI installs (docs/install-windows.md, updating).
 
 `doctor` prints the installed version and whether the pin names the same wheel and hash

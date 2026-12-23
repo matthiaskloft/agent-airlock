@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -266,7 +267,9 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
     if checks:
         # On Windows the file is in the runner instance.
         inside = target.root_prefix if sys.platform == "win32" else ()
-        notes.append(kit_note(config, state, lambda argv: RealHost().run(list(argv)), inside))
+        notes.append(
+            kit_note(config, state, lambda argv: RealHost().run(list(argv)), inside, checks)
+        )
     if change == windows.WRONG:
         notes.append(OPEN_TEXT)
     for check in checks:
@@ -353,6 +356,15 @@ def cmd_update(config: Config, args: argparse.Namespace) -> int:
     settings = _linux_settings(config, args, pins_state())
     if isinstance(settings, int):
         return settings
+    problem = linux_update.checkout_problem(
+        settings.wheel,
+        settings.wheel_data,
+        importlib.metadata.version("agent-airlock"),
+        Path(__file__).parent,
+    )
+    if problem is not None:
+        print(f"refused: {problem}")
+        return EXIT_REFUSED
     host = RealHost()
     if sys.platform == "win32":
         return windows_update.update(
@@ -367,17 +379,31 @@ def cmd_update(config: Config, args: argparse.Namespace) -> int:
     )  # fmt: skip
 
 
-def kit_note(config: Config, state: PinsState, run: windows.Runner, root: tuple[str, ...]) -> str:
+def kit_note(
+    config: Config,
+    state: PinsState,
+    run: windows.Runner,
+    root: tuple[str, ...],
+    checks: Sequence[windows.Check],
+) -> str:
     """For doctor: the installed kit's version and whether the pin names the same one."""
     done = run((*root, "cat", linux.KIT_PIN_PATH))
     found = linux.installed_kit(done.stdout) if done.returncode == 0 else None
     if found is None:
         return "kit: the installed version cannot be read"
     text = f"kit: installed version {linux.wheel_version(found[0])} ({found[0]})"
+    script = run((*root, "cat", linux.LAUNCHER))
+    if script.returncode == 0 and script.stdout == linux_update.REFUSING:
+        return (
+            f"{text} is recorded, but an update was stopped before its end: run `airlock update"
+            " --apply` again"
+        )
     pinned = state.pins.kit(config.kit) if state.pins is not None else None
     if pinned is None:
         return text + "; no pin to compare with"
     if found == (pinned.wheel, pinned.sha256):
+        if any(c.name.endswith("kit_installed") and c.status != windows.OK for c in checks):
+            return text + "; the pin names it, but the installation of it is not ok"
         return text + ", as pinned"
     return (
         text + f"; the pin names version {linux.wheel_version(pinned.wheel)}"

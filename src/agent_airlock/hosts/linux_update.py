@@ -5,13 +5,14 @@
 leaves the old kit, the new kit, or a host that `doctor` reports as broken and that the same
 command repairs:
 
-1. packages and set-uid clean-up, only what is missing (the old kit goes on working);
-2. the new environment is built beside the old one, in linux.venv_path;
-3. the new environment reads the ledger: if it cannot, or a run is open, nothing is changed;
+1. the new environment is built beside the old one, in linux.venv_path;
+2. the new environment reads the ledger: if it cannot, or a run is open, nothing is changed;
+3. packages and set-uid clean-up, only what is missing (the old kit goes on working);
 4. the launcher is replaced by REFUSING, and runs are looked for once more;
 5. everything else is replaced, file by file, each by one rename;
 6. the new launcher replaces REFUSING;
-7. doctor; only if every check is ok are the old environment and wheel removed.
+7. doctor; only if every check is ok, and nothing runs, are the old environment and wheel
+   removed.
 
 The ledger, its lock file, the kept shapes, project files and approvals, Podman's store and the
 output area are read at most. No ledger entry is written: an older kit could not read a new kind.
@@ -19,9 +20,12 @@ output area are read at most. No ledger entry is written: an older kit could not
 
 from __future__ import annotations
 
+import io
 import re
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 
 from agent_airlock import runner, zone
@@ -161,6 +165,41 @@ def version_note(old: str, new: str, *, allow_older: bool) -> str | None:
     return f"version {new} {what} the installed {old} (--allow-older)"
 
 
+def _sources(data: bytes) -> dict[str, bytes]:
+    with zipfile.ZipFile(io.BytesIO(data)) as wheel:
+        return {
+            name: wheel.read(name).replace(b"\r\n", b"\n")
+            for name in wheel.namelist()
+            if name.startswith("agent_airlock/") and name.endswith(".py")
+        }
+
+
+def checkout_problem(wheel: str, data: bytes | None, version: str, package: Path) -> str | None:
+    """Why this checkout (its `version`, its `package` folder) and the pinned wheel are not the
+    same, or None. The files of the agent instance and the unit files come from the checkout, the
+    kit from the wheel: they must be of one version. `data` is the wheel's bytes, if it was
+    given; then the sources are compared as well, since two builds can share a version."""
+    pinned = linux.wheel_version(wheel)
+    again = "check out the commit the pinned wheel was built from, or pin a wheel built from this"
+    if pinned != version:
+        return f"the pinned kit is version {pinned}, this checkout is {version}; {again}"
+    if data is None:
+        return None
+    try:
+        theirs = _sources(data)
+    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+        return "the pinned wheel cannot be read as a wheel"
+    ours = {
+        "agent_airlock/" + path.relative_to(package).as_posix(): path.read_bytes().replace(
+            b"\r\n", b"\n"
+        )
+        for path in package.rglob("*.py")
+    }
+    if ours != theirs:
+        return f"the pinned wheel was not built from this checkout; {again}"
+    return None
+
+
 def _exists(target: Target, host: Host, path: str, flag: str = "-e") -> bool:
     code = host.run(list(target.root("test", flag, path))).returncode
     if code not in (0, 1):
@@ -267,6 +306,17 @@ def check_ledger(target: Target, host: Host, venv: str, uid: int, home: str) -> 
         )
 
 
+def check_unused(target: Target, host: Host, venvs: list[str]) -> None:
+    """Raise unless no process runs from any of these environments: a command of the old kit
+    that has not taken the run lock yet holds neither lock nor container."""
+    for venv in venvs:
+        code = host.run(list(target.root("pgrep", "--full", "--", f"^{venv}/bin/"))).returncode
+        if code == 0:
+            raise InstallRefusedError(f"a command still runs from {venv}")
+        if code != 1:
+            raise InstallRefusedError(f"cannot see whether anything still runs from {venv}")
+
+
 def swap(target: Target, path: str, data: bytes, mode: str, title: str) -> list[Step]:
     """Replace a file of root's in one step: the new one is written beside it, closed to
     everyone else until it is whole and on disk, and renamed over the old one."""
@@ -331,6 +381,25 @@ def _folder(target: Target, path: str, mode: str, owner: str, title: str) -> Ste
     )
 
 
+def _user_folder(target: Target, folder: str) -> list[Step]:
+    """A missing folder of the runner user's. The ledger folder lies in a folder of root's, so
+    root makes it; the folders inside it are made by their owner."""
+    title = f"make {folder}, {target.user}'s"
+    if folder == linux.LEDGER_DIR:
+        return [_folder(target, folder, "0700", target.user, title)]
+    expected = f"{folder}\n".encode("ascii")
+    return [
+        Step(title, target.as_user("mkdir", "-m", "0700", "--", folder), target.instance),
+        Step(
+            f"check {folder}",
+            target.as_user(*owned_probe(folder, "0700", "d", target.user)),
+            target.instance,
+            require=lambda out: out == expected,
+            require_text=f"a folder of {target.user}'s, mode 0700",
+        ),
+    ]
+
+
 def _file_steps(
     target: Target, host: Host, settings: linux_install.Settings, uid: int
 ) -> list[Step]:
@@ -338,9 +407,7 @@ def _file_steps(
     steps: list[Step] = []
     for folder in linux.USER_DIRS:
         if not _exists(target, host, folder, "-d"):
-            steps.append(
-                _folder(target, folder, "0700", target.user, f"make {folder}, {target.user}'s")
-            )
+            steps += _user_folder(target, folder)
     reload = Step("reload systemd", target.root("systemctl", "daemon-reload"), target.instance)
     conf = linux.delegate_conf()
     if _cat(target, host, linux.DELEGATE_PATH) != conf:
@@ -471,7 +538,7 @@ def show(plan: UpdatePlan, target: Target, out: Out) -> None:
     out(KEPT)
     if not plan.changes:
         out("nothing of the kit has to be replaced")
-    steps = [*plan.base.steps, *plan.build_steps]
+    steps = [*plan.build_steps, *plan.base.steps]
     if plan.changes:
         steps += [*refusing_steps(target), *plan.switch_steps]
     print_steps(steps, out)
@@ -529,10 +596,8 @@ def _switch(target: Target, host: Host, plan: UpdatePlan, out: Out, first: int) 
         kept = "the installed kit was not changed" if not plan.state.unfinished else AGAIN
         return Outcome(EXIT_REFUSED, [], f"refused: {why}; {kept}")
 
-    done = run_steps(plan.base.steps, host, out, first=first)
-    if done.code != EXIT_OK or not plan.changes:
-        return done
-    first += len(plan.base.steps)
+    if not plan.changes:
+        return run_steps(plan.base.steps, host, out, first=first)
     done = run_steps(plan.build_steps, host, out, first=first)
     if done.code != EXIT_OK:
         return done
@@ -542,6 +607,10 @@ def _switch(target: Target, host: Host, plan: UpdatePlan, out: Out, first: int) 
     except InstallRefusedError as err:
         return put_back(str(err), False)
     out("checked: the new kit verifies the ledger; no run and no change is open")
+    done = run_steps(plan.base.steps, host, out, first=first)
+    if done.code != EXIT_OK:
+        return done
+    first += len(plan.base.steps)
     refusing = refusing_steps(target)
     done = run_steps(refusing, host, out, first=first)
     if done.code != EXIT_OK:
@@ -606,7 +675,18 @@ def update(
             f" environment is kept. Put right what `airlock doctor` names, then {AGAIN}"
         )
         return EXIT_REFUSED
-    cleanup = run_steps(_stale(target, host, plan, settings.wheel), host, out)
+    stale = _stale(target, host, plan, settings.wheel)
+    try:
+        # Looked for again: something may have started since the switch.
+        check_idle(target, host, plan.uid, plan.home)
+        check_unused(target, host, [s.argv[-1] for s in stale if _VENV.fullmatch(s.argv[-1])])
+    except InstallRefusedError as err:
+        out(
+            f"update: the new kit is in place; the old environment is kept, since {err}. Run the"
+            " same command again later to remove it"
+        )
+        return EXIT_OK
+    cleanup = run_steps(stale, host, out)
     if cleanup.code != EXIT_OK:
         out(cleanup.message)
         out(AGAIN)

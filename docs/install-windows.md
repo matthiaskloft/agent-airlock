@@ -640,7 +640,9 @@ against the fake host only.
 
 This replaces the kit in the runner instance and keeps the ledger, kept shapes, project files,
 approvals, the container images and the output area ([formats.md](formats.md#101-updating-an-installed-kit-airlock-update)).
-It works with a checkout of version 0.1.0 or later, whatever installed the kit that is there now.
+It works with a checkout of version 0.1.0 or later. Kits installed before that have no `update`
+command; the new checkout does it for them. The wheel must be built from the checkout you run it
+from.
 Do not unregister an instance to update. No run or preview may be in progress, and no agent session
 should be open in the agent instance: if its boot files changed, the instance is stopped.
 
@@ -678,11 +680,19 @@ uv run airlock update --wheel C:\Airlock\dist\agent_airlock-0.1.0-py3-none-any.w
 uv run airlock update --apply --wheel C:\Airlock\dist\agent_airlock-0.1.0-py3-none-any.whl
 ```
 
-5. Check the installation (`selftest`, section 5):
+5. Check the installation, then run the self-test with the pinned image's ID (section 5):
 
 ```powershell
 uv run airlock doctor
 ```
+
+```powershell
+uv run airlock selftest --image sha256:<pinned image ID>
+```
+
+**Your records.** The ledger, approvals and project files stay. A project file from before `[run]`
+had `code` needs that list added, and an approval made without it, or without a vault label,
+cannot start a run: approve the shape again.
 
 **If it fails.** Read the last lines; a refusal says what to do and leaves the installed kit as it
 was. After a stop part-way (Ctrl-C, a closed window, a stopped WSL, a power cut), run the same
@@ -691,13 +701,14 @@ was. After a stop part-way (Ctrl-C, a closed window, a stopped WSL, a power cut)
 find every check ok, the new kit is in place and the old one is still on disk: fix what `doctor`
 names (`airlock clear` if the output area is not empty) and run `update --apply` again.
 
-**Going back** to an older kit: put its `wheel` and `sha256` back into the pins file and run the
-same commands with its wheel and `--allow-older`. The older kit must be able to read the ledger;
-`update` checks that first and refuses otherwise.
+**Going back** to an older kit works only to version 0.1.0 or later: check out its commit, build
+or take its wheel, put its `wheel` and `sha256` into the pins file and run the same commands with
+`--allow-older`. The older kit must be able to read the ledger; `update` checks that first and
+refuses otherwise.
 
-**What was tested:** the update of kits built from earlier commits of this repository on GitHub's
-disposable machines (Linux and Windows), and every stop against a fake host. Not tested: an owner's
-machine, a kit older than the first commit the CI installs, a power cut.
+**What is tested:** CI updates a kit built from commit `43dc8b7` (Linux) and one from `7a30ee4`
+(Windows) on GitHub's disposable machines, and every stop runs against a fake host. Not tested: an
+owner's machine, other older kits, a power cut.
 
 ## 7 Removal (by hand; there is no command)
 

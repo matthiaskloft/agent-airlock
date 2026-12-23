@@ -213,6 +213,6 @@ jobs:
         # 43dc8b7 is from before the ledger recorded a run's start and end. Last in the job: it
         # removes the kit the steps above checked (.github/update_ci.py).
         run: |
-          git fetch --quiet --depth 1 origin 43dc8b7
+          git fetch --quiet --depth 1 origin 43dc8b79d8f637dcd6107d427c3187b1c984140d
           git worktree add --quiet --detach "$RUNNER_TEMP/old" FETCH_HEAD
           uv run python .github/update_ci.py "$RUNNER_TEMP/airlock.toml" "$RUNNER_TEMP/old"
