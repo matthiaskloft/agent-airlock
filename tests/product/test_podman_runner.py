@@ -17,9 +17,11 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import missing
@@ -83,10 +85,13 @@ def sudo(*args: str) -> subprocess.CompletedProcess[bytes]:
 
 
 def mount_tmpfs(where: Path, options: str) -> None:
-    owner = f"mode=0755,uid={os.getuid()},gid={os.getgid()},nosuid,nodev"
-    mounted = sudo("mount", "-t", "tmpfs", "-o", f"{options},{owner}", "tmpfs", str(where))
-    if mounted.returncode != 0:
-        missing("cannot mount a tmpfs for the output folder (needs sudo without a password)")
+    if sys.platform == "win32":  # also for mypy, which checks both platforms
+        missing("a tmpfs needs Linux")
+    else:
+        owner = f"mode=0755,uid={os.getuid()},gid={os.getgid()},nosuid,nodev"
+        mounted = sudo("mount", "-t", "tmpfs", "-o", f"{options},{owner}", "tmpfs", str(where))
+        if mounted.returncode != 0:
+            missing("cannot mount a tmpfs for the output folder (needs sudo without a password)")
 
 
 @pytest.fixture
@@ -106,7 +111,7 @@ def folders(tmp_path: Path) -> Iterator[Folders]:
         sudo("umount", str(made.out))
 
 
-def config(script: str, **changes: object) -> Config:
+def config(script: str, **changes: Any) -> Config:
     return Config(
         name="example",
         export=ExportRules(
