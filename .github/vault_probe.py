@@ -27,6 +27,7 @@ import base64
 import contextlib
 import dataclasses
 import hashlib
+import os
 import secrets
 import subprocess
 import sys
@@ -42,7 +43,8 @@ from agent_airlock.hosts.windows import wsl_exec
 HOST = RealHost()
 LETTER = "V"
 LABEL = "CIVAULT"
-MOUNT = "/srv/airlock-vault"
+PARENT = "/srv/airlock-vault"
+MOUNT = PARENT + "/disk"
 WORK = "/tmp/airlock-vault-probe"
 BIG_BYTES = 32 * 1024 * 1024
 WSLCONFIG = Path.home() / ".wslconfig"
@@ -118,12 +120,18 @@ def swap_in_use(swaps: str) -> bool:
     return len([line for line in swaps.splitlines() if line.strip()]) > 1
 
 
-def powershell(script: str, timeout: int = 180) -> tuple[int, str]:
+def powershell(script: str, timeout: int = 180, secret: str = "") -> tuple[int, str]:
     """Exit code and stdout, or stderr after a failure. Encoded: no quoting on the way."""
     script = "$ProgressPreference = 'SilentlyContinue'\n" + script
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    # Started below PowerShell 7, Windows PowerShell inherits its module path and then finds the
+    # wrong modules (BitLocker's among them).
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env["VAULT_PROBE_SECRET"] = secret  # not in the script, whose lines error messages quote
+    shell = ["powershell.exe", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text"]
     done = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        [*shell, "-EncodedCommand", encoded],
+        env=env,
         capture_output=True,
         timeout=timeout,
         check=False,
@@ -189,7 +197,7 @@ class Disk:
 
     def _unlock_script(self) -> str:
         return (
-            f"$p = ConvertTo-SecureString '{self.password}' -AsPlainText -Force; "
+            f"$p = ConvertTo-SecureString $env:VAULT_PROBE_SECRET -AsPlainText -Force; "
             f"Unlock-BitLocker -MountPoint '{LETTER}:' -Password $p -ErrorAction Stop | Out-Null"
         )
 
@@ -215,10 +223,11 @@ class Disk:
     def _encrypt(self) -> None:
         code, said = powershell(
             "$ErrorActionPreference = 'Stop'; "
-            f"$p = ConvertTo-SecureString '{self.password}' -AsPlainText -Force; "
+            f"$p = ConvertTo-SecureString $env:VAULT_PROBE_SECRET -AsPlainText -Force; "
             f"Enable-BitLocker -MountPoint '{LETTER}:' -EncryptionMethod XtsAes256 "
             "-UsedSpaceOnly -PasswordProtector -Password $p | Out-Null; "
-            f"(Get-BitLockerVolume -MountPoint '{LETTER}:').ProtectionStatus"
+            f"(Get-BitLockerVolume -MountPoint '{LETTER}:').ProtectionStatus",
+            secret=self.password,
         )
         for _ in range(60):
             if code != 0:
@@ -230,7 +239,7 @@ class Disk:
                 self.encrypted = True
                 return
             time.sleep(1)
-        self.results.info("bitlocker", f"not usable here: {said.splitlines()[:1]}")
+        self.results.info("bitlocker", f"not usable here (exit {code}): {said[:600]}")
 
     def attach(self) -> bool:
         diskpart(f'select vdisk file="{self.file}"', "attach vdisk")
@@ -248,7 +257,7 @@ class Disk:
             self.results.answer(
                 "locked_when_attached_again", state == "Locked", f"LockStatus {state}"
             )
-            code, said = powershell(self._unlock_script())
+            code, said = powershell(self._unlock_script(), secret=self.password)
             if code != 0:
                 print(said)
         return drive_present()
@@ -286,6 +295,21 @@ class Probe:
     def out(self, prefix: Sequence[str], *command: str) -> str:
         return HOST.run([*prefix, *command]).stdout.decode("utf-8", "replace").strip()
 
+    def share_parent(self) -> None:
+        """Make the folder above the mount one whose later mounts and unmounts reach Podman's
+        own namespace (a boot unit's work on an owner's machine). Podman's namespace is made
+        anew afterwards, and before the disk is mounted."""
+        self.run(self.runner_root, "mkdir", "-p", MOUNT)
+        info = self.out(self.runner_root, "cat", "/proc/self/mountinfo")
+        if not mounts_at(info, PARENT):
+            self.run(self.runner_root, "mount", "--bind", PARENT, PARENT)
+            self.run(self.runner_root, "mount", "--make-shared", PARENT)
+        self.new_podman_namespace()
+        self.run(self.user, "podman", "ps", "--all")
+
+    def new_podman_namespace(self) -> None:
+        self.run(self.user, "podman", "system", "migrate")
+
     def mount(self) -> tuple[int, str]:
         self.run(self.runner_root, "mkdir", "-p", MOUNT)
         options = f"ro,nosuid,nodev,noexec,uid={self.uid},gid={self.gid},umask=077"
@@ -312,13 +336,13 @@ class Probe:
         self.run(self.user, "mkdir", "-p", f"{WORK}/code", f"{WORK}/out")
 
     def processes_with_mount(self) -> str:
-        """The processes of the runner instance whose mounts include the vault: rootless
-        Podman keeps a namespace of its own, which could hold a mount the others dropped."""
+        """The processes of the runner instance whose mounts include the drive, at any path (in
+        a container it is /data): Podman's own namespace could hold what the others dropped."""
         code, said = self.run(
             self.runner_root,
             "sh",
             "-c",
-            f"grep -l ' {MOUNT}' /proc/[0-9]*/mountinfo 2>/dev/null | "
+            f"grep -l 'path={LETTER}:' /proc/[0-9]*/mountinfo 2>/dev/null | "
             'while read f; do p=${f%/mountinfo}; echo "${p#/proc/} $(cat $p/comm)"; done',
         )
         return said if code == 0 else f"unreadable (exit {code})"
@@ -341,13 +365,37 @@ class Probe:
         r.answer("runner_user_reads", got == self.disk.vault_id, "the ID file's content agrees")
         code, said = self.run(wsl_exec(self.runner, "nobody"), "cat", f"{MOUNT}/vault.id")
         r.answer("other_user_cannot_read", code != 0, said if code else "it was read")
+
+    def container_reads(self) -> tuple[bool, str]:
         started = time.monotonic()
         code, said = self.container("sha256sum /data/big.bin; id -u; ls -ln /data")
         want = hashlib.sha256(self.disk.big).hexdigest()
         seconds = time.monotonic() - started
         detail = f"exit {code}; {BIG_BYTES >> 20} MiB in {seconds:.1f} s with the start; "
         detail += "hash agrees" if want in said else said[:400]
-        r.answer("container_reads", code == 0 and want in said, detail)
+        return code == 0 and want in said, detail
+
+    def check_namespace_restart(self) -> None:
+        """The disk mounted after Podman's namespace was made, and that namespace made anew."""
+        r = self.results
+        good, detail = self.container_reads()
+        r.info("container_as_it_is", f"reads {good}: {detail}")
+        self.new_podman_namespace()
+        good, detail = self.container_reads()
+        r.info("container_after_migrate", f"reads {good}: {detail}")
+        self.unmount()
+        r.info("unmount_after_migrate", f"still mounted for: {self.processes_with_mount()}")
+        self.new_podman_namespace()
+        r.info("and_migrated_again", f"still mounted for: {self.processes_with_mount()}")
+
+    def check_shared_parent(self) -> None:
+        """The same with the parent folder shared: the way the other checks go on with."""
+        r = self.results
+        self.share_parent()
+        code, said = self.mount()
+        r.info("mount_below_shared_parent", f"exit {code} {said}")
+        good, detail = self.container_reads()
+        r.answer("container_reads", good, detail)
         code, said = self.container("touch /data/container-wrote; echo touch=$?")
         wrote = Path(f"{LETTER}:\\data\\container-wrote").exists()
         good = code == 0 and "touch=1" in said and not wrote
@@ -391,7 +439,7 @@ class Probe:
 
     # 5
 
-    def start_long_run(self) -> tuple[subprocess.Popen[bytes], str]:
+    def start_long_run(self) -> tuple[subprocess.Popen[bytes], str] | None:
         """A container that holds a file of the vault open and writes a heartbeat."""
         self.prepare_folders()
         name = "airlock-run-" + secrets.token_hex(8)
@@ -405,11 +453,15 @@ class Probe:
                 return proc, name
             time.sleep(1)
         proc.kill()
-        raise SystemExit("== the long run did not start")
+        self.results.info("long_run", "did not start")
+        return None
 
     def check_killed_client(self) -> None:
         """Windows' side of the run is killed: does the container go on?"""
-        proc, name = self.start_long_run()
+        started = self.start_long_run()
+        if started is None:
+            return
+        proc, name = started
         busy, detail = volume_free(tries=1)
         self.results.info("disk_during_a_run", f"{detail} (expected busy: {not busy})")
         proc.kill()
@@ -419,7 +471,8 @@ class Probe:
         state = {0: "still runs", 1: "is gone"}.get(code, f"unknown (exit {code})")
         self.results.info("killed_wsl_exe", f"after 3 s the container {state}")
         code, said = self.unmount()
-        self.results.info("unmount_during_a_run", f"exit {code} {said}")
+        left = self.processes_with_mount()
+        self.results.info("unmount_during_a_run", f"exit {code} {said}; mounted for: {left}")
         self.run(self.user, "podman", "rm", "--force", "--time=0", "--ignore", name)
         code, said = self.unmount() if code else (0, "")
         left = self.processes_with_mount()
@@ -430,11 +483,13 @@ class Probe:
     def check_stop(self, name: str, argv: list[str]) -> None:
         """The instance (or all of WSL) stops while a run has a file of the vault open."""
         r = self.results
+        self.share_parent()
         code, said = self.mount()
-        if code != 0:
-            r.answer(f"no_mount_after_{name}", False, f"could not mount: {said}")
+        started = self.start_long_run() if code == 0 else None
+        if started is None:
+            r.answer(f"no_mount_after_{name}", False, f"no run to stop; mount exit {code} {said}")
             return
-        proc, container = self.start_long_run()
+        proc, container = started
         done = HOST.run(argv, timeout=120)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=30)
@@ -488,9 +543,13 @@ def main(argv: list[str]) -> int:
     try:
         probe.check_mount()
         probe.check_agent(before)
+        probe.check_namespace_restart()
+        probe.check_shared_parent()
+        probe.check_agent(before)
         probe.check_detach("first time")
         if not disk.attach():
             raise SystemExit("== the disk could not be attached again")
+        probe.share_parent()
         code, said = probe.mount()
         results.info("mount_after_attach_again", f"exit {code} {said}")
         probe.check_killed_client()
@@ -499,6 +558,7 @@ def main(argv: list[str]) -> int:
         results.answer("disk_detaches", disk.detach(), "after the stops")
         if not disk.attach():
             raise SystemExit("== the disk could not be attached a third time")
+        probe.share_parent()
         probe.mount()
         probe.prepare_folders()
         probe.check_swap()
