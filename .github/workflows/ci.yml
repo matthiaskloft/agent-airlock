@@ -176,7 +176,7 @@ jobs:
             /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf \
             /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/kit.sha256 \
             /usr/local/bin/airlock /var/lib/airlock /var/lib/airlock/shapes \
-            /var/lib/airlock/projects /var/lib/airlock/approved \
+            /var/lib/airlock/projects /var/lib/airlock/approved /var/lib/airlock/code /var/lib/airlock/data \
             /etc/agent-airlock /etc/agent-airlock/pins.toml /etc/agent-airlock/owner.toml
           echo "root's umask: $(sudo -n sh -c umask)"
       - name: Doctor checks owner and mode (a loose drop-in must be found)
@@ -199,10 +199,6 @@ jobs:
           uv run airlock --config "$RUNNER_TEMP/airlock.toml" doctor | grep -E "^ok +pins_owner_only$"
       - name: The owner changes the settings of the installed host; no other account can
         run: bash .github/owner_files_ci.sh after
-      - name: git on this runner host, for preview (provision does not install it yet; CI only)
-        run: command -v git || { sudo -n apt-get update && sudo -n apt-get install -y git; }
-      - name: Folders for code and stand-in data (provision does not make them yet; CI only)
-        run: sudo -n install -d -m 0700 -o "$RUNNER_USER" -g "$(id -gn "$RUNNER_USER")" /var/lib/airlock/code /var/lib/airlock/data
       - name: Preview of an invented project as the runner user, and what approve accepts
         run: |
           set -u

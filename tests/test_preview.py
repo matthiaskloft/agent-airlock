@@ -6,10 +6,8 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import functools
 import io
 import json
-import os
 import re
 import shutil
 import signal
@@ -557,30 +555,3 @@ def test_a_closed_window_ends_a_preview_like_ctrl_c() -> None:
     finally:
         for number, handler in before.items():
             signal.signal(number, handler)
-
-
-# --- the fixed folders of code and data -------------------------------------------------------
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="needs owners and modes")
-@pytest.mark.parametrize("name", ["code", "data"])
-def test_code_and_data_folders_are_made_only_in_a_closed_place(
-    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ledger_dir = tmp_path / "var" / "airlock"
-    ledger_dir.mkdir(parents=True, mode=0o700)
-    ledger_dir.parent.chmod(0o755)
-    folder = ledger_dir / name
-    monkeypatch.setattr(zone, f"{name.upper()}_DIR", str(folder))
-    check = functools.partial(
-        zone.check_place, base=str(ledger_dir), top=str(ledger_dir.parent), root=os.getuid()
-    )
-    monkeypatch.setattr(zone, "check_place", check)
-    checked = getattr(zone, f"check_{name}_dir")
-    with pytest.raises(zone.ZoneError):  # not made yet: install and provision make it
-        checked()
-    folder.mkdir(mode=0o700)
-    checked()
-    folder.chmod(0o750)
-    with pytest.raises(zone.ZoneError, match="own_folder_open_to_others"):
-        checked()

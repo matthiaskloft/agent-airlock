@@ -24,16 +24,19 @@ import hashlib
 import io
 import re
 import secrets
+import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_airlock import binding, export, ledger, runner, shape, standin
+from agent_airlock import binding, export, ledger, runner, shape, standin, zone
+from agent_airlock.code import CodeError, code_folder, find_git, git_environment, pack, work_folder
 from agent_airlock.config import Config, ExportRules, cpu_hundredths, project_text, size_bytes
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows as doctor_status
 from agent_airlock.hosts.command import Host
+from agent_airlock.hosts.windows import CommandResult
 from agent_airlock.runner import RunnerError, RunPaths, podman_argv
 
 # The fixed script of the run check: the container's own cgroup limits, as the kernel holds them.
@@ -632,6 +635,131 @@ def _judge_run(
     return judged
 
 
+# The code of a commit (code.py): packed, checked, written to the fixed folder and read from
+# inside a container. The commit is invented and made where the self-test runs.
+CODE_NAME = "runner_code_of_commit"
+CODE_LISTED = ("run",)
+CODE_FILES = {"run/step.txt": b"invented step\n", "notes.txt": b"not listed\n"}
+DATA_FILE, DATA_BYTES = "group/table.txt", b"invented data\n"  # the stand-in data of a preview
+# The listed file's content, then every name at the top of /code, then the data file.
+CODE_SCRIPT = f"cat /code/run/step.txt && ls -A /code && cat /data/{DATA_FILE}"
+CODE_SEEN = CODE_FILES["run/step.txt"] + b"run\n" + DATA_BYTES
+
+
+def _invented_commit(folder: Path) -> str | None:
+    """A new repository in `folder` with one commit of CODE_FILES; its ID, or None."""
+    git = find_git()
+    env = git_environment()
+    for role in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{role}_NAME"] = BY
+        env[f"GIT_{role}_EMAIL"] = f"{BY}@example.invalid"
+    for name, data in CODE_FILES.items():
+        path = folder / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+    out = b""
+    for args in (
+        ("init", "-q", "--template="),
+        ("add", "--", *CODE_FILES),
+        ("commit", "-q", "-m", "invented"),
+        ("rev-parse", "HEAD"),
+    ):
+        try:
+            done = subprocess.run(
+                [git, "-C", str(folder), *args],
+                capture_output=True,
+                env=env,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if done.returncode != 0:
+            return None
+        out = done.stdout
+    return out.decode("ascii", "replace").strip()
+
+
+def code_check(
+    config: Config,
+    host: Host,
+    image_digest: str,
+    parent: str = zone.CODE_DIR,
+    data_parent: str = zone.DATA_DIR,
+) -> Result:
+    """Whether the code of a commit and stand-in data arrive in a container, as in a preview: the
+    listed files and nothing else, from a code folder under `parent` and a data folder under
+    `data_parent` that are both gone afterwards."""
+    try:
+        zone.check_code_dir()
+        zone.check_data_dir()
+    except zone.ZoneError as err:
+        return failed(CODE_NAME, f"the folder for code or data folders is not used: {err}")
+    with tempfile.TemporaryDirectory(prefix="airlock-selftest-code.") as base:
+        repository, source, out = Path(base, "repo"), Path(base, "standin"), Path(base, "out")
+        for folder in (repository, source, out):
+            folder.mkdir()
+        try:
+            commit = _invented_commit(repository)
+            if commit is None:
+                return not_run(CODE_NAME, "no invented commit could be made")
+            stream = pack(repository, commit)
+            (source / DATA_FILE).parent.mkdir()
+            (source / DATA_FILE).write_bytes(DATA_BYTES)
+            sent = standin.pack(source)
+            with work_folder(Path(data_parent), "data") as holder:
+                data = holder / "data"
+                standin.write(sent, data)
+                with code_folder(stream, commit, CODE_LISTED, Path(parent)) as written:
+                    done = _read_in_container(
+                        config,
+                        host,
+                        image_digest,
+                        RunPaths(written.as_posix(), data.as_posix(), out.as_posix()),
+                    )
+        except CodeError as err:
+            reason = f"the code of a commit or its folders were refused: {err}"
+            if str(err) in ("git_not_found", "git_too_old"):
+                return not_run(CODE_NAME, reason)
+            return failed(CODE_NAME, reason)
+        except standin.StandinError as err:
+            return failed(CODE_NAME, f"the stand-in data were refused: {err}")
+        except OSError:
+            return not_run(CODE_NAME, "the invented files could not be written")
+    # 125 to 127 are podman's own: the container was not started or the command not found.
+    if done is None or done.returncode in (125, 126, 127):
+        return not_run(CODE_NAME, "the container did not run")
+    if done.returncode != 0:
+        return failed(CODE_NAME, "reading the code in the container ended with an error")
+    if done.stdout != CODE_SEEN:
+        return failed(CODE_NAME, "the container does not see exactly the listed files and data")
+    if written.exists() or holder.exists():
+        return failed(CODE_NAME, "the code or data folder is still there")
+    return ok(
+        CODE_NAME,
+        "a container read the listed files of an invented commit and no other, and invented"
+        " stand-in data; the code and data folders were removed",
+    )
+
+
+def _read_in_container(
+    config: Config, host: Host, image_digest: str, paths: RunPaths
+) -> CommandResult | None:
+    """CODE_SCRIPT in the runner's own container command; None if that command is refused."""
+    run_config = dataclasses.replace(
+        config, run=dataclasses.replace(config.run, entry=("sh", "-c", CODE_SCRIPT))
+    )
+    name = "airlock-run-" + secrets.token_hex(8)
+    try:
+        argv = podman_argv(run_config, paths, image_digest, name)
+    except RunnerError:
+        return None
+    try:
+        return host.run(argv, timeout=CONTAINER_TIMEOUT)
+    finally:
+        host.run(["podman", "rm", "--force", "--time=0", "--ignore", name])
+
+
 def runner_selftest(
     config: Config,
     host: Host,
@@ -659,8 +787,12 @@ def runner_selftest(
     kept: list[bytes] = []
     if "podman_rootless" in wrong + missing:
         reason = "doctor finds no rootless podman"
-        results += [not_run(n, reason) for n in CONTAINER_NAMES]
+        results += [not_run(n, reason) for n in (CODE_NAME, *CONTAINER_NAMES)]
     else:
+        if "git_version" in wrong + missing:
+            results.append(not_run(CODE_NAME, "doctor finds no git new enough"))
+        else:
+            results.append(code_check(config, host, image_digest))
         container_results, planted = container_checks(config, host, [], image_digest, secret, kept)
         results += container_results
     if "kit_installed" in wrong + missing:

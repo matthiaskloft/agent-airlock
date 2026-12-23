@@ -212,9 +212,14 @@ def _ok(git: str, folder: Path, *args: str, input_bytes: bytes | None = None) ->
     return out
 
 
+def git_new_enough(stdout: bytes) -> bool:
+    """`git version` or `git --version` shows MIN_GIT or newer."""
+    found = _GIT_VERSION.match(stdout)
+    return found is not None and (int(found[1]), int(found[2])) >= MIN_GIT
+
+
 def _require_git_version(git: str, folder: Path) -> None:
-    found = _GIT_VERSION.match(_ok(git, folder, "version"))
-    if found is None or (int(found[1]), int(found[2])) < MIN_GIT:
+    if not git_new_enough(_ok(git, folder, "version")):
         raise CodeError("git_too_old")
 
 
@@ -732,6 +737,7 @@ __all__ = [
     "code_folder",
     "find_git",
     "git_environment",
+    "git_new_enough",
     "inspect_pack",
     "is_link",
     "listed_problem",

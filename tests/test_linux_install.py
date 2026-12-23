@@ -485,6 +485,10 @@ def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
         (linux.SHAPES_DIR, (USER, 0o755)),
         (zone.PROJECTS_DIR, (USER, 0o755)),
         (zone.APPROVED_DIR, ("root", 0o700)),
+        (zone.CODE_DIR, (USER, 0o755)),
+        (zone.CODE_DIR, ("root", 0o700)),
+        (zone.DATA_DIR, (USER, 0o755)),
+        (zone.DATA_DIR, ("root", 0o700)),
         (linux.OWNER_PATH, (USER, 0o644)),  # the owner's settings, writable by the runner user
         (linux.OWNER_PATH, ("root", 0o664)),
         (linux.KIT_DIR, ("root", 0o777)),
@@ -597,3 +601,42 @@ def test_a_plain_linux_machine_keeps_its_set_uid_programs() -> None:
     assert provision(host, apply=True)[0] == 0
     assert world.setid_left
     assert not any("strip" in argv for argv, _ in host.calls)
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (b"git version 2.32.0\n", "ok"),
+        (b"git version 2.43.0\n", "ok"),
+        (b"git version 2.31.9\n", "wrong"),
+        (b"something else\n", "wrong"),
+        (None, "missing"),
+    ],
+)
+def test_doctor_reports_the_runner_hosts_git(answer: bytes | None, status: str) -> None:
+    world, host = provisioned()
+    world.git = answer
+    assert statuses(host)["git_version"] == status
+
+
+def test_too_old_git_stops_after_apt() -> None:
+    world = LinuxWorld(git_after_apt=b"git version 2.30.2\n")
+    host = make(world)
+    code, lines, _ = provision(host, apply=True)
+    assert code == 1 and "git 2.32 or newer" in lines[-1]
+    assert linux.DELEGATE_PATH not in world.files
+
+
+def test_a_host_provisioned_without_git_gets_it_and_the_code_folder_on_the_next_run() -> None:
+    world, host = provisioned()
+    world.git = None
+    world.absent = {"git"}
+    world.dirs.remove(zone.CODE_DIR)
+    world.dirs.remove(zone.DATA_DIR)
+    before = len(host.changing_calls())
+    code, lines, _ = provision(host, apply=True)
+    assert code == 0, lines
+    again = host.changing_calls()[before:]
+    assert any("apt-get" in argv and "install" in argv and "git" in argv for argv in again)
+    assert world.meta[zone.CODE_DIR] == (USER, 0o700)
+    assert world.meta[zone.DATA_DIR] == (USER, 0o700)

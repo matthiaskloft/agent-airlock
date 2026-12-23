@@ -94,6 +94,7 @@ def test_the_linux_selftest_set_is_what_runner_selftest_returns() -> None:
     assert ci.NAMES["linux-selftest"] == (
         "runner_host",
         *selftest.RUNNER_NAMES,
+        selftest.CODE_NAME,
         *selftest.CONTAINER_NAMES,
         selftest.CLEANUP_NAME,
         *selftest.FLOW_NAMES,

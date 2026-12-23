@@ -5,10 +5,11 @@ Rule under test: ok needs positive evidence; a probe that could not run is not_r
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -681,12 +682,13 @@ def run_runner(
         host = FakeHost(
             responders=[*first, LocalLinux(world).responder, Runner(prefix=()), launcher]
         )
-        real = st.runner_checks
+        real, real_code = st.runner_checks, st.code_check
         st.runner_checks = lambda *_a, **_k: list(runner_results or RUNNER_OK)  # type: ignore[assignment]
+        st.code_check = lambda *_a, **_k: st.ok(st.CODE_NAME, "stub")  # type: ignore[assignment]
         try:
             return st.runner_selftest(config, host, DIGEST, SECRET, PROVISIONED_TARGET, EXPECTED)
         finally:
-            st.runner_checks = real
+            st.runner_checks, st.code_check = real, real_code
 
 
 def test_runner_selftest_on_a_provisioned_host() -> None:
@@ -696,6 +698,7 @@ def test_runner_selftest_on_a_provisioned_host() -> None:
     assert list(statuses) == [
         "runner_host",
         *st.RUNNER_NAMES,
+        st.CODE_NAME,
         "container_no_network",
         "container_unprivileged",
         "container_secret_export",
@@ -727,6 +730,7 @@ def test_runner_selftest_on_an_empty_host_runs_no_container() -> None:
     statuses = {r.name: r.status for r in run_runner(world)}
     assert statuses["runner_host"] == "not_run"
     assert statuses["container_no_network"] == "not_run"
+    assert statuses[st.CODE_NAME] == "not_run"
     assert {statuses[n] for n in st.FLOW_NAMES} == {"not_run"}  # no kit: nothing to drive
 
 
@@ -1200,3 +1204,111 @@ def test_an_unreadable_wsl_version_leaves_the_launch_checks_not_run() -> None:
     )
     runner = ws.runner_programs_checks(host, "lab-runner", "bob", windows.OK, ENVIRON, [].append)
     assert (runner[0].status, runner[0].reason) == ("not_run", "the WSL version cannot be read")
+
+
+# --- the code of a commit, with real git; the container is stood in for ------------------------
+
+
+def code_results(
+    monkeypatch: pytest.MonkeyPatch,
+    parent: Path,
+    seen: Callable[[Path], CommandResult],
+) -> st.Result:
+    """code_check with a `podman run` that answers from the folder it would mount."""
+    mounted: list[Path] = []
+    data_parent = parent.with_name("data")
+    data_parent.mkdir(mode=0o700, exist_ok=True)
+
+    def argv(_config: Config, paths: st.RunPaths, _digest: str, _name: str) -> list[str]:
+        mounted.append(Path(paths.code))  # not the runner's own: it takes no Windows path
+        assert (Path(paths.data) / st.DATA_FILE).read_bytes() == st.DATA_BYTES
+        return ["podman", "run"]
+
+    def respond(command: tuple[str, ...], _: bytes | None) -> CommandResult | None:
+        return seen(mounted[-1]) if command == ("podman", "run") else ok()
+
+    monkeypatch.setattr(st, "podman_argv", argv)
+    monkeypatch.setattr(st.zone, "check_code_dir", lambda: None)
+    monkeypatch.setattr(st.zone, "check_data_dir", lambda: None)
+    host = FakeHost(responders=[respond])
+    return st.code_check(CONFIG, host, DIGEST, str(parent), str(data_parent))
+
+
+def as_the_container(folder: Path) -> CommandResult:
+    names = "".join(f"{p.name}\n" for p in sorted(folder.iterdir()))
+    step = (folder / "run" / "step.txt").read_bytes()
+    return ok(step + names.encode("ascii") + st.DATA_BYTES)
+
+
+@pytest.fixture
+def code_parent(tmp_path: Path) -> Path:
+    parent = tmp_path / "code"
+    parent.mkdir(mode=0o700)
+    return parent
+
+
+def test_code_of_a_commit_arrives(monkeypatch: pytest.MonkeyPatch, code_parent: Path) -> None:
+    result = code_results(monkeypatch, code_parent, as_the_container)
+    assert result.status == "ok", result
+    assert [p.name for p in code_parent.iterdir()] == [".lock"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (ok(b"something else\n"), "failed"),
+        (fail(1), "failed"),
+        (fail(124), "failed"),
+        (fail(125), "not_run"),
+        (fail(126), "not_run"),
+        (fail(127), "not_run"),
+        (fail(128), "failed"),
+    ],
+)
+def test_code_that_does_not_arrive_is_not_ok(
+    monkeypatch: pytest.MonkeyPatch, code_parent: Path, answer: CommandResult, status: str
+) -> None:
+    assert code_results(monkeypatch, code_parent, lambda _: answer).status == status
+
+
+def test_a_missing_code_folder_parent_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = code_results(monkeypatch, tmp_path / "absent", as_the_container)
+    assert result.status == "failed" and "bad_parent" in result.reason
+
+
+@pytest.mark.parametrize("name", ["check_code_dir", "check_data_dir"])
+def test_a_refused_folder_place_fails(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse() -> None:
+        raise st.zone.ZoneError("own_folder_open_to_others")
+
+    monkeypatch.setattr(st.zone, "check_code_dir", lambda: None)
+    monkeypatch.setattr(st.zone, "check_data_dir", lambda: None)
+    monkeypatch.setattr(st.zone, name, refuse)
+    result = st.code_check(CONFIG, FakeHost(), DIGEST)
+    assert result.status == "failed" and "own_folder_open_to_others" in result.reason
+
+
+def test_a_code_folder_left_behind_fails(
+    monkeypatch: pytest.MonkeyPatch, code_parent: Path
+) -> None:
+    left = code_parent / "left"
+    (left / "run").mkdir(parents=True)
+    (left / "run" / "step.txt").write_bytes(st.CODE_FILES["run/step.txt"])
+
+    @contextlib.contextmanager
+    def keeps_it(*_: object) -> Iterator[Path]:
+        yield left
+
+    monkeypatch.setattr(st, "code_folder", keeps_it)
+    result = code_results(monkeypatch, code_parent, lambda _: ok(st.CODE_SEEN))
+    assert result.status == "failed" and "still there" in result.reason
+
+
+def test_podman_without_git_runs_no_code_check() -> None:
+    world, _ = provisioned()
+    world.git = None
+    found = {r.name: r for r in run_runner(world)}
+    assert found[st.CODE_NAME].status == "not_run" and "git" in found[st.CODE_NAME].reason
+    assert found["container_no_network"].status == "ok"

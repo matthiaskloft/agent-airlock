@@ -14,7 +14,8 @@ Layout (docs/install-linux.md):
 - the output area OUTPUT_AREA: a tmpfs mounted by a systemd unit, with `size=` and `nr_inodes=`
   no larger than the owner's output_size and output_entries, owned by the runner user, mode
   0700. A tmpfs reports both caps exactly; it is emptied when the host stops.
-- the ledger folder LEDGER_DIR and in it zone.KEPT_DIRS, owned by the runner user, mode 0700.
+- the ledger folder LEDGER_DIR and in it zone.KEPT_DIRS, zone.CODE_DIR and zone.DATA_DIR, owned by
+  the runner user, mode 0700.
 - cgroup v2 controllers cpu, memory and pids delegated to the runner user's systemd manager,
   which lingers (it runs without a login, as a command started by wsl.exe has none).
 """
@@ -27,6 +28,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from agent_airlock import owner, pins, runner, zone
+from agent_airlock.code import git_new_enough
 from agent_airlock.hosts.windows import (
     FIXED_PATH,
     MISSING,
@@ -59,11 +61,12 @@ DELEGATE_DIR = "/etc/systemd/system/user@.service.d"
 DELEGATE_PATH = DELEGATE_DIR + "/agent-airlock-delegate.conf"
 LEDGER_DIR = zone.LEDGER_DIR
 SHAPES_DIR = zone.SHAPES_DIR  # shapes kept for approve, inside the ledger folder
-USER_DIRS = (LEDGER_DIR, *zone.KEPT_DIRS)  # the runner user's, 0700
+USER_DIRS = (LEDGER_DIR, *zone.KEPT_DIRS, zone.CODE_DIR, zone.DATA_DIR)  # the runner user's, 0700
 LINGER_DIR = "/var/lib/systemd/linger"
 
-# Debian-family packages. podman must be at least MIN_PODMAN (Ubuntu 24.04 has 4.9).
-PACKAGES = ("podman", "uidmap", "dbus-user-session", "python3-venv")
+# Debian-family packages. podman must be at least MIN_PODMAN (Ubuntu 24.04 has 4.9), git at
+# least code.MIN_GIT (Ubuntu 24.04 has 2.43).
+PACKAGES = ("podman", "uidmap", "dbus-user-session", "python3-venv", "git")
 # The oldest podman and the controllers the runner accepts: the runner's own values.
 MIN_PODMAN = runner.MIN_PODMAN
 CONTROLLERS = runner.REQUIRED_CONTROLLERS
@@ -79,6 +82,7 @@ CHECK_NAMES: tuple[str, ...] = (
     "systemd_running",
     "user_exists",
     "podman_version",
+    "git_version",
     "subids",
     "linger",
     "runtime_dir",
@@ -357,6 +361,12 @@ class _Doctor:
             return MISSING
         return OK if podman_new_enough(done.stdout) else WRONG
 
+    def git_version(self) -> str:
+        done = self._ok(self.t.root("git", "--version"))
+        if done.returncode != 0:
+            return MISSING
+        return OK if git_new_enough(done.stdout) else WRONG
+
     def subids(self) -> str:
         uid = self.uid()
         if uid is None:
@@ -531,10 +541,11 @@ class _Doctor:
         statuses = []
         for path, kind, mode in owned_files(self.expected.wheel):
             holder = self.t.user if path in USER_DIRS else "root"
-            # The folders of kept files lie in the ledger folder, mode 0700: a caller reading
+            # The other folders of the user lie in the ledger folder, mode 0700: a caller reading
             # without sudo (caller_target) cannot see them, so their owner is asked, as in
             # output_area.
-            reach = self.t.as_user if path in zone.KEPT_DIRS else self.t.root
+            below = path in USER_DIRS and path != LEDGER_DIR
+            reach = self.t.as_user if below else self.t.root
             done = self._ok(reach(*owned_probe(path, mode, kind, holder)))
             statuses.append(owned_status(done, path))
         if all(s == OK for s in statuses):
@@ -549,6 +560,7 @@ def doctor(target: Target, run: Runner, expected: Expected) -> tuple[Check, ...]
         d.systemd_running(),
         d.user_exists(),
         d.podman_version(),
+        d.git_version(),
         d.subids(),
         d.linger(),
         d.runtime_dir(),

@@ -110,6 +110,43 @@ def test_the_real_file_system(tmp_path: Path) -> None:
     assert code() == "file_is_not_a_regular_file"
 
 
+@posix
+@pytest.mark.parametrize("name", ["code", "data"])
+def test_the_code_and_data_folders_place_on_a_real_file_system(
+    name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    uid = os.geteuid() if sys.platform != "win32" else 0
+    monkeypatch.setattr(zone, "_uid", lambda: uid)
+    top, base = tmp_path / "top", tmp_path / "top" / "airlock"
+    folder, lock = base / name, base / name / ".lock"
+    top.mkdir(mode=0o755)
+    base.mkdir(mode=0o700)
+    folder.mkdir(mode=0o700)
+
+    def code() -> str:
+        try:
+            getattr(zone, f"check_{name}_dir")(base=str(base), top=str(top), root=uid)
+        except zone.ZoneError as err:
+            return str(err)
+        return "ok"
+
+    assert code() == "ok"  # no lock file yet
+    lock.write_bytes(b"")
+    lock.chmod(0o600)
+    assert code() == "ok"
+    folder.chmod(0o750)
+    assert code() == "own_folder_open_to_others"
+    folder.chmod(0o700)
+    lock.unlink()
+    lock.symlink_to(tmp_path / "elsewhere")
+    assert code() == "file_is_not_a_regular_file"
+    lock.unlink()
+    folder.rmdir()
+    (tmp_path / "other").mkdir(mode=0o700)
+    folder.symlink_to(tmp_path / "other")
+    assert code() == "own_folder_is_not_a_plain_folder"
+
+
 def test_a_shape_is_written_whole_and_replaces_a_damaged_one(tmp_path: Path) -> None:
     (tmp_path / "a.shape").write_bytes(b"dam")
     zone.write_whole(str(tmp_path), "a.shape", b"whole\n")

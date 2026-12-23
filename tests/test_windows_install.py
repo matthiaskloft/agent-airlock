@@ -26,6 +26,7 @@ from wslprobe import (
     windows_side,
 )
 
+from agent_airlock import zone
 from agent_airlock.config import WindowsHost
 from agent_airlock.hosts import agent_room, linux
 from agent_airlock.hosts import linux_install as li
@@ -975,3 +976,37 @@ def test_a_kept_runner_instance_is_stripped_again_but_not_upgraded() -> None:
     assert code == 0, lines
     assert not world.instances[RUNNER_D].setid_left
     assert not any("upgrade" in argv for argv, _ in host.calls)
+
+
+def test_an_installed_pair_without_git_gets_it_with_the_same_wheel_and_no_image() -> None:
+    """What docs/install-windows.md tells the owner of an install from before git."""
+    world = World()
+    host = make(world)
+    assert run_install(host, apply=True)[0] == 0
+    runner = world.instances[RUNNER_D]
+    runner.git, runner.absent = None, {"git"}
+    runner.dirs.remove(zone.CODE_DIR)
+    runner.dirs.remove(zone.DATA_DIR)
+    before = len(host.changing_calls())
+    code, lines, _ = run_install(host, apply=True, image_file=None)
+    assert code == 0, lines
+    again = host.changing_calls()[before:]
+    assert again and all(argv[:8] == RUNNER_ROOT for argv in again)
+    assert any("apt-get" in argv and "git" in argv for argv in again)
+    assert not any("upgrade" in argv for argv in again)
+    assert runner.git is not None and {zone.CODE_DIR, zone.DATA_DIR} <= set(runner.dirs)
+
+
+def test_an_installed_pair_whose_image_brought_git_runs_no_apt() -> None:
+    world = World()
+    host = make(world)
+    assert run_install(host, apply=True)[0] == 0
+    runner = world.instances[RUNNER_D]
+    runner.dirs.remove(zone.CODE_DIR)
+    runner.dirs.remove(zone.DATA_DIR)
+    before = len(host.changing_calls())
+    code, lines, _ = run_install(host, apply=True, image_file=None)
+    assert code == 0, lines
+    again = host.changing_calls()[before:]
+    assert not any("apt-get" in argv for argv in again), again
+    assert {zone.CODE_DIR, zone.DATA_DIR} <= set(runner.dirs)

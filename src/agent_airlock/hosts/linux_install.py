@@ -23,6 +23,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from agent_airlock import zone
+from agent_airlock.code import MIN_GIT, git_new_enough
 from agent_airlock.config import RunSettings, size_bytes
 from agent_airlock.hosts import agent_room, linux
 from agent_airlock.hosts.command import Host
@@ -268,7 +269,7 @@ def base_plan(
             **skip,  # type: ignore[arg-type]
         ),
         Step(
-            "install rootless podman and Python's venv",
+            "install rootless podman, Python's venv and git",
             root(*apt, "install", "--yes", "--no-install-recommends", *linux.PACKAGES),
             instance=where,
             timeout=APT_TIMEOUT,
@@ -280,6 +281,13 @@ def base_plan(
             instance=where,
             require=linux.podman_new_enough,
             require_text="podman {}.{} or newer".format(*linux.MIN_PODMAN),
+        ),
+        Step(
+            "check the git version",
+            root("git", "--version"),
+            instance=where,
+            require=git_new_enough,
+            require_text="git {}.{} or newer".format(*MIN_GIT),
         ),
     ]
     plan.steps += _subid_steps(target, host, uid, fresh=fresh)
@@ -583,6 +591,8 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             (zone.SHAPES_DIR, "folder of the shapes to approve"),
             (zone.PROJECTS_DIR, "folder of the project files sent with a request"),
             (zone.APPROVED_DIR, "folder of the settings of each approval"),
+            (zone.CODE_DIR, "folder of the code of runs"),
+            (zone.DATA_DIR, "folder of the stand-in data of previews"),
         )
     ]
     if kit_missing:
