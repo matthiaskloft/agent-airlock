@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from fakehost import fail, ok
 
-from agent_airlock.hosts import agent_room, linux
+from agent_airlock.hosts import agent_room, linux, windows
 from agent_airlock.hosts.plan import UMASK_SCRIPT
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
 
@@ -147,15 +147,16 @@ class LinuxWorld:
         if self.fail_on is not None and self.fail_on in cmd:
             return fail(1)
         name = cmd[0]
-        if name == "find" and cmd[2:6] == ("-maxdepth", "0", "(", "!"):
-            path = cmd[1]  # prints a folder that is not root's alone (linux_update)
-            if path in self.links:
-                return ok(f"{path}\n".encode())
-            if path not in self.dirs:
-                return fail(1)
-            owner, mode = self.meta.get(path, ("root", 0o755))
-            loose = owner != "root" or mode & 0o022
-            return ok(f"{path}\n".encode() if loose else b"")
+        if cmd[:3] == ("find", "/", "("):  # windows.folder_probe
+            listed = [cmd[i + 1] for i, word in enumerate(cmd) if word == "-path"]
+            assert cmd == windows.folder_probe(listed)
+            loose = []
+            for path in listed:
+                owner, mode = self.meta.get(path, ("root", 0o755))
+                there = path in self.dirs
+                if path in self.links or (there and (owner != "root" or mode & 0o022)):
+                    loose.append(path)
+            return ok("".join(f"{p}\n" for p in loose).encode())
         if name == "test":
             flag, path = cmd[1], cmd[2]
             path = self.links.get(path, path)  # test follows links

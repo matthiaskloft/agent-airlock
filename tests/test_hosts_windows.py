@@ -19,10 +19,15 @@ import pytest
 from agent_airlock.config import WindowsHost
 from agent_airlock.hosts import agent_room, windows
 from agent_airlock.hosts.windows import (
+    AGENT_FOLDERS,
     CHECK_NAMES,
+    COMMAND_TIMEOUT,
+    LISTING_TIMEOUT,
     SHARE_CHECKS,
     SUDO_PROBE,
+    WRONG,
     CommandResult,
+    command_timeout,
     doctor,
     real_runner,
     unexpected_mounts,
@@ -203,6 +208,8 @@ class Fake:
     header: str = "NAME STATE VERSION"
     calls: list[list[str]] = field(default_factory=list)
 
+    agent_folders: CommandResult = field(default_factory=lambda: ok(b""))
+
     def __call__(self, argv: Sequence[str]) -> CommandResult:
         a = list(argv)
         self.calls.append(a)
@@ -240,6 +247,8 @@ class Fake:
             return self.agent_gid if agent else self.runner_gid
         if cmd == ["cat", "/proc/mounts"]:
             return self.agent_mounts if agent else self.runner_mounts
+        if cmd[:3] == ["find", "/", "("]:  # windows.folder_probe
+            return self.agent_folders if agent else ok(b"")
         if cmd == ["sh", "-c", SUDO_PROBE]:
             return self.agent_probe if agent else self.runner_probe
         if cmd == ["sudo", "-n", "true"]:
@@ -856,6 +865,10 @@ def test_only_read_only_commands_are_issued() -> None:
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             ]
             cmd = call[8:]
+            if cmd[:3] == ["find", "/", "("]:  # it only prints: no -delete, -exec or -fprint
+                assert not [w for w in cmd if w.startswith(("-exec", "-ok", "-delete", "-fp"))]
+                assert call[4] == "root"
+                continue
             assert any(
                 cmd == [p.format(user=u) for p in allowed]
                 for allowed in ALLOWED_INSIDE
@@ -867,6 +880,24 @@ def test_only_read_only_commands_are_issued() -> None:
                 assert call[4] in {AGENT_U, RUNNER_U, "root"}
             else:
                 assert call[4] == "root"
+
+
+def test_the_folders_of_the_agent_instance_are_part_of_its_files_owned() -> None:
+    """Every folder the kit writes into there, and every parent up to "/"; a loose one is named."""
+    found = Fake(agent_folders=ok(b"/usr/local/sbin\n"))
+    checks = {c.name: c for c in doctor(HOST, found)}
+    assert checks["agent_wsl_files_owned"].status == WRONG
+    assert checks["agent_wsl_files_owned"].found[0].startswith(f"/usr/local/sbin in {AGENT_D} is")
+    assert {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"} == set(AGENT_FOLDERS)
+    unread = Fake(agent_folders=fail(1))
+    assert statuses(unread)["agent_wsl_files_owned"] == WRONG
+
+
+def test_the_set_uid_listing_alone_has_a_longer_limit() -> None:
+    listing_ = ["python3", "-I", "-c", agent_room.PRIVILEGED_SCRIPT, "list", "system"]
+    assert command_timeout(["wsl.exe", "-d", "x", "--exec", *listing_]) == LISTING_TIMEOUT
+    assert command_timeout(["wsl.exe", "--version"]) == COMMAND_TIMEOUT
+    assert LISTING_TIMEOUT >= 5 * COMMAND_TIMEOUT
 
 
 def test_real_runner_exists() -> None:
@@ -1469,6 +1500,37 @@ def test_a_folder_entered_on_the_second_look_does_not_stop_the_privileged_scan(
         monkeypatch, folder, ["list"], lambda *_: b"", [], lstat=lambda *a, **k: folder, fwalk=fwalk
     )
     assert raised is None and out == "scanned 0\n" and len(passes) == 2
+
+
+def test_two_passes_print_a_kept_file_once_and_count_the_second_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = os.stat_result((stat.S_IFDIR | 0o755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+    program = os.stat_result((stat.S_IFREG | 0o4755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+    passes: list[int] = []
+
+    def fwalk(_top: str, **_: object) -> object:
+        passes.append(1)
+        if len(passes) == 1:  # "below" is left out; one file is looked at
+            return iter([("/", ["below"], ["kept"], 7)])
+        return iter([("/", ["below"], ["kept", "other"], 7), ("/below", [], [], 8)])
+
+    def lstat(path: str, dir_fd: int | None = None) -> os.stat_result:
+        return folder if path.endswith("below") else program
+
+    def getxattr(*_: object) -> bytes:
+        raise OSError(getattr(errno, "ENODATA", 61), "no capability")
+
+    changes: list[str] = []
+    kept = os.path.join("/", "kept")
+    out, raised = _run_scan(
+        monkeypatch, program, ["strip", "system", kept], getxattr, changes,
+        lstat=lstat, fwalk=fwalk,
+    )  # fmt: skip
+    assert raised is None and len(passes) == 2
+    other = os.path.join("/", "other")
+    assert out == f"privileged 0o4755 {kept}\nprivileged 0o4755 {other}\nscanned 2\n"
+    assert changes == ["0o755"]  # the other file alone; the kept one is as it was
 
 
 SUID = 0o104755

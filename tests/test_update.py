@@ -16,7 +16,7 @@ from linuxworld import LinuxWorld, LocalLinux
 from test_windows_install import AGENT_D, AGENT_U, HOST, RUNNER_D, RUNNER_U, World
 
 from agent_airlock import zone
-from agent_airlock.hosts import agent_room, linux
+from agent_airlock.hosts import agent_room, linux, windows
 from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import linux_update as lu
 from agent_airlock.hosts import windows_install as wi
@@ -839,11 +839,11 @@ def test_a_link_that_appears_after_the_plan_leaves_the_old_kit_whole() -> None:
 
 
 def test_every_folder_above_what_an_update_writes_is_checked() -> None:
-    assert {"/", "/etc", "/opt", "/usr", "/usr/local", "/usr/local/bin"} <= set(lu.ROOT_FOLDERS)
-    assert {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"} <= set(wu.AGENT_FOLDERS)
+    assert {"/", "/etc", "/opt", "/usr", "/usr/local", "/usr/local/bin"} <= set(linux.ROOT_FOLDERS)
+    assert {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"} <= set(windows.AGENT_FOLDERS)
 
 
-@pytest.mark.parametrize("folder", lu.ROOT_FOLDERS)
+@pytest.mark.parametrize("folder", linux.ROOT_FOLDERS)
 @pytest.mark.parametrize("meta", [("root", 0o775), (USER, 0o755)], ids=["mode", "owner"])
 def test_a_folder_root_writes_into_that_others_control_is_refused(
     folder: str, meta: tuple[str, int]
@@ -858,7 +858,7 @@ def test_a_folder_root_writes_into_that_others_control_is_refused(
     assert host.changing_calls() == [] and kit_of(world) == before
 
 
-@pytest.mark.parametrize("folder", wu.AGENT_FOLDERS)
+@pytest.mark.parametrize("folder", windows.AGENT_FOLDERS)
 def test_windows_update_refuses_a_folder_of_the_agent_instance_that_others_control(
     folder: str,
 ) -> None:

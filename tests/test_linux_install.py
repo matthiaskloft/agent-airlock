@@ -165,6 +165,31 @@ def test_existing_file_with_other_content_is_refused(path: str) -> None:
     assert host.changing_calls() == []
 
 
+@pytest.mark.parametrize("folder", ["/", "/etc", "/opt", "/usr/local/bin", "/etc/systemd/system"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_a_folder_others_may_write_to_is_refused_before_any_change(
+    folder: str, apply: bool
+) -> None:
+    world = LinuxWorld(users={USER: 1000})
+    world.dirs.add(folder)
+    world.meta[folder] = ("root", 0o777)
+    host = make(world)
+    code, lines, asked = provision(host, apply=apply)
+    assert code == 1 and f"{folder} is not a folder of root's" in lines[-1]
+    assert '"A folder is refused"' in lines[-1]
+    assert asked == [] and host.changing_calls() == []
+
+
+def test_doctor_names_a_folder_others_may_write_to() -> None:
+    world, host = provisioned()
+    assert statuses(host)["install_files_owned"] == "ok"
+    assert provision(host, apply=True)[0] == 0  # a correct host passes a repeated provision
+    world.meta["/usr/local/bin"] = ("root", 0o775)
+    checks = linux.doctor(TARGET, lambda argv: host.run(list(argv)), EXPECTED)
+    found = {c.name: c for c in checks}["install_files_owned"]
+    assert found.status == "wrong" and found.found[0].startswith("/usr/local/bin is not")
+
+
 def test_a_different_installed_kit_is_refused() -> None:
     world = LinuxWorld(users={USER: 1000})
     world.files[linux.KIT_PIN_PATH] = linux.kit_pin(WHEEL, "cd" * 32)

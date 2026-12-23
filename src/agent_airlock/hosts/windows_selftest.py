@@ -814,7 +814,7 @@ def agent_selftest(
     the runner instance (`runner_selftest`, forwarded by the launcher)."""
 
     def run(argv: Sequence[str]) -> CommandResult:
-        return host.run(list(argv))
+        return host.run(list(argv), timeout=windows.command_timeout(argv))
 
     checks = windows.doctor(config.windows_host(), run)
     return agent_checks(config, host, checks, environ, note, listen=listen, port=port)

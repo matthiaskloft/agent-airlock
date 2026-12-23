@@ -29,7 +29,6 @@ AGENT_FILES = (
     (agent_room.NFT_PATH, agent_room.NFT_RULES, "0644"),
     (agent_room.SHELL_PATH, agent_room.SHELL_SCRIPT, "0755"),
 )
-AGENT_FOLDERS = linux_update.folders_to(tuple(path for path, _, _ in AGENT_FILES))
 # What must be intact in the agent instance: everything made from the owner's settings or the
 # image. Not the kit's files above, nor what only holds once they are (the mounts, the rules).
 AGENT_NEEDED = tuple(
@@ -49,7 +48,7 @@ class _Parts:
     expected: linux.Expected
 
     def _run(self, argv: Sequence[str]) -> CommandResult:
-        return self.host.run(list(argv))
+        return self.host.run(list(argv), timeout=windows.command_timeout(argv))
 
     def agent_steps(self, unfinished: bool) -> list[Step]:
         name = self.windows_host.agent_distribution
@@ -83,7 +82,7 @@ def check_instances(windows_host: WindowsHost, host: Host) -> None:
     """Both instances are this kit's and what was made of them at their creation is intact."""
 
     def run(argv: Sequence[str]) -> CommandResult:
-        return host.run(list(argv))
+        return host.run(list(argv), timeout=windows.command_timeout(argv))
 
     listed = windows.listed_names(run)
     if listed is None:
@@ -106,7 +105,7 @@ def check_instances(windows_host: WindowsHost, host: Host) -> None:
         (),
         windows_host.agent_distribution,
     )
-    linux_update.check_folders(agent, host, AGENT_FOLDERS)
+    linux_install.check_folders(agent, host, windows.AGENT_FOLDERS)
     needed = AGENT_NEEDED + windows.WINDOWS_RUNNER_CHECKS
     found = {c.name: c.status for c in windows.doctor(windows_host, run)}
     wrong = [n for n in needed if found.get(n) != windows.OK]

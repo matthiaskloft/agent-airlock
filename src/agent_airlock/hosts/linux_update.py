@@ -23,9 +23,9 @@ from __future__ import annotations
 import io
 import re
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Protocol
 
 from agent_airlock import runner, zone
@@ -217,52 +217,9 @@ def _cat(target: Target, host: Host, path: str) -> bytes | None:
     return done.stdout
 
 
-def check_folders(target: Target, host: Host, folders: Sequence[str]) -> None:
-    """Raise unless each of these folders that exists is a folder (no link) of root's that no
-    other account may write to: root writes files into them by name."""
-    for folder in folders:
-        done = host.run(
-            list(
-                target.root(
-                    "find", folder, "-maxdepth", "0", "(", "!", "-type", "d",
-                    "-o", "!", "-user", "root", "-o", "-perm", "/022", ")", "-print",
-                )
-            )
-        )  # fmt: skip
-        if done.returncode == 1 and not _exists(target, host, folder):
-            continue  # it is made, root's, before anything is written into it
-        if done.returncode != 0 or done.stdout != b"":
-            where = f" in {target.instance}" if target.instance else ""
-            raise InstallRefusedError(
-                f"{folder}{where} is not a folder of root's that only root can write to; find"
-                " out why before anything is written there as root (what to do:"
-                " docs/install-linux.md and docs/install-windows.md, updating)"
-            )
-
-
-def folders_to(paths: Sequence[str]) -> tuple[str, ...]:
-    """Every folder from "/" down to those the paths lie in: whoever may write to one of them
-    can put another file or folder in place of what lies below."""
-    return tuple(sorted({str(folder) for path in paths for folder in PurePosixPath(path).parents}))
-
-
-# Every folder of the runner host that an update writes into, and every folder above it.
-ROOT_FOLDERS = folders_to(
-    (
-        linux.DELEGATE_PATH,
-        linux.OUTPUT_UNIT_PATH,
-        linux.PINS_PATH,
-        linux.KIT_PIN_PATH,
-        linux.LAUNCHER,
-        f"{linux.WHEEL_DIR}/wheel",  # the wheel and, above it, the environments
-    )
-)
-
-
 def read_state(target: Target, host: Host, settings: linux_install.Settings) -> State:
     """The installed kit. Raises if there is none, if it cannot be trusted, or if the runner
     host's owner settings differ from those given."""
-    check_folders(target, host, ROOT_FOLDERS)
     pin = _cat(target, host, linux.KIT_PIN_PATH)
     script = _cat(target, host, linux.LAUNCHER)
     found = None if pin is None else linux.installed_kit(pin)

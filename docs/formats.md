@@ -1668,9 +1668,12 @@ owner settings name, in the pins file only the administrator can write. The owne
 and `sha256` of that entry by hand; a new entry name would be a change of `hosts.kit` (section 1.4),
 which needs a new installation.
 
-Before the first change, `update` refuses if a folder it writes into as root, or any folder above
-it up to `/`, is not root's or others may write to it, in the runner instance (or host) and, on
-Windows, in the agent instance. `install` and `provision` do not check the folders above their own.
+Before the first change, `install`, `provision` and `update` (in their dry runs too) refuse if a
+folder they write into as root, or any folder above it up to `/`, is not root's or others may write
+to it, in the runner instance (or host) and, on Windows, in the agent instance. A folder that does
+not exist yet is passed over. An instance that `install` creates is checked right after its import,
+before the kit writes there. `doctor` reports such a folder under `install_files_owned` (on a
+Windows host `runner_install_files_owned`, and `agent_wsl_files_owned` for the agent instance).
 
 **Versions** are those in the wheel's file name. A lower one than the installed one, or one that
 cannot be compared, is refused without `--allow-older`: an older kit may not understand newer ledger

@@ -10,6 +10,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from agent_airlock.config import WindowsHost
@@ -237,6 +238,45 @@ def owned_status(done: CommandResult, path: str, *, optional: bool = False) -> s
     return OK if done.stdout == f"{path}\n".encode() else WRONG
 
 
+def folders_to(paths: Sequence[str]) -> tuple[str, ...]:
+    """Every folder from "/" down to those the paths lie in: whoever may write to one of them
+    can put another file or folder in place of what lies below."""
+    return tuple(sorted({str(folder) for path in paths for folder in PurePosixPath(path).parents}))
+
+
+# Every folder of the agent instance that the kit writes into, and every folder above it.
+AGENT_FOLDERS = folders_to(
+    (agent_room.BOOT_PATH, agent_room.NFT_PATH, agent_room.SHELL_PATH, "/etc/wsl.conf")
+)
+
+
+def folder_probe(folders: Sequence[str]) -> tuple[str, ...]:
+    """A find that prints each of these folders (folders_to: every parent is among them) that
+    is there and is not a folder (no link) of root's that only root can write to, and exits 0.
+    It starts at "/" and enters listed folders only, so one that does not exist is passed over:
+    what makes it, is root."""
+    listed = [word for folder in folders for word in ("-o", "-path", folder)][1:]
+    wrong = ("(", "!", "-type", "d", "-o", "!", "-user", "root", "-o", "-perm", "/022", ")")
+    return ("find", "/", "(", *listed, ")", "(", *wrong, "-print", "-o", "-true", ")",
+            "-o", "-prune")  # fmt: skip
+
+
+def folder_refusal(returncode: int, stdout: bytes, instance: str = "") -> str | None:
+    """What to say about the output of folder_probe, or None if every folder is as it has to
+    be. `install`, `provision`, `update` and `doctor` say the same."""
+    where = f" in {instance}" if instance else ""
+    if returncode != 0:
+        return f"the folders root writes into cannot be looked at{where}"
+    if stdout == b"":
+        return None
+    folder = stdout.split(b"\n")[0].decode("ascii", "replace")
+    return (
+        f"{folder}{where} is not a folder of root's that only root can write to; find out why"
+        " before anything is written there as root (what to do: docs/install-linux.md and"
+        ' docs/install-windows.md, "A folder is refused")'
+    )
+
+
 # Run as the checked user with `sh -c`: prints present or absent, exits 0.
 SUDO_PROBE = "if command -v sudo >/dev/null 2>&1; then echo present; else echo absent; fi"
 
@@ -260,10 +300,23 @@ class Check:
     found: tuple[str, ...] = ()
 
 
+# The listing of set-uid files reads every file of an instance's root file system, twice if a
+# folder changed under it: it has a limit of its own.
+COMMAND_TIMEOUT = 60
+LISTING_TIMEOUT = 300
+
+
+def command_timeout(argv: Sequence[str]) -> int:
+    """The time limit of one of doctor's commands, in seconds."""
+    return LISTING_TIMEOUT if agent_room.PRIVILEGED_SCRIPT in argv else COMMAND_TIMEOUT
+
+
 def real_runner(argv: Sequence[str]) -> CommandResult:
     """Run a command without a shell. Timeout or OSError give return code 127."""
     try:
-        done = subprocess.run(list(argv), capture_output=True, timeout=60, check=False)
+        done = subprocess.run(
+            list(argv), capture_output=True, timeout=command_timeout(argv), check=False
+        )
     except (subprocess.TimeoutExpired, OSError):
         return CommandResult(127, b"", b"")
     return CommandResult(done.returncode, done.stdout, done.stderr)
@@ -430,6 +483,8 @@ class _Host:
         self._user_exists: str | None = None
         self.uid = 0
         self.listeners_found: tuple[str, ...] = ()
+        self.folders: tuple[str, ...] = ()  # checked with files_owned
+        self.folders_found: tuple[str, ...] = ()
 
     def distribution_exists(self) -> str:
         if self._exists is None:
@@ -562,6 +617,12 @@ class _Host:
             )
             for path, optional in wanted
         ]
+        if self.folders:
+            done = self.run(_inside(self.dist, "root", folder_probe(self.folders)))
+            problem = folder_refusal(done.returncode, done.stdout, self.dist)
+            if problem is not None:
+                self.folders_found = (problem,)
+                statuses.append(WRONG)
         return _combine(*statuses)
 
     def mounts(self) -> list[str] | None:
@@ -1006,8 +1067,10 @@ def doctor(
     if not runner_usable:
         return checks + tuple(Check("runner_" + n, MISSING) for n in LINUX_CHECK_NAMES)
     target = linux_host.wsl_target(windows.runner_distribution, windows.runner_user)
-    found = {c.name: c.status for c in linux_host.doctor(target, run, expected)}
-    return checks + tuple(Check("runner_" + n, found[n]) for n in LINUX_CHECK_NAMES)
+    found = {c.name: c for c in linux_host.doctor(target, run, expected)}
+    return checks + tuple(
+        Check("runner_" + n, found[n].status, found[n].found) for n in LINUX_CHECK_NAMES
+    )
 
 
 def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
@@ -1027,6 +1090,7 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
     runner.extra_mounts = (("/srv/airlock/out", "tmpfs"),)
     # The agent user's home, which its boot script bind-mounts from the instance's own disk.
     agent.extra_mounts = ((agent_room.HOME_PATH, "ext4"),)
+    agent.folders = AGENT_FOLDERS
     if not installed:
         statuses = [MISSING] * len(CHECK_NAMES)
     else:
@@ -1065,5 +1129,8 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             runner.no_shared_mounts(),
             runner.no_listeners(),
         ]
-    found = {"runner_no_listeners": runner.listeners_found}
+    found = {
+        "agent_wsl_files_owned": agent.folders_found,
+        "runner_no_listeners": runner.listeners_found,
+    }
     return tuple(Check(n, s, found.get(n, ())) for n, s in zip(CHECK_NAMES, statuses, strict=True))

@@ -113,6 +113,30 @@ jobs:
           sudo -n userdel -r airlock-probe || true
       - name: The owner's two files, their refusals and counter-tests (an ordinary account writes, the kit refuses)
         run: bash .github/owner_files_ci.sh before
+      - name: The folders above the kit, closed as on an installed distribution (disposable machine)
+        # provision refuses a folder root writes into that others may write to; GitHub's image
+        # makes /opt and /usr/local/bin such folders.
+        run: |
+          stat -c '%a %U %n' / /opt /usr /usr/local /usr/local/bin /etc
+          sudo -n chmod go-w /opt /usr/local/bin
+      - name: How long the set-uid listing takes over many files (for the record)
+        # doctor gives this listing a limit of its own (hosts/windows.py, LISTING_TIMEOUT).
+        run: |
+          uv run python -c 'from agent_airlock.hosts import agent_room as a; print(a.PRIVILEGED_SCRIPT)' > "$RUNNER_TEMP/listing.py"
+          python3 -c '
+          import os, sys
+          for d in range(200):
+              os.makedirs(f"{sys.argv[1]}/{d}")
+              for f in range(1000):
+                  open(f"{sys.argv[1]}/{d}/{f}", "w").close()
+          ' "$RUNNER_TEMP/many"
+          sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null
+          for pass in cold warm; do
+            start=$(date +%s.%N)
+            sudo -n timeout 120 python3 -I "$RUNNER_TEMP/listing.py" --top "$RUNNER_TEMP/many" list system
+            echo "$pass: $(echo "$(date +%s.%N) - $start" | bc) seconds"
+          done
+          rm -rf "$RUNNER_TEMP/many"
       - name: Root's umask loosened to 0002 for provisioning (disposable machine)
         # sudo keeps 0022 unless told otherwise. No file of the kit may depend on it: doctor
         # and `provision` itself check that none can be written by others.
@@ -223,10 +247,6 @@ jobs:
         # 43dc8b7 is from before the ledger recorded a run's start and end. Last in the job: it
         # removes the kit the steps above checked (.github/update_ci.py).
         run: |
-          # update refuses a folder above the kit that others may write to; GitHub's image makes
-          # /opt and /usr/local/bin such folders, which an installed distribution does not.
-          stat -c '%a %U %n' / /opt /usr /usr/local /usr/local/bin /etc
-          sudo -n chmod go-w /opt /usr/local/bin
           git fetch --quiet --depth 1 origin 43dc8b79d8f637dcd6107d427c3187b1c984140d
           git worktree add --quiet --detach "$RUNNER_TEMP/old" FETCH_HEAD
           uv run python .github/update_ci.py "$RUNNER_TEMP/airlock.toml" "$RUNNER_TEMP/old"
