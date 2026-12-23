@@ -20,6 +20,7 @@ from agent_airlock.config import Config, load_config, settings_text
 
 IMAGE = "sha256:" + "5e" * 32
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+VAULT = "real"
 
 CONFIG = f"""
 [project]
@@ -68,7 +69,7 @@ def indented(text: str) -> str:
     return "".join(cli.INDENT + line + "\n" for line in text.splitlines())
 
 
-PROMPT = "record this approval? type yes: "
+PROMPT = f"record this approval for vault {VAULT}? type yes: "
 FIRST = "changes: this is the first approval in this ledger\n"
 
 
@@ -124,6 +125,8 @@ def approve(project: Path, shape_file: str, digest: str, commit: str = COMMIT) -
         digest,
         "--commit",
         commit,
+        "--vault",
+        VAULT,
         "--ledger",
         str(project / "ledger.jsonl"),
         "--by",
@@ -132,18 +135,15 @@ def approve(project: Path, shape_file: str, digest: str, commit: str = COMMIT) -
 
 
 def record(project: Path, text: str, approval: int = 1) -> ledger.Entry:
-    """What the planned `airlock run` does after a run: record it in the ledger."""
-    config = effective(project)
-    return binding.record_run(
-        project / "ledger.jsonl",
-        config,
-        text.encode(),
-        file="export.tsv",
-        commit=COMMIT,
-        image=IMAGE,
-        approval=approval,
-        by="runner",
+    """What the planned `airlock run` does: record the start, then the export."""
+    return run_recorded(project / "ledger.jsonl", effective(project), text.encode(), approval)
+
+
+def run_recorded(path: Path, config: Config, data: bytes, approval: int = 1) -> ledger.Entry:
+    start = binding.start_run(
+        path, config, commit=COMMIT, image=IMAGE, vault=VAULT, approval=approval, by="runner"
     )
+    return binding.record_run(path, config, data, file="export.tsv", start=start.seq, by="runner")
 
 
 def check(project: Path, real: str, *more: str) -> int:
@@ -168,19 +168,21 @@ def test_approve_then_matching_export_passes(
     shape_digest = shape_hash_of(shape_file)
     assert f"shape {shape_digest}\n" in out
     assert indented(f"images\n{IMAGE}\n" + run_form(project)) in out
-    assert out.endswith(f"binding {digest}\ncommit {COMMIT}\n{FIRST}{PROMPT}approval 1\n")
+    assert out.endswith(
+        f"binding {digest}\ncommit {COMMIT}\nvault {VAULT}\n{FIRST}{PROMPT}approval 1\n"
+    )
     assert record(project, REAL).decision == "approved"
     real = write(project, "export.tsv", REAL)
     assert check(project, real) == cli.EXIT_OK
     out = capsys.readouterr().out
-    assert f"matches approval 1 (shape {shape_digest}); all rules passed" in out
+    assert f"matches approval 1 (shape {shape_digest}, vault {VAULT}); all rules passed" in out
     settings = (
         "settings: count_mask_below=10 count_base=1 n_base=10 estimate_digits=4 max_lines=100\n"
     )
     settings_hash = hashlib.sha256(settings.encode("ascii")).hexdigest()
     assert indented(settings) + f"settings {settings_hash}\nmatches approval 1" in out
     # check writes nothing: the ledger holds the approval and the run only.
-    assert len(ledger.verify(project / "ledger.jsonl")) == 2
+    assert len(ledger.verify(project / "ledger.jsonl")) == 3
 
 
 def test_shape_shows_everything_it_binds_then_the_binding_hash(
@@ -259,7 +261,7 @@ def test_approve_shows_what_it_approves_and_asks_first(
         monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
         assert approve(project, shape_file, digest) == cli.EXIT_REFUSED
         out = capsys.readouterr().out
-        assert f"binding {digest}\ncommit {COMMIT}\n{FIRST}{PROMPT}" in out
+        assert f"binding {digest}\ncommit {COMMIT}\nvault {VAULT}\n{FIRST}{PROMPT}" in out
         assert out.endswith("not approved: nothing was written\n")
         assert not (project / "ledger.jsonl").exists()
     monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n"))
@@ -300,10 +302,10 @@ def test_a_torn_last_line_is_reported_with_what_to_do(
     capsys.readouterr()
     assert check(project, str(project / "export.tsv")) == cli.EXIT_REFUSED
     out = capsys.readouterr().out
-    assert out.startswith("refused: ledger: line 3: torn_last_line\n")
+    assert out.startswith("refused: ledger: line 4: torn_last_line\n")
     assert "remove it" in out
     assert run(project, "ledger-verify", str(path)) == cli.EXIT_REFUSED
-    assert capsys.readouterr().out.startswith("refused: line 3: torn_last_line\n")
+    assert capsys.readouterr().out.startswith("refused: line 4: torn_last_line\n")
 
 
 def test_check_validates_shape_even_on_a_pass(
@@ -378,9 +380,26 @@ def test_approve_refuses_a_malformed_commit(project: Path, bad: str) -> None:
 
 def test_approve_refuses_a_malformed_name(project: Path) -> None:
     shape_file, digest = make_shape(project)
-    args = ["approve", shape_file, "--binding-hash", digest, "--commit", COMMIT]
+    args = ["approve", shape_file, "--binding-hash", digest, "--commit", COMMIT, "--vault", VAULT]
     args += ["--ledger", str(project / "ledger.jsonl"), "--by", "Not A Name"]
     assert run(project, *args) == cli.EXIT_USAGE
+
+
+@pytest.mark.parametrize(
+    "bad", ["", "Real", "1a", "a_b", "a b", "a" * 33, "real\n", "real\nbinding " + "0" * 64]
+)
+def test_approve_refuses_a_malformed_vault_label(
+    project: Path, capsys: pytest.CaptureFixture[str], bad: str
+) -> None:
+    """The label is printed at column 0 among the kit's own lines, so only the pattern gets in."""
+    shape_file, digest = make_shape(project)
+    capsys.readouterr()
+    args = ["approve", shape_file, "--binding-hash", digest, "--commit", COMMIT, "--vault", bad]
+    args += ["--ledger", str(project / "ledger.jsonl"), "--by", "tester"]
+    assert run(project, *args) == cli.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == f"approve: {cli.VAULT_TEXT}\n"
+    assert not (project / "ledger.jsonl").exists()
 
 
 def test_approve_refuses_an_invalid_shape_file(project: Path) -> None:
@@ -396,10 +415,10 @@ def test_approve_refuses_a_broken_ledger(project: Path, capsys: pytest.CaptureFi
     assert capsys.readouterr().out == "refused: ledger: line 1: bad_json\n"
 
 
-@pytest.mark.parametrize("option", ["--binding-hash", "--commit", "--ledger", "--by"])
+@pytest.mark.parametrize("option", ["--binding-hash", "--commit", "--vault", "--ledger", "--by"])
 def test_approve_options_are_required(project: Path, option: str) -> None:
     shape_file, digest = make_shape(project)
-    args = {"--binding-hash": digest, "--commit": COMMIT}
+    args = {"--binding-hash": digest, "--commit": COMMIT, "--vault": VAULT}
     args |= {"--ledger": str(project / "ledger.jsonl"), "--by": "tester"}
     del args[option]
     with pytest.raises(SystemExit):
@@ -419,9 +438,6 @@ def test_check_without_an_approval_is_refused(
     capsys.readouterr()
     assert check(project, real) == cli.EXIT_REFUSED
     assert capsys.readouterr().out == "refused: binding: not_recorded\n"
-    record(project, REAL, approval=0)
-    assert check(project, real) == cli.EXIT_REFUSED
-    assert capsys.readouterr().out == "refused: binding: no_approval\n"
 
 
 def test_check_refuses_an_export_of_another_run(
@@ -514,12 +530,13 @@ def test_a_second_run_on_one_approval_is_refused(
 ) -> None:
     first = approved_run(project, REAL)
     second_text = REAL.replace("3400", "3410")
-    assert record(project, second_text).decision == "refused"
+    with pytest.raises(ledger.LedgerError, match="approval_used"):
+        record(project, second_text)
     second = write(project, "second.tsv", second_text)
     capsys.readouterr()
     assert check(project, second) == cli.EXIT_REFUSED
-    assert capsys.readouterr().out == "refused: binding: approval_used\n"
-    # The first export still passes: its run used the approval, the second did not.
+    assert capsys.readouterr().out == "refused: binding: not_recorded\n"
+    # The first export still passes: the refused start wrote nothing.
     assert check(project, first) == cli.EXIT_OK
 
 
@@ -637,10 +654,11 @@ def test_approve_to_an_unwritable_ledger_is_a_usage_error(
 ) -> None:
     shape_file, digest = make_shape(project)
     args = ["approve", shape_file, "--binding-hash", digest, "--commit", COMMIT, "--by", "tester"]
+    args += ["--vault", VAULT]
     capsys.readouterr()
     assert run(project, *args, "--ledger", str(project / "absent" / "l.jsonl")) == cli.EXIT_USAGE
     captured = capsys.readouterr()
-    assert captured.err == "cannot write the ledger file; nothing was written\n"
+    assert captured.err == "cannot lock the ledger file; nothing was written\n"
     assert captured.out.endswith(PROMPT)  # shown and confirmed, then the write failed
 
 
@@ -734,6 +752,7 @@ def fixed(project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def approve_fixed(project: Path, commit: str = COMMIT) -> int:
     shape_file, digest = make_shape(project)
     args = ["approve", shape_file, "--binding-hash", digest, "--commit", commit, "--by", "tester"]
+    args += ["--vault", VAULT]
     return run(project, *args, "--ledger", str(project / "zone" / "ledger.jsonl"))
 
 
@@ -766,10 +785,7 @@ def test_approve_says_none_only_when_nothing_changed(
     project: Path, fixed: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert approve_fixed(project) == cli.EXIT_OK
-    binding.record_run(
-        fixed / "ledger.jsonl", effective(project), REAL.encode(), file="export.tsv",
-        commit=COMMIT, image=IMAGE, approval=1, by="runner",
-    )  # fmt: skip
+    run_recorded(fixed / "ledger.jsonl", effective(project), REAL.encode())
     capsys.readouterr()
     assert approve_fixed(project) == cli.EXIT_OK
     assert changes(capsys.readouterr().out) == (
@@ -804,15 +820,12 @@ def test_a_stop_before_the_record_is_kept_is_said(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Approval 3 has the settings of approval 1 and another name; its record is never written.
+    """Approval 4 has the settings of approval 1 and another name; its record is never written.
     That of approval 1 has the right hashes and must not be taken for it."""
     from agent_airlock import zone
 
     assert approve_fixed(project) == cli.EXIT_OK
-    binding.record_run(
-        fixed / "ledger.jsonl", effective(project), REAL.encode(), file="export.tsv",
-        commit=COMMIT, image=IMAGE, approval=1, by="runner",
-    )  # fmt: skip
+    run_recorded(fixed / "ledger.jsonl", effective(project), REAL.encode())
 
     def stop(*_: object) -> None:
         raise KeyboardInterrupt
@@ -821,11 +834,11 @@ def test_a_stop_before_the_record_is_kept_is_said(
     with monkeypatch.context() as patch:
         patch.setattr(zone, "keep", stop)
         assert approve_fixed(project) == cli.EXIT_USAGE
-    assert ledger.verify(fixed / "ledger.jsonl")[-1].seq == 3
+    assert ledger.verify(fixed / "ledger.jsonl")[-1].seq == 4
     capsys.readouterr()
     renamed(project, "example")
     assert approve_fixed(project, "89" * 20) == cli.EXIT_OK
-    assert "the settings of approval 3 were not kept in readable form" in changes(
+    assert "the settings of approval 4 were not kept in readable form" in changes(
         capsys.readouterr().out
     )
 
@@ -923,6 +936,7 @@ def kept_request(project: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, 
     return path, [
         *("--config", str(path), "approve", shape_file, "--binding-hash", digest),
         *("--commit", COMMIT, "--by", "tester", "--ledger", str(project / "zone/ledger.jsonl")),
+        *("--vault", VAULT),
     ]
 
 
@@ -997,11 +1011,8 @@ def test_the_projects_name_is_a_label_only(project: Path, tmp_path: Path) -> Non
         known, "ab" * 32, COMMIT
     )
     path = tmp_path / "nameless.jsonl"
-    binding.approve(path, nameless, cells, commit=COMMIT, by="tester")
-    binding.record_run(
-        path, nameless, REAL.encode(), file="export.tsv", commit=COMMIT, image=IMAGE, approval=1,
-        by="runner",
-    )  # fmt: skip
+    binding.approve(path, nameless, cells, commit=COMMIT, vault=VAULT, by="tester")
+    run_recorded(path, nameless, REAL.encode())
     real = write(project, "real.tsv", REAL)
     args = argparse.Namespace(export=real, ledger=path, shape=None)
     assert cli.cmd_check(nameless, args) == cli.EXIT_OK

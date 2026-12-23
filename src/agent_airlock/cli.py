@@ -80,6 +80,7 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _BY = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 BY_TEXT = "--by is not a name of the form [a-z0-9][a-z0-9_-]{0,39}"
+VAULT_TEXT = "--vault is not a label of the form [a-z][a-z0-9-]{0,31}"
 # The commands about a project's export: the only ones that read the project's file.
 PROJECT_COMMANDS = frozenset({"shape", "approve", "check", "project-keep"})
 
@@ -371,7 +372,8 @@ def forwarded_command(args: argparse.Namespace) -> list[str] | str:
         return problem
     return [
         name, zone.shape_path(digest), "--binding-hash", args.binding_hash,
-        "--commit", args.commit, "--ledger", zone.LEDGER_PATH, "--by", args.by,
+        "--commit", args.commit, "--vault", args.vault, "--ledger", zone.LEDGER_PATH,
+        "--by", args.by,
     ]  # fmt: skip
 
 
@@ -633,8 +635,8 @@ def _lines(parts: dict[str, str]) -> list[str]:
     return lines + parts["limits"].splitlines()[1:]
 
 
-def _print_changes(config: Config, shape_hash: str, commit: str, entries: Sequence[ledger.Entry],
-                   *, kept: bool) -> None:  # fmt: skip
+def _print_changes(config: Config, shape_hash: str, commit: str, vault: str,
+                   entries: Sequence[ledger.Entry], *, kept: bool) -> None:  # fmt: skip
     """Mark what differs from the last approval in the ledger. Never says "no change" where it
     could not compare."""
     last = next((e for e in reversed(entries) if e.purpose == "approval"), None)
@@ -643,7 +645,11 @@ def _print_changes(config: Config, shape_hash: str, commit: str, entries: Sequen
         return
     print(f"changes since approval {last.seq} (- then, + now):")
     changes = []
-    for name, then, now in (("commit", last.commit, commit), ("shape", last.shape, shape_hash)):
+    for name, then, now in (
+        ("commit", last.commit, commit),
+        ("shape", last.shape, shape_hash),
+        ("vault", last.vault or "(none)", vault),
+    ):
         if then != now:
             changes += [f"- {name} {then}", f"+ {name} {now}"]
     old = _kept_parts(last) if kept else None
@@ -669,6 +675,8 @@ def _print_changes(config: Config, shape_hash: str, commit: str, entries: Sequen
 _WRITE_MESSAGES = {
     "unwritable": "cannot write the ledger file; nothing was written",
     "would_exceed_limit": "the ledger file would grow past its size limit; nothing was written",
+    "locked": "another command is writing the ledger file; nothing was written",
+    "lock_unavailable": "cannot lock the ledger file; nothing was written",
     "torn_write": (
         "only part of the entry reached the ledger file; every later command refuses it until "
         "a person removes the incomplete last line"
@@ -697,9 +705,9 @@ def _ledger_refusal(err: ledger.LedgerError, prefix: str = "ledger: ") -> int:
     return EXIT_REFUSED
 
 
-def _confirmed() -> bool:
+def _confirmed(vault: str) -> bool:
     """Ask the person on the terminal; only the answer `yes` counts."""
-    print("record this approval? type yes: ", end="", flush=True)
+    print(f"record this approval for vault {vault}? type yes: ", end="", flush=True)
     try:
         answer = sys.stdin.readline()
     except (OSError, ValueError):
@@ -712,6 +720,7 @@ def _approval_arguments(args: argparse.Namespace) -> str | None:
     for value, pattern, text in (
         (args.binding_hash, _HASH, "--binding-hash is not 64 lower-case hex digits"),
         (args.commit, _COMMIT, "--commit is not 40 lower-case hex digits"),
+        (args.vault, ledger.VAULT_PATTERN, VAULT_TEXT),
         (args.by, _BY, BY_TEXT),
     ):
         if type(value) is not str or pattern.fullmatch(value) is None:
@@ -720,7 +729,8 @@ def _approval_arguments(args: argparse.Namespace) -> str | None:
 
 
 def cmd_approve(config: Config, args: argparse.Namespace) -> int:
-    """Record a person's approval of a shape, for one commit, under the configuration now.
+    """Record a person's approval of a shape, for one commit and one vault, under the
+    configuration now.
 
     The typed `yes` shows that someone answered, not who: nothing here can tell the owner from
     another program running under the same account (docs/formats.md, section 9)."""
@@ -747,17 +757,21 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     _show(render.render_text(approved))
     digest = _print_binding(config, shape.shape_hash(approved))
     print(f"commit {args.commit}")
+    print(f"vault {args.vault}")
     kept = zone.is_ledger(args.ledger)
-    _print_changes(config, shape.shape_hash(approved), args.commit, entries, kept=kept)
+    shape_hash = shape.shape_hash(approved)
+    _print_changes(config, shape_hash, args.commit, args.vault, entries, kept=kept)
     # The shape file and the configuration must be what the person saw: nothing is written else.
     if digest != args.binding_hash:
         print("refused: the shape file or the configuration does not have the given binding hash")
         return EXIT_REFUSED
-    if not _confirmed():
+    if not _confirmed(args.vault):
         print("not approved: nothing was written")
         return EXIT_REFUSED
     try:
-        entry = binding.approve(args.ledger, config, approved, commit=args.commit, by=args.by)
+        entry = binding.approve(
+            args.ledger, config, approved, commit=args.commit, vault=args.vault, by=args.by
+        )
     except ledger.LedgerError as err:
         return _ledger_refusal(err)
     if kept:
@@ -808,7 +822,10 @@ def cmd_check(config: Config, args: argparse.Namespace) -> int:
         return EXIT_REFUSED
     _show(render.render_text(cells))
     _print_settings(config)
-    print(f"matches approval {approval.seq} (shape {approval.shape}); all rules passed")
+    print(
+        f"matches approval {approval.seq} (shape {approval.shape}, vault {approval.vault});"
+        " all rules passed"
+    )
     return EXIT_OK
 
 
@@ -1111,6 +1128,7 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
         "--binding-hash", required=True, help="the binding hash `shape` showed, 64 hex digits"
     )
     p.add_argument("--commit", required=True, help="the commit approved, 40 hex digits")
+    p.add_argument("--vault", required=True, help="the label of the one vault this is for")
     if not launcher:
         p.add_argument("--ledger", type=Path, required=True)
     p.add_argument("--by", required=True, help="who approves (a name, not a proof)")

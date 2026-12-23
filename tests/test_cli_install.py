@@ -232,7 +232,10 @@ def launch(
 
 HEX = "5a" * 32
 BOUND = "6b" * 32
-APPROVE = ["approve", HEX, "--binding-hash", BOUND, "--commit", "7c" * 20, "--by", "alice"]
+APPROVE = [
+    *("approve", HEX, "--binding-hash", BOUND, "--commit", "7c" * 20),
+    *("--vault", "real", "--by", "alice"),
+]
 LEDGER = "/var/lib/airlock/ledger.jsonl"
 KEPT = f"/var/lib/airlock/shapes/{HEX}.shape"
 
@@ -250,7 +253,7 @@ KEPT = f"/var/lib/airlock/shapes/{HEX}.shape"
         ),
         (
             APPROVE,
-            ["approve", KEPT, *APPROVE[2:6], "--ledger", LEDGER, "--by", "alice"],
+            ["approve", KEPT, *APPROVE[2:8], "--ledger", LEDGER, "--by", "alice"],
         ),
     ],
 )
@@ -267,6 +270,13 @@ def test_launcher_forwards_with_the_fixed_ledger_and_folder(
         "wsl.exe", "-d", "lab-runner", "-u", "bob", "--exec",
         "/usr/bin/env", f"PATH={windows.FIXED_PATH}", linux.LAUNCHER, *sent, *inside,
     ]  # fmt: skip
+
+
+@pytest.mark.parametrize("bad", ["", "Real", "a_b", "real\n", "real\nx"])
+def test_the_launcher_forwards_no_malformed_vault_label(bad: str) -> None:
+    given = [*APPROVE[:7], bad, *APPROVE[8:]]
+    command = cli.forwarded_command(cli.build_parser(launcher=True).parse_args(given))
+    assert command == cli.VAULT_TEXT
 
 
 def test_the_kit_inside_understands_what_the_launcher_sends() -> None:
