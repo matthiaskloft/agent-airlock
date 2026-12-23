@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import io
 import os
+import stat
 import subprocess
 import sys
-from collections.abc import Sequence
+import types
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -1365,33 +1370,46 @@ def test_the_ipv6_refusal_must_be_listed_as_nft_lists_it() -> None:
     assert f"grep -qF '{agent_room.NFT_IPV6_LISTED}' || fail " in boot
 
 
-def _scan(monkeypatch: pytest.MonkeyPatch, xattr_error: int) -> tuple[str, BaseException | None]:
-    """PRIVILEGED_SCRIPT run in this process against one invented file of the root device."""
-    import contextlib
-    import errno
-    import io
-    import os
-    import stat
-
-    regular = os.stat_result((stat.S_IFREG | 0o755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
-
-    def getxattr(*_: object, **__: object) -> bytes:
-        raise OSError(xattr_error, os.strerror(xattr_error))
-
-    monkeypatch.setattr(os, "stat", lambda _p: regular)
-    monkeypatch.setattr(os, "lstat", lambda _p: regular)
-    monkeypatch.setattr(os, "walk", lambda _top, onerror=None: iter([("/", [], ["prog"])]))
-    monkeypatch.setattr(os, "getxattr", getxattr, raising=False)
-    monkeypatch.setattr(errno, "ENODATA", getattr(errno, "ENODATA", 61), raising=False)
-    monkeypatch.setattr("sys.argv", ["-c", "list"])
+def _run_scan(
+    monkeypatch: pytest.MonkeyPatch,
+    found: os.stat_result,
+    args: list[str],
+    getxattr: Callable[..., bytes],
+    changes: list[str],
+) -> tuple[str, BaseException | None]:
+    """PRIVILEGED_SCRIPT run in this process against one invented file of the root device. The
+    script imports a made `os`, so that it runs on Windows too."""
+    fake = types.SimpleNamespace(**vars(os))
+    fake.O_NOFOLLOW = fake.O_NONBLOCK = fake.O_CLOEXEC = 0
+    fake.stat = lambda _p: found
+    fake.lstat = fake.fstat = lambda _p, dir_fd=None: found
+    fake.fwalk = lambda _top, **_: iter([("/", [], ["prog"], 7)])
+    fake.open = lambda _p, _flags, dir_fd=None: 99
+    fake.close = lambda _fd: None
+    fake.getxattr = getxattr
+    fake.removexattr = lambda *_: changes.append("capability")
+    fake.fchmod = lambda _fd, new: changes.append(oct(new))
     out = io.StringIO()
     raised: BaseException | None = None
-    with contextlib.redirect_stdout(out):
-        try:
-            exec(agent_room.PRIVILEGED_SCRIPT, {"__name__": "__main__"})
-        except SystemExit as stop:
-            raised = stop
+    with monkeypatch.context() as m:
+        m.setattr(errno, "ENODATA", getattr(errno, "ENODATA", 61), raising=False)
+        m.setattr("sys.argv", ["-c", *args])
+        m.setitem(sys.modules, "os", fake)
+        with contextlib.redirect_stdout(out):
+            try:
+                exec(agent_room.PRIVILEGED_SCRIPT, {"__name__": "__main__"})
+            except SystemExit as stop:
+                raised = stop
     return out.getvalue(), raised
+
+
+def _scan(monkeypatch: pytest.MonkeyPatch, xattr_error: int) -> tuple[str, BaseException | None]:
+    regular = os.stat_result((stat.S_IFREG | 0o755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+
+    def getxattr(*_: object) -> bytes:
+        raise OSError(xattr_error, os.strerror(xattr_error))
+
+    return _run_scan(monkeypatch, regular, ["list"], getxattr, [])
 
 
 def test_an_unreadable_capability_stops_the_privileged_scan(
@@ -1443,34 +1461,17 @@ def test_what_the_privileged_scan_lists_and_strips(
     listed: bool,
     changed: bool,
 ) -> None:
-    import contextlib
-    import errno
-    import io
-    import os
-
     changes: list[str] = []
 
-    def getxattr(*_: object, **__: object) -> bytes:
+    def getxattr(*_: object) -> bytes:
         if cap is None:
             raise OSError(getattr(errno, "ENODATA", 61), "none")
         return cap
 
     found = os.stat_result((mode, 0, 1, 1, uid, gid, 0, 0, 0, 0))
-    monkeypatch.setattr(os, "stat", lambda _p: found)
-    monkeypatch.setattr(os, "lstat", lambda _p: found)
-    monkeypatch.setattr(os.path, "join", lambda top, name: top + name)
-    monkeypatch.setattr(os, "walk", lambda _top, onerror=None: iter([("/", [], ["prog"])]))
-    monkeypatch.setattr(os, "getxattr", getxattr, raising=False)
-    monkeypatch.setattr(
-        os, "removexattr", lambda *a, **k: changes.append("capability"), raising=False
-    )
-    monkeypatch.setattr(os, "chmod", lambda _p, new: changes.append(oct(new)))
-    monkeypatch.setattr(errno, "ENODATA", getattr(errno, "ENODATA", 61), raising=False)
-    monkeypatch.setattr("sys.argv", ["-c", *args])
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        exec(agent_room.PRIVILEGED_SCRIPT, {"__name__": "__main__"})
-    lines = out.getvalue().splitlines()
+    out, raised = _run_scan(monkeypatch, found, args, getxattr, changes)
+    assert raised is None
+    lines = out.splitlines()
     assert lines[-1] == "scanned 1"
     assert lines[:-1] == ([f"privileged {oct(mode & 0o7777)} /prog"] if listed else [])
     assert changes == ((["capability"] if cap else []) + ["0o755"] if changed else [])
