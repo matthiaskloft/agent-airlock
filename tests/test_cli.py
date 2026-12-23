@@ -18,6 +18,8 @@ import settingsfiles
 from agent_airlock import binding, cli, export, ledger, owner, shape
 from agent_airlock.config import Config, load_config, settings_text
 
+pytestmark = pytest.mark.usefixtures("approvals_without_preview")
+
 IMAGE = "sha256:" + "5e" * 32
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 VAULT = "real"

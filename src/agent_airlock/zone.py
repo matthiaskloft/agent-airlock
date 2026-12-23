@@ -28,6 +28,7 @@ KEPT_DIRS = (SHAPES_DIR, PROJECTS_DIR, APPROVED_DIR)
 # The parent of the folders a run's code is written to (agent_airlock/code.py). On disk, so that
 # an interrupted call's leftover is found and removed by the next one.
 CODE_DIR = LEDGER_DIR + "/code"
+DATA_DIR = LEDGER_DIR + "/data"  # the same for the stand-in data of a preview
 
 # Every reason the fixed place is refused, in words. The codes of the folders above it are
 # those of the pins file.
@@ -162,6 +163,12 @@ def check_code_dir(*, base: str = LEDGER_DIR, top: str = "/", root: int = 0) -> 
     and so its lock file, if there is one. Raises ZoneError. `base`, `top` and `root` differ
     only in tests."""
     folder = base + CODE_DIR.removeprefix(LEDGER_DIR)
+    check_place(folder + "/.lock", uid=_uid(), base=base, top=top, root=root)
+
+
+def check_data_dir(*, base: str = LEDGER_DIR, top: str = "/", root: int = 0) -> None:
+    """The same for DATA_DIR, before a data folder is made. Raises ZoneError."""
+    folder = base + DATA_DIR.removeprefix(LEDGER_DIR)
     check_place(folder + "/.lock", uid=_uid(), base=base, top=top, root=root)
 
 

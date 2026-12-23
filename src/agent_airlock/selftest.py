@@ -30,8 +30,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_airlock import binding, export, ledger, runner, zone
-from agent_airlock.code import CodeError, code_folder, find_git, git_environment, pack
+from agent_airlock import binding, export, ledger, runner, shape, standin, zone
+from agent_airlock.code import CodeError, code_folder, find_git, git_environment, pack, work_folder
 from agent_airlock.config import Config, ExportRules, cpu_hundredths, project_text, size_bytes
 from agent_airlock.hosts import linux
 from agent_airlock.hosts import windows as doctor_status
@@ -255,12 +255,23 @@ def _accept(
     path: Path,
     image_digest: str,
 ) -> Result:
-    """shape, approve (typed yes), record the run's start and export; then `check` accepts it."""
+    """shape, approve (typed yes), record the run's start and export; then `check` accepts it.
+
+    `approve` needs a preview of the commit. The self-test's commit is invented and nothing of
+    it runs, so the preview is recorded with the library in the self-test's own ledger."""
     name = FLOW_NAMES[1]
     code, out = kit("shape", str(good), "--out", str(shape_file))
     bound = _line(out, _BINDING_LINE) if code == 0 else None
     if bound is None:
         return not_run(name, "`airlock shape` showed no binding hash")
+    cells, _ = export.parse_export(good_data, config.export)
+    try:
+        binding.record_preview(
+            path, config, commit=COMMIT, image=image_digest, shape_hash=shape.shape_hash(cells),
+            standin=standin.digest(good_data), by=BY,
+        )  # fmt: skip
+    except (binding.BindingError, ledger.LedgerError, ValueError, OSError):
+        return not_run(name, "a preview could not be recorded")
     code, out = kit(
         "approve", str(shape_file), "--binding-hash", bound, "--commit", COMMIT,
         "--vault", VAULT, "--ledger", str(path), "--by", BY, stdin=b"yes\n",
@@ -433,16 +444,22 @@ def container_checks(
             and run("chmod", "644", f"{paths.data}/secret.txt")[0] == 0
         )
         if prepared:
-            planted = _run_containers(
-                config,
-                paths,
-                image_digest,
-                secret,
-                run,
-                run_both,
-                results,
-                [] if kept is None else kept,
-            )
+            try:
+                # A preview removes containers of a run when the lock is free.
+                with runner.run_lock():
+                    planted = _run_containers(
+                        config,
+                        paths,
+                        image_digest,
+                        secret,
+                        run,
+                        run_both,
+                        results,
+                        [] if kept is None else kept,
+                    )
+            except RunnerError as err:
+                reason = f"no container was started: {err}"
+                results += [not_run(n, reason) for n in CONTAINER_NAMES]
         else:
             reason = "the temporary folders could not be prepared"
             results += [not_run(n, reason) for n in CONTAINER_NAMES]
@@ -629,9 +646,10 @@ def _judge_run(
 CODE_NAME = "runner_code_of_commit"
 CODE_LISTED = ("run",)
 CODE_FILES = {"run/step.txt": b"invented step\n", "notes.txt": b"not listed\n"}
-# The listed file's content, then every name at the top of /code.
-CODE_SCRIPT = "cat /code/run/step.txt && ls -A /code"
-CODE_SEEN = CODE_FILES["run/step.txt"] + b"run\n"
+DATA_FILE, DATA_BYTES = "group/table.txt", b"invented data\n"  # the stand-in data of a preview
+# The listed file's content, then every name at the top of /code, then the data file.
+CODE_SCRIPT = f"cat /code/run/step.txt && ls -A /code && cat /data/{DATA_FILE}"
+CODE_SEEN = CODE_FILES["run/step.txt"] + b"run\n" + DATA_BYTES
 
 
 def _invented_commit(folder: Path) -> str | None:
@@ -669,35 +687,54 @@ def _invented_commit(folder: Path) -> str | None:
 
 
 def code_check(
-    config: Config, host: Host, image_digest: str, parent: str = zone.CODE_DIR
+    config: Config,
+    host: Host,
+    image_digest: str,
+    parent: str = zone.CODE_DIR,
+    data_parent: str = zone.DATA_DIR,
 ) -> Result:
-    """Whether the code of a commit arrives in a container: the listed files and nothing else,
-    from a code folder under `parent` that is gone afterwards."""
+    """Whether the code of a commit and stand-in data arrive in a container, as in a preview: the
+    listed files and nothing else, from a code folder under `parent` and a data folder under
+    `data_parent` that are both gone afterwards."""
     try:
         zone.check_code_dir()
+        zone.check_data_dir()
     except zone.ZoneError as err:
-        return failed(CODE_NAME, f"the folder for code folders is not used: {err}")
+        return failed(CODE_NAME, f"the folder for code or data folders is not used: {err}")
     with tempfile.TemporaryDirectory(prefix="airlock-selftest-code.") as base:
-        repository, data, out = Path(base, "repo"), Path(base, "data"), Path(base, "out")
-        for folder in (repository, data, out):
+        repository, source, out = Path(base, "repo"), Path(base, "standin"), Path(base, "out")
+        for folder in (repository, source, out):
             folder.mkdir()
         try:
             commit = _invented_commit(repository)
             if commit is None:
                 return not_run(CODE_NAME, "no invented commit could be made")
             stream = pack(repository, commit)
-            with code_folder(stream, commit, CODE_LISTED, Path(parent)) as written:
-                done = _read_in_container(
-                    config,
-                    host,
-                    image_digest,
-                    RunPaths(written.as_posix(), data.as_posix(), out.as_posix()),
-                )
+            (source / DATA_FILE).parent.mkdir()
+            (source / DATA_FILE).write_bytes(DATA_BYTES)
+            sent = standin.pack(source)
+            with work_folder(Path(data_parent), "data") as holder:
+                data = holder / "data"
+                standin.write(sent, data)
+                with (
+                    code_folder(stream, commit, CODE_LISTED, Path(parent)) as written,
+                    runner.run_lock(),
+                ):
+                    done = _read_in_container(
+                        config,
+                        host,
+                        image_digest,
+                        RunPaths(written.as_posix(), data.as_posix(), out.as_posix()),
+                    )
         except CodeError as err:
-            reason = f"the code of a commit was refused: {err}"
+            reason = f"the code of a commit or its folders were refused: {err}"
             if str(err) in ("git_not_found", "git_too_old"):
                 return not_run(CODE_NAME, reason)
             return failed(CODE_NAME, reason)
+        except standin.StandinError as err:
+            return failed(CODE_NAME, f"the stand-in data were refused: {err}")
+        except RunnerError as err:
+            return not_run(CODE_NAME, f"no container was started: {err}")
         except OSError:
             return not_run(CODE_NAME, "the invented files could not be written")
     # 125 to 127 are podman's own: the container was not started or the command not found.
@@ -706,13 +743,13 @@ def code_check(
     if done.returncode != 0:
         return failed(CODE_NAME, "reading the code in the container ended with an error")
     if done.stdout != CODE_SEEN:
-        return failed(CODE_NAME, "the container does not see exactly the listed files")
-    if written.exists():
-        return failed(CODE_NAME, "the code folder is still there")
+        return failed(CODE_NAME, "the container does not see exactly the listed files and data")
+    if written.exists() or holder.exists():
+        return failed(CODE_NAME, "the code or data folder is still there")
     return ok(
         CODE_NAME,
-        "a container read the listed files of an invented commit and no other, and the code"
-        " folder was removed",
+        "a container read the listed files of an invented commit and no other, and invented"
+        " stand-in data; the code and data folders were removed",
     )
 
 

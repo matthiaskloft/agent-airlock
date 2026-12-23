@@ -612,7 +612,7 @@ def parse_request(data: bytes) -> Request: ...
 ## 6 Ledger
 
 One line per file that crosses, in either direction, per approval, and per start and end of a
-run. A text file of JSON lines.
+run, and per preview. A text file of JSON lines.
 
 Each line is one JSON object, serialised canonically: keys sorted, separators `,` and `:`, ASCII
 only, one line feed at the end. Fields, all required:
@@ -622,7 +622,7 @@ only, one line feed at the end. Fields, all required:
 | `seq` | running number, from 1 |
 | `time` | UTC, `YYYY-MM-DDTHH:MM:SSZ`; not earlier than the previous line's (`time_order`); equal is allowed |
 | `direction` | `in`, `out` or `internal` |
-| `purpose` | `code`, `request`, `shape`, `image`, `export`, `masked_log`, `form`, `selftest`, `approval`, `run_started`, `run`, `run_end`, `settings`; an entry with purpose `export` and decision `approved` must have a file and its hash (`export_without_hash`) |
+| `purpose` | `code`, `request`, `shape`, `image`, `export`, `masked_log`, `form`, `selftest`, `approval`, `run_started`, `run`, `run_end`, `preview`, `settings`; an entry with purpose `export` and decision `approved` must have a file and its hash (`export_without_hash`) |
 | `file` | file name without folder, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, or `""` |
 | `size` | bytes, 0 to 2^53 |
 | `sha256` | 64 lower-case hex digits, or `""` when there is no file |
@@ -632,20 +632,25 @@ only, one line feed at the end. Fields, all required:
 | `by` | `[a-z0-9][a-z0-9_-]{0,39}` |
 | `prev` | SHA-256 (hex) of the bytes of the previous line including its line feed; 64 zeros in the first line |
 
-Entries of approvals and runs have more fields, and only they have them (any other set of keys is
+Entries of approvals, runs and previews have more fields, and only they have them (any other set of keys is
 `bad_keys`):
 
 | Field | On | Content |
 |---|---|---|
-| `shape` | `approval`, `run_started`, `run` | SHA-256 of the shape (section 9), 64 lower-case hex digits |
-| `settings` | `approval`, `run_started`, `run` | SHA-256 of the settings line (section 1) |
-| `images` | `approval`, `run_started`, `run` | SHA-256 of the image list (section 9) |
-| `run` | `approval`, `run_started`, `run` | SHA-256 of the run settings, all of `[run]` (section 9) |
-| `limits` | `approval`, `run_started`, `run` | SHA-256 of `[limits]` (section 9) |
+| `shape` | `approval`, `run_started`, `run`, `preview` | SHA-256 of the shape (section 9), 64 lower-case hex digits |
+| `settings` | `approval`, `run_started`, `run`, `preview` | SHA-256 of the settings line (section 1) |
+| `images` | `approval`, `run_started`, `run`, `preview` | SHA-256 of the image list (section 9) |
+| `run` | `approval`, `run_started`, `run`, `preview` | SHA-256 of the run settings, all of `[run]` (section 9) |
+| `limits` | `approval`, `run_started`, `run`, `preview` | SHA-256 of `[limits]` (section 9) |
 | `vault` | `approval`, `run_started`, `run` | the label of the one vault the approval is for, `[a-z][a-z0-9-]{0,31}` (`bad_vault`) |
 | `approval` | `run_started`, `run` | the `seq` of the approval claimed, an integer below the line's own `seq` |
+| `standin` | `preview` | SHA-256 of the stand-in data stream (section 12.2), 64 lower-case hex digits (`bad_standin`) |
 | `start` | `run`, `run_end` | the `seq` of the `run_started` entry the line ends, an integer below the line's own `seq` (`bad_start`) |
 | `outcome` | `run_end` | why the run produced no record of an export, one of the list below (`bad_outcome`) |
+
+A `preview` entry is written by `airlock preview` (section 12) after a run on stand-in data whose
+export passed the gate. It names the commit, the one image that ran and the decision `approved`;
+no file (`file` and `sha256` `""`, `size` 0), direction `internal`. No vault is involved.
 
 A run is two lines. `run_started` is written, and synced to disk, before the container starts.
 `run` (there is an export) or `run_end` (there is none) ends it. A start that no later line ends
@@ -698,6 +703,7 @@ Rules for the entries of approvals and runs, each with its code (`line <n>: <cod
 | `run_open` | a start while another run is open |
 | `approval_without_vault` | a start claims an approval that has no vault label (an entry written before labels existed) |
 | one of `approval_refused`, `vault_differs`, `commit_differs`, `settings_differs`, `images_differs`, `run_differs`, `limits_differs`, `shape_differs`, `approval_used` | a start does not follow from the approval it claims (section 9, `bind_code`); the first that applies, in this order |
+| `no_preview`, `image_not_previewed` | refused on writing only, not by `verify`: an approval without a preview, or a start on an image with none (below) |
 | `no_open_run` | a `run` or `run_end` names another line than the open run |
 | `start_differs` | a `run` differs from its start in the commit, image, approval, vault label, or the hash of the settings, image list, run settings or limits |
 | `shape_differs` | a `run` is `approved`, but the shape of its export is not the approved one of its start |
@@ -706,6 +712,18 @@ Rules for the entries of approvals and runs, each with its code (`line <n>: <cod
 A start **uses up** its approval, whatever follows: a run that fails, times out, crashes or is
 closed has used it. A refused start writes nothing and uses nothing up. The decision of a `run`
 is not chosen by its writer: it is `approved` exactly when the export has the approved shape.
+
+**An approval needs a preview.** `append` refuses an approval (`no_preview`) unless an earlier
+`preview` line has the same commit, `shape`, `settings`, `images`, `run` and `limits`. This rule
+is one of writing only: `verify` does not apply it, so approvals written before previews existed
+still verify, can still start a run and keep their meaning. A ledger is never rewritten.
+
+**A start needs a preview on its image.** If an approval had a preview when it was written,
+`append` refuses a start under it (`image_not_previewed`) unless some `preview` line has the same
+commit, `shape`, `settings`, `images`, `run` and `limits` and names the image of the start: with
+two approved images, the one that runs is one that ran this commit. A preview written after the
+approval counts. An approval from before previews is not held to this. This too is a rule of
+writing only.
 
 **Ledgers from before these fields.** They have approvals without `vault` and may have `run` lines
 without `vault` and `start`. Both are read unchanged, under the rules they were written under: such
@@ -733,7 +751,7 @@ def append(path: Path, *, direction: str, purpose: str, file: str, size: int, sh
            run: str | None = None, limits: str | None = None,
            approval: int | None = None, previous: str | None = None,
            state: str | None = None, vault: str | None = None, start: int | None = None,
-           outcome: str | None = None) -> Entry: ...
+           outcome: str | None = None, standin: str | None = None) -> Entry: ...
     # each of the arguments that default to None is given exactly for the purposes above;
     # previous, state: `settings` only
 def open_change(entries: Sequence[Entry]) -> Entry | None: ...  # begun, not done or dropped
@@ -1234,7 +1252,7 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
   `an approval binds the shape above and:`, the settings line and the image list, run settings and
   limits in their byte forms. Then the kit's own lines, at column 0: a line saying that
   `runs_per_day` is recorded and not enforced, the project's name (indented) under a line saying
-  that it is not bound, a line saying that the commit is recorded as typed and not verified, then `shape <hash>`, `settings <hash>`, `images <hash>`,
+  that it is not bound, a line saying that `approve` accepts a commit only with a preview of it, then `shape <hash>`, `settings <hash>`, `images <hash>`,
   `run <hash>`, `limits <hash>`, and last `binding <hash>`. No value from a file (a cell, a name, an
   entry argument, a digest) is printed at column 0, so none can form or imitate one of these
   lines; the binding hash is always the last line. The binding hash is the SHA-256 of
@@ -1249,7 +1267,9 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
   this ledger (below). It refuses if the binding hash of what it
   shows is not the one given. Otherwise it asks `record this approval for vault <label>? type yes:` and reads one
   line from standard input; only `yes` counts, anything else ends with
-  `not approved: nothing was written`. So what is written is what `shape` showed for the bound
+  `not approved: nothing was written`. Before it asks, it refuses (`refused: ledger: no_preview`) if
+  the ledger holds no preview of this commit and shape under these settings and images
+  (section 6). So what is written is what `shape` showed for the bound
   tables (shape, `[export]`, `[image]`, `[run]`, `[limits]`), provided the person compared the
   binding hash; the project's name and `[hosts]` are not bound. It then appends an approval entry:
   direction `internal`, purpose `approval`, decision `approved`, no file, no image, the commit, the vault
@@ -1314,6 +1334,10 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
 
 ### Single use
 
+A start under an approval that rests on a preview names an image on which a preview of this
+commit, shape and settings is recorded (`image_not_previewed`, section 6); with one approved
+image that is always so.
+
 An approval is used by the first run **started** under it, whether that run succeeds, fails, times
 out or crashes. A second start is refused (`approval_used`) and writes nothing. So a person
 approves each real run. Reason: an approval is a person's look at one preview. If it could be
@@ -1328,10 +1352,11 @@ the real vault.
 - **That a person approved.** See the precondition above and section 9.1: whoever can start a
   program under the owner's account can approve, and there is no stored head. A passing `check`
   does not show that a person, let alone the owner, typed the `yes`.
-- **The code.** The commit is recorded as typed at `approve`; only 40-digit SHA-1 ids are
-  accepted. Nothing checks that the commit exists, nor that it is the code that ran: `shape` shows
-  no commit, and `check` compares only the commit of the run entry with that of the approval.
-  Until a `run` command fetches the code by commit, the code is in practice outside the binding.
+- **The code.** `approve` accepts a commit only if a preview of it is in the ledger (section 12):
+  its code was fetched by that ID and gave this shape on stand-in data. Nothing checks that the
+  approver read the code, nor that a real run uses it: `check` compares only the commit of the run
+  entry with that of the approval. Until a `run` command fetches the code by commit, the code that
+  runs on real data is in practice outside the binding.
 - **That a run happened.** There is no `airlock run`, and only the self-test records runs; the
   supervised run of section 7 does not write the ledger. A start or run entry
   says what ran only because whoever wrote it says so. `check` passing shows that the ledger is
@@ -1377,8 +1402,9 @@ Module `agent_airlock.zone`. On the runner host (the runner instance of a Window
 machine) the ledger is `/var/lib/airlock/ledger.jsonl`, and shapes to approve are kept in
 `/var/lib/airlock/shapes/<shape hash>.shape`. Beside them lie the project files sent from Windows
 (`projects/<SHA-256>.toml`) and the settings of each approval in readable form
-(`approved/<binding hash>.json`). Beside them is `code`, the parent of the folders a run's code is
-written to (section 11.3; `zone.CODE_DIR`). All these folders are the runner user's, mode `0700`;
+(`approved/<binding hash>.json`). Beside them are `code`, the parent of the folders a run's code is
+written to (section 11.3; `zone.CODE_DIR`), and `data`, the same for the stand-in data of a
+preview (section 12; `zone.DATA_DIR`). All these folders are the runner user's, mode `0700`;
 install or provision makes them.
 The first write to the ledger makes `ledger.jsonl.lock` beside it (section 6): empty, the runner
 user's, mode `0600`, and never removed. The place check below does not look at it; its folder is
@@ -1444,7 +1470,7 @@ answered `yes`. Not that it was the owner. In particular, on Windows:
   refuse an approval the owner did not sign, is not built.
 
 ```python
-LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str; PROJECTS_DIR: str; APPROVED_DIR: str; CODE_DIR: str
+LEDGER_DIR: str; LEDGER_PATH: str; SHAPES_DIR: str; PROJECTS_DIR: str; APPROVED_DIR: str; CODE_DIR: str; DATA_DIR: str
 REASONS: dict[str, str]                       # code -> reason
 class ZoneError(Exception): ...               # the message is one of the codes
 def shape_path(digest: str) -> str: ...       # and project_path, approved_path
@@ -1455,6 +1481,7 @@ def check_ledger(path: Path) -> None: ...     # only if `path` is the fixed ledg
 def keep(path: str, data: bytes) -> None: ...  # one of those paths; written whole, mode 0600
 def check_kept(path: Path) -> None: ...        # before a kept project file is read
 def check_code_dir(*, ...) -> None: ...        # CODE_DIR and its lock file; raises ZoneError
+def check_data_dir(*, ...) -> None: ...        # the same for DATA_DIR
 ```
 
 ## 10 Install, provision and self-test
@@ -1621,8 +1648,8 @@ scripts are fixed texts in `agent_airlock.selftest`; no configuration value ente
 ## 11 The code of a run
 
 Module `agent_airlock.code`. It turns a commit ID into a folder on the runner host that holds
-exactly the listed files of that commit, read-only. No command calls it yet: the planned
-`airlock preview` and `airlock run` will. Until then a commit is recorded as typed (section 9).
+exactly the listed files of that commit, read-only. `airlock preview` calls it (section 12), and
+the planned `airlock run` will.
 
 Two sides:
 
@@ -1705,7 +1732,8 @@ In this order; the first failure ends it and nothing of the folder remains.
    effect. A file is `0500` if the commit has it as executable (`100755`), else `0400`; folders
    are `0500`. On Windows, where only tests write, this only marks files read-only.
 
-**Cleaning up.** Each call has its own folder `airlock-code-<16 hex>` under the parent folder the
+**Cleaning up.** Each call has its own folder `airlock-code-<16 hex>` (`airlock-data-<16 hex>` for the data of a
+preview) under the parent folder the
 caller gives, which must exist, be a plain folder and, on POSIX, be the caller's and not writable
 by group or others. On the runner host that parent is `zone.CODE_DIR`
 (`/var/lib/airlock/code`), which `install` and `provision` make. The call holds a lock on a file in it. The folder is removed when the call
@@ -1743,7 +1771,8 @@ A refusal names a code and at most the position of a `[run] code` entry, never a
 - **SHA-1.** An object's ID is its SHA-1. Git's usual build detects the known kinds of collision
   attacks and refuses such an object; it cannot detect an unknown kind. Whether the installed git
   is built that way is not checked (`git version --build-options` shows it on newer versions).
-- **That this code ran.** Nothing calls these functions yet.
+- **That this code ran on real data.** Only `preview` and the self-test call these functions, on
+  invented data.
 - **That the commit is the reviewed one.** The kit fetches the commit that was named; who reviews
   it is the person approving.
 - **The git on the packing side.** It runs with the caller's rights. Settings that only make git
@@ -1751,4 +1780,150 @@ A refusal names a code and at most the position of a `[run] code` entry, never a
   a path to a network share makes Windows contact it. A repository owned by another account is
   refused by git itself (`git_failed`), also where the owner's own settings allow it.
 - **A stream from Windows on the real host.** The self-test (`runner_code_of_commit`) packs an
-  invented commit on the runner host itself; nothing yet sends a stream into the instance.
+  invented commit and invented data on the runner host itself; a stream that `preview` sends from
+  Windows into the instance is tried only in CI.
+
+## 12 Preview
+
+```text
+airlock preview <commit> --standin <folder> --by <name> [--image sha256:<64 hex>] [--repo <folder>]
+```
+
+Run by the owner, on Windows (forwarded to the runner host) or on a Linux runner host as the
+runner user. It runs one commit on **invented** stand-in data and shows the shape of the export
+for approval.
+
+**Never give confidential data as the stand-in folder.** Its files are copied to the runner host,
+and what the run prints is shown on the screen when the run fails. The command says so in its help
+and asks before it reads the folder; only the answer `yes` on standard input goes on. It cannot
+tell invented data from real data.
+
+`--repo` is the project's repository (default: the current folder). `--image` is needed if the
+owner approved more than one image.
+
+### 12.1 Order
+
+1. The arguments and the project's file are checked; the question is asked.
+2. The commit is packed (section 11.2) and the stand-in folder is packed (12.2). On Windows both
+   are sent to the runner host on standard input, after the project's file (section 9.1):
+   `airlock preview-receive <commit> --by <name> [--image <digest>]`, internal. The input is the
+   line `airlock-preview 1`, the length of the code stream as a decimal line, the code stream and
+   the stand-in stream.
+3. On the runner host: the fixed ledger is checked and verified. Code folders are made only in
+   `/var/lib/airlock/code` (`zone.CODE_DIR`) and data folders only in `/var/lib/airlock/data`
+   (`zone.DATA_DIR`), both mode 0700 and both checked first as section 9.1 checks the ledger's
+   place. `install` and `provision` make both; a missing one is refused.
+4. The stand-in data are written into a new folder in `DATA_DIR` (12.2).
+5. Under the run lock (section 7): what an interrupted run left is removed (12.3); the code folder
+   is made (section 11.3); the container runs with code and data read-only, no network, the
+   project's limits and the approved image; the export `/out/export.tsv` is read and passed
+   through the gate; the output area is emptied again.
+6. If the export passed: its shape is shown with everything an approval binds (as `airlock shape`
+   shows it), kept for `approve` under its hash, and a `preview` entry is written to the ledger
+   (section 6).
+
+The shared part (step 5) is one function, `execute.execute`, which the planned `airlock run` is
+to use with another data folder and with the ledger's start entry written before the container
+starts (`before_start`, called after every check and right before podman). A preview reads no
+data folder on the runner host but the one it wrote itself, and nothing about a vault.
+
+### 12.2 The stand-in stream
+
+Module `agent_airlock.standin`. The stream is the line `airlock-standin 1`, then for each file,
+in the order of the path bytes, the line `<size> <path>` and `<size>` bytes. Its SHA-256 is the
+`standin` hash of the preview entry: it covers names and bytes. Folders are only those the paths
+need; empty folders are not sent.
+
+The folder is packed on the owner's side and the stream is checked again on the runner host:
+
+| Limit | Value |
+|---|---|
+| files | 1000 (`MAX_FILES`), at least 1 |
+| files and folders | 2000 (`MAX_ENTRIES`) |
+| one file | 16 MiB (`MAX_FILE_BYTES`) |
+| all files | 64 MiB (`MAX_BYTES`) |
+
+Only regular files and folders: a link (on Windows any reparse point), anything else, or a file
+with more than one hard link is refused. Count and size of each file are checked before it is
+read, so no more than the limits is ever held.
+
+**A folder that changes while it is packed.** The folder is read with the owner's rights, so
+nothing outside it may reach the stream, also while another process changes it. On POSIX no
+path is resolved twice: each folder and file is opened from its parent's descriptor without
+following a link, folders are listed from their descriptor, and each opened file must be the one
+that was checked (file number, size, one hard link). On Windows a path is resolved by name more
+than once, so what is read is checked through its handle: type, size and link count are taken
+from the handle, and its final path (`GetFinalPathNameByHandleW`) must be the final path of the
+top folder plus the file's relative path, when it is opened and again after it is read, with one
+hard link then too. Otherwise the folder is refused (`changed`).
+Every part of a path is a plain name (section 11.3, step 5), two paths do not differ only in case,
+no file is also a folder, and a path is at most 200 characters. The receiver refuses a stream that
+is not in exactly this form. It writes the files itself into a new folder, files 0400 and folders
+0500. A refusal is one code of `standin.REASONS`, without a file name.
+
+### 12.3 Clean-up, and what is left after a crash
+
+Code, data and output folders are removed or emptied after success, failure, a timeout, a refusal
+and Ctrl-C (also `SIGTERM` and `SIGHUP`, which the command treats as Ctrl-C). If a clean-up fails,
+the message says so, also after another error (`the code folder was not removed: ...`).
+
+A preview that was killed, or a WSL instance that was stopped, can leave containers (`Created` or
+running), output, code and data folders. The next preview, holding the run lock, removes every container
+named `airlock-run-<16 hex>` (each confirmed gone, as `airlock clear` does), empties the output area
+and removes the unlocked code and data folders. No kit can be supervising such a container then: a run holds
+the lock for as long as it lives, and the self-test holds it around the containers it starts
+itself.
+
+### 12.4 When it fails
+
+The command prints `preview: <outcome>`, where outcome is `failed`, `timed_out`, `output_refused`,
+`export_missing` or `export_refused` (with the gate's findings), then `failed step: <step>`, then,
+because the data are invented, the messages of the run. Nothing is recorded or kept.
+
+The failed step: code that wants one to be named writes the name of the step it is in, one of
+`[run] steps`, to `/out/step.txt` (overwriting it as it goes; one trailing line feed is allowed).
+The name is shown only if it is exactly one of `[run] steps`; otherwise, or if there is no such
+file (the output area is emptied after a timeout), the step is `not reported`.
+
+The messages are shown so that they cannot imitate the kit's lines: only printable ASCII and line
+feeds (every other byte becomes `?`, a tab a space), cut into pieces of at most 76 characters (with the indent, less than an 80-column screen),
+each indented, and at most the last 200 pieces of each stream.
+
+**Exit codes.** 0: recorded. 1: the run failed, the gate refused the export, the stand-in folder or
+the commit was refused, or the question was not answered `yes`. 2: could not run.
+
+### 12.5 What a preview does not establish
+
+- **On Windows, a stand-in folder on another file system than NTFS.** The check of section 12.2
+  relies on a handle whose name was removed no longer reporting that name, as NTFS does. On other
+  file systems, network shares among them, this is not tested: there, someone who can write to
+  the folder and may hard-link a file of yours could bring its content in.
+- That the stand-in data are invented, or that they look like the real data.
+- That the same commit gives the same shape on the real data. A run is checked against the shape.
+- That the approver read the code.
+- Who ran the preview; `--by` is a name as typed.
+- A WSL stop itself: the states it leaves are tested with containers made by hand.
+
+### 12.6 What `run` must not take over as it is
+
+`run` is to call `execute.execute`, but a preview's data are invented and a run's are not:
+
+- **What the code chooses can carry data.** The messages, `step.txt`, the exit code and the
+  outcome are all set by the code that reads the data. None of them may be shown or recorded for a
+  run as a preview shows them.
+- **Notes of exceptions** are printed to the person. Each has to be checked for what it can name.
+- **The clearing at the start** removes containers and the output area. After a crashed run that
+  would delete its output while the ledger still has no end entry for it.
+- **A failure after `before_start`.** If podman then fails, nothing writes the run's end.
+- **Signals.** Turning `SIGTERM` and `SIGHUP` into Ctrl-C is done in the preview command, not in
+  `execute`.
+- **The data are copied to disk.** A preview writes the stand-in data into a folder, and after a
+  crash that copy stays until the next call. `run` must mount the data, not copy them, and
+  `execute` never removes or changes `data`.
+- **`finished` means less than it sounds.** The gate could read the export; it does not say that
+  the export has the approved shape. The findings of a refused export carry line numbers, which
+  the code can choose.
+- **The bound for clearing** the output area comes from the current project's settings, not from
+  those of the run that left the output.
+- **Only the run lock** stands between the clearing and a live run, and where the lock file is
+  comes from `XDG_RUNTIME_DIR`: two processes with different values do not see each other.

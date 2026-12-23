@@ -21,6 +21,8 @@ from agent_airlock.config import Config, RunSettings, settings_hash, settings_te
 from agent_airlock.export import Cell, parse_export
 from agent_airlock.ledger import LedgerError
 
+pytestmark = pytest.mark.usefixtures("approvals_without_preview")
+
 IMAGE = "sha256:" + "5e" * 32
 OTHER_IMAGE = "sha256:" + "0a" * 32
 COMMIT = "0123456789abcdef0123456789abcdef01234567"

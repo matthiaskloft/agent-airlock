@@ -182,6 +182,59 @@ def approve(
     )
 
 
+def record_preview(
+    path: Path,
+    config: Config,
+    *,
+    commit: str,
+    image: str,
+    shape_hash: str,
+    standin: str,
+    by: str,
+    now: datetime | None = None,
+) -> ledger.Entry:
+    """Append a preview: `commit` ran in `image` on stand-in data with the hash `standin` and
+    its export, of the shape `shape_hash`, passed the gate. Only `airlock preview` (and the
+    self-test, on its own ledger) calls this; `approve` needs such an entry.
+
+    Raises BindingError (`image_not_approved`), LedgerError or ValueError."""
+    if image not in config.image_digests:
+        raise BindingError("image_not_approved")
+    bound = binding_of(config, shape_hash, commit)
+    return ledger.append(
+        path,
+        direction="internal",
+        purpose="preview",
+        file="",
+        size=0,
+        sha256="",
+        commit=commit,
+        image=image,
+        decision="approved",
+        by=by,
+        now=now,
+        shape=bound.shape,
+        settings=bound.settings,
+        images=bound.images,
+        run=bound.run,
+        limits=bound.limits,
+        standin=standin,
+    )
+
+
+def previewed(
+    entries: Sequence[ledger.Entry], config: Config, shape_hash: str, commit: str
+) -> ledger.Entry | None:
+    """The preview that an approval of this commit and shape under `config` would follow."""
+    bound = binding_of(config, shape_hash, commit)
+    wanted = ledger.Entry(
+        0, "", "", "approval", "", 0, "", commit, "", "", "", "",
+        shape=bound.shape, settings=bound.settings, images=bound.images, run=bound.run,
+        limits=bound.limits,
+    )  # fmt: skip
+    return ledger.find_preview(entries, wanted)
+
+
 def start_run(
     path: Path,
     config: Config,
@@ -353,6 +406,8 @@ __all__ = [
     "find_open_run",
     "images_bytes",
     "limits_bytes",
+    "previewed",
+    "record_preview",
     "record_run",
     "run_bytes",
     "start_run",

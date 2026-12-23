@@ -7,8 +7,9 @@ Status: **early. The gate's core is built and tested; nothing that touches real 
 yet.** Built: the export format and its checks, shapes, ledger, request check, the approval
 binding, the container command and its supervised run with limits, `doctor`, a reference
 writer for R; `install` (a Windows half and a Linux half) and `selftest`, tested against a fake
-host and in CI on GitHub's disposable machines, never yet on an owner's machine. Not built:
-preview and the `run` command, vault handling. No part has had a security review by a second
+host and in CI on GitHub's disposable machines, never yet on an owner's machine. `preview` (run a commit
+on invented data and record its shape for approval), run only in CI so far. Not built:
+the `run` command, vault handling. No part has had a security review by a second
 person. Do not use it to
 protect real data.
 
@@ -37,7 +38,7 @@ The diagram is the design. What exists today is marked in the table; everything 
 | Part | Status | What it does or is to do |
 |---|---|---|
 | Runner | command and supervised run built | The container command is built and checked: one image, identified by its digest, no network, data read-only, one writable folder. A run is limited in memory, processes, CPU, wall-clock time, output size and kept messages, and refused before it starts on a host where podman does not report what the limits need (see [docs/formats.md](docs/formats.md), section 7). Fetching the code at a commit, a `run` command and placing the writable folder inside the vault are planned. |
-| Gate | built (core) | Checks each export against a shape that a person approved on stand-in data, and each value against rules for its kind (small counts masked, rounding). It shows what differs. No model takes part. A person's approval is recorded in the ledger with the commit (as typed, not verified), the shape, the settings, the image list, the whole `[run]` section and `[limits]`. `check` passes an export only if the ledger records a run that produced it and that matches an approval no other run used. The disclosure rules, images and host names come from the owner's settings file, which only an administrator may write; the project's file cannot change them. This holds only if the ledger path used by `approve` and `check` is fixed outside the agent's reach and the agent cannot run `approve`; the installed launcher on Windows fixes the path, a stored head is not built yet. There is no `run` command yet, so nothing records real runs: a passing `check` shows that the ledger is consistent, not that a run happened. The gate cannot look inside the images. See `docs/formats.md`, section 9. |
+| Gate | built (core) | Checks each export against a shape that a person approved on stand-in data, and each value against rules for its kind (small counts masked, rounding). It shows what differs. No model takes part. A person's approval is recorded in the ledger with the commit (one that `preview` ran on stand-in data), the shape, the settings, the image list, the whole `[run]` section and `[limits]`. `check` passes an export only if the ledger records a run that produced it and that matches an approval no other run used. The disclosure rules, images and host names come from the owner's settings file, which only an administrator may write; the project's file cannot change them. This holds only if the ledger path used by `approve` and `check` is fixed outside the agent's reach and the agent cannot run `approve`; the installed launcher on Windows fixes the path, a stored head is not built yet. There is no `run` command yet, so nothing records real runs: a passing `check` shows that the ledger is consistent, not that a run happened. The gate cannot look inside the images. See `docs/formats.md`, section 9. |
 | Agent zone | planned | Is to be where the agent works, unable to see the vault, start programs of the host or reach the container engine. Today `doctor` only reports some of these conditions on Windows. |
 | Vault | planned | Is to be an encrypted folder, open only during a run. |
 | Ledger | built | One line per file that crosses, per approval and per run, each line carrying the hash of the one before. `approve` writes approvals; runs are to be written by the planned `run`. |
@@ -104,15 +105,16 @@ and all WSL 2 instances share one virtual machine.
 ## Commands
 
 Built: `doctor`, `shape`, `approve`, `check`, `ledger-verify`. Written, run only in CI so far:
-`install` (Windows), `provision` (Linux) and `selftest`. The others are planned. On Windows
-`airlock` is a launcher: `shape`, `approve`, `check`, `ledger-verify` and `clear` run inside the
+`install` (Windows), `provision` (Linux), `selftest` and `preview`. The others are planned. On
+Windows `airlock` is a launcher: `shape`, `approve`, `check`, `preview`, `ledger-verify` and
+`clear` run inside the
 runner instance, where the kit, the ledger and the output area live. There the ledger and the
 folder of the shapes are fixed, and a shape is named by its hash.
 
 | Command | Does |
 |---|---|
 | `airlock doctor` | Reports what the host has and lacks (Windows: both instances and the runner host; Linux: the runner host); issues only read commands (starting a command in a stopped WSL distribution starts it). |
-| `airlock approve` | Built. Shows what it is about to approve, refuses unless it matches the binding hash `shape` showed, asks for `yes`, then records the approval of a shape, for one commit (as typed, not verified) and one vault label (`--vault`; a word, not checked against any vault), under the settings, images, `[run]` and `[limits]` in force, and marks what changed since the last approval. `runs_per_day` is recorded, not enforced. Does not check who runs it: an approval proves that someone at the owner's account answered, not that it was the owner. Nothing stops an agent running under that account from typing the `yes` (`docs/formats.md`, section 9.1). |
+| `airlock approve` | Built. Shows what it is about to approve, refuses unless it matches the binding hash `shape` showed, asks for `yes`, then records the approval of a shape, for one commit (only one whose recorded preview gave this shape under these settings) and one vault label (`--vault`; a word, not checked against any vault), under the settings, images, `[run]` and `[limits]` in force, and marks what changed since the last approval. `runs_per_day` is recorded, not enforced. Does not check who runs it: an approval proves that someone at the owner's account answered, not that it was the owner. Nothing stops an agent running under that account from typing the `yes` (`docs/formats.md`, section 9.1). |
 | `airlock check` | Built. Passes an export only if the ledger holds a run that produced it and that follows from an unused approval; the binding holds only while the ledger path is fixed outside the agent's reach and the agent cannot run `approve`. Releases nothing. |
 | `airlock pins` | Creates the owner's pins file from a draft. It holds the SHA-256 of the distribution image and of the kit's wheel, outside every project, where only an administrator (Windows) or root (Linux) may write. `install`, `provision`, `doctor` and `selftest` read pins nowhere else. They refuse a file that another account could have written: they check its owner and who may write it and its folders, not only where it lies. A dry run unless `--apply`; never overwrites. Run by a person, as administrator. Format and rules are in `docs/formats.md`, section 1.1. |
 | `airlock settings` | Creates the owner's settings file from a draft, or changes it on an installed host: the disclosure rules, approved images, host names and the maximums for projects. Shows old and new values, asks for a typed confirmation, records the change in the ledger. A dry run unless `--apply`. Run by a person, as administrator. Format, rules and migration: `docs/formats.md`, sections 1.2 to 1.4. |
@@ -121,7 +123,7 @@ folder of the shapes are fixed, and a shape is named by its hash.
 | `airlock selftest` | Checks the installation with invented marker data, one named check at a time; the runner part runs on the runner host. Run by a person. What it proves and what it does not: `docs/install-windows.md`, section 9. |
 | `airlock agent` | Windows. The one supported start of an agent session: starts the agent instance, waits until its boot script has closed WSL's channels and mounted the agent's home, refuses otherwise (exit 1); `-- <command>` runs a command instead of a shell. Guide: `docs/install-windows.md`, section 4. |
 | `airlock clear` | After an interrupted run or self-test: removes containers of runs and empties the output area, under the run lock. Forwarded on Windows. |
-| `airlock preview <commit>` | Runs a commit on stand-in data and asks for approval of the export's shape. |
+| `airlock preview <commit>` | Written, run only in CI so far. Fetches the commit by its ID, runs it on a folder of **invented** data (`--standin`; never confidential data) without network in the approved image, shows the shape of the export and records it for `approve`. If the run fails it shows the outcome, the failed step and the messages. Forwarded on Windows. `docs/formats.md`, section 12. |
 | `airlock run <commit>` | Runs a commit on the real data. |
 
 ## What a project brings

@@ -5,7 +5,12 @@ FAKE_PODMAN_LOG: a file each call appends its arguments to.
 FAKE_PODMAN_RM_CODE: the exit code of `rm`; FAKE_PODMAN_RM_MODE=hang makes it hang.
 FAKE_PODMAN_EXISTS_CODE: the exit code of `container exists` (default 1: no such container).
 FAKE_PODMAN_PS: what `ps` prints (default: nothing, no container).
-FAKE_PODMAN_MODE: what `run` does: ok, fail, spew, timeout, hang, write, hostile, deep, code.
+FAKE_PODMAN_PS_FILE: a file of container names `ps` prints; `rm` takes its name out of it.
+FAKE_PODMAN_MODE: what `run` does: ok, fail, spew, timeout, hang, write, hostile, deep, code,
+export.
+In mode export: FAKE_PODMAN_EXPORT and FAKE_PODMAN_STEP, if set, are files copied to
+/out/export.tsv and /out/step.txt; FAKE_PODMAN_SAY is a file printed to stdout and stderr; the
+files under /data are logged; the exit code is FAKE_PODMAN_CODE (default 0).
 FAKE_PODMAN_CODE: the exit code of `run` in mode code.
 """
 
@@ -48,6 +53,25 @@ def make_deep(top: str, depth: int) -> None:
     os.close(fd)
 
 
+def export_run(args: list[str], log: str | None) -> int:
+    data = next(a for a in args if a.startswith("--volume=") and a.endswith(":/data:ro"))
+    top = Path(data[len("--volume=") : -len(":/data:ro")])
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            for found in sorted(p for p in top.rglob("*") if p.is_file()):
+                handle.write(f"data {found.relative_to(top).as_posix()} {found.read_text()}\n")
+    out = Path(out_folder(args))
+    for variable, name in (("FAKE_PODMAN_EXPORT", "export.tsv"), ("FAKE_PODMAN_STEP", "step.txt")):
+        source = os.environ.get(variable)
+        if source:
+            (out / name).write_bytes(Path(source).read_bytes())
+    say = os.environ.get("FAKE_PODMAN_SAY")
+    if say:
+        sys.stdout.buffer.write(Path(say).read_bytes())
+        sys.stderr.buffer.write(Path(say).read_bytes())
+    return int(os.environ.get("FAKE_PODMAN_CODE", "0"))
+
+
 def main() -> int:
     args = sys.argv[1:]
     log = os.environ.get("FAKE_PODMAN_LOG")
@@ -60,10 +84,19 @@ def main() -> int:
     if args[0] == "rm":
         if os.environ.get("FAKE_PODMAN_RM_MODE") == "hang":
             time.sleep(600)
+        listed = os.environ.get("FAKE_PODMAN_PS_FILE")
+        if listed:
+            names = Path(listed).read_text(encoding="utf-8").split()
+            left = [name for name in names if name != args[-1]]
+            Path(listed).write_text("\n".join(left), encoding="utf-8")
         return int(os.environ.get("FAKE_PODMAN_RM_CODE", "0"))
     if args[:2] == ["container", "exists"]:
         return int(os.environ.get("FAKE_PODMAN_EXISTS_CODE", "1"))
     if args[0] == "ps":
+        listed = os.environ.get("FAKE_PODMAN_PS_FILE")
+        if listed:
+            sys.stdout.write(Path(listed).read_text(encoding="utf-8"))
+            return 0
         sys.stdout.write(os.environ.get("FAKE_PODMAN_PS", ""))
         return 0
     mode = os.environ.get("FAKE_PODMAN_MODE", "ok")
@@ -93,6 +126,8 @@ def main() -> int:
         out = volume[len("--volume=") : -len(":/out:rw")]
         Path(out, "result.txt").write_bytes(b"x" * int(os.environ["FAKE_PODMAN_SIZE"]))
         return 0
+    if mode == "export":
+        return export_run(args, log)
     if mode == "code":
         Path(out_folder(args), "left.txt").write_bytes(b"x")
         return int(os.environ["FAKE_PODMAN_CODE"])

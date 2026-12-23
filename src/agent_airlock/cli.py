@@ -1,4 +1,4 @@
-"""The `airlock` command. No subcommand releases anything.
+"""The `airlock` command. No subcommand releases anything; `preview` runs code on invented data.
 
 Settings come from two files (agent_airlock/config.py). The owner's has one fixed place and is
 read only if it is trusted (agent_airlock/owner.py); no argument names another. The project's
@@ -12,13 +12,26 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_airlock import binding, export, ledger, owner, render, runner, shape, zone
+from agent_airlock import (
+    binding,
+    code,
+    execute,
+    export,
+    ledger,
+    owner,
+    render,
+    runner,
+    shape,
+    standin,
+    zone,
+)
 from agent_airlock import pins as pins_file
 from agent_airlock import selftest as selftest_checks
 from agent_airlock.config import (
@@ -82,7 +95,9 @@ _BY = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 BY_TEXT = "--by is not a name of the form [a-z0-9][a-z0-9_-]{0,39}"
 VAULT_TEXT = "--vault is not a label of the form [a-z][a-z0-9-]{0,31}"
 # The commands about a project's export: the only ones that read the project's file.
-PROJECT_COMMANDS = frozenset({"shape", "approve", "check", "project-keep"})
+PROJECT_COMMANDS = frozenset(
+    {"shape", "approve", "check", "preview", "preview-receive", "project-keep"}
+)
 
 
 def _read(path: Path, limit: int, what: str) -> bytes | int:
@@ -101,7 +116,7 @@ def _read(path: Path, limit: int, what: str) -> bytes | int:
 # The kit's wheel is refused above this size, before it is read.
 MAX_WHEEL_BYTES = 16 * 1024 * 1024
 # Subcommands the launcher on Windows runs inside the runner instance, where the kit lives.
-FORWARDED = frozenset({"shape", "approve", "check", "ledger-verify", "clear"})
+FORWARDED = frozenset({"shape", "approve", "check", "preview", "ledger-verify", "clear"})
 # Arguments the launcher passes on: no space, no quote, nothing a shell would read (none does:
 # they go through `wsl.exe --exec` as an argument list).
 _FORWARD_ARG = re.compile(r"[A-Za-z0-9._/:=+-]{1,4096}", re.ASCII)
@@ -332,19 +347,20 @@ def cmd_provision(config: Config, args: argparse.Namespace) -> int:
     return linux_install.provision(target, RealHost(), settings, print, input, apply=args.apply)
 
 
-def _forward(config: Config, command: Sequence[str]) -> int:
+def _forward(config: Config, command: Sequence[str], stdin: bytes | None = None) -> int:
     """Run `airlock <command>` inside the runner instance, as the runner user, through the
-    launcher there. Its output goes straight to this console. Exit codes other than 0, 1 and
-    2 (wsl.exe's own failures) become 2."""
+    launcher there, with `stdin` as its input if given. Its output goes straight to this
+    console. Exit codes other than 0, 1 and 2 (wsl.exe's own failures) become 2."""
     if any(_FORWARD_ARG.fullmatch(a) is None for a in command[1:]):
         print("refused: an argument holds a character the launcher does not pass on")
         return EXIT_USAGE
     win = config.windows_host()
     argv = [*windows.wsl_exec(win.runner_distribution, win.runner_user), linux.LAUNCHER, *command]
     try:
-        code = subprocess.run(argv, check=False).returncode
+        done = subprocess.run(argv, input=stdin, check=False)
     except OSError:
         return EXIT_USAGE
+    code = done.returncode
     return code if code in (EXIT_OK, EXIT_REFUSED, EXIT_USAGE) else EXIT_USAGE
 
 
@@ -353,6 +369,12 @@ def forwarded_command(args: argparse.Namespace) -> list[str] | str:
     (never the caller's own words passed through), or why it is refused. The ledger and the
     folder of the shapes are fixed here: the caller names an export, and a shape by its hash."""
     name: str = args.command
+    if name == "preview":
+        problem = _preview_arguments(args)
+        if problem is not None:
+            return problem
+        image = [] if args.image is None else ["--image", args.image]
+        return ["preview-receive", args.commit, "--by", args.by, *image]
     if name == "clear":
         return [name]
     if name == "ledger-verify":
@@ -543,8 +565,8 @@ def _place_refusal(err: zone.ZoneError) -> int:
 
 
 COMMIT_NOTE = (
-    "the commit is recorded as typed at approve (a 40-digit SHA-1 id); "
-    "nothing checks that it exists or that it is the code that ran"
+    "approve accepts a commit only with a preview of it recorded in this ledger, with this shape"
+    " and these settings; that it is the code you read is for you to check"
 )
 
 
@@ -765,6 +787,10 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
     if digest != args.binding_hash:
         print("refused: the shape file or the configuration does not have the given binding hash")
         return EXIT_REFUSED
+    if binding.previewed(entries, config, shape_hash, args.commit) is None:
+        print("refused: ledger: no_preview")
+        print(NO_PREVIEW_TEXT)
+        return EXIT_REFUSED
     if not _confirmed(args.vault):
         print("not approved: nothing was written")
         return EXIT_REFUSED
@@ -786,6 +812,264 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
                   " the next one will name what differs by its hashes only")  # fmt: skip
     print(f"approval {entry.seq}")
     return EXIT_OK
+
+
+NO_PREVIEW_TEXT = (
+    "no preview of this commit gave this shape under these settings and images; run"
+    " `airlock preview <commit> --standin <folder>` first"
+)
+
+
+# --- preview ---------------------------------------------------------------------------------
+
+# The most lines of each stream shown after a failed preview, and their width.
+MAX_MESSAGE_LINES = 200
+MESSAGE_WIDTH = 76  # with the indent, no line wraps on an 80-column screen
+PAYLOAD_HEADER = b"airlock-preview 1\n"
+MAX_PAYLOAD_BYTES = len(PAYLOAD_HEADER) + 32 + code.MAX_STREAM_BYTES + standin.MAX_STREAM_BYTES
+INVENTED_ONLY = (
+    "Never give confidential data as the stand-in folder: its files are copied to the runner"
+    " host, and what the run prints is shown on the screen."
+)
+# Codes of CodeError that say the kit could not do its work; the others refuse the commit.
+_CODE_COULD_NOT = frozenset(
+    {"git_not_found", "git_too_old", "busy", "write_failed", "cleanup_failed", "bad_parent"}
+)
+
+
+def _preview_arguments(args: argparse.Namespace) -> str | None:
+    """Why preview cannot run with these arguments, or None."""
+    for value, pattern, text in (
+        (args.commit, _COMMIT, "the commit is not 40 lower-case hex digits"),
+        (args.by, _BY, BY_TEXT),
+    ):
+        if type(value) is not str or pattern.fullmatch(value) is None:
+            return text
+    if args.image is not None and re.fullmatch(r"sha256:[0-9a-f]{64}", args.image) is None:
+        return "--image is not sha256:<64 lower-case hex digits>"
+    return None
+
+
+def _invented() -> bool:
+    """Ask before the stand-in folder is read; only the answer `yes` counts."""
+    print(INVENTED_ONLY)
+    print("Is everything in the folder invented? type yes: ", end="", flush=True)
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, ValueError):
+        return False
+    return answer.strip() == "yes"
+
+
+def _print_notes(error: BaseException) -> None:
+    """What the kit noted while cleaning up (`the code folder was not removed: ...`)."""
+    for note in getattr(error, "__notes__", ()):
+        print(f"note: {note}", file=sys.stderr)
+
+
+def _data_folder_refusal(err: code.CodeError) -> int:
+    """No folder for the stand-in data could be made: not a matter of the commit."""
+    name = str(err)
+    print(f"refused: {zone.DATA_DIR}: {name}: {code.REASONS.get(name, '')}")
+    _print_notes(err)
+    return EXIT_USAGE
+
+
+def _code_refusal(err: code.CodeError) -> int:
+    name = str(err)
+    at = f" ([run] code entry {err.entry})" if err.entry is not None else ""
+    print(f"refused: code: {name}{at}: {code.REASONS.get(name, '')}")
+    _print_notes(err)
+    return EXIT_USAGE if name in _CODE_COULD_NOT else EXIT_REFUSED
+
+
+def _standin_refusal(err: standin.StandinError) -> int:
+    name = str(err)
+    print(f"refused: stand-in data: {name}: {standin.REASONS[name]}")
+    _print_notes(err)
+    return EXIT_USAGE if name == "write_failed" else EXIT_REFUSED
+
+
+def _pack_preview(args: argparse.Namespace) -> tuple[bytes, bytes] | int:
+    """Ask, then pack the commit and the stand-in folder; or the exit code."""
+    if not _invented():
+        print("no preview: nothing was read or run")
+        return EXIT_REFUSED
+    try:
+        return code.pack(args.repo, args.commit), standin.pack(args.standin)
+    except code.CodeError as err:
+        return _code_refusal(err)
+    except standin.StandinError as err:
+        return _standin_refusal(err)
+
+
+def preview_payload(commit_stream: bytes, data_stream: bytes) -> bytes:
+    """What the launcher sends to `preview-receive` (docs/formats.md, section 12.1)."""
+    length = f"{len(commit_stream)}\n".encode("ascii")
+    return b"".join((PAYLOAD_HEADER, length, commit_stream, data_stream))
+
+
+def split_payload(payload: bytes) -> tuple[bytes, bytes] | None:
+    """The two streams of a payload, or None if it is not one."""
+    if not payload.startswith(PAYLOAD_HEADER):
+        return None
+    end = payload.find(b"\n", len(PAYLOAD_HEADER), len(PAYLOAD_HEADER) + 32)
+    length = payload[len(PAYLOAD_HEADER) : end]
+    if end < 0 or not length.isdigit() or int(length) > len(payload) - end - 1:
+        return None
+    cut = end + 1 + int(length)
+    return payload[end + 1 : cut], payload[cut:]
+
+
+def _image(config: Config, given: str | None) -> str | None:
+    """The image a preview runs: the one given, if approved; else the only approved one."""
+    if given is None:
+        return config.image_digests[0] if len(config.image_digests) == 1 else None
+    return given if given in config.image_digests else None
+
+
+def _interrupt_on_signals() -> None:
+    """A closed window or a stopped service ends a preview like Ctrl-C, so that it cleans up."""
+
+    def interrupt(_signal: int, _frame: object) -> None:
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupt)
+
+
+def cmd_preview(config: Config, args: argparse.Namespace) -> int:
+    """On a runner host: pack the commit and the stand-in folder, then run them."""
+    problem = _preview_arguments(args)
+    if problem is not None:
+        print(f"preview: {problem}", file=sys.stderr)
+        return EXIT_USAGE
+    packed = _pack_preview(args)
+    if isinstance(packed, int):
+        return packed
+    return _preview(config, args, *packed)
+
+
+def cmd_preview_receive(config: Config, args: argparse.Namespace) -> int:
+    """Called by the launcher on Windows: run the preview whose streams are on standard input."""
+    problem = _preview_arguments(args)
+    if problem is not None:
+        print(f"preview: {problem}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        payload = code.read_stream(sys.stdin.buffer, MAX_PAYLOAD_BYTES)
+    except code.CodeError:
+        payload = b""
+    streams = split_payload(payload)
+    if streams is None:
+        print("refused: what was sent is not a preview's input")
+        return EXIT_REFUSED
+    return _preview(config, args, *streams)
+
+
+def _preview(
+    config: Config, args: argparse.Namespace, commit_stream: bytes, data_stream: bytes
+) -> int:
+    """Run the packed commit on the packed stand-in data, show the shape and record it."""
+    _interrupt_on_signals()
+    image = _image(config, args.image)
+    if image is None:
+        print("refused: give --image with one of the approved image digests")
+        return EXIT_REFUSED
+    ledger_path = Path(zone.LEDGER_PATH)
+    in_data_folder = False
+    try:
+        standin.parse(data_stream)
+        zone.check_ledger(ledger_path)
+        ledger.verify(ledger_path)  # a broken ledger is reported before anything runs
+        zone.check_code_dir()
+        zone.check_data_dir()
+        with code.work_folder(Path(zone.DATA_DIR), "data") as holder:
+            in_data_folder = True
+            data = holder / "data"
+            standin.write(data_stream, data)
+            done = execute.execute(
+                config, commit_stream, args.commit, data, image,
+                code_dir=Path(zone.CODE_DIR), out=Path(linux.OUTPUT_AREA),
+            )  # fmt: skip
+    except zone.ZoneError as err:
+        return _place_refusal(err)
+    except ledger.LedgerError as err:
+        return _ledger_refusal(err)
+    except standin.StandinError as err:
+        return _standin_refusal(err)
+    except code.CodeError as err:
+        return _code_refusal(err) if in_data_folder else _data_folder_refusal(err)
+    except runner.RunnerError as err:
+        print(f"refused: {err}")
+        _print_notes(err)
+        return EXIT_USAGE
+    if done.outcome != "finished":
+        _print_failure(done)
+        return EXIT_REFUSED
+    return _record_preview(config, args, image, standin.digest(data_stream), done)
+
+
+def _record_preview(
+    config: Config, args: argparse.Namespace, image: str, data_hash: str, done: execute.Executed
+) -> int:
+    digest = shape.shape_hash(done.cells)
+    try:
+        zone.keep(zone.shape_path(digest), shape.shape_bytes(done.cells))
+    except zone.ZoneError as err:
+        return _place_refusal(err)
+    except OSError:
+        print("cannot write the shape file", file=sys.stderr)
+        return EXIT_USAGE
+    _show(render.render_text(done.cells))
+    _print_binding(config, digest)
+    print(f"kept for approve under its hash {digest}")
+    try:
+        entry = binding.record_preview(
+            Path(zone.LEDGER_PATH), config, commit=args.commit, image=image, shape_hash=digest,
+            standin=data_hash, by=args.by,
+        )  # fmt: skip
+    except ledger.LedgerError as err:
+        return _ledger_refusal(err)
+    print(f"preview {entry.seq} recorded for commit {args.commit}")
+    return EXIT_OK
+
+
+def message_lines(data: bytes) -> list[str]:
+    """The lines of a run's messages, safe to print indented: printable ASCII only, so nothing
+    moves the cursor, and cut short enough that no line wraps to the start of the screen."""
+    text = "".join(
+        chr(byte) if 0x20 <= byte <= 0x7E or byte == 0x0A else " " if byte == 0x09 else "?"
+        for byte in data
+    )
+    lines: list[str] = []
+    for line in text.removesuffix("\n").split("\n") if text else []:
+        lines += [line[i : i + MESSAGE_WIDTH] for i in range(0, len(line), MESSAGE_WIDTH)] or [""]
+    return lines
+
+
+def _print_messages(name: str, data: bytes, truncated: bool) -> None:
+    lines = message_lines(data)
+    notes = []
+    if len(lines) > MAX_MESSAGE_LINES:
+        notes.append(f"the last {MAX_MESSAGE_LINES} lines")
+        lines = lines[-MAX_MESSAGE_LINES:]
+    if truncated:
+        notes.append("cut off at the log size")
+    print(f"{name} of the run{' (' + ', '.join(notes) + ')' if notes else ''}:")
+    for line in lines:
+        print(INDENT + line)
+
+
+def _print_failure(done: execute.Executed) -> None:
+    """The outcome, the failed step and, the data being invented, the messages."""
+    print(f"preview: {done.outcome}")
+    _print_findings(done.findings)
+    print(f"failed step: {done.step if done.step is not None else 'not reported'}")
+    _print_messages("messages", done.result.stdout, done.result.stdout_truncated)
+    _print_messages("errors", done.result.stderr, done.result.stderr_truncated)
+    print("nothing was recorded or kept")
 
 
 def cmd_check(config: Config, args: argparse.Namespace) -> int:
@@ -1167,7 +1451,29 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--by", required=True, help="who changes it (a name, not a proof)")
     p.add_argument("--apply", action="store_true", help="make the change, after a confirmation")
 
+    p = sub.add_parser(
+        "preview",
+        help="run a commit on invented stand-in data, show the shape of its export and record"
+        " it for approve (never give confidential data)",
+        description="Run a commit on INVENTED stand-in data in the approved image, without"
+        " network, and record the shape of its export for approve. " + INVENTED_ONLY,
+    )
+    p.add_argument("commit", help="the commit, 40 hex digits")
+    p.add_argument(
+        "--standin", type=Path, required=True,
+        help="a folder of INVENTED data; never confidential data",
+    )  # fmt: skip
+    p.add_argument("--repo", type=Path, default=Path("."), help="the project's repository")
+    p.add_argument("--image", help="the approved image to run, if more than one is approved")
+    p.add_argument("--by", required=True, help="who runs it (a name, not a proof)")
+    p.set_defaults(func=cmd_preview)
+
     if not launcher:  # used by the kit itself, between Windows and the runner instance
+        p = sub.add_parser("preview-receive", help="(internal) run a preview sent from Windows")
+        p.add_argument("commit")
+        p.add_argument("--image")
+        p.add_argument("--by", required=True)
+        p.set_defaults(func=cmd_preview_receive)
         p = sub.add_parser("project-keep", help="(internal) keep a project's file for a request")
         p.set_defaults(func=cmd_project_keep)
         p = sub.add_parser("settings-record", help="(internal) record a change of the settings")
@@ -1239,8 +1545,9 @@ def entry() -> int:
     and `selftest` run here (selftest forwards its runner part itself)."""
     try:
         return _entry(sys.argv[1:])
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as err:
         print(INTERRUPTED, file=sys.stderr)
+        _print_notes(err)
         return EXIT_USAGE
 
 
@@ -1266,6 +1573,7 @@ def _launch(args: argparse.Namespace) -> int:
         return EXIT_REFUSED
     config = owner_config(state.settings)
     project: list[str] = []
+    payload: bytes | None = None
     if args.command in PROJECT_COMMANDS:
         try:
             data = read_project(args.config)
@@ -1273,13 +1581,18 @@ def _launch(args: argparse.Namespace) -> int:
         except ConfigError as err:
             print(f"configuration: {err}", file=sys.stderr)
             return EXIT_USAGE
+        if args.command == "preview":  # ask and pack before anything is sent
+            packed = _pack_preview(args)
+            if isinstance(packed, int):
+                return packed
+            payload = preview_payload(*packed)
         sent = _send_project(config, data)
         if isinstance(sent, int):
             return sent
         project = ["--config", sent]
     if runner_copy(config, state.data, linux.OWNER_PATH) != windows.OK:
         print("note    " + DRIFT_TEXT)
-    return _forward(config, [*project, *command])
+    return _forward(config, [*project, *command], stdin=payload)
 
 
 def _send_project(config: Config, data: bytes) -> str | int:
@@ -1328,8 +1641,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return _main(args)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as err:
         print(INTERRUPTED, file=sys.stderr)
+        _print_notes(err)
         return EXIT_USAGE
 
 

@@ -42,7 +42,8 @@ _LOCK_WAIT = 30.0
 
 _GIT_VERSION = re.compile(rb"git version ([0-9]{1,4})\.([0-9]{1,4})\.")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
-_FOLDER = re.compile(r"airlock-code-[0-9a-f]{16}")
+# The work folders: of the code of a run, and of the data of a preview.
+_FOLDER = re.compile(r"airlock-(?:code|data)-[0-9a-f]{16}")
 _PLAIN = re.compile(r'(?:(?![\\/:*?"<>|])[\x20-\x7e])+')
 _GIT_SHORT = re.compile(r"git~[0-9]+")
 _DEVICES = frozenset(
@@ -100,7 +101,8 @@ class CodeError(Exception):
 # --- names and the list of paths -----------------------------------------------------------
 
 
-def _plain_name(name: str) -> bool:
+def plain_name(name: str) -> bool:
+    """A name the kit writes: the rules of docs/formats.md, section 11.3, step 5."""
     if _PLAIN.fullmatch(name) is None or name in (".", ".."):
         return False
     if name[0] == " " or name[-1] in " .":
@@ -120,7 +122,7 @@ def listed_problem(listed: Sequence[str]) -> str | None:
     for item in listed:
         if type(item) is not str or len(item) > MAX_PATH_CHARS:
             return "listed_not_allowed"
-        if not all(_plain_name(part) for part in item.split("/")):
+        if not all(plain_name(part) for part in item.split("/")):
             return "listed_not_allowed"
         low = item.lower() + "/"
         if any(low.startswith(other) or other.startswith(low) for other in seen):
@@ -524,7 +526,7 @@ def _plan(
             for raw, (child_mode, child) in trees[tree].items():
                 _refuse_mode(child_mode, number)
                 name = raw.decode("ascii", errors="replace")
-                if not _plain_name(name):
+                if not plain_name(name):
                     raise CodeError("name_not_allowed", number)
                 path = f"{folder}/{name}"
                 add(path, child_mode, child, number)
@@ -607,7 +609,7 @@ def _check_parent(parent: Path) -> None:
         raise CodeError("bad_parent")
 
 
-def _is_link(path: str | Path) -> bool:
+def is_link(path: str | Path) -> bool:
     """A symbolic link, or on Windows any reparse point: a junction is one, and `os.path.islink`
     does not see it."""
     info = os.lstat(path)
@@ -623,10 +625,10 @@ def _remove(folder: Path) -> None:
             # remove a read-only file.
             os.chmod(current, 0o700)
             # Not entered and not changed; rmtree removes the link itself.
-            folders[:] = [n for n in folders if not _is_link(os.path.join(current, n))]
+            folders[:] = [n for n in folders if not is_link(os.path.join(current, n))]
             for name in (*folders, *files):
                 path = os.path.join(current, name)
-                if os.name == "nt" and not _is_link(path):
+                if os.name == "nt" and not is_link(path):
                     os.chmod(path, 0o700)
         shutil.rmtree(folder)
     except OSError:
@@ -635,9 +637,15 @@ def _remove(folder: Path) -> None:
 
 def _sweep(parent: Path) -> int:
     removed = 0
-    for found in sorted(parent.iterdir()):
-        if _FOLDER.fullmatch(found.name) is None or _is_link(found) or not found.is_dir():
-            continue
+    try:
+        folders = [
+            found
+            for found in sorted(parent.iterdir())
+            if _FOLDER.fullmatch(found.name) is not None and not is_link(found) and found.is_dir()
+        ]
+    except OSError:
+        raise CodeError("cleanup_failed") from None
+    for found in folders:
         try:
             fd = _try_lock(found / "lock")
         except OSError:
@@ -659,11 +667,13 @@ def remove_leftovers(parent: Path) -> int:
 
 
 @contextlib.contextmanager
-def _work_folder(parent: Path) -> Iterator[Path]:
+def work_folder(parent: Path, kind: str = "code") -> Iterator[Path]:
+    """A new folder of this call's own under `parent`, `airlock-<kind>-<16 hex>`, removed when
+    the block ends, also after an error; leftovers of interrupted calls are removed first."""
     _check_parent(parent)
     with _parent_lock(parent):
         _sweep(parent)
-        work = parent / f"airlock-code-{secrets.token_hex(8)}"
+        work = parent / f"airlock-{kind}-{secrets.token_hex(8)}"
         try:
             os.mkdir(work, 0o700)
             fd = _try_lock(work / "lock")
@@ -677,7 +687,7 @@ def _work_folder(parent: Path) -> Iterator[Path]:
         try:
             _discard_work(parent, work, fd)
         except CodeError as also:
-            error.add_note(f"the code folder was not removed: {also}")
+            error.add_note(f"the {kind} folder was not removed: {also}")
         raise
     _discard_work(parent, work, fd)
 
@@ -707,7 +717,7 @@ def code_folder(data: bytes, commit: str, listed: Sequence[str], parent: Path) -
     if problem is not None:
         raise CodeError(problem)
     git = find_git()
-    with _work_folder(Path(os.path.abspath(parent))) as work:
+    with work_folder(Path(os.path.abspath(parent))) as work:
         try:
             objects = _import(git, data, commit, work)
             _remove(work / "repo")
@@ -729,8 +739,11 @@ __all__ = [
     "git_environment",
     "git_new_enough",
     "inspect_pack",
+    "is_link",
     "listed_problem",
     "pack",
+    "plain_name",
     "read_stream",
     "remove_leftovers",
+    "work_folder",
 ]

@@ -711,7 +711,8 @@ def test_each_tree_is_read_once_however_long_the_list(
     repo: Path, parent: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     names = [f"f{n}" for n in range(20)]
-    oid = commit(repo, {"R": {name: name.encode() for name in names}})
+    other = {"x": b"x", "y": b"y"}
+    oid = commit(repo, {"R": {name: name.encode() for name in names}, "S": other})
     stream = code.pack(repo, oid)
     read: list[bytes] = []
     real = code._tree_entries
@@ -721,9 +722,9 @@ def test_each_tree_is_read_once_however_long_the_list(
         return real(data, most)
 
     monkeypatch.setattr(code, "_tree_entries", counting)
-    with code.code_folder(stream, oid, [f"R/{name}" for name in names], parent):
+    with code.code_folder(stream, oid, [*(f"R/{name}" for name in names), "S"], parent):
         pass
-    assert len(read) == 2  # the root and R
+    assert len(read) == 3  # the root, R and S, however many entries of the list lead there
 
 
 # --- the check of sizes on its own ----------------------------------------------------------
@@ -935,3 +936,38 @@ def test_a_busy_parent_at_the_end(
         os.close(held[0])
     # The folder's lock was given up: a later call takes it for a leftover and removes it.
     assert code.remove_leftovers(parent) == 1
+
+
+def test_find_git_without_a_folder_to_avoid_skips_relative_entries_of_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner host calls `find_git()` in whatever folder it is in: a git there is never run."""
+    name = "git.exe" if os.name == "nt" else "git"
+    (tmp_path / name).write_bytes(b"#!/bin/sh\n")
+    (tmp_path / name).chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", ".")
+    with pytest.raises(code.CodeError, match="git_not_found"):
+        code.find_git()
+
+
+def test_a_leftover_that_cannot_be_examined_is_cleanup_failed(
+    parent: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (parent / ("airlock-code-" + "0" * 16)).mkdir()
+
+    def refuse(_path: object) -> bool:
+        raise OSError("lstat")
+
+    monkeypatch.setattr(code, "is_link", refuse)
+    with pytest.raises(code.CodeError, match="cleanup_failed"):
+        code.remove_leftovers(parent)
+    (parent / ("airlock-code-" + "0" * 16)).rmdir()
+
+
+def test_leftover_data_folders_are_removed_too(parent: Path) -> None:
+    left = parent / ("airlock-data-" + "1" * 16)
+    (left / "data").mkdir(parents=True)
+    (left / "data" / "file").write_bytes(b"x")
+    assert code.remove_leftovers(parent) == 1
+    assert not left.exists()

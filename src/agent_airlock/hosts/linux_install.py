@@ -592,6 +592,7 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             (zone.PROJECTS_DIR, "folder of the project files sent with a request"),
             (zone.APPROVED_DIR, "folder of the settings of each approval"),
             (zone.CODE_DIR, "folder of the code of runs"),
+            (zone.DATA_DIR, "folder of the stand-in data of previews"),
         )
     ]
     if kit_missing:
