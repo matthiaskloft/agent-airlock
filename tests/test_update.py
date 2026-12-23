@@ -666,7 +666,8 @@ def test_a_run_opened_while_the_launcher_refuses_puts_the_old_launcher_back() ->
 def test_a_kit_folder_that_is_not_roots_0755_is_refused(meta: tuple[str, int]) -> None:
     world = installed()
     world.meta[linux.KIT_DIR] = meta
-    refused(world, "not root's alone")
+    # 0700 lets no one else write: only the check of the exact mode refuses it.
+    refused(world, "not root's alone" if meta == ("root", 0o700) else "only root can write")
 
 
 def test_a_kit_file_of_another_owner_is_refused() -> None:
@@ -835,6 +836,11 @@ def test_a_link_that_appears_after_the_plan_leaves_the_old_kit_whole() -> None:
 
 
 # --- folders root writes into, leftovers, a closed umask --------------------------------------
+
+
+def test_every_folder_above_what_an_update_writes_is_checked() -> None:
+    assert {"/", "/etc", "/opt", "/usr", "/usr/local", "/usr/local/bin"} <= set(lu.ROOT_FOLDERS)
+    assert {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"} <= set(wu.AGENT_FOLDERS)
 
 
 @pytest.mark.parametrize("folder", lu.ROOT_FOLDERS)

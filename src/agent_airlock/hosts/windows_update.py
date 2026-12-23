@@ -29,7 +29,7 @@ AGENT_FILES = (
     (agent_room.NFT_PATH, agent_room.NFT_RULES, "0644"),
     (agent_room.SHELL_PATH, agent_room.SHELL_SCRIPT, "0755"),
 )
-AGENT_FOLDERS = ("/etc", "/usr", "/usr/local", "/usr/local/sbin")
+AGENT_FOLDERS = linux_update.folders_to(tuple(path for path, _, _ in AGENT_FILES))
 # What must be intact in the agent instance: everything made from the owner's settings or the
 # image. Not the kit's files above, nor what only holds once they are (the mounts, the rules).
 AGENT_NEEDED = tuple(

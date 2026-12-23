@@ -178,7 +178,6 @@ def probe(instance: str, user: str, data: str, restart: list[str]) -> Result:
         f"== {len(result.samples)} looks, {early} before the marker; the lurker made"
         f" {len(result.lurker)} looks, ended: {result.lurker_ended} (exit {result.lurker_code})"
     )
-    print(f"== {len(between(result.samples))} looks fell between the home's mount and the marker")
     for s in result.samples[:3] + [s for s in result.samples if s["m"] == "0"][:5]:
         print(f"   sample {s.fields}")
     for x in result.lurker[:2] + result.lurker[-2:]:
@@ -191,6 +190,9 @@ def main(argv: list[str]) -> int:
     if mode == "gated":
         result = probe(instance, user, agent_room.DATA_PATH, ["--shutdown"])
         bad = judge_gated(result)
+        print(
+            f"== {len(between(result.samples))} looks fell between the home's mount and the marker"
+        )
         rules = root(instance, "nft list table inet airlock_agent >/dev/null && echo loaded")
         print(f"== after the probe, as root: rules {rules.stdout.decode().strip() or 'missing'}")
         if rules.returncode != 0:

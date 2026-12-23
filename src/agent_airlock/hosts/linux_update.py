@@ -25,7 +25,7 @@ import re
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 from agent_airlock import runner, zone
@@ -239,15 +239,22 @@ def check_folders(target: Target, host: Host, folders: Sequence[str]) -> None:
             )
 
 
-# Every folder of the runner host that an update writes into, and the folders they lie in.
-ROOT_FOLDERS = (
-    "/etc",
-    "/etc/systemd",
-    "/etc/systemd/system",
-    linux.DELEGATE_DIR,
-    linux.PINS_DIR,
-    linux.CONFIG_DIR,
-    "/usr/local/bin",
+def folders_to(paths: Sequence[str]) -> tuple[str, ...]:
+    """Every folder from "/" down to those the paths lie in: whoever may write to one of them
+    can put another file or folder in place of what lies below."""
+    return tuple(sorted({str(folder) for path in paths for folder in PurePosixPath(path).parents}))
+
+
+# Every folder of the runner host that an update writes into, and every folder above it.
+ROOT_FOLDERS = folders_to(
+    (
+        linux.DELEGATE_PATH,
+        linux.OUTPUT_UNIT_PATH,
+        linux.PINS_PATH,
+        linux.KIT_PIN_PATH,
+        linux.LAUNCHER,
+        f"{linux.WHEEL_DIR}/wheel",  # the wheel and, above it, the environments
+    )
 )
 
 

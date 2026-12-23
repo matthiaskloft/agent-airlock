@@ -1668,6 +1668,10 @@ owner settings name, in the pins file only the administrator can write. The owne
 and `sha256` of that entry by hand; a new entry name would be a change of `hosts.kit` (section 1.4),
 which needs a new installation.
 
+Before the first change, `update` refuses if a folder it writes into as root, or any folder above
+it up to `/`, is not root's or others may write to it, in the runner instance (or host) and, on
+Windows, in the agent instance. `install` and `provision` do not check the folders above their own.
+
 **Versions** are those in the wheel's file name. A lower one than the installed one, or one that
 cannot be compared, is refused without `--allow-older`: an older kit may not understand newer ledger
 entries. Two builds of one version cannot be ordered; `update` says so and goes on.
@@ -1722,7 +1726,7 @@ the removal of the old environment and wheel depends on it.
 **Not established:** a power loss inside `apt-get` (repaired as `apt` repairs itself); a command
 of the old kit that had started but not yet taken the run lock when the launcher was replaced (the
 old environment stays while it runs, but it goes on under the old kit);
-an update of a real host from any older kit has not been shown to work yet
+an update of a real host is shown only on CI's disposable machines, from two older kits
 (docs/install-windows.md, updating).
 
 `doctor` prints the installed version and whether the pin names the same wheel and hash

@@ -713,8 +713,10 @@ or take its wheel, put its `wheel` and `sha256` into the pins file and run the s
 refuses otherwise.
 
 **What is tested:** each refusal and a stop at every command of the switch, against a fake host.
-An update of a real host from an older kit is set up in CI and has not passed yet, so nothing is
-claimed for it. Not tested: an owner's machine, a power cut.
+On GitHub's disposable machines CI installs the kit of an older commit, records an approval,
+updates and runs doctor and the self-test; the ledger, kept files and images stay byte for byte.
+This passed on 2026-12-23 on Windows (from a kit of 7a30ee4, the step took 2 min 39 s) and on a
+Linux runner host (from 43dc8b7, 16 s). Not tested: an owner's machine, a power cut.
 
 ## 7 Removal (by hand; there is no command)
 
