@@ -771,7 +771,7 @@ Real hosts (CI):
   after the self-test has run containers in the cleaned runner instance): with the owner's
   commands on Windows, `approve` records nothing for `no`, an empty answer or `y`, and records
   the approval in the fixed ledger for a typed `yes`; `check` accepts the export only once a run
-  is recorded. A ledger, an output or a shape path of the caller's is refused. An ordinary
+  is recorded; a start with another vault label and a second start on the used approval are refused and write nothing. A ledger, an output or a shape path of the caller's is refused. An ordinary
   account in the runner instance can neither read nor write the ledger or a kept shape.
   Counter-tests: with the folder opened to all, that account writes into it and replaces the
   ledger, and `approve`, `check` and `ledger-verify` refuse, each time by name. With only the

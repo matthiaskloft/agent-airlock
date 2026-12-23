@@ -45,6 +45,7 @@ runs_per_day = 2
 [run]
 entry = ["Rscript", "analysis.R"]
 steps = ["read", "export"]
+code = ["analysis.R", "R"]
 memory = "1g"
 pids = 64
 cpus = "1"
@@ -147,6 +148,7 @@ def test_images_bytes_is_exact() -> None:
 RUN = RunSettings(
     entry=("Rscript", "analysis.R"),
     steps=("read", "export"),
+    code=("analysis.R",),
     memory="1g",
     pids=64,
     cpus="1",
@@ -156,11 +158,12 @@ RUN = RunSettings(
     log_size="256k",
 )
 RUN_BYTES = (
-    b"run\ncpus 1\nentry 2\nRscript\nanalysis.R\nlog_size 256k\nmemory 1g\n"
+    b"run\ncode 1\nanalysis.R\ncpus 1\nentry 2\nRscript\nanalysis.R\nlog_size 256k\nmemory 1g\n"
     b"output_entries 1000\noutput_size 16m\npids 64\nsteps 2\nread\nexport\ntime_limit 600\n"
 )
 # Every field of the run settings as they are now; a new one must be added here on purpose.
 RUN_FIELDS = (
+    "code",
     "cpus",
     "entry",
     "log_size",
@@ -171,7 +174,7 @@ RUN_FIELDS = (
     "steps",
     "time_limit",
 )
-RUN_HASH = "f3a7cb2db0c5275494b76f76c2d8a2a499f8360d19775e7bc58be18d46055580"
+RUN_HASH = "4ad91a41019ab14425f8b0ac50b4fe1bf52290c2094b4573156122c7b4c5d2d0"
 
 
 def test_run_bytes_is_exact() -> None:
@@ -213,7 +216,7 @@ def _read_run(data: bytes) -> dict[str, object]:
     out: dict[str, object] = {}
     while lines:
         name, _, value = lines.pop(0).partition(" ")
-        if name in ("entry", "steps"):
+        if name in ("entry", "steps", "code"):
             out[name] = tuple(lines.pop(0) for _ in range(int(value)))
         else:
             out[name] = int(value) if name in _INT_FIELDS else value
@@ -233,6 +236,7 @@ def test_run_form_is_injective_property() -> None:
         run = RunSettings(
             entry=tuple(text() for _ in range(rng.randint(1, 3))),
             steps=tuple(text() for _ in range(rng.randint(0, 3))),
+            code=tuple(text() for _ in range(rng.randint(1, 3))),
             memory=text(),
             pids=rng.randint(0, 10**6),
             cpus=text(),

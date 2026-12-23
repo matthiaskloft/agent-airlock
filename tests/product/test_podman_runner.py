@@ -38,6 +38,7 @@ OUT_ENTRIES = 4096
 SETTINGS = RunSettings(
     entry=("sh", "-c", "true"),
     steps=("run",),
+    code=("analysis.R",),
     memory="256m",
     pids=64,
     cpus="0.5",

@@ -449,7 +449,7 @@ def test_a_link_as_lock_file_is_not_followed(
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
 @pytest.mark.parametrize("seen", [True, False], ids=["there before", "put there after the check"])
-def test_a_pipe_as_lock_file_is_refused_without_waiting(
+def test_a_pipe_as_lock_file_is_refused(
     path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, seen: bool
 ) -> None:
     os.mkfifo(path.with_name(LOCK))

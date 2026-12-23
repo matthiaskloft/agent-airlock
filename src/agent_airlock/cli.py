@@ -628,7 +628,7 @@ def _lines(parts: dict[str, str]) -> list[str]:
     run = iter(parts["run"].splitlines()[1:])
     for line in run:
         name, _, value = line.partition(" ")
-        if name in ("entry", "steps"):  # a list: its length, then one item per line
+        if name in ("entry", "steps", "code"):  # a list: its length, then one item per line
             lines += [f"{name}: {next(run)}" for _ in range(int(value))]
         else:
             lines.append(line)

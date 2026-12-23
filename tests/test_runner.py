@@ -11,6 +11,7 @@ NAME = "airlock-run-0123456789abcdef"
 SETTINGS = RunSettings(
     entry=("tool", "render", "main.src"),
     steps=("a", "b"),
+    code=("analysis.R",),
     memory="8g",
     pids=512,
     cpus="2",

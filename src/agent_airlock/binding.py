@@ -73,7 +73,7 @@ def run_bytes(run: RunSettings) -> bytes:
     that cannot be bound is refused, never left out.
 
     The form can be read back exactly only because each field's type is fixed: `parse_config`
-    gives every field one type (a list for `entry` and `steps`, an integer or a text for the
+    gives every field one type (a list for `entry`, `steps` and `code`, an integer or a text for the
     others), so a count line and a text line of the same name cannot both occur. The form is of
     the values as written: `cpus = "2"` and `cpus = "2.0"`, or `memory = "2g"` and
     `memory = "2048m"`, mean the same limit but hash differently. That can only give a false

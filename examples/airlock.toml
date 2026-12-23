@@ -9,6 +9,7 @@ max_lines = 100
 [run]
 entry = ["Rscript", "analysis.R"]
 steps = ["read", "prepare", "analyse", "export"]
+code = ["analysis.R", "R"]
 memory = "2g"
 pids = 128
 cpus = "2"

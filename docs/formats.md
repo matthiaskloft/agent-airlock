@@ -33,7 +33,7 @@ loosen a protection or send `approve` somewhere else.
 |---|---|---|
 | The owner, one fixed value | the disclosure rules `count_mask_below`, `n_base`, `count_base`, `estimate_digits`; `runs_per_day`; `output_size`, `output_entries`; the approved image digests; the names of the instances and users; the names of the pins entries | `owner.toml` (section 1.2) |
 | The owner sets a maximum, the project a value at or below it | `max_lines`, `memory`, `pids`, `cpus`, `time_limit`, `log_size` | `[maximum]` in `owner.toml`, the value in `airlock.toml` |
-| The project | `name`, `entry`, `steps` | `airlock.toml` |
+| The project | `name`, `entry`, `steps`, `code` | `airlock.toml` |
 
 The disclosure rules are fixed values and not ranges: the same number exported under two rounding
 bases narrows down the true value.
@@ -50,6 +50,7 @@ max_lines = 2000                      # data lines, 1 to 100000
 [run]
 entry = ["quarto", "render", "analysis.qmd"]   # command inside the container, non-empty
 steps = ["read", "prepare", "analyse", "export"]  # fixed list for failure reports
+code = ["analysis.qmd", "R"]          # files and folders of the repository a run sees (section 11)
 memory = "2g"                         # [1-9][0-9]{0,5}[mg], 16m to 256g; no swap on top
 pids = 128                            # 16 to 4096
 cpus = "2"                            # 0.01 to 64, at most two decimals (a string)
@@ -62,6 +63,12 @@ amounts are compared, not the texts (`"2048m"` is not above `"2g"`). A value abo
 refused (`run.pids is above the owner's maximum`), never lowered silently. A key or table that is
 the owner's is refused, also with the owner's own value, with a message that names every such key
 and says that it belongs in `owner.toml`. It is never ignored.
+
+`code` is a non-empty list of at most 100 paths, relative to the repository's top folder, with
+`/` between the parts. Every part is a plain name (section 11.3). No entry is listed twice, and
+none lies inside another, compared without regard to case. It has no default: a file without it
+is refused (`missing key in [run]: code`), so that no run ever sees the whole repository because
+nothing was said. An approval binds the list (section 9).
 
 Both files are read with `tomllib`. Unknown keys and tables are refused. A file above
 `MAX_CONFIG_BYTES` (64 KiB) is refused before it is parsed; a parse that fails in any way,
@@ -108,8 +115,9 @@ class ExportRules:
 
 @dataclass(frozen=True)
 class RunSettings:
-    entry: tuple[str, ...]; steps: tuple[str, ...]; memory: str; pids: int
-    cpus: str; time_limit: int; output_size: str; output_entries: int; log_size: str
+    entry: tuple[str, ...]; steps: tuple[str, ...]; code: tuple[str, ...]; memory: str
+    pids: int; cpus: str; time_limit: int; output_size: str; output_entries: int
+    log_size: str
     # no defaults: code cannot build settings without stating every limit
 
 @dataclass(frozen=True)
@@ -1252,8 +1260,8 @@ def check(entries: Sequence[Entry], config: Config, data: bytes, cells: Sequence
   the entry (`refused: ledger: <code>`, for example `duplicate_approval`).
   **Changes since the last approval.** `approve` marks each difference from the last approval entry:
   `- ` the value then, `+ ` the value now, one value per line and named, with the project's name,
-  `entry` and `steps`; or `none`. The commit, the shape hash and the vault label are compared with
-  the ledger entry itself. The settings are compared with a readable copy that `approve` keeps when it uses the
+  `entry`, `steps` and `code`; or `none`. The commit, the shape hash and the vault label are
+  compared with the ledger entry itself. The settings are compared with a readable copy that `approve` keeps when it uses the
   fixed ledger (section 9.1). The copy is used only if each part has the hash the ledger holds for
   that approval, and if it names that approval (its number and time). It is written once the ledger has
   accepted the approval, so a refused one never replaces it; if the kit stops in between, or the copy
@@ -1607,3 +1615,132 @@ The launcher: `airlock` (`agent_airlock.cli:entry`) on Windows forwards the subc
 <runner> -u <runner user> --exec /usr/local/bin/airlock <subcommand> <args>`. `cli.main` itself
 never forwards. The check names and their conditions are listed in the two guides. The container
 scripts are fixed texts in `agent_airlock.selftest`; no configuration value enters them.
+
+## 11 The code of a run
+
+Module `agent_airlock.code`. It turns a commit ID into a folder on the runner host that holds
+exactly the listed files of that commit, read-only. No command calls it yet: the planned
+`airlock preview` and `airlock run` will. Until then a commit is recorded as typed (section 9).
+
+Two sides:
+
+1. **Packing**, in the project's repository (Windows or Linux): one commit becomes a byte stream.
+2. **Receiving**, on the runner host: the stream is checked, and the listed files are written.
+
+The commit is named by its 40 lower-case hex digits (SHA-1); nothing else is accepted, and no
+branch, tag or abbreviation. A repository with another object format is refused.
+
+### 11.1 The stream
+
+A git pack, version 2 or 3, holding the commit, all of its trees and all of its files, and nothing
+else: no history, no tag, no object of a submodule, and no object stored as a difference to
+another (delta). Limits:
+
+| Limit | Constant | Value |
+|---|---|---|
+| the stream | `MAX_STREAM_BYTES` | 64 MiB |
+| all objects, unpacked | `MAX_UNPACKED_BYTES` | 256 MiB |
+| objects | `MAX_OBJECTS` | 20000 |
+| entries of all trees together, each tree counted once | `MAX_TREE_ENTRIES` | 100000 |
+
+They are for the whole commit, also the files outside `[run] code`. The first three are checked on
+both sides, the tree entries on the runner host.
+
+### 11.2 Packing
+
+The repository and its `.git/config` are written by an agent. Nothing they name may run.
+
+- Only these git commands are used: `rev-parse`, `config` (to read), `cat-file -t` and
+  `--batch-check`, `rev-list --objects --no-walk`, `pack-objects --stdout --window=0 --depth=0
+  --no-reuse-delta`. None of them checks out, compares, merges, signs, fetches or reads the
+  index, so no filter, attribute, diff or merge driver, hook or signing program takes part.
+- A git older than 2.32 is refused on both sides (`git_too_old`, read from `git version`): it
+  would not heed `GIT_CONFIG_GLOBAL`. A git that does not know `GIT_NO_LAZY_FETCH` is held back
+  from fetching by the refusal of a partial clone and by `GIT_ALLOW_PROTOCOL` below.
+- `git` is looked up in the folders of `PATH` only, by its full path; relative entries and entries
+  inside the repository are skipped, also a link there that points outside, and the path used is
+  the one with links followed. Windows would otherwise also start a `git.exe` that lies in
+  the current folder.
+- Every `GIT_*` variable of the caller is removed. Then: `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_GLOBAL` empty, `GIT_ATTR_NOSYSTEM=1`, `GIT_NO_REPLACE_OBJECTS=1` (replace refs),
+  `GIT_GRAFT_FILE` empty (grafts), `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=none` (no
+  transport of any kind), `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`. On the command line:
+  `--no-pager`, `core.fsmonitor=false`, `core.hooksPath` empty.
+- Refused: a repository with `objects/info/alternates` or `http-alternates` (objects from
+  elsewhere), and a partial clone (`extensions.partialclone`, or a remote with `promisor` or
+  `partialclonefilter`), whose missing objects git would fetch.
+
+### 11.3 Receiving and writing
+
+In this order; the first failure ends it and nothing of the folder remains.
+
+1. The stream is read up to `MAX_STREAM_BYTES` and refused above it.
+2. Before git sees it, the kit reads the pack's own structure: the header, the number of objects,
+   each object's type (commit, tree or file only) and size, the sizes added up, and that the pack
+   ends where its last object ends. So a small stream cannot unpack to any size.
+3. A new, empty, bare repository is made, without templates, with the commit listed in `shallow`
+   (its parents are not sent). `git index-pack --strict --stdin` imports the stream from a file:
+   git computes every object's ID from its content, checks each object's form and every link
+   between them, and refuses bytes after the pack.
+4. The kit reads all objects back (`cat-file --batch --batch-all-objects`) and removes the
+   repository. The commit must be there under exactly the requested ID, everything it reaches must
+   be there with the right type (submodule entries excepted), there must be no other object, and
+   the trees together must hold at most `MAX_TREE_ENTRIES` entries. Each tree is read once.
+5. The listed paths are looked up in the commit's trees and everything below them is collected.
+   Outside the listed paths, links, submodules and unusual names are allowed (but for those
+   git's strict import itself refuses anywhere, such as `..` and `.git`); they are not written.
+   Inside them, and on the way to them, refused are: a link, a submodule, any mode but
+   folder, `100644` and `100755`, and a name that is not **plain**: printable ASCII without
+   `\ / : * ? " < > |`, not `.` or `..`, not starting with a space or ending in a space or a
+   dot, not `.git` in any case nor `git~<digits>`, and not a device name of Windows (`CON`,
+   `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0` to `COM9`, `LPT0` to `LPT9`, also with an
+   ending). Refused too: two paths that differ only in case, and a path of more than 200
+   characters.
+6. Limits of what is written: `MAX_FILES` 5000 files, `MAX_ENTRIES` 10000 files and folders,
+   `MAX_FILE_BYTES` 16 MiB a file, `MAX_CODE_BYTES` 64 MiB in all.
+7. The kit writes each file itself from the object's bytes: no
+   checkout and no `git archive`, so no attribute, filter, line-ending setting or submodule takes
+   effect. A file is `0500` if the commit has it as executable (`100755`), else `0400`; folders
+   are `0500`. On Windows, where only tests write, this only marks files read-only.
+
+**Cleaning up.** Each call has its own folder `airlock-code-<16 hex>` under the parent folder the
+caller gives, which must exist, be a plain folder and, on POSIX, be the caller's and not writable
+by group or others. The call holds a lock on a file in it. The folder is removed when the call
+ends, also after an error. A folder with that name whose lock nobody holds is a leftover of an
+interrupted call; every call removes such folders first (`remove_leftovers`). No symbolic link
+and, on Windows, no junction or other reparse point is entered or changed: one inside a folder is
+removed as a link, and one with such a name is left alone. If the parent's lock cannot be had when
+a call ends, the folder stays as a leftover and the call raises `busy`; after an error inside the
+call, that error stays the one raised.
+
+The check of the parent looks at that folder only, not at the folders above it. `run` and
+`preview` must check the whole place as section 9.1 does (`agent_airlock.zone`).
+
+```python
+def pack(repository: Path, commit: str) -> bytes: ...               # raises CodeError
+def read_stream(stream: BinaryIO, limit: int = MAX_STREAM_BYTES) -> bytes: ...
+def code_folder(data: bytes, commit: str, listed: Sequence[str], parent: Path)
+    -> ContextManager[Path]: ...                                    # the folder to mount
+def remove_leftovers(parent: Path) -> int: ...                      # how many were removed
+def listed_problem(listed: Sequence[str]) -> str | None: ...        # for [run] code
+
+class CodeError(Exception):      # its message is a code of REASONS
+    entry: int | None            # which entry of `listed`, counted from 1, or None
+```
+
+A refusal names a code and at most the position of a `[run] code` entry, never a file name.
+
+### 11.4 What this does not establish
+
+- **SHA-1.** An object's ID is its SHA-1. Git's usual build detects the known kinds of collision
+  attacks and refuses such an object; it cannot detect an unknown kind. Whether the installed git
+  is built that way is not checked (`git version --build-options` shows it on newer versions).
+- **That this code ran.** Nothing calls these functions yet.
+- **That the commit is the reviewed one.** The kit fetches the commit that was named; who reviews
+  it is the person approving.
+- **The git on the packing side.** It runs with the caller's rights. Settings that only make git
+  read a file (`include.path`, `core.excludesFile` and the like) are not blocked, and on Windows
+  a path to a network share makes Windows contact it. A repository owned by another account is
+  refused by git itself (`git_failed`), also where the owner's own settings allow it.
+- **Git on the runner host.** `install` and `provision` do not install git yet (section 10).
+  Without it, `code_folder` refuses (`git_not_found`).

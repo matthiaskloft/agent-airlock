@@ -53,6 +53,7 @@ CONFIG = Config(
     run=RunSettings(
         entry=("Rscript", "analysis.R"),
         steps=("run",),
+        code=("analysis.R",),
         memory="256m",
         pids=64,
         cpus="1",

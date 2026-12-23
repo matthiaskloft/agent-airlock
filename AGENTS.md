@@ -80,7 +80,7 @@ consumer accepts it.
 ## Layout
 
 - `src/agent_airlock/`: the gate (`export`, `shape`, `rules`, `render`, `request`, `ledger`,
-  `binding`, `files`), the formats of the owner's and the project's settings (`config`), the
+  `binding`, `files`), the code of a run fetched by commit ID (`code`), the formats of the owner's and the project's settings (`config`), the
   owner's settings file in its trusted place (`owner`), the owner's pins file (`pins`: its format
   and the check that no other account could have written it; `hosts/windows_pins` reads owner
   and access list on Windows), the runner host's fixed ledger and shapes folder with the check
