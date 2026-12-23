@@ -341,14 +341,19 @@ def unread(error):
 # reaches the file that was checked and no other.
 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 walk = os.fwalk(start, onerror=unread, follow_symlinks=False)
+unvisited = set()
 for top, dirs, files, folder in walk:
+    unvisited.discard(top)
     keep = []
     for d in dirs:
         try:
-            if os.lstat(d, dir_fd=folder).st_dev == root:
-                keep.append(d)
+            found = os.lstat(d, dir_fd=folder)
         except OSError as error:
             unread(error)
+            continue
+        if stat.S_ISDIR(found.st_mode) and found.st_dev == root:
+            keep.append(d)
+            unvisited.add(os.path.join(top, d))
     dirs[:] = keep
     for name in files:
         path = os.path.join(top, name)
@@ -386,6 +391,15 @@ for top, dirs, files, folder in walk:
                     os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
         finally:
             os.close(fd)
+# os.fwalk leaves out, without an error, a folder that is not the one it first looked at: every
+# folder that is still there must have been entered.
+for path in sorted(unvisited):
+    try:
+        os.lstat(path)
+    except OSError as error:
+        unread(error)
+        continue
+    sys.exit("unreadable: a folder was not entered: " + path)
 print("scanned", scanned)
 """
 # Set-uid, set-gid or file-capability programs allowed in the agent instance: none. The agent

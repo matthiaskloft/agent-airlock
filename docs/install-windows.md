@@ -381,9 +381,11 @@ What the other ways do instead:
   in the gap, the session is ended by the boot script's last step (it stops every process of
   the agent user); after the marker it works like `airlock agent`, without the check.
 - `wsl.exe -d <agent> -u <user> --exec <program>` skips the shell. In the gap the program
-  runs with WSL's shares mounted and no rules, but finds no home, no workspace and no
-  credentials, and is stopped by the boot script's last step (CI shows both, section "What was
-  tested"). After the marker it runs like any session.
+  runs with WSL's shares mounted and no rules, but while they are mounted it finds no home, no
+  workspace and no credentials, and it is stopped before the home is mounted (CI shows this,
+  section "What was tested"). The home is mounted a moment before the marker is written, when
+  the shares are gone and the rules are loaded. After the marker a program runs like any
+  session.
 
 Where the rules live, and who can remove them: all WSL 2 instances share one network namespace,
 so the table is there for every instance (it narrows only uid 47000). **Any root in any WSL
@@ -778,8 +780,8 @@ At the moment it ran, a self-test with every check `ok` shows:
 - A set-uid program does not raise the agent's session (`agent_no_new_privileges`), and
   (`doctor`) the agent instance has no set-uid or set-gid file and no file capability.
 - (From `doctor`, not the self-test.) The agent's home is behind the boot script
-  (`agent_home_gated`). That a program started in the start-up gap finds no home and does not
-  outlive the boot script is shown by CI after a cold start, not by the self-test: it needs
+  (`agent_home_gated`). That a program started in the start-up gap finds no home while WSL's
+  shares are mounted and does not outlive the boot script is shown by CI after a cold start, not by the self-test: it needs
   `wsl --shutdown`, which would stop the owner's other distributions.
 - Both instances' `wsl.conf` are exactly what install wrote, a plain session runs as the
   instance's user, the files install wrote are root's with the expected modes.

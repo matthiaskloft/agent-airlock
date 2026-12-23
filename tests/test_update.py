@@ -832,3 +832,66 @@ def test_a_link_that_appears_after_the_plan_leaves_the_old_kit_whole() -> None:
     assert code == 1 and f"check {zone.CODE_DIR}" in lines[-1], lines
     assert all(kit_of(world)[path] == data for path, data in before.items())
     assert world.files[linux.LAUNCHER] != lu.REFUSING
+
+
+# --- folders root writes into, leftovers, a closed umask --------------------------------------
+
+
+@pytest.mark.parametrize("folder", lu.ROOT_FOLDERS)
+@pytest.mark.parametrize("meta", [("root", 0o775), (USER, 0o755)], ids=["mode", "owner"])
+def test_a_folder_root_writes_into_that_others_control_is_refused(
+    folder: str, meta: tuple[str, int]
+) -> None:
+    world = installed()
+    world.dirs.add(folder)
+    world.meta[folder] = meta
+    before = kit_of(world)
+    host = make(world)
+    code, lines = update(host)
+    assert code != 0 and folder in lines[-1] and "only root can write" in lines[-1], lines
+    assert host.changing_calls() == [] and kit_of(world) == before
+
+
+@pytest.mark.parametrize("folder", wu.AGENT_FOLDERS)
+def test_windows_update_refuses_a_folder_of_the_agent_instance_that_others_control(
+    folder: str,
+) -> None:
+    world, _ = windows_host()
+    agent = world.instances[AGENT_D]
+    agent.dirs.add(folder)
+    agent.meta[folder] = ("root", 0o777)
+    code, lines, host = windows_update(world)
+    assert code != 0 and f"{folder} in {AGENT_D}" in lines[-1], lines
+    assert host.changing_calls() == []
+
+
+def test_a_link_where_the_new_environment_goes_stops_the_update() -> None:
+    world = installed()
+    venv = linux.venv_path(NEW.wheel_sha256)
+    world.links[venv] = "/usr/lib/x"  # find_loose lets a link into /usr pass
+    host = make(world)
+    code, lines = update(host)
+    assert code != 0 and "not a folder of root's" in lines[-1], lines
+    assert host.changing_calls() == [] and world.links[venv] == "/usr/lib/x"
+
+
+def test_a_closed_umask_of_roots_leaves_what_the_runner_user_needs() -> None:
+    """Root's umask 0077: the staged wheel and the new environment are still readable."""
+    world = installed()
+    world.closed_umask = True
+    venv = linux.venv_path(NEW.wheel_sha256)
+    seen: dict[str, int] = {}
+    fake = LocalLinux(world).responder
+
+    def watch(argv: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+        if lu.CHECK_SCRIPT in argv and any(a.startswith(venv) for a in argv):
+            for path in (venv, f"{venv}/bin/airlock", f"{venv}/{NEW.wheel}"):
+                seen[path] = world.meta[path][1]
+        return fake(argv, stdin)
+
+    code, lines = update(FakeHost(responders=[watch]))
+    assert code == 0, lines
+    assert seen[venv] == 0o755 and seen[f"{venv}/{NEW.wheel}"] == 0o644
+    assert seen[f"{venv}/bin/airlock"] & 0o004
+    assert world.meta[f"{linux.WHEEL_DIR}/{NEW.wheel}"] == ("root", 0o644)
+    assert doctor_ok(world, NEW)

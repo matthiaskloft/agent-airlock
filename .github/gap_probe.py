@@ -22,6 +22,10 @@ The boot script mounts the home a moment before it writes the marker, so an earl
 the home, but only with every share already gone. The boot script unmounts the shares, checks
 rules and mounts, stops every process of the agent user and only then mounts the home: a program
 that saw a share mounted does not live to see the home. So the shares are read first.
+
+Not noticed by the short programs: a home mounted before the agent user's processes are
+stopped, when the shares are gone already. A program that saw no home and lives to see it may
+just as well have started after that stop. Only the long-lived program shows it.
 """
 
 from __future__ import annotations
@@ -96,8 +100,8 @@ def judge_gated(result: Result) -> list[str]:
         bad.append("no look after the marker: the boot script never finished")
     bad += [
         f"the home was seen while a share was mounted: {s.fields}"
-        for s in between(result.samples)
-        if s["s"] != "none"
+        for s in result.samples
+        if s["s"] != "none" and (s["c"], s["h"], s["c2"]) != ("0", "0", "0")
     ]
     bad += [f"after the marker, no credentials: {s.fields}" for s in late if s["c2"] != "1"]
     bad += [

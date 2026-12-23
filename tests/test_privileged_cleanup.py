@@ -33,7 +33,12 @@ def mode(path: Path) -> int:
 
 
 def strip(
-    monkeypatch: pytest.MonkeyPatch, top: Path, at: str, then: Callable[[], None]
+    monkeypatch: pytest.MonkeyPatch,
+    top: Path,
+    at: str,
+    then: Callable[[], None],
+    *,
+    reached: bool = True,
 ) -> tuple[str, BaseException | None]:
     """The script's "strip" on `top`; `then` runs once, right before its first call of os.<at>."""
     fake = types.SimpleNamespace(**vars(os))
@@ -56,7 +61,7 @@ def strip(
                 exec(agent_room.PRIVILEGED_SCRIPT, {"__name__": "__main__"})
             except SystemExit as stop:
                 raised = stop
-    assert not pending, "the moment the test is about never came"
+    assert not (reached and pending), "the moment the test is about never came"
     return out.getvalue(), raised
 
 
@@ -108,3 +113,32 @@ def test_a_file_that_is_not_the_one_listed_stops_the_scan(
     assert isinstance(raised, SystemExit) and str(raised.code).startswith("unreadable: ")
     assert "scanned" not in out
     assert mode(prog) == SET_UID  # the other file, by whichever name
+
+
+@pytest.mark.parametrize("what", ["exchanged", "removed"])
+def test_a_folder_that_changed_before_it_was_entered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """An exchanged folder stops the scan; one that only vanished is passed over."""
+    program(tmp_path / "top" / "below" / "prog")
+    program(tmp_path / "other" / "prog")
+    below = tmp_path / "top" / "below"
+    real = os.open  # os.fwalk opens each folder with it, after it has looked at it
+    pending = [True]
+
+    def hooked(path: str, *args: object, **kwargs: object) -> int:
+        if path == "below" and pending:
+            pending.pop()
+            os.rename(below, tmp_path / "aside")
+            if what == "exchanged":
+                os.rename(tmp_path / "other", below)
+        return real(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", hooked)
+    out, raised = strip(monkeypatch, tmp_path / "top", "getxattr", lambda: None, reached=False)
+    assert not pending
+    if what == "exchanged":
+        assert raised is not None and "was not entered" in str(getattr(raised, "code", ""))
+        assert "scanned" not in out
+    else:
+        assert raised is None and out == "scanned 0\n"

@@ -1376,14 +1376,18 @@ def _run_scan(
     args: list[str],
     getxattr: Callable[..., bytes],
     changes: list[str],
+    *,
+    lstat: Callable[..., os.stat_result] | None = None,
+    dirs: Sequence[str] = (),
 ) -> tuple[str, BaseException | None]:
     """PRIVILEGED_SCRIPT run in this process against one invented file of the root device. The
     script imports a made `os`, so that it runs on Windows too."""
     fake = types.SimpleNamespace(**vars(os))
     fake.O_NOFOLLOW = fake.O_NONBLOCK = fake.O_CLOEXEC = 0
     fake.stat = lambda _p: found
-    fake.lstat = fake.fstat = lambda _p, dir_fd=None: found
-    fake.fwalk = lambda _top, **_: iter([("/", [], ["prog"], 7)])
+    fake.fstat = lambda _fd: found
+    fake.lstat = lstat or (lambda _p, dir_fd=None: found)
+    fake.fwalk = lambda _top, **_: iter([("/", list(dirs), [] if dirs else ["prog"], 7)])
     fake.open = lambda _p, _flags, dir_fd=None: 99
     fake.close = lambda _fd: None
     fake.getxattr = getxattr
@@ -1424,6 +1428,28 @@ def test_an_unreadable_capability_stops_the_privileged_scan(
     assert "scanned" not in out
     out, raised = _scan(monkeypatch, getattr(errno, "ENODATA", 61))
     assert raised is None and out == "scanned 1\n"
+
+
+@pytest.mark.parametrize("there", [True, False], ids=["left out", "vanished"])
+def test_a_folder_the_walk_leaves_out_stops_the_privileged_scan(
+    monkeypatch: pytest.MonkeyPatch, there: bool
+) -> None:
+    """os.fwalk drops a folder that changed under it without an error (CPython Lib/os.py)."""
+    folder = os.stat_result((stat.S_IFDIR | 0o755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+
+    def lstat(path: str, dir_fd: int | None = None) -> os.stat_result:
+        if dir_fd is None and not there:
+            raise OSError(errno.ENOENT, "gone")
+        return folder
+
+    out, raised = _run_scan(
+        monkeypatch, folder, ["list"], lambda *_: b"", [], lstat=lstat, dirs=["below"]
+    )
+    if there:
+        assert raised is not None and "was not entered" in str(raised.code)
+        assert "scanned" not in out
+    else:
+        assert raised is None and out == "scanned 0\n"
 
 
 SUID = 0o104755

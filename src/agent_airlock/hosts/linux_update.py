@@ -23,7 +23,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -217,9 +217,44 @@ def _cat(target: Target, host: Host, path: str) -> bytes | None:
     return done.stdout
 
 
+def check_folders(target: Target, host: Host, folders: Sequence[str]) -> None:
+    """Raise unless each of these folders that exists is a folder (no link) of root's that no
+    other account may write to: root writes files into them by name."""
+    for folder in folders:
+        done = host.run(
+            list(
+                target.root(
+                    "find", folder, "-maxdepth", "0", "(", "!", "-type", "d",
+                    "-o", "!", "-user", "root", "-o", "-perm", "/022", ")", "-print",
+                )
+            )
+        )  # fmt: skip
+        if done.returncode == 1 and not _exists(target, host, folder):
+            continue  # it is made, root's, before anything is written into it
+        if done.returncode != 0 or done.stdout != b"":
+            where = f" in {target.instance}" if target.instance else ""
+            raise InstallRefusedError(
+                f"{folder}{where} is not a folder of root's that only root can write to; find"
+                " out why before anything is written there as root"
+            )
+
+
+# Every folder of the runner host that an update writes into, and the folders they lie in.
+ROOT_FOLDERS = (
+    "/etc",
+    "/etc/systemd",
+    "/etc/systemd/system",
+    linux.DELEGATE_DIR,
+    linux.PINS_DIR,
+    linux.CONFIG_DIR,
+    "/usr/local/bin",
+)
+
+
 def read_state(target: Target, host: Host, settings: linux_install.Settings) -> State:
     """The installed kit. Raises if there is none, if it cannot be trusted, or if the runner
     host's owner settings differ from those given."""
+    check_folders(target, host, ROOT_FOLDERS)
     pin = _cat(target, host, linux.KIT_PIN_PATH)
     script = _cat(target, host, linux.LAUNCHER)
     found = None if pin is None else linux.installed_kit(pin)

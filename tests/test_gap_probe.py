@@ -46,6 +46,12 @@ def test_the_home_seen_while_a_share_is_mounted_fails(seen: str) -> None:
     assert any("while a share was mounted" in b for b in bad)
 
 
+def test_a_look_that_saw_a_share_and_lived_to_see_the_credentials_fails() -> None:
+    look = "sample s=,/mnt/wsl c=0 h=0 m=0 m2=0 c2=1 s2=none end"
+    bad = gp.judge_gated(result(f"{look}\n{LATE}"))
+    assert any("while a share was mounted" in b for b in bad)
+
+
 def test_the_home_seen_by_the_lurker_before_the_marker_fails() -> None:
     bad = gp.judge_gated(result(f"{EARLY}\n{LATE}", "lurker c=1 h=1 m=0 end"))
     assert any("the lurker saw the home" in b for b in bad)

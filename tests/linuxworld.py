@@ -51,6 +51,7 @@ class LinuxWorld:
     podman: bytes | None = None  # `podman --version` output once installed
     git: bytes | None = None  # `git --version` output once installed
     mounted: bool = False
+    closed_umask: bool = False  # root's umask 0077
     loose_umask: bool = False  # root's umask lets pip make group- or world-writable files
     loose: set[str] = field(default_factory=set)  # paths not root's alone
     umask: int | None = None  # the running command's own (plan.under_umask); None: root's
@@ -109,6 +110,8 @@ class LinuxWorld:
     def mask(self) -> int:
         if self.umask is not None:
             return self.umask
+        if self.closed_umask:
+            return 0o077
         return 0 if self.loose_umask else 0o022
 
     def _installed(self, venv: str) -> None:
@@ -144,6 +147,15 @@ class LinuxWorld:
         if self.fail_on is not None and self.fail_on in cmd:
             return fail(1)
         name = cmd[0]
+        if name == "find" and cmd[2:6] == ("-maxdepth", "0", "(", "!"):
+            path = cmd[1]  # prints a folder that is not root's alone (linux_update)
+            if path in self.links:
+                return ok(f"{path}\n".encode())
+            if path not in self.dirs:
+                return fail(1)
+            owner, mode = self.meta.get(path, ("root", 0o755))
+            loose = owner != "root" or mode & 0o022
+            return ok(f"{path}\n".encode() if loose else b"")
         if name == "test":
             flag, path = cmd[1], cmd[2]
             path = self.links.get(path, path)  # test follows links

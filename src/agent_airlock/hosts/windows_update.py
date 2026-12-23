@@ -29,6 +29,7 @@ AGENT_FILES = (
     (agent_room.NFT_PATH, agent_room.NFT_RULES, "0644"),
     (agent_room.SHELL_PATH, agent_room.SHELL_SCRIPT, "0755"),
 )
+AGENT_FOLDERS = ("/etc", "/usr", "/usr/local", "/usr/local/sbin")
 # What must be intact in the agent instance: everything made from the owner's settings or the
 # image. Not the kit's files above, nor what only holds once they are (the mounts, the rules).
 AGENT_NEEDED = tuple(
@@ -97,6 +98,15 @@ def check_instances(windows_host: WindowsHost, host: Host) -> None:
         seen = run((*windows.wsl_exec(name, "root"), "cat", MARKER_PATH))
         if seen.returncode != 0 or seen.stdout != marker(name, role):
             raise InstallRefusedError(f"{name} has no marker of this kit; it is not touched")
+    # The folders of the boot script, the rule file and the shell; the runner instance's are
+    # checked with the installed kit (linux_update.read_state).
+    agent = linux.Target(
+        windows_host.agent_user,
+        windows.wsl_exec(windows_host.agent_distribution, "root"),
+        (),
+        windows_host.agent_distribution,
+    )
+    linux_update.check_folders(agent, host, AGENT_FOLDERS)
     needed = AGENT_NEEDED + windows.WINDOWS_RUNNER_CHECKS
     found = {c.name: c.status for c in windows.doctor(windows_host, run)}
     wrong = [n for n in needed if found.get(n) != windows.OK]
