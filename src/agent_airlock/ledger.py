@@ -560,19 +560,43 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
+def _open_lock(path: Path) -> int:
+    """Open the lock file, creating it if missing; only a regular file that is not a link.
+
+    Checked with `lstat` before, as `files` does, because not every system has `O_NOFOLLOW`, and
+    again on the open file. Without blocking, so that a pipe there cannot make the kit wait.
+    """
+    flags = os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        lock = path.with_name(path.name + ".lock")
+        try:
+            before = os.lstat(lock)
+        except FileNotFoundError:
+            before = None
+        if before is not None and not stat.S_ISREG(before.st_mode):
+            raise LedgerError("lock_unavailable")
+        fd = os.open(lock, flags, 0o600)
+    except (OSError, ValueError):
+        raise LedgerError("lock_unavailable") from None
+    try:
+        after = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise LedgerError("lock_unavailable") from None
+    swapped = before is not None and (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+    if not stat.S_ISREG(after.st_mode) or swapped:
+        os.close(fd)
+        raise LedgerError("lock_unavailable")
+    return fd
+
+
 @contextlib.contextmanager
 def _writer_lock(path: Path) -> Iterator[None]:
     """Hold the ledger's writer lock, on a file of its own beside it. Fails closed: without the
     lock nothing is written. The system drops it when the process ends."""
-    flags = os.O_RDWR | os.O_CREAT
-    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = _open_lock(path)
     try:
-        fd = os.open(path.with_name(path.name + ".lock"), flags, 0o600)
-    except (OSError, ValueError):
-        raise LedgerError("lock_unavailable") from None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise LedgerError("lock_unavailable")
         deadline = time.monotonic() + LOCK_SECONDS
         while not _try_lock(fd):
             if time.monotonic() >= deadline:

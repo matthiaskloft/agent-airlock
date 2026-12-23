@@ -272,6 +272,13 @@ def test_launcher_forwards_with_the_fixed_ledger_and_folder(
     ]  # fmt: skip
 
 
+@pytest.mark.parametrize("bad", ["", "Real", "a_b", "real\n", "real\nx"])
+def test_the_launcher_forwards_no_malformed_vault_label(bad: str) -> None:
+    given = [*APPROVE[:7], bad, *APPROVE[8:]]
+    command = cli.forwarded_command(cli.build_parser(launcher=True).parse_args(given))
+    assert command == cli.VAULT_TEXT
+
+
 def test_the_kit_inside_understands_what_the_launcher_sends() -> None:
     """The launcher's form and the full form of the command line agree."""
     for given in (["ledger-verify"], ["clear"], ["shape", "/x"], ["check", "/x"], APPROVE):

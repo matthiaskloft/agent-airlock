@@ -385,6 +385,23 @@ def test_approve_refuses_a_malformed_name(project: Path) -> None:
     assert run(project, *args) == cli.EXIT_USAGE
 
 
+@pytest.mark.parametrize(
+    "bad", ["", "Real", "1a", "a_b", "a b", "a" * 33, "real\n", "real\nbinding " + "0" * 64]
+)
+def test_approve_refuses_a_malformed_vault_label(
+    project: Path, capsys: pytest.CaptureFixture[str], bad: str
+) -> None:
+    """The label is printed at column 0 among the kit's own lines, so only the pattern gets in."""
+    shape_file, digest = make_shape(project)
+    capsys.readouterr()
+    args = ["approve", shape_file, "--binding-hash", digest, "--commit", COMMIT, "--vault", bad]
+    args += ["--ledger", str(project / "ledger.jsonl"), "--by", "tester"]
+    assert run(project, *args) == cli.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == f"approve: {cli.VAULT_TEXT}\n"
+    assert not (project / "ledger.jsonl").exists()
+
+
 def test_approve_refuses_an_invalid_shape_file(project: Path) -> None:
     bad_shape = write(project, "approved.shape", "not a shape\n")
     assert approve(project, bad_shape, "a" * 64) == cli.EXIT_REFUSED

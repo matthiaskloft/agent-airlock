@@ -745,7 +745,11 @@ refuses a time earlier than the last line's, and an entry that would take the fi
 One writer at a time: `append` holds an exclusive lock from before it reads the ledger until the
 line is synced, so what the rules were checked against is what the line is added to. The lock is on
 a file of its own beside the ledger, `<ledger name>.lock` (`flock`; on Windows a locked byte),
-which is created if missing, opened without following a link, and never removed. If another writer
+which is created if missing and never removed. It must be a regular file and not a link: that is
+checked before it is opened and again on the open file, which must be the one checked, and it is
+opened without blocking. On Linux the opening itself follows no link either (`O_NOFOLLOW`).
+Windows has no such flag: there a link put in place between the check and the opening, where no
+file was before, is followed (not tested). If another writer
 holds it for `LOCK_SECONDS` (10) the append is refused (`locked`); if it cannot be opened or locked
 at all, `lock_unavailable`. Nothing is written in either case. The system drops the lock when a
 process ends, also when it is killed. Readers take no lock: one that reads in the middle of a
@@ -1155,7 +1159,7 @@ used before, and the settings in force at the check are still the approved ones.
 **Precondition: the ledger path that `approve` and `check` use is fixed outside the agent's reach,
 and the agent cannot run `approve`.** It is not enough that the agent cannot write *the* ledger.
 `--ledger` is an argument, a missing file is an empty ledger, and `binding.approve` and
-`binding.record_run` can be imported. So an agent can build a two-line ledger that verifies in its
+`binding.record_run` can be imported. So an agent can build a ledger of three lines (with `binding.start_run`) that verifies in its
 own folder, and `check --ledger <that file>` passes. The project's file (`--config`) may be the
 agent's: it can only stay within the owner's settings, and it is bound. The entries carry no secret and no signature. Whoever can
 write the ledger file can append an approval that verifies, rewrite the chain from any line on, or
@@ -1367,6 +1371,9 @@ machine) the ledger is `/var/lib/airlock/ledger.jsonl`, and shapes to approve ar
 (`projects/<SHA-256>.toml`) and the settings of each approval in readable form
 (`approved/<binding hash>.json`). All these folders are the runner user's, mode `0700`; install or
 provision makes them.
+The first write to the ledger makes `ledger.jsonl.lock` beside it (section 6): empty, the runner
+user's, mode `0600`, and never removed. The place check below does not look at it; its folder is
+closed to others.
 
 **On Windows** the launcher forwards `shape`, `approve`, `check`, `ledger-verify` and `clear` and
 builds the forwarded command itself from the parsed arguments. It has no `--ledger` and no

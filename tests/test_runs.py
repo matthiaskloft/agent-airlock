@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import subprocess
 import sys
 from datetime import timedelta
@@ -385,3 +387,72 @@ def test_neither_lock_call_there_means_no_writing(
     with pytest.raises(LedgerError, match=r"^lock_unavailable$"):
         approve(path, clock)
     assert not path.exists()
+
+
+# What may stand in the lock file's place ------------------------------------------------------
+
+LOCK = "ledger.jsonl.lock"
+
+
+def fake_lstat(monkeypatch: pytest.MonkeyPatch, answer: os.stat_result | None) -> None:
+    """`lstat` of the lock file answers `answer`; None: there is none. So the path changes between
+    the check and the opening, or looks like a link where none can be made."""
+    real = os.lstat
+
+    def lstat(path: Any, *args: Any, **kw: Any) -> os.stat_result:
+        if Path(path).name != LOCK:
+            return real(path, *args, **kw)
+        if answer is None:
+            raise FileNotFoundError
+        return answer
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def refused_for_its_lock(path: Path, clock: Clock) -> None:
+    with pytest.raises(LedgerError, match=r"^lock_unavailable$"):
+        approve(path, clock)
+    assert not path.exists()
+
+
+def test_a_lock_path_that_lstat_calls_a_link_is_not_opened(
+    path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+    fake_lstat(monkeypatch, link)
+    refused_for_its_lock(path, clock)
+    assert not path.with_name(LOCK).exists()
+
+
+def test_a_lock_file_swapped_before_it_is_opened_is_refused(
+    path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = path.with_name("other")
+    other.write_bytes(b"")
+    path.with_name(LOCK).write_bytes(b"")
+    fake_lstat(monkeypatch, os.stat(other))
+    refused_for_its_lock(path, clock)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="needs links and O_NOFOLLOW")
+@pytest.mark.parametrize("seen", [True, False], ids=["there before", "put there after the check"])
+def test_a_link_as_lock_file_is_not_followed(
+    path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, seen: bool
+) -> None:
+    target = path.with_name("target")
+    path.with_name(LOCK).symlink_to(target)
+    if not seen:
+        fake_lstat(monkeypatch, None)
+    refused_for_its_lock(path, clock)
+    assert not target.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+@pytest.mark.parametrize("seen", [True, False], ids=["there before", "put there after the check"])
+def test_a_pipe_as_lock_file_is_refused_without_waiting(
+    path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, seen: bool
+) -> None:
+    os.mkfifo(path.with_name(LOCK))
+    if not seen:
+        fake_lstat(monkeypatch, None)
+    refused_for_its_lock(path, clock)
