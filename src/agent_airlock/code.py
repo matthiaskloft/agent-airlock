@@ -132,7 +132,8 @@ def _inside(path: Path, top: Path) -> bool:
 
 
 def find_git(avoid: Path | None = None) -> str:
-    """The full path of git, from the absolute folders of PATH that are not inside `avoid`.
+    """The full path of git, links followed, from the absolute folders of PATH. A git that lies
+    inside `avoid`, or is reached through it, is skipped.
 
     Never a bare name: on Windows that would also start a `git.exe` in the current folder."""
     name = "git.exe" if os.name == "nt" else "git"
@@ -143,9 +144,13 @@ def find_git(avoid: Path | None = None) -> str:
         candidate = Path(folder) / name
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             continue
-        if top is not None and _inside(candidate.resolve(), top):
+        resolved = candidate.resolve()
+        # Also a link inside `avoid` that points outside: whoever writes there can point it anew.
+        if top is not None and (
+            _inside(resolved, top) or any(above.resolve() == top for above in candidate.parents)
+        ):
             continue
-        return str(candidate)
+        return str(resolved)
     raise CodeError("git_not_found")
 
 

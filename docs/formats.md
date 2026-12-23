@@ -1559,7 +1559,8 @@ The repository and its `.git/config` are written by an agent. Nothing they name 
   --no-reuse-delta`. None of them checks out, compares, merges, signs, fetches or reads the
   index, so no filter, attribute, diff or merge driver, hook or signing program takes part.
 - `git` is looked up in the folders of `PATH` only, by its full path; relative entries and entries
-  inside the repository are skipped. Windows would otherwise also start a `git.exe` that lies in
+  inside the repository are skipped, also a link there that points outside, and the path used is
+  the one with links followed. Windows would otherwise also start a `git.exe` that lies in
   the current folder.
 - Every `GIT_*` variable of the caller is removed. Then: `GIT_CONFIG_NOSYSTEM=1`,
   `GIT_CONFIG_GLOBAL` empty, `GIT_ATTR_NOSYSTEM=1`, `GIT_NO_REPLACE_OBJECTS=1` (replace refs),

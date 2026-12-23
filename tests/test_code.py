@@ -345,10 +345,34 @@ def test_git_is_never_taken_from_the_repository_or_the_current_folder(
     monkeypatch.chdir(repo)
     real = str(Path(GIT).parent)
     monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(repo), real]))
-    assert code.find_git(avoid=repo) == str(Path(real) / name)
+    assert code.find_git(avoid=repo) == str((Path(real) / name).resolve())
     monkeypatch.setenv("PATH", str(repo))
     with pytest.raises(code.CodeError, match="git_not_found"):
         code.find_git(avoid=repo)
+
+
+@pytest.mark.parametrize("what", ["the file", "its folder"])
+def test_a_link_in_the_repository_is_not_followed_to_git(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    name = "git.exe" if os.name == "nt" else "git"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / name).write_bytes(b"#!/bin/sh\nexit 1\n")
+    (outside / name).chmod(0o755)
+    folder = repo / "bin"
+    try:
+        if what == "the file":
+            folder.mkdir()
+            (folder / name).symlink_to(outside / name)
+        else:
+            folder.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not make links")
+    monkeypatch.setenv("PATH", str(folder))
+    with pytest.raises(code.CodeError, match="git_not_found"):
+        code.find_git(avoid=repo)
+    assert code.find_git() == str((outside / name).resolve())
 
 
 def test_settings_of_the_caller_are_removed(monkeypatch: pytest.MonkeyPatch) -> None:
