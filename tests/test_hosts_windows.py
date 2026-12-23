@@ -1379,6 +1379,7 @@ def _run_scan(
     *,
     lstat: Callable[..., os.stat_result] | None = None,
     dirs: Sequence[str] = (),
+    fwalk: Callable[..., object] | None = None,
 ) -> tuple[str, BaseException | None]:
     """PRIVILEGED_SCRIPT run in this process against one invented file of the root device. The
     script imports a made `os`, so that it runs on Windows too."""
@@ -1387,7 +1388,8 @@ def _run_scan(
     fake.stat = lambda _p: found
     fake.fstat = lambda _fd: found
     fake.lstat = lstat or (lambda _p, dir_fd=None: found)
-    fake.fwalk = lambda _top, **_: iter([("/", list(dirs), [] if dirs else ["prog"], 7)])
+    one = [("/", list(dirs), [] if dirs else ["prog"], 7)]
+    fake.fwalk = fwalk or (lambda _top, **_: iter(one))
     fake.open = lambda _p, _flags, dir_fd=None: 99
     fake.close = lambda _fd: None
     fake.getxattr = getxattr
@@ -1450,6 +1452,23 @@ def test_a_folder_the_walk_leaves_out_stops_the_privileged_scan(
         assert "scanned" not in out
     else:
         assert raised is None and out == "scanned 0\n"
+
+
+def test_a_folder_entered_on_the_second_look_does_not_stop_the_privileged_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = os.stat_result((stat.S_IFDIR | 0o755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+    passes: list[int] = []
+
+    def fwalk(_top: str, **_: object) -> object:
+        passes.append(1)
+        seen = [("/", ["below"], [], 7)]
+        return iter(seen if len(passes) == 1 else [*seen, ("/below", [], [], 8)])
+
+    out, raised = _run_scan(
+        monkeypatch, folder, ["list"], lambda *_: b"", [], lstat=lambda *a, **k: folder, fwalk=fwalk
+    )
+    assert raised is None and out == "scanned 0\n" and len(passes) == 2
 
 
 SUID = 0o104755

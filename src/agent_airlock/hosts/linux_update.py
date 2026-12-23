@@ -235,7 +235,8 @@ def check_folders(target: Target, host: Host, folders: Sequence[str]) -> None:
             where = f" in {target.instance}" if target.instance else ""
             raise InstallRefusedError(
                 f"{folder}{where} is not a folder of root's that only root can write to; find"
-                " out why before anything is written there as root"
+                " out why before anything is written there as root (what to do:"
+                " docs/install-linux.md and docs/install-windows.md, updating)"
             )
 
 

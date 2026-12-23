@@ -115,30 +115,42 @@ def test_a_file_that_is_not_the_one_listed_stops_the_scan(
     assert mode(prog) == SET_UID  # the other file, by whichever name
 
 
-@pytest.mark.parametrize("what", ["exchanged", "removed"])
+@pytest.mark.parametrize("what", ["exchanged", "made anew", "removed", "exchanged each time"])
 def test_a_folder_that_changed_before_it_was_entered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
 ) -> None:
-    """An exchanged folder stops the scan; one that only vanished is passed over."""
-    program(tmp_path / "top" / "below" / "prog")
-    program(tmp_path / "other" / "prog")
-    below = tmp_path / "top" / "below"
+    """A changed folder is looked at in a second pass, and so is the one that was there; a
+    folder that changes again stops the scan."""
+    top = tmp_path / "top"
+    first = program(top / "below" / "prog")
+    other = program(tmp_path / "other" / "prog")
+    below = first.parent
     real = os.open  # os.fwalk opens each folder with it, after it has looked at it
-    pending = [True]
+    moved: list[int] = []
 
     def hooked(path: str, *args: object, **kwargs: object) -> int:
-        if path == "below" and pending:
-            pending.pop()
-            os.rename(below, tmp_path / "aside")
+        if path == "below" and (what == "exchanged each time" or not moved):
+            moved.append(1)
+            os.rename(below, top / f"aside{len(moved)}")  # listed already: a second pass finds it
             if what == "exchanged":
-                os.rename(tmp_path / "other", below)
+                os.rename(other.parent, below)
+            elif what != "removed":
+                below.mkdir()
         return real(path, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "open", hooked)
-    out, raised = strip(monkeypatch, tmp_path / "top", "getxattr", lambda: None, reached=False)
-    assert not pending
-    if what == "exchanged":
+    out, raised = strip(monkeypatch, top, "getxattr", lambda: None, reached=False)
+    assert moved
+    if what == "exchanged each time":
         assert raised is not None and "was not entered" in str(getattr(raised, "code", ""))
         assert "scanned" not in out
+        return
+    assert raised is None
+    # "removed" leaves nothing at the path: nothing is left out, and there is no second pass.
+    if what == "exchanged":
+        assert mode(below / "prog") == 0o755 and mode(top / "aside1" / "prog") == 0o755
+        assert out.endswith("scanned 2\n")
+    elif what == "made anew":
+        assert mode(top / "aside1" / "prog") == 0o755 and out.endswith("scanned 1\n")
     else:
-        assert raised is None and out == "scanned 0\n"
+        assert out == "scanned 0\n"

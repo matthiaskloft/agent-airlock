@@ -707,6 +707,22 @@ was. After a stop part-way (Ctrl-C, a closed window, a stopped WSL, a power cut)
 find every check ok, the new kit is in place and the old one is still on disk: fix what `doctor`
 names (`airlock clear` if the output area is not empty) and run `update --apply` again.
 
+**A folder is refused** (`... is not a folder of root's that only root can write to`). `update`
+writes files as root and first checks, in the runner instance, `/`, `/etc`, `/etc/systemd`,
+`/etc/systemd/system`, `user@.service.d` in it, `/etc/agent-airlock`, `/etc/airlock`, `/usr`,
+`/usr/local`, `/usr/local/bin`, `/opt`, `/opt/airlock` and `/opt/airlock/wheels`, and in the agent
+instance `/`, `/etc`, `/usr`, `/usr/local` and `/usr/local/sbin`: each must be a real folder,
+root's, that neither its group nor others may write to. Find out first why it is not, since someone
+who could write there could have changed what lies below. Then, in the instance the message names:
+
+```powershell
+wsl.exe -d <instance> -u root --exec chown root <folder>
+wsl.exe -d <instance> -u root --exec chmod go-w <folder>
+```
+
+A link in place of one of these folders is not supported: there has to be a real folder (a disk
+can be mounted at that place; not tested). Then run `update` again.
+
 **Going back** to an older kit works only to version 0.1.0 or later: check out its commit, build
 or take its wheel, put its `wheel` and `sha256` into the pins file and run the same commands with
 `--allow-older`. The older kit must be able to read the ledger; `update` checks that first and
@@ -714,9 +730,11 @@ refuses otherwise.
 
 **What is tested:** each refusal and a stop at every command of the switch, against a fake host.
 On GitHub's disposable machines CI installs the kit of an older commit, records an approval,
-updates and runs doctor and the self-test; the ledger, kept files and images stay byte for byte.
-This passed on 2026-12-23 on Windows (from a kit of 7a30ee4, the step took 2 min 39 s) and on a
-Linux runner host (from 43dc8b7, 16 s). Not tested: an owner's machine, a power cut.
+updates, checks that the ledger, kept files and images stay byte for byte, and runs doctor and the
+self-test: on a Linux runner host on every change, on Windows when a change touches the WSL side.
+GitHub's Linux image leaves `/opt` and `/usr/local/bin` writable by all; CI closes them first.
+Measured at commit b9274ad: the step took 2 min 39 s on Windows (from a kit of 7a30ee4) and 16 s
+on Linux (from 43dc8b7). Not tested: an owner's machine, a power cut.
 
 ## 7 Removal (by hand; there is no command)
 

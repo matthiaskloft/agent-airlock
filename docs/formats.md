@@ -1726,7 +1726,7 @@ the removal of the old environment and wheel depends on it.
 **Not established:** a power loss inside `apt-get` (repaired as `apt` repairs itself); a command
 of the old kit that had started but not yet taken the run lock when the launcher was replaced (the
 old environment stays while it runs, but it goes on under the old kit);
-an update of a real host is shown only on CI's disposable machines, from two older kits
+an update of a real host is tested only on CI's disposable machines, from two older kits
 (docs/install-windows.md, updating).
 
 `doctor` prints the installed version and whether the pin names the same wheel and hash

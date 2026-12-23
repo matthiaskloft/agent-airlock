@@ -331,7 +331,7 @@ strip = args[0] == "strip"
 system = args[1:2] == ["system"]
 kept = args[2:]
 root = os.stat(start).st_dev
-scanned = 0
+reported = set()
 # Only a path that vanished meanwhile is passed over; any other error stops the scan (exit 1,
 # no "scanned" line), so a file never read is never taken for one without privileges.
 def unread(error):
@@ -340,66 +340,79 @@ def unread(error):
 # Each file is opened once, then judged and changed through that descriptor only: a change
 # reaches the file that was checked and no other.
 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-walk = os.fwalk(start, onerror=unread, follow_symlinks=False)
-unvisited = set()
-for top, dirs, files, folder in walk:
-    unvisited.discard(top)
-    keep = []
-    for d in dirs:
-        try:
-            found = os.lstat(d, dir_fd=folder)
-        except OSError as error:
-            unread(error)
-            continue
-        if stat.S_ISDIR(found.st_mode) and found.st_dev == root:
-            keep.append(d)
-            unvisited.add(os.path.join(top, d))
-    dirs[:] = keep
-    for name in files:
-        path = os.path.join(top, name)
-        try:
-            seen = os.lstat(name, dir_fd=folder)
-            if not stat.S_ISREG(seen.st_mode) or seen.st_dev != root:
-                continue
-            fd = os.open(name, flags, dir_fd=folder)
-        except OSError as error:
-            unread(error)
-            continue
-        try:
-            st = os.fstat(fd)
-            same = (st.st_dev, st.st_ino) == (seen.st_dev, seen.st_ino)
-            if not same or not stat.S_ISREG(st.st_mode):
-                sys.exit("unreadable: changed while it was looked at: " + path)
-            scanned += 1
+# One pass over everything: how many files it looked at, and the folders it left out although
+# they are still there. os.fwalk leaves out, without an error, a folder that is not the one it
+# first looked at.
+def scan():
+    walk = os.fwalk(start, onerror=unread, follow_symlinks=False)
+    scanned, unvisited = 0, set()
+    for top, dirs, files, folder in walk:
+        unvisited.discard(top)
+        keep = []
+        for d in dirs:
             try:
-                value = os.getxattr(fd, "security.capability")
-                # Version 3 names the namespace's root (last 4 bytes): 0 is the system's own.
-                caps = not (system and value[3:4] == bytes([3]) and any(value[20:24]))
+                found = os.lstat(d, dir_fd=folder)
             except OSError as error:
-                # No such attribute, or a file system without extended attributes: none.
-                if error.errno not in (errno.ENODATA, errno.ENOTSUP):
-                    unread(error)
-                caps = False
-            bits = st.st_mode & (stat.S_ISUID | stat.S_ISGID)
-            if system and st.st_uid >= 1000 and st.st_gid >= 1000:
-                bits = 0
-            if bits or caps:
-                print("privileged", oct(stat.S_IMODE(st.st_mode)), path)
-                if strip and path not in kept:
-                    if caps:
-                        os.removexattr(fd, "security.capability")
-                    os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
-        finally:
-            os.close(fd)
-# os.fwalk leaves out, without an error, a folder that is not the one it first looked at: every
-# folder that is still there must have been entered.
-for path in sorted(unvisited):
-    try:
-        os.lstat(path)
-    except OSError as error:
-        unread(error)
-        continue
-    sys.exit("unreadable: a folder was not entered: " + path)
+                unread(error)
+                continue
+            if stat.S_ISDIR(found.st_mode) and found.st_dev == root:
+                keep.append(d)
+                unvisited.add(os.path.join(top, d))
+        dirs[:] = keep
+        for name in files:
+            path = os.path.join(top, name)
+            try:
+                seen = os.lstat(name, dir_fd=folder)
+                if not stat.S_ISREG(seen.st_mode) or seen.st_dev != root:
+                    continue
+                fd = os.open(name, flags, dir_fd=folder)
+            except OSError as error:
+                unread(error)
+                continue
+            try:
+                st = os.fstat(fd)
+                same = (st.st_dev, st.st_ino) == (seen.st_dev, seen.st_ino)
+                if not same or not stat.S_ISREG(st.st_mode):
+                    sys.exit("unreadable: changed while it was looked at: " + path)
+                scanned += 1
+                try:
+                    value = os.getxattr(fd, "security.capability")
+                    # Version 3 names the namespace's root (last 4 bytes): 0 is the system's own.
+                    caps = not (system and value[3:4] == bytes([3]) and any(value[20:24]))
+                except OSError as error:
+                    # No such attribute, or a file system without extended attributes: none.
+                    if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                        unread(error)
+                    caps = False
+                bits = st.st_mode & (stat.S_ISUID | stat.S_ISGID)
+                if system and st.st_uid >= 1000 and st.st_gid >= 1000:
+                    bits = 0
+                if bits or caps:
+                    if path not in reported:
+                        print("privileged", oct(stat.S_IMODE(st.st_mode)), path)
+                        reported.add(path)
+                    if strip and path not in kept:
+                        if caps:
+                            os.removexattr(fd, "security.capability")
+                        os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
+            finally:
+                os.close(fd)
+    left = []
+    for path in sorted(unvisited):
+        try:
+            os.lstat(path)
+        except OSError as error:
+            unread(error)
+            continue
+        left.append(path)
+    return scanned, left
+scanned, left = scan()
+if left:
+    # A folder made anew while the walk ran (a live instance): once more, over everything, so
+    # that what now lies there, or has moved, is looked at. Left out again: stop.
+    scanned, left = scan()
+    if left:
+        sys.exit("unreadable: a folder was not entered: " + left[0])
 print("scanned", scanned)
 """
 # Set-uid, set-gid or file-capability programs allowed in the agent instance: none. The agent

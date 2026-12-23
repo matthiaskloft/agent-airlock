@@ -369,6 +369,23 @@ its pin and add `--allow-older`. The ledger, approvals and project files stay; a
 without `code` in `[run]` needs it added, and an approval made without it or without a vault label
 cannot start a run.
 
+**A folder is refused** (`... is not a folder of root's that only root can write to`). `update`
+writes files as root and first checks `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`,
+`user@.service.d` in it, `/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`,
+`/usr/local/bin`, `/opt`, `/opt/airlock` and `/opt/airlock/wheels`: each must be a real folder,
+root's, that neither its group nor others may write to. Some systems ship one otherwise (older
+Debian: `/usr/local` as `root:staff` with mode 2775). Find out first why it is so, since someone who
+could write there could have changed what lies below; then, for the folder the message names:
+
+```sh
+sudo chown root <folder>
+sudo chmod go-w <folder>
+```
+
+A group that could install there without `sudo` no longer can. A link in place of one of these
+folders is not supported: there has to be a real folder (a disk can be mounted at that place; not
+tested). Then run `update` again. On a Windows host: [install-windows.md](install-windows.md).
+
 ## 7 Removal (by hand; there is no command)
 
 On a Windows host remove the runner instance ([install-windows.md](install-windows.md)). On a
