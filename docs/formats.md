@@ -2024,31 +2024,34 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 and until then no command in it exists.
 
 A **vault** is a disk file (VHDX) with one NTFS volume encrypted by BitLocker. It holds
-confidential data. It is open for one use at a time: attached to Windows, unlocked by the
-password its owner types, mounted read-only into the runner instance, and closed again. The data
-stay in the disk file; the kit copies none of them. A plain Linux host has no vaults.
+confidential data. It is open for one use at a time: attached to Windows **read-only**, unlocked
+by the password its owner types, mounted read-only into the runner instance, and closed again.
+The data stay in the disk file; the kit copies none of them and never writes into a vault. A
+plain Linux host has no vaults.
 
-The measurements this rests on (WSL on a disposable Windows machine, `.github/vault_probe.py`)
-are cited as "the probe". What it did not measure is marked **to measure**.
+The measurements this rests on are WSL on a disposable Windows machine
+(`.github/vault_probe.py`, "the probe"; it ran elevated only). What has not been measured is
+marked **to measure**.
 
 ### 13.1 Threat model
 
 Protected: the content of a vault, from the agent in the agent instance, from a run's container
-beyond reading `/data`, and from being left open by mistake, an error or an interruption.
+beyond reading `/data`, from other accounts of the computer as far as the volume's access list
+reaches, and from being left open by mistake, an error or an interruption.
 
 | Who | What holds |
 |---|---|
 | An agent in the agent instance | it sees no drive and no vault mount; nothing here adds a route out of that instance |
 | Code in a run's container | reads `/data`, cannot write it, has no network (section 7) |
+| Another Windows account on the computer, not an administrator | the attachment, the unlocked volume and its drive letter are the whole computer's. Only the access list on the volume's top folder keeps the account out (13.3) |
 | A thief with the switched-off computer or a copy of the disk file | BitLocker, as strong as the password |
-| The owner's own mistake, an error, Ctrl-C, a closed window, a time-out | the vault is closed, or the kit says loudly that it is not (13.7) |
-| **Any program under the owner's Windows account while the vault is open** | **nothing**. It can read the drive, and enter the runner instance as root |
+| The owner's own mistake, an error, Ctrl-C, a closed window, a time-out | the vault is closed, or the kit says that it is not (13.7) |
+| **Any program under the owner's Windows account** | **nothing**. While the vault is open it can read the drive and enter the runner instance as root. At any time it can read the disk file, and it can show a window that looks like the helper's, take the password, and open the disk file itself |
 | A program that can act as administrator, or as root in any WSL instance | nothing |
 
 The check for agent programs (13.8) catches an owner who forgot to quit one. It does not stop a
-program that means to get at the data: it can use another name, or start a moment later.
-Windows' elevation prompt is not treated as a wall: Microsoft does not call it one, and a program
-under the same account has known ways around it.
+program that means to get at the data. Windows' elevation prompt is not treated as a wall:
+Microsoft does not call it one, and a program under the same account has known ways around it.
 
 ### 13.2 The owner's settings
 
@@ -2069,21 +2072,23 @@ simulated = true                         # invented data: no check for agent pro
   line or a script.
 - `folder` is empty or plain names (section 11.3, step 5) separated by `/`.
 - Two vaults may not share an `id`, nor a `file` compared without case.
-- A file without any vault table stays valid. A project's file cannot name a vault: the key is
-  refused like every other key of the owner's.
+- A file without any vault table stays valid. A project's file cannot name a vault.
 - `airlock settings` shows each vault's values under `vault.<label>.<key>` and may add or remove a
   vault on an installed host. It refuses to change `id` or `simulated` of a label that stays
-  (`vault_identity`): another disk gets another label. This guards against a mistake only, since
-  removing and adding again is allowed.
-- A kit from before this section refuses a settings file with a vault table, also the copy in the
-  runner instance: run `airlock update` first.
+  (`vault_identity`), and it refuses any change while the disk file of a vault in force is
+  attached (`vault_attached`): a vault taken out of the settings while open would be one no
+  command knows.
+- A kit from before this section refuses a settings file with a vault table: run `airlock update`
+  first.
 
-An approval names the label and nothing else of the vault (section 9). That is unchanged here;
-see 13.11, question 3.
+An approval names the label and nothing else of the vault (section 9). **With `run`**, approvals
+and starts also bind `id` and `simulated`, so that pointing a label at another disk ends an
+approval. That changes the ledger's format and is not part of this section.
 
-### 13.3 The marker, and making a vault
+### 13.3 The marker, the access list, and making a vault
 
-At the top of the volume lies `airlock-vault.txt`, exactly these bytes, ASCII with line feeds:
+At the top of the volume lies `airlock-vault.txt`, exactly these bytes (ASCII, a line feed after
+each line):
 
 ```text
 airlock-vault 1
@@ -2093,100 +2098,134 @@ id 0123456789abcdef0123456789abcdef
 
 It is compared byte for byte, after unlocking, inside the runner instance, on the very mount the
 container will see, and again right before the container starts. A missing or different marker
-closes the vault and refuses (`marker_missing`, `marker_differs`). The marker says which vault
-this is. It is no secret and no signature.
+closes the vault and refuses (`marker_missing`, `marker_differs`). It says which vault this is.
+It is no secret and no signature.
 
-**The kit never formats, partitions, encrypts, resizes or deletes.** The owner makes the disk
-file and turns on BitLocker with Windows' own tools (`docs/install-windows.md`, section 10). An
-existing encrypted disk file is used as it is. The one thing the kit ever writes into a vault is
-the marker:
+**The kit never formats, partitions, encrypts, resizes, deletes or writes into a vault.** The
+owner makes the disk file and turns on BitLocker with Windows' own tools
+(`docs/install-windows.md`, section 10); an existing encrypted disk file is used as it is. The
+marker is made outside:
 
 ```text
-airlock vault mark <label>            a dry run: the file, the marker's bytes; nothing is touched
-airlock vault mark <label> --apply    after the typed label: opens read-write on Windows, writes, closes
+airlock vault marker <label> <folder>
 ```
 
-`mark` creates the file only if it does not exist (exclusive creation). A file with exactly those
-bytes is kept; any other is refused (`marker_differs`) and left as it is. It creates no folder and
-does not mount the vault into any instance.
+writes `airlock-vault.txt` into a folder of the owner's choice, only if no file is there
+(exclusive creation). The owner copies it to the top of the disk while filling it.
+
+**The access list.** While a vault is open, every account of the computer can reach its drive.
+So the owner restricts the top folder of the volume to their own account, Administrators and
+SYSTEM. The helper reads that list after unlocking and refuses (`volume_open_to_others`) if it
+allows any other account or group to read. Folders further down with lists of their own are not
+looked at.
 
 ### 13.4 Who does what
 
 | Part | Rights | Does |
 |---|---|---|
-| Launcher: `airlock` in the owner's ordinary window | the owner's | every check that needs no elevation, starts the other two parts, writes the marker (`mark`) |
+| Launcher: `airlock` in the owner's ordinary window | the owner's | the checks that need no elevation; starts the other two parts |
+| **Holder**: `airlock vault-hold` in the runner instance | root | holds the vault lock from the first check to the end; mounts read-only, checks, ends run containers, unmounts, checks that nothing still has the disk |
 | **Helper**: a PowerShell script in its own window | administrator | attach, ask for the password, unlock, lock, detach. Nothing else |
-| **Holder**: `airlock vault-hold` in the runner instance | root | takes the vault lock, mounts read-only, checks, removes run containers, unmounts, proves that nothing still has the disk |
 | Use: `vault try`, later `run` | the runner user | checks the mount and the marker again, runs the container |
+
+**The vault lock** is an exclusive `flock` on `/run/agent-airlock/vault.lock`, a file and folder
+of root's. **The run lock** (section 7) is found from the runner user's uid,
+`/run/user/<uid>/agent-airlock-run.lock`, never from a variable of the caller; a use whose
+`XDG_RUNTIME_DIR` is another folder is refused. Podman is rootless and the runner user's, so the
+holder looks at and ends containers as that user (`runuser`, with that runtime folder).
 
 **The helper is small and fixed.** `airlock vault setup --apply`, run by the owner from an
 administrator's window, writes two files into the folder of `pins.toml`, with the same owner and
-access list (section 1.1): `vault-helper.ps1`, the script of the kit, and `vaults.tsv`, one line
-per vault (label, simulated, runner instance, time limit, disk file) made from `owner.toml`.
-Without `--apply` it shows both. The launcher refuses to open a vault unless both files are
-trusted and hold exactly the bytes this kit and these settings give (`helper_outdated`): after a
-change of a vault or of the kit, run `setup` again. `doctor` reports the same
-(`vault_helper_current`).
+access list (section 1.1): `vault-helper.ps1` (ASCII), the script of the kit, and `vaults.tsv`
+(UTF-8), one line per vault (label, runner instance, time limit, disk file) made from
+`owner.toml`. **What it installs is what the checkout holds, and it runs as administrator from
+then on.** The dry run shows both files and the SHA-256 of the script, to compare with the
+release. `setup --apply` refuses while a listed disk file is attached (`vault_attached`). To
+open a vault, both files must be trusted and hold exactly the bytes this kit and these settings
+give (`helper_outdated`). To **close** one, any trusted helper does, also an outdated one.
 
 The launcher starts `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile
 -ExecutionPolicy Bypass -File <vault-helper.ps1>` with the Windows prompt for administrator
-rights. It passes a mode (`open`, `mark`, `close`), a label and the name of a pipe, each checked
-against a strict pattern by the helper. The helper
+rights. It passes a mode (`open`, `close`), a label and the name of a pipe, each checked against
+a strict pattern by the helper. The helper
 
-- reads which file a label means from `vaults.tsv` only, and checks that the label is there;
-- sets `PSModulePath` to Windows' own module folder first and imports the two modules it uses
-  (`Storage`, `BitLocker`) by their full path, so that no module of the user's folders is loaded;
+- reads which file a label means from `vaults.tsv` only;
+- sets `PSModulePath` to Windows' own module folder first and imports the modules it uses
+  (`Storage`, `BitLocker`) by their full path;
+- **never calls `Add-Type`**, which would compile in the account's temporary folder. Calls into
+  Windows that have no command are declared by reflection, in memory;
 - starts no program but `wsl.exe` from `System32`, and only for the emergency of 13.6;
 - reads nothing from the pipe as a command. The one thing the pipe can tell it is "close now": a
-  byte, or the end of the pipe. So the worst another program can do is close the vault.
+  byte, or the end of the pipe. The worst another program can do with it is close the vault;
+- shows mode, label and disk file in its window before it asks for anything.
 
-What this does not cover: the elevated window inherits the account's own environment variables,
-some of which can make a program load code. Under one account that is not a wall (13.1). An
-owner who elevates with a second, separate administrator account narrows this; the emergency stop
-of 13.6 then does not reach the instances of the owner's account.
+A policy of the computer can forbid such a script (execution policy set by group policy, or
+constrained language mode). Then nothing is opened (`powershell_restricted`); such computers are
+not supported.
 
-The kit that installs the helper runs from the owner's checkout, as `airlock pins` does: what is
-installed is what that checkout holds at that moment.
+The elevated window inherits the account's own environment variables, some of which can make a
+program load code. Under one account that is not a wall (13.1).
 
 **One prompt each.** Windows asks once for administrator rights. The helper's window asks once
-for the password, hidden (`Read-Host -AsSecureString`, at most three tries), and stays open,
-showing which vault is open, until the vault is closed. The password never leaves that process:
-not in an argument, a file, a log, an environment variable, the pipe or a message. Windows keeps
-ordinary programs from typing into an elevated window.
+for the password, hidden, at most three tries. It reads key by key in a loop that also looks at
+the pipe, so that a launcher that has gone ends the question; it looks once more before it
+unlocks; and it gives up after five minutes. The password never leaves that process. It is not
+in an argument, a file, a log, an environment variable, the pipe or a message.
 
-**The pipe.** The launcher creates it under a random name, for the first instance only, and takes
-a client only if it is the process it has just started. The helper connects without letting the
-server act in its name. It sends fixed status lines (`opened <letter>`, `closed`,
-`error <code>`, `not-closed <code>`), which the launcher reads against that fixed list.
+**The pipe.** The launcher creates it under a random name, for the first instance only, with a
+handle no child inherits, and takes a client only if it is the process it has just started. The
+helper connects without letting the server act in its name, and waits on the server's process as
+well as on the pipe. It sends fixed status lines (`attached`, `opened <letter> <volume>`,
+`closed`, `closed-forced`, `error <code>`, `not-closed <code>`), which the launcher reads
+against that fixed list. After its last status line it does nothing more.
+
+**Time.** Every wait of the launcher and the holder for another part has a limit; a part that
+does not answer in time is treated as dead (13.6). Time limits are counted by the wall clock, so
+that sleep does not stretch them.
 
 ### 13.5 Opening, step by step
 
 | # | Who | Step | A refusal leaves |
 |---|---|---|---|
 | 1 | launcher | owner settings and helper files trusted and current; the label exists | nothing opened |
-| 2 | launcher | vault not `simulated`: no known agent program runs (13.8) | nothing opened |
-| 3 | launcher, root in instance | runner instance ready: swap off, the parent folder shared, the run lock and the vault lock free, no run container running (a stopped one is removed under the run lock), nothing mounted at the place and no drive mounted anywhere | nothing opened |
-| 4 | launcher | the disk file exists and is not attached | nothing opened |
-| 5 | helper | not attached; attach **read-only** (`Mount-DiskImage -Access ReadOnly`) | detached |
-| 6 | helper | exactly one BitLocker volume, locked, auto-unlock off | detached |
-| 7 | helper | password; unlock; fully encrypted and protection on; give it a drive letter if Windows gave none | locked, detached |
-| 8 | launcher | the check of step 2 again (typing takes time) | closed |
-| 9 | holder | vault lock; mount `ro,nosuid,nodev,noexec`, owned by the runner user, mode 077, at `/srv/airlock-vault/disk`; the mount table shows exactly one mount there, read-only, of that letter; marker; `folder` is a real folder, reached through real folders only | unmounted, closed |
+| 2 | holder | **takes the vault lock**; runner instance ready: swap off, the parent folder shared, the run lock free, the ledger holds no open run (`run_open`), no run container running (a stopped one is removed under the run lock), nothing mounted at the place and no drive mounted in **any process's** mount table | lock given up |
+| 3 | launcher | vault not `simulated`: no known agent program runs (13.8); the disk file exists and is not attached | nothing opened |
+| 4 | helper | not attached; attach **read-only**, **without a drive letter**, **tied to the helper's handle** (below); the disk reports read-only | detached |
+| 5 | helper | the disk is found by the number of this attachment; exactly one BitLocker volume, locked, auto-unlock off | detached |
+| 6 | helper | password; unlock by volume path; fully encrypted and protection on; the access list of the top folder (13.3) | locked, detached |
+| 7 | helper | assign a drive letter; report letter and volume | locked, detached |
+| 8 | launcher | the check for agent programs again (typing takes time); the letter leads to the reported volume | closed |
+| 9 | holder | mount `ro,nosuid,nodev,noexec`, owned by the runner user, mode 077, at `/srv/airlock-vault/disk`; exactly one mount there, read-only, of that letter; marker; `folder` is a real folder, reached through real folders only | unmounted, closed |
 | 10 | use | under the run lock: mount table and marker again, then the container, with `folder` as `/data` read-only | closed |
 
-`mark` runs steps 1, 2, 4 to 8 with a read-write attachment and writes the marker in place of
-steps 9 and 10.
+The helper remembers the disk number and the volume of its own attachment and acts on those
+only; in mode `close` it acts on the disk that the listed file is attached as.
 
-Attaching and unlocking a volume **read-only** is **to measure**. If BitLocker cannot unlock it
-so, the attachment is read-write and the forced lock of 13.6 can lose unwritten changes of other
-programs; see 13.11, question 1.
+**Tied to the handle** (**to measure**). A disk attached through Windows' virtual-disk interface
+(`AttachVirtualDisk`) without the flag for a permanent lifetime is expected to be detached by
+Windows when the last handle closes, so also when the helper is killed, its window is closed or
+its user logs off. Then no handler has to run at that moment, and nothing stays open because a
+part died. If it does not work so, the attachment is an ordinary one, and **a disk whose helper
+was ended stays open until `airlock vault close` or a restart**; no handler at log-off is relied
+on.
+
+**Also to measure:** read-only attach and BitLocker unlock of it; unlock by volume path without
+a letter and a letter on a read-only disk; that an ordinary account can tell an attached disk
+file by failing to open it for itself alone (the launcher retries for some seconds, since a
+virus scanner holds files briefly).
 
 **The place in the runner instance.** Rootless Podman does not see a disk mounted after its
 first start (the probe). So on a Windows host `install` and `update` give the runner instance a
-unit that runs before the user's manager, and with it before Podman:
-`/srv/airlock-vault` (root's, 0755) is bound onto itself and made a shared mount. `doctor` checks
-it (`vault_parent_shared`). The folder, the unit file and `/home` (the parent of the runner
-user's home) join `linux.ROOT_FOLDERS`, the folders checked before root writes there.
+unit that runs before the user's manager, and with it before Podman: `/srv/airlock-vault`
+(root's, 0755) is bound onto itself and made a shared mount. `doctor` checks it
+(`vault_parent_shared`). The folder, the unit file and `/home` (the parent of the runner user's
+home) join `linux.ROOT_FOLDERS`, the folders checked before root writes there.
+
+**Elevated and ordinary callers** (**to measure**). WSL gives the commands of an elevated and of
+an ordinary Windows caller separate mount namespaces. The probe ran elevated; the launcher will
+not be. Whether a mount made by the holder reaches Podman, also when Podman first ran for an
+elevated caller, is not known. For that reason every look for a drive mount, in step 2, in the
+closing and in `doctor`, goes through **every process's** mount table, not one.
 
 **Swap.** WSL's swap is a file on the unencrypted disk. `/proc/swaps` in the runner instance must
 name none (`swap_on`). The owner sets `[wsl2] swap=0` in `.wslconfig` and restarts WSL; the kit
@@ -2194,84 +2233,84 @@ never writes that file.
 
 ### 13.6 Closing
 
-Closing runs after success, every refusal above, every error, Ctrl-C and a time-out, in this
-order.
+Closing runs after success, every refusal above, every error, Ctrl-C, a signal and a time-out,
+in this order.
 
-1. **holder**, on the launcher's word or at the end of its input: end and remove every run container and confirm it gone; unmount; check that no
-   process's mount table in the instance still names the drive, at any path (an unmount reports
-   success while a container still has the disk, the probe). Report `released` or why not. Give
-   up the vault lock only after `released`.
-2. **launcher:** tell the helper to close.
+1. **holder**, on the launcher's word or at the end of its input: end and remove every run
+   container and confirm it gone; unmount; check that no process's mount table still names the
+   drive, at any path (an unmount reports success while a container still has the disk, the
+   probe). The output area is not touched. Report `released` or why not.
+2. **launcher:** if the holder does not answer in time, stop the runner instance
+   (`wsl.exe --terminate`). Then tell the helper to close.
 3. **helper:** lock without force, a few tries over 30 seconds; if something still has a file
-   open, lock with force and say so. Detach. Check that the image reports not attached. Report
-   `closed`.
-4. **launcher:** check that the disk file can be opened for itself alone and that the drive letter
-   is gone. Only then print `vault <label> closed`.
+   open, lock with force (nothing can be lost, the disk is read-only). Close the attachment.
+   Check that the image reports not attached. Report `closed`, or `closed-forced`.
+4. **launcher:** check that the disk file can be opened for itself alone and that the letter no
+   longer leads to the volume. Only then print `vault <label> closed`, with `(forced)` if so.
 
 If any step fails, the command prints `VAULT <LABEL> IS NOT CLOSED`, which step failed, and the
-manual steps, and ends with exit code 2; the helper's window stays open with the same text. The
-manual steps: close windows and programs that use the drive; `wsl.exe --shutdown`; in an
-administrator's PowerShell `Dismount-DiskImage -ImagePath <file>`; check that
-`Get-DiskImage -ImagePath <file>` shows `Attached` as `False`; if not, restart the computer
-(an attachment is expected not to survive a restart; **to measure** as far as a machine of CI
-allows).
+manual part, and ends with exit code 2; the helper's window stays open with the same text.
+Manual: close windows and programs that use the drive; `wsl.exe --terminate <runner instance>`,
+and only if that does not help `wsl.exe --shutdown`; in an administrator's PowerShell
+`Dismount-DiskImage -ImagePath <file>`; check that `Get-DiskImage -ImagePath <file>` shows
+`Attached` as `False`; if not, **Restart** the computer. ("Shut down" with Windows' fast startup
+is not a restart.)
 
-**If a part dies**, another notices:
+**If a part dies**, another one notices it:
 
 | Dies | Who acts | What it does |
 |---|---|---|
-| launcher (killed, window closed) | holder, at the end of its input | step 1 of closing |
-| | helper, at the end of the pipe | gives the holder 30 seconds, then stops the runner instance (`wsl.exe --terminate`), locks with force, detaches |
+| launcher (killed, window closed) | holder, at the end of its input | step 1 |
+| | helper, at the end of the pipe or of the launcher's process | gives the holder 30 seconds, then stops the runner instance, locks with force, detaches |
 | holder or its `wsl.exe` | launcher | stops the runner instance, then tells the helper to close |
-| helper | launcher | tells the holder to release, reports NOT CLOSED with the manual steps |
-| helper's window closed by the user, or log-off | helper's close handler (a few seconds) | locks with force, detaches |
+| helper (killed, window closed, log-off) | Windows | detaches with the handle (**to measure**) |
+| | launcher | tells the holder to release, checks, reports |
 | nothing; the time limit passes | helper | as for a dead launcher. The limit is the owner's maximum `time_limit` plus 15 minutes |
 
 Stopping the runner instance ends whatever else runs in it. Whether the holder's input ends when
-its `wsl.exe` is killed, and whether an elevated window may stop an instance of an ordinary one,
+its `wsl.exe` is killed, and whether an elevated window can stop an instance of an ordinary one,
 are **to measure**; the helper's lock and detach need neither.
 
 ### 13.7 What can be left, and what the next command does
 
 "Refuse" means `left_open` or the named code, with the line `run airlock vault close <label>`.
 
-| Left behind | From | Next `vault try`, `mark` or `run` | Other commands |
+| Left behind | From | Next `vault try` or `run` | Other commands |
 |---|---|---|---|
-| attached, locked | helper killed before the password | refuse (step 4) | `doctor`: `vaults_closed` wrong |
-| attached, unlocked, not mounted | helper killed; computer not restarted | refuse (step 4) | the same |
-| mounted in the instance | holder and launcher killed, helper killed | refuse (step 3) | `doctor`: `runner_drives_not_mounted` wrong (no lock holder) |
-| mounted, a container running | `wsl.exe` killed (a killed `wsl.exe` does not end the container, the probe) | refuse (step 3) | `preview` removes the container and runs; it mounts no vault |
-| a mount whose disk is gone | forced lock while mounted | refuse (step 3) | `doctor` wrong |
-| a container in state `Created` | WSL stopped (the probe) | cleared under the run lock, then go on | as `preview` does today (12.3) |
+| attached (locked or unlocked) | only if the attachment is not tied to the handle: helper ended, no restart | refuse (step 3) | `doctor`: `vaults_closed` wrong |
+| mounted in the instance | holder and launcher killed | refuse (step 2) | `doctor`: `runner_drives_not_mounted` wrong (no lock holder) |
+| mounted, a container running | `wsl.exe` killed (that does not end the container, the probe) | refuse (step 2) | `preview` removes the container and runs; it mounts no vault |
+| a mount whose disk is gone | helper ended while mounted | refuse (step 2) | `doctor` wrong |
+| a container in state `Created` | WSL stopped (the probe) | removed under the run lock, then go on | as `preview` does (12.3) |
+| an open run in the ledger | a run that ended without its end entry | refuse (`run_open`); nothing is cleared | closed by a person (`closed_by_person`, section 6) |
 | nothing attached | restart, `--shutdown` | go on | |
 
-`airlock vault close <label>` clears all of them: the holder's step 1 under the run lock and the
-vault lock (it refuses while a use is running), then the helper in mode `close`, then step 4.
-Nothing is ever cleared by opening again.
-
-`update` refuses while the vault lock is held. A vault left open with no kit running stays open
-until a person or a restart ends it: there is no watcher.
+`airlock vault close <label>` clears the first four: the holder's step 1 (it refuses while
+another holder has the vault lock), then the helper in mode `close`, then step 4. Nothing is
+ever cleared by opening again. `update` refuses while the vault lock is held. There is no
+watcher: with an attachment that is not tied to a handle, a vault left open with no kit running
+stays open until a person or a restart ends it.
 
 ### 13.8 Agent programs on Windows
 
 Only for a vault with `simulated = false`, the launcher lists the processes (name and, for a
-script host such as `node.exe` or `python.exe`, the command line) and refuses
-(`agent_running`, naming the program from the fixed list, never a command line) if one is on the
-kit's list: the programs of Claude (desktop and command line), Codex, Cursor, Windsurf, Copilot's
-command line, Gemini's command line and aider. An agent that lives inside an editor's own process,
-an agent in a browser, one in another WSL distribution and one under another name are not
-found. A process list that cannot be read refuses (`processes_unreadable`).
+script host such as `node.exe` or `python.exe`, the command line) and refuses (`agent_running`,
+naming the program from the fixed list, never a command line) if one is on the kit's list: the
+programs of Claude (desktop and command line), Codex, Cursor, Windsurf, Copilot's command line,
+Gemini's command line and aider. The list is fixed. An agent that lives inside an editor's own
+process, an agent in a browser, one in another WSL distribution and one under another name are
+not found. A process list that cannot be read refuses (`processes_unreadable`).
 
-### 13.9 Doctor, self-test, and trying a vault
+### 13.9 Doctor, self-test, trying a vault, and `run`
 
 `doctor` and `selftest` keep treating every Windows drive as wrong, with one exception in the
-runner instance: exactly one drive mount, at `/srv/airlock-vault/disk`, read-only, **while the
-vault lock is held**. Then the check is `ok` with the note `vault open`. Any other drive, place,
-option, a second mount there, or no holder of the lock is `wrong`. Every way WSL serves a drive
+runner instance: drive mounts only at `/srv/airlock-vault/disk` (and a container's `/data` of
+it), read-only, all of one letter, **while the vault lock is held**, judged over every process's
+mount table. Then the check is `ok` with the note `vault open`. Every way WSL serves a drive
 (`drvfs`, `9p`, `virtiofs`) counts as a drive. In the agent instance there is no exception.
-`doctor` also reports `vaults_closed` (no file of a listed vault is attached),
-`vault_helper_current` and `vault_parent_shared`. Another distribution of the owner's that starts
-while a vault is open may mount the drive by itself; the kit does not look into it.
+`doctor` also reports `vaults_closed`, `vault_helper_current` and `vault_parent_shared`. Another
+distribution of the owner's that starts while a vault is open may mount the drive by itself; the
+kit does not look into it.
 
 ```text
 airlock vault try <label>
@@ -2282,17 +2321,16 @@ code), closes it and proves it closed. It prints only
 
 ```text
 marker: yes
-container reads: yes
+container can read: yes
 container cannot write: yes
 entries at the top of /data: <number>
 vault <label> closed
 ```
 
 The script counts entries, reads one byte of the first ordinary file it finds into nothing, and
-tries to create a file in `/data`. The kit takes only lines of that fixed form from its output and
-shows no other output and no error message of the container, which could name a file. The write is
-tried only after the mount table has shown read-only. Exit code 0 only with three times `yes` and
-closed.
+tries to create a file in `/data`, only after the mount table has shown read-only. The kit takes
+only lines of that fixed form from its output and shows no other output and no error message of
+the container, which could name a file. Exit code 0 only with three times `yes` and closed.
 
 **For the planned `run`.** On the Windows side a context manager does 13.5 and 13.6:
 
@@ -2301,59 +2339,52 @@ closed.
 def opened(owner: OwnerSettings, label: str, host: Host, ...) -> Iterator[OpenVault]: ...
 @dataclass(frozen=True)
 class OpenVault:
-    label: str
-    data: str      # the folder in the runner instance that `execute` gets as `data`
+    label: str; id: str; simulated: bool
+class VaultNotClosed(Exception): ...
 ```
 
-On the runner side `vault.verify(owner, label)` is what `before_start` calls: mount table and
-marker, or it raises and no container starts. `execute` gets the mounted folder, copies nothing
-and removes nothing in it (section 12.6). `run` and `release` are not part of this section.
+- No path goes from Windows into the instance: the use process derives the data folder from the
+  label and the runner host's own copy of the settings. `vault.verify(owner, label)` is what
+  `before_start` is to call: mount table and marker, or it raises and no container starts.
+- `execute` copies nothing and removes nothing in the folder (section 12.6).
+- `opened` clears no container while the ledger has an open run.
+- A signal and the end of its input are an interruption to the use process, which then writes the
+  run's end entry. After a power cut or a stopped instance no end entry can be promised; a person
+  closes such a run (`closed_by_person`).
+- Leaving `opened` raises `VaultNotClosed` if the vault is not closed, also when the body raised
+  (that error stays attached to it). Nothing may be released then.
+
+`run` and `release` are not part of this section.
 
 ### 13.10 Tests
 
 | Point | With fakes | For real, on GitHub's Windows machine (new small BitLocker disk, invented files) |
 |---|---|---|
-| settings, the helper's two files | every refused value; an old file without vaults; `vault_identity`; outdated or untrusted files | `setup`; an ordinary account cannot change either file |
-| marker, `mark` | dry run touches nothing; kept, refused, never overwritten | mark, mark again, a wrong marker closes and refuses |
+| settings, the helper's two files | every refused value; an old file without vaults; `vault_identity`; `vault_attached`; outdated or untrusted files | `setup`; an ordinary account cannot change either file |
+| marker, access list | exclusive creation; each refused principal | a wrong marker closes and refuses; a volume readable by Users is refused |
 | opening | each refusal of 13.5 in turn, and that closing followed | wrong password; disk already attached; swap on; auto-unlock on |
-| closing | an interruption (Ctrl-C, exception) before and after every step; a busy volume; a detach that fails gives NOT CLOSED | open and `try`; kill the launcher, the holder's `wsl.exe`, the helper, in turn; terminate the instance while open |
-| next command, `close` | each row of 13.7 | each row the kills above leave |
+| closing | an interruption before and after every step; every part silent past its limit; a busy volume; a detach that fails gives NOT CLOSED | open and `try`; kill the launcher, the holder's `wsl.exe`, the helper, in turn; terminate the instance while open |
+| next command, `close` | each row of 13.7; `close` with an outdated helper | each row the kills above leave |
 | doctor | each variant of the exception, and the counter-cases | wrong for a read-write mount, another place, no lock holder; the agent instance's mounts unchanged while open |
 | agent programs | the process list, each name, a script host | a harmless program copied under a listed name is found |
 | password | it appears in no argument, environment, pipe line or output | the script types it into the helper's console; search the output and the process list for it |
 
 The CI script types the password into the helper's real console window (`WriteConsoleInput`), so
-the helper needs no second way in for tests. Not testable there, because that account is always
-elevated: the elevation prompt, the boundary between the two windows, and the emergency stop
-across it. Not testable at all there: sleep and log-off.
+the helper needs no second way in for tests. **The rehearsal on an owner's machine**, with a
+practice disk, covers what CI cannot: the elevation prompt, the two windows' different rights,
+log-off, sleep and restart.
 
-### 13.11 Not covered, and open questions
+### 13.11 Not covered
 
-Not covered:
-
-- A program under the owner's account, or with administrator or root rights, while a vault is open
-  (13.1); also Windows' search indexer and virus scanner, which see the drive like any other.
+- A program under the owner's account, or with administrator or root rights (13.1); Windows'
+  search indexer and virus scanner, which see the drive like any other.
 - Copies of data in memory reaching a disk: Windows' page file, hibernation file and crash dumps.
   Encrypt the Windows drive itself.
 - Sleep: the vault stays open. Hibernation: the key is in the hibernation file.
+- Computers whose policy forbids the helper script (13.4).
 - What the run's export carries out of the vault: that is the gate's matter (sections 2 to 9).
 - Data still in the memory of WSL's virtual machine after closing.
 - That the password is strong, that the disk file has a backup, that it is not in a folder that a
   cloud service copies or locks.
 
-Open questions, each with the recommendation:
-
-1. **Attach read-only?** Yes, if it can be measured to work: nothing on Windows can write to the
-   vault either, and a forced lock loses nothing.
-2. **Force the lock when a program still holds the drive?** Yes, after 30 seconds, with a note. An
-   open vault is worse than a program losing its handle.
-3. **Should an approval bind the vault's `id`,** so that pointing a label at another disk ends it?
-   Yes, decided with `run`: it changes the ledger's format.
-4. **May the owner extend the list of agent programs?** Not yet; a fixed list is testable.
-5. **Stop the runner instance when the launcher dies?** Yes. It is the only sure way to end a
-   container from outside, and nothing but the kit should run there.
-6. **`folder`, or always the whole disk?** Keep `folder`: an existing disk keeps its layout and
-   the marker need not lie among the data.
-7. **`vault setup` as its own step, or part of `settings --apply`?** Its own step: the order of
-   `settings` and its interruptions (1.4) stay as they are.
-8. **Several vaults at once?** No: one place, one lock, one use.
+One vault is open at a time: one place, one lock, one use.

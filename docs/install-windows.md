@@ -879,20 +879,14 @@ can read it. Quit agents on this computer first.
 
 **Once per vault**
 
-4. A new disk: in Disk Management, *Action*, *Create VHD* (VHDX, dynamically expanding),
-   initialise it (GPT), make one NTFS volume. Turn on BitLocker for it with a password, keep the
-   recovery key somewhere else, leave **automatic unlocking off**. Copy the data in, then eject
-   the disk. An existing encrypted disk file is used as it is; check that automatic unlocking is
-   off. Keep the file out of folders that a cloud service synchronises. Try this first with a disk
-   that holds invented files only.
-5. Draw an ID:
+4. Draw an ID:
 
    ```powershell
    [guid]::NewGuid().ToString("N")
    ```
 
-6. Add the vault to your settings draft and apply it (section 1). `simulated = true` only for
-   invented data.
+5. Add the vault to your settings draft and apply it (section 1). `simulated = true` only for
+   invented data; try everything first with such a disk.
 
    ```toml
    [vault.rehearsal]
@@ -902,8 +896,26 @@ can read it. Quit agents on this computer first.
    simulated = true
    ```
 
-7. In a window **started as administrator**, look first, then install the helper. Repeat this
-   after every change of a vault and every update of the kit.
+6. Make the marker file in a folder of your choice:
+
+   ```powershell
+   uv run airlock vault marker rehearsal C:\Airlock
+   ```
+
+7. Prepare the disk with Windows' own tools. A new one: in Disk Management, *Action*,
+   *Create VHD* (VHDX, dynamically expanding), initialise it (GPT), make one NTFS volume, turn on
+   BitLocker with a password and keep the recovery key somewhere else. An existing encrypted disk
+   file is opened as you usually do. Then:
+   - leave **automatic unlocking off**;
+   - copy `airlock-vault.txt` to the top of the disk, and the data into their folder;
+   - restrict the top of the disk to your own account, Administrators and SYSTEM (*Properties*,
+     *Security*, *Advanced*: remove every other entry, and apply to what is inside). Without
+     this, other accounts of the computer can read an open vault;
+   - eject the disk. Keep the file out of folders that a cloud service synchronises.
+
+8. In a window **started as administrator**, look first, then install the helper. The dry run
+   prints the SHA-256 of the script. What is installed runs as administrator, so use a checkout
+   you trust. Repeat this after every change of a vault and every update of the kit.
 
    ```powershell
    uv run airlock vault setup
@@ -913,34 +925,26 @@ can read it. Quit agents on this computer first.
    uv run airlock vault setup --apply
    ```
 
-8. In your ordinary window, mark the disk. Windows asks for administrator rights once, and the
-   new window asks for the disk's password once.
-
-   ```powershell
-   uv run airlock vault mark rehearsal
-   ```
-
-   ```powershell
-   uv run airlock vault mark rehearsal --apply
-   ```
-
-9. Try it. It must end with `vault rehearsal closed`.
+9. In your ordinary window, try it. Windows asks for administrator rights once, and the new
+   window asks for the disk's password once. It must end with `vault rehearsal closed`. Type the
+   password only into a window that your own `airlock` command has just opened.
 
    ```powershell
    uv run airlock vault try rehearsal
    ```
 
-**If a command says a vault is open or not closed**, do not close its helper window by force
-first; run:
+**If a command says a vault is open or not closed**, run:
 
 ```powershell
 uv run airlock vault close rehearsal
 ```
 
-If that fails too: close every window that shows the drive, run `wsl.exe --shutdown`, then in an
-administrator's PowerShell `Dismount-DiskImage -ImagePath <the disk file>`, and check that
-`Get-DiskImage -ImagePath <the disk file>` shows `Attached` as `False`. Otherwise restart the
-computer.
+If that fails too: close every window that shows the drive, run
+`wsl.exe --terminate airlock-runner-offline` (only if that does not help,
+`wsl.exe --shutdown`), then in an administrator's PowerShell
+`Dismount-DiskImage -ImagePath <the disk file>`, and check that
+`Get-DiskImage -ImagePath <the disk file>` shows `Attached` as `False`. Otherwise **Restart**
+the computer. "Shut down" is not a restart where Windows' fast startup is on.
 
 ## What was tested and what was not
 
