@@ -228,6 +228,9 @@ def main(project: str, old_checkout: str, *install: str) -> int:
     before = m.recorded()
     if not any("ledger.jsonl" in x for x in before) or not any(".shape" in x for x in before):
         fail("the older kit recorded no approval or kept no shape")
+    data = f"d 700 {m.user} {m.user} {zone.DATA_DIR} "  # newer than the older kit
+    if data in before:
+        fail("the older install made the data folder already")
 
     m.set_pin(new_wheel)
     update = ["update", "--wheel", str(new_wheel)]
@@ -242,6 +245,8 @@ def main(project: str, old_checkout: str, *install: str) -> int:
         if m.airlock(BRANCH, *update, "--apply", typed=versions + "\n")[0] != 0:
             fail("update did not succeed")
     m.kept(before)
+    if data not in m.recorded():
+        fail("the update did not make the data folder")
     if new_wheel.name not in m.root("cat", linux.KIT_PIN_PATH):
         fail("the new kit is not recorded")
     left = m.root("find", linux.KIT_DIR, "-mindepth", "1", "-maxdepth", "1").split()
@@ -254,6 +259,8 @@ def main(project: str, old_checkout: str, *install: str) -> int:
     # On Windows the runner instance keeps WSL's shares and doctor says so (exit 1).
     if ", as pinned" not in out or (not WINDOWS and code != 0):
         fail("doctor does not find the new kit")
+    if not re.search(r"(?m)^ok +(runner_)?install_files_owned$", out):  # the data folder, too
+        fail("doctor does not find the kit's files and folders as they should be")
     image = m.config.image_digests[0]
     if WINDOWS:
         code = m.airlock(BRANCH, "selftest", "--image", image)[0]

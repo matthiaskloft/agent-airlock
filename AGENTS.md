@@ -63,6 +63,7 @@ consumer accepts it.
   minutes, Windows minutes count double) runs on a pull request only when it changes the WSL side
   on Windows: `hosts/windows*.py`, `hosts/agent_room.py`, `hosts/plan.py`, `hosts/command.py`,
   `hosts/settings.py`, `selftest.py`, `cli.py`, `pins.py`, `owner.py`, `config.py`, `zone.py`,
+  `.github/preview_ci.py`,
   that workflow or the scripts it runs (the `paths` list there; keep the two lists equal). It also runs on merge into `main` and weekly.
 - Counting CI before a merge: a job that did not run is not a pass. A missing or skipped
   `wsl-trial` run counts only if `git diff --name-only <base>...<head>` touches none of those

@@ -701,12 +701,13 @@ def test_a_launcher_and_an_environment_that_do_not_fit_are_repaired() -> None:
     assert kit_of(world) == want and doctor_ok(world, NEW)
 
 
-def test_missing_folders_of_the_runner_user_are_made_by_that_user() -> None:
+@pytest.mark.parametrize("folder", [zone.CODE_DIR, zone.DATA_DIR])  # newer than some kits
+def test_missing_folders_of_the_runner_user_are_made_by_that_user(folder: str) -> None:
     world = installed()
-    world.dirs.discard(zone.CODE_DIR)
+    world.dirs.discard(folder)
     host = make(world)
     assert update(host)[0] == 0
-    assert zone.CODE_DIR in world.dirs and world.meta[zone.CODE_DIR] == (USER, 0o700)
+    assert folder in world.dirs and world.meta[folder] == (USER, 0o700)
     for argv, _ in host.calls:  # the folders inside the ledger folder are made by their owner
         if argv[2:4] != ("-H", "-u"):
             changing = {"install", "mkdir", "chown", "chmod"} & set(argv)

@@ -13,6 +13,8 @@ from test_cli import CONFIG, PREVIEW, approve, make_shape
 
 from agent_airlock import cli, zone
 
+pytestmark = pytest.mark.usefixtures("approvals_without_preview")
+
 posix = pytest.mark.skipif(sys.platform == "win32", reason="needs owners and modes")
 ME = 1001
 
@@ -109,20 +111,21 @@ def test_the_real_file_system(tmp_path: Path) -> None:
 
 
 @posix
-def test_the_code_folders_place_on_a_real_file_system(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("name", ["code", "data"])
+def test_the_code_and_data_folders_place_on_a_real_file_system(
+    name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     uid = os.geteuid() if sys.platform != "win32" else 0
     monkeypatch.setattr(zone, "_uid", lambda: uid)
     top, base = tmp_path / "top", tmp_path / "top" / "airlock"
-    folder, lock = base / "code", base / "code" / ".lock"
+    folder, lock = base / name, base / name / ".lock"
     top.mkdir(mode=0o755)
     base.mkdir(mode=0o700)
     folder.mkdir(mode=0o700)
 
     def code() -> str:
         try:
-            zone.check_code_dir(base=str(base), top=str(top), root=uid)
+            getattr(zone, f"check_{name}_dir")(base=str(base), top=str(top), root=uid)
         except zone.ZoneError as err:
             return str(err)
         return "ok"

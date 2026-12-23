@@ -1004,6 +1004,7 @@ def test_an_installed_pair_without_git_gets_it_with_the_same_wheel_and_no_image(
     runner = world.instances[RUNNER_D]
     runner.git, runner.absent = None, {"git"}
     runner.dirs.remove(zone.CODE_DIR)
+    runner.dirs.remove(zone.DATA_DIR)
     before = len(host.changing_calls())
     code, lines, _ = run_install(host, apply=True, image_file=None)
     assert code == 0, lines
@@ -1011,7 +1012,7 @@ def test_an_installed_pair_without_git_gets_it_with_the_same_wheel_and_no_image(
     assert again and all(argv[:8] == RUNNER_ROOT for argv in again)
     assert any("apt-get" in argv and "git" in argv for argv in again)
     assert not any("upgrade" in argv for argv in again)
-    assert runner.git is not None and zone.CODE_DIR in runner.dirs
+    assert runner.git is not None and {zone.CODE_DIR, zone.DATA_DIR} <= set(runner.dirs)
 
 
 def test_an_installed_pair_whose_image_brought_git_runs_no_apt() -> None:
@@ -1020,9 +1021,10 @@ def test_an_installed_pair_whose_image_brought_git_runs_no_apt() -> None:
     assert run_install(host, apply=True)[0] == 0
     runner = world.instances[RUNNER_D]
     runner.dirs.remove(zone.CODE_DIR)
+    runner.dirs.remove(zone.DATA_DIR)
     before = len(host.changing_calls())
     code, lines, _ = run_install(host, apply=True, image_file=None)
     assert code == 0, lines
     again = host.changing_calls()[before:]
     assert not any("apt-get" in argv for argv in again), again
-    assert zone.CODE_DIR in runner.dirs
+    assert {zone.CODE_DIR, zone.DATA_DIR} <= set(runner.dirs)

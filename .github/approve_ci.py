@@ -3,6 +3,8 @@
 Shows, with the owner's own commands on Windows (`airlock ...`, which forwards into the runner
 instance) and invented data:
 
+0. `preview` of an invented mini project (preview_ci.py): a failure leaves nothing, leftover
+   containers do not block, and `approve` takes the recorded commit and shape only;
 1. `shape` keeps a shape under its hash, `approve` asks and records it in the fixed ledger only
    after a typed `yes`, and `check` accepts the export once a run is recorded there; a start with
    another vault label and a second start on the used approval are refused and write nothing;
@@ -31,18 +33,21 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
+import preview_ci
+
 from agent_airlock import cli, owner, selftest, zone
 from agent_airlock.config import Config, load_config
 from agent_airlock.hosts import linux
 from agent_airlock.hosts.windows import wsl_exec
 
-COMMIT = "0123456789abcdef0123456789abcdef01234567"
 ORDINARY = "ordinary"
 EXPORT = "/tmp/airlock-ci-export.tsv"
 CHOSEN = "/tmp/airlock-ci-chosen"
 KIT_PYTHON = "/opt/airlock/venv/bin/python"
 VAULT = "rehearsal"
 OTHER_VAULT = "other"
+# The ledger's lines after the previews and the first run: two previews, approval, start, run.
+FIRST_RUN = "5 entries; head "
 # There is no `run` command yet: the run is recorded with the kit's own library, as the self-test
 # does. Arguments: ledger, export, commit, image, approval, the project's file as kept there, the
 # vault label. A refused start prints its code and nothing else.
@@ -125,29 +130,47 @@ class Machine:
             fail("the ledger changed")
 
 
-def workflow(m: Machine) -> None:
+def previews(m: Machine, project: preview_ci.Project) -> tuple[str, str]:
+    """The preview checks, through the launcher. The good commit's shape and binding hash."""
+    print("== 0. preview: run, record, clean up, and what approve accepts")
+
+    def approve(shape: str, bound: str, commit: str) -> list[str]:
+        return [
+            "approve", shape, "--binding-hash", bound, "--commit", commit, "--vault", VAULT,
+            "--by", "ci",
+        ]  # fmt: skip
+
+    image = m.config.image_digests[0]
+    shown = preview_ci.check(
+        project, lambda args, typed: m.kit(*args, typed=typed),
+        lambda argv: m.inside(m.user, *argv), approve, image,
+    )  # fmt: skip
+    shape, bound = shown.split()
+    m.approve_args = approve(shape, bound, project.good)
+    return shape, bound
+
+
+def workflow(m: Machine, project: preview_ci.Project) -> None:
+    shape_hash, bound_hash = previews(m, project)
     print("== 1. shape, approve with a typed yes, a recorded run, check")
     good = selftest.good_export(m.config.export)
     if m.inside(m.user, "tee", EXPORT, typed=good)[0] != 0:
         fail("the export could not be written")
-    if m.ledger() is not None:
-        fail("there is a ledger before the first approval")
+    before = m.ledger()
     code, out = m.kit("shape", EXPORT)
     shape = re.search(r"^shape ([0-9a-f]{64})$", out, re.MULTILINE)
     bound = re.search(r"^binding ([0-9a-f]{64})$", out, re.MULTILINE)
     if code != 0 or shape is None or bound is None:
         fail("shape showed no hashes")
-    m.approve_args = [
-        "approve", shape[1], "--binding-hash", bound[1], "--commit", COMMIT, "--vault", VAULT,
-        "--by", "ci",
-    ]  # fmt: skip
+    if (shape[1], bound[1]) != (shape_hash, bound_hash):
+        fail("shape and preview show different hashes for the same export")
     for typed in ("no\n", "", "y\n"):
         code, out = m.kit(*m.approve_args, typed=typed)
-        if code != 1 or "not approved: nothing was written" not in out or m.ledger() is not None:
+        if code != 1 or "not approved: nothing was written" not in out or m.ledger() != before:
             fail(f"approve went through without a yes ({typed!r})")
     code, out = m.kit(*m.approve_args, typed="yes\n")
     number = re.search(r"approval ([0-9]+)$", out, re.MULTILINE)
-    if code != 0 or number is None or m.ledger() is None:
+    if code != 0 or number is None or m.ledger() == before:
         fail("the typed yes recorded no approval in the fixed ledger")
     code, out = m.kit("check", EXPORT)
     if code != 1 or "refused: binding: " not in out:
@@ -155,7 +178,7 @@ def workflow(m: Machine) -> None:
 
     def start_run(vault: str) -> tuple[int, str]:
         return m.inside(
-            m.user, KIT_PYTHON, "-I", "-c", RECORD_RUN, zone.LEDGER_PATH, EXPORT, COMMIT,
+            m.user, KIT_PYTHON, "-I", "-c", RECORD_RUN, zone.LEDGER_PATH, EXPORT, project.good,
             m.config.image_digests[0], number[1], m.project(), vault,
         )  # fmt: skip
 
@@ -175,8 +198,8 @@ def workflow(m: Machine) -> None:
     if code != 0 or f"matches approval {number[1]} " not in out or f"vault {VAULT})" not in out:
         fail("check did not accept the approved export")
     code, out = m.kit("ledger-verify")
-    if code != 0 or "3 entries; head " not in out:
-        fail("the fixed ledger does not hold the approval, the start and the run")
+    if code != 0 or FIRST_RUN not in out:
+        fail("the fixed ledger does not hold the previews, the approval, the start and the run")
     m.root(
         "/usr/bin/stat", "-c", "%U %G %a %n", zone.LEDGER_DIR, zone.SHAPES_DIR,
         zone.LEDGER_PATH, zone.shape_path(shape[1]), zone.PROJECTS_DIR, m.project(),
@@ -238,7 +261,7 @@ def ordinary(m: Machine) -> None:
     m.root("chmod", "0600", ledger)
     print("== put back: the same ledger is accepted again")
     code, out = m.kit("ledger-verify")
-    if code != 0 or "3 entries; head " not in out:
+    if code != 0 or FIRST_RUN not in out:
         fail("the ledger is not accepted after it was put back")
 
 
@@ -314,7 +337,7 @@ def settings(m: Machine, draft: Path) -> None:
         fail("shape showed no binding hash")
     again = [*m.approve_args[:2], "--binding-hash", bound[1], *m.approve_args[4:]]
     code, out = m.kit(*again, typed="no\n")
-    if code != 1 or "changes since approval 1 " not in out or "  + pids 63\n" not in out:
+    if code != 1 or "changes since approval 3 " not in out or "  + pids 63\n" not in out:
         fail("approve did not mark the change")
     project.write_bytes(good)
 
@@ -381,7 +404,7 @@ def settings(m: Machine, draft: Path) -> None:
     if m.write_as_ordinary(place) or doctor(m, "runner_owner_settings_are_installed") != "ok":
         fail("the two copies are not as they were")
     code, out = m.kit("ledger-verify")
-    if code != 0 or "7 entries; head " not in out:
+    if code != 0 or "9 entries; head " not in out:
         fail("the ledger does not hold both changes")
 
 
@@ -419,8 +442,11 @@ def main(argv: list[str]) -> int:
     now = owner.state().settings
     if now is None:
         fail("there are no owner settings")
-    m = Machine(argv[0], load_config(Path(argv[0]), now))
-    workflow(m)
+    # The mini project of the previews; its file takes the place of the given one here.
+    export = selftest.good_export(load_config(Path(argv[0]), now).export)
+    project = preview_ci.make_project(Path(argv[0]).with_name("preview-project"), export)
+    m = Machine(str(project.config), load_config(project.config, now))
+    workflow(m, project)
     chosen_paths(m)
     ordinary(m)
     settings(m, Path(argv[1]))

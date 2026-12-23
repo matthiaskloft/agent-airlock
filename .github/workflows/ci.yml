@@ -186,7 +186,7 @@ jobs:
             /etc/systemd/system/user@.service.d /etc/systemd/system/user@.service.d/agent-airlock-delegate.conf \
             /opt/airlock /opt/airlock/wheels /etc/airlock /etc/airlock/kit.sha256 \
             /usr/local/bin/airlock /var/lib/airlock /var/lib/airlock/shapes \
-            /var/lib/airlock/projects /var/lib/airlock/approved /var/lib/airlock/code \
+            /var/lib/airlock/projects /var/lib/airlock/approved /var/lib/airlock/code /var/lib/airlock/data \
             /etc/agent-airlock /etc/agent-airlock/pins.toml /etc/agent-airlock/owner.toml
           echo "root's umask: $(sudo -n sh -c umask)"
       - name: Doctor checks owner and mode (a loose drop-in must be found)
@@ -209,6 +209,16 @@ jobs:
           uv run airlock --config "$RUNNER_TEMP/airlock.toml" doctor | grep -E "^ok +pins_owner_only$"
       - name: The owner changes the settings of the installed host; no other account can
         run: bash .github/owner_files_ci.sh after
+      - name: Preview of an invented project as the runner user, and what approve accepts
+        run: |
+          set -u
+          uid=$(id -u "$RUNNER_USER")
+          sudo -n install -m 0644 .github/preview_ci.py /tmp/preview_ci.py
+          image=$(uv run python .github/runner_ci.py image-id id)
+          cd /tmp  # the checkout is not readable by the runner user
+          sudo -n -H -u "$RUNNER_USER" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+            HOME="$(getent passwd "$RUNNER_USER" | cut -d: -f6)" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
+            python3 -I /tmp/preview_ci.py /tmp/airlock-preview "$image"
       - name: An installed older kit is updated; ledger, shapes and images stay; then the self-test
         # 43dc8b7 is from before the ledger recorded a run's start and end. Last in the job: it
         # removes the kit the steps above checked (.github/update_ci.py).

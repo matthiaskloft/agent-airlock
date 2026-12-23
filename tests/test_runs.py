@@ -36,6 +36,8 @@ from agent_airlock import binding, ledger
 from agent_airlock.binding import BindingError
 from agent_airlock.ledger import LedgerError
 
+pytestmark = pytest.mark.usefixtures("approvals_without_preview")
+
 
 @pytest.fixture
 def path(tmp_path: Path) -> Path:

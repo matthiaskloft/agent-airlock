@@ -14,8 +14,8 @@ Layout (docs/install-linux.md):
 - the output area OUTPUT_AREA: a tmpfs mounted by a systemd unit, with `size=` and `nr_inodes=`
   no larger than the owner's output_size and output_entries, owned by the runner user, mode
   0700. A tmpfs reports both caps exactly; it is emptied when the host stops.
-- the ledger folder LEDGER_DIR and in it zone.KEPT_DIRS and zone.CODE_DIR, owned by the runner
-  user, mode 0700.
+- the ledger folder LEDGER_DIR and in it zone.KEPT_DIRS, zone.CODE_DIR and zone.DATA_DIR, owned by
+  the runner user, mode 0700.
 - cgroup v2 controllers cpu, memory and pids delegated to the runner user's systemd manager,
   which lingers (it runs without a login, as a command started by wsl.exe has none).
 """
@@ -61,7 +61,7 @@ DELEGATE_DIR = "/etc/systemd/system/user@.service.d"
 DELEGATE_PATH = DELEGATE_DIR + "/agent-airlock-delegate.conf"
 LEDGER_DIR = zone.LEDGER_DIR
 SHAPES_DIR = zone.SHAPES_DIR  # shapes kept for approve, inside the ledger folder
-USER_DIRS = (LEDGER_DIR, *zone.KEPT_DIRS, zone.CODE_DIR)  # the runner user's, 0700
+USER_DIRS = (LEDGER_DIR, *zone.KEPT_DIRS, zone.CODE_DIR, zone.DATA_DIR)  # the runner user's, 0700
 LINGER_DIR = "/var/lib/systemd/linger"
 
 # Debian-family packages. podman must be at least MIN_PODMAN (Ubuntu 24.04 has 4.9), git at

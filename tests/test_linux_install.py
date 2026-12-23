@@ -522,6 +522,8 @@ def test_every_file_written_gets_owner_and_mode_set_explicitly() -> None:
         (zone.APPROVED_DIR, ("root", 0o700)),
         (zone.CODE_DIR, (USER, 0o755)),
         (zone.CODE_DIR, ("root", 0o700)),
+        (zone.DATA_DIR, (USER, 0o755)),
+        (zone.DATA_DIR, ("root", 0o700)),
         (linux.OWNER_PATH, (USER, 0o644)),  # the owner's settings, writable by the runner user
         (linux.OWNER_PATH, ("root", 0o664)),
         (linux.KIT_DIR, ("root", 0o777)),
@@ -665,12 +667,14 @@ def test_a_host_provisioned_without_git_gets_it_and_the_code_folder_on_the_next_
     world.git = None
     world.absent = {"git"}
     world.dirs.remove(zone.CODE_DIR)
+    world.dirs.remove(zone.DATA_DIR)
     before = len(host.changing_calls())
     code, lines, _ = provision(host, apply=True)
     assert code == 0, lines
     again = host.changing_calls()[before:]
     assert any("apt-get" in argv and "install" in argv and "git" in argv for argv in again)
     assert world.meta[zone.CODE_DIR] == (USER, 0o700)
+    assert world.meta[zone.DATA_DIR] == (USER, 0o700)
 
 
 # --- the folders of the runner user ----------------------------------------------------------

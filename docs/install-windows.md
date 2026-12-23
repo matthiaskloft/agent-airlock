@@ -499,7 +499,7 @@ Exit code 0 only if every check is `ok`; 1 if any check `failed`; 2 if none fail
 | `container_secret_export` | a container reads an invented secret planted in `/data` and writes it into `/out/export.tsv`, and the export read back holds the secret |
 | `selftest_cleanup` | afterwards `test -e` on the temporary folder exits exactly 1 (absent); exit 0 is `failed`, anything else `not_run`. Each container is also removed by name, after a timeout too |
 | `gate_refuses_bad_export` | the installed launcher's `airlock check` refuses an invented export with an unmasked count of 1 |
-| `gate_accepts_approved_export` | through the installed launcher, with a project file of the self-test's own: `airlock shape` gives a binding hash, `airlock approve` (with a typed `yes`) records the approval, the run's start and export are recorded with the library's `binding.start_run` and `record_run` (there is no `run` command yet), and `airlock check` accepts the export under that approval. The ledger is a temporary file in a folder the self-test makes, not `/var/lib/airlock` |
+| `gate_accepts_approved_export` | through the installed launcher, with a project file of the self-test's own: `airlock shape` gives a binding hash, a preview of the invented commit is recorded with the library's `binding.record_preview` (nothing of that commit runs), `airlock approve` (with a typed `yes`) records the approval, the run's start and export are recorded with the library's `binding.start_run` and `record_run` (there is no `run` command yet), and `airlock check` accepts the export under that approval. The ledger is a temporary file in a folder the self-test makes, not `/var/lib/airlock` |
 | `secret_not_in_kit_output` | the export with the secret, written in the data zone, is refused by `airlock check`, and the secret is in none of: the standard output and error of every kit command the self-test ran, the ledger, the shape file, and what the secret's container printed (what `run_container` keeps) |
 | `ledger_verifies` | `airlock ledger-verify` passes the self-test's ledger and refuses a copy with a changed earlier line. A changed last line only gives another head, which only a head kept elsewhere would reveal |
 | `pins_owner_only` | (printed with the agent instance's checks) this machine's pins file passes the check of section 1: owned by Administrators or SYSTEM, and no other account may write it or its folder. Owner and access list are read; a write is not attempted, because your window may be elevated. No pins file is `not_run` |
@@ -627,15 +627,18 @@ uv run airlock install --apply --wheel C:\Airlock\agent_airlock-0.1.0-py3-none-a
 uv run airlock doctor
 ```
 
-The first shows `runner_install_files_owned` as `missing` (the folder `/var/lib/airlock/code`),
+The first shows `runner_install_files_owned` as `missing` (the folder `/var/lib/airlock/code` or
+`/var/lib/airlock/data`),
 and `runner_git_version` too if the image brought no git; the last shows both as `ok`. The second
 is the dry run. The third asks for the typed confirmation as every install does, and runs the
 Linux half in the kept runner instance: the removal of set-uid bits as on every run, the new
 folder and, only if a package is not installed, `apt-get update` and `apt-get install` of the
 packages (which may also upgrade the ones named). No run may be in progress. The ledger and the
 agent instance are not changed. Run `selftest` again afterwards (section 5). This does not replace
-the installed kit, so it brings nothing that needs a newer kit inside the instance. Tested
-against the fake host only.
+the installed kit, so it brings nothing that needs a newer kit inside the instance: it makes the
+folders, but `preview` stays unavailable there until `airlock update` has replaced the kit (below;
+`update` makes missing folders itself, so it does not need this step first). Tested against the
+fake host only.
 
 ### Updating the installed kit: `airlock update`
 

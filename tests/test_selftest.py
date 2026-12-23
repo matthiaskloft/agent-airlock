@@ -80,6 +80,23 @@ Respond = Callable[[tuple[str, ...], bytes | None], CommandResult | None]
 # --- outcomes and exit code ------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def lock_held(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """The run lock needs a runner host; here only whether it is held is noted."""
+    held: list[bool] = []
+
+    @contextlib.contextmanager
+    def lock() -> Iterator[None]:
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.pop()
+
+    monkeypatch.setattr(st.runner, "run_lock", lock)
+    return held
+
+
 def test_exit_code() -> None:
     assert st.exit_code([st.ok("a", "")]) == 0
     assert st.exit_code([st.ok("a", ""), st.not_run("b", "")]) == 2
@@ -125,7 +142,8 @@ def test_planted_export_without_the_secret_is_not_run(tmp_path: Path) -> None:
 def test_a_check_that_accepts_everything_fails(tmp_path: Path) -> None:
     def lenient(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
         if argv[0] == linux.LAUNCHER and argv[3] == "check":
-            return ok(b"matches approval 1 (shape x); all rules passed\n")
+            # 2: the preview the self-test records comes before the approval.
+            return ok(b"matches approval 2 (shape x); all rules passed\n")
         return None
 
     statuses, _ = flow(tmp_path, None, (), lenient)
@@ -1215,9 +1233,12 @@ def code_results(
 ) -> st.Result:
     """code_check with a `podman run` that answers from the folder it would mount."""
     mounted: list[Path] = []
+    data_parent = parent.with_name("data")
+    data_parent.mkdir(mode=0o700, exist_ok=True)
 
     def argv(_config: Config, paths: st.RunPaths, _digest: str, _name: str) -> list[str]:
         mounted.append(Path(paths.code))  # not the runner's own: it takes no Windows path
+        assert (Path(paths.data) / st.DATA_FILE).read_bytes() == st.DATA_BYTES
         return ["podman", "run"]
 
     def respond(command: tuple[str, ...], _: bytes | None) -> CommandResult | None:
@@ -1225,12 +1246,15 @@ def code_results(
 
     monkeypatch.setattr(st, "podman_argv", argv)
     monkeypatch.setattr(st.zone, "check_code_dir", lambda: None)
-    return st.code_check(CONFIG, FakeHost(responders=[respond]), DIGEST, parent=str(parent))
+    monkeypatch.setattr(st.zone, "check_data_dir", lambda: None)
+    host = FakeHost(responders=[respond])
+    return st.code_check(CONFIG, host, DIGEST, str(parent), str(data_parent))
 
 
 def as_the_container(folder: Path) -> CommandResult:
     names = "".join(f"{p.name}\n" for p in sorted(folder.iterdir()))
-    return ok((folder / "run" / "step.txt").read_bytes() + names.encode("ascii"))
+    step = (folder / "run" / "step.txt").read_bytes()
+    return ok(step + names.encode("ascii") + st.DATA_BYTES)
 
 
 @pytest.fixture
@@ -1271,11 +1295,14 @@ def test_a_missing_code_folder_parent_fails(
     assert result.status == "failed" and "bad_parent" in result.reason
 
 
-def test_a_refused_code_folder_place_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("name", ["check_code_dir", "check_data_dir"])
+def test_a_refused_folder_place_fails(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse() -> None:
         raise st.zone.ZoneError("own_folder_open_to_others")
 
-    monkeypatch.setattr(st.zone, "check_code_dir", refuse)
+    monkeypatch.setattr(st.zone, "check_code_dir", lambda: None)
+    monkeypatch.setattr(st.zone, "check_data_dir", lambda: None)
+    monkeypatch.setattr(st.zone, name, refuse)
     result = st.code_check(CONFIG, FakeHost(), DIGEST)
     assert result.status == "failed" and "own_folder_open_to_others" in result.reason
 
@@ -1302,3 +1329,56 @@ def test_podman_without_git_runs_no_code_check() -> None:
     found = {r.name: r for r in run_runner(world)}
     assert found[st.CODE_NAME].status == "not_run" and "git" in found[st.CODE_NAME].reason
     assert found["container_no_network"].status == "ok"
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_the_code_check_runs_its_container_under_the_run_lock(
+    busy: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    code_parent: Path,
+    lock_held: list[bool],
+) -> None:
+    seen: list[bool] = []
+
+    def container(folder: Path) -> CommandResult:
+        seen.append(bool(lock_held))
+        return as_the_container(folder)
+
+    if busy:
+
+        def refuse() -> None:
+            raise st.runner.RunnerError("other_run_present")
+
+        monkeypatch.setattr(st.runner, "run_lock", refuse)
+    result = code_results(monkeypatch, code_parent, container)
+    if busy:
+        assert result.status == "not_run" and "other_run_present" in result.reason
+        assert seen == []
+    else:
+        assert result.status == "ok" and seen == [True]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_the_container_checks_run_under_the_run_lock(
+    busy: bool, monkeypatch: pytest.MonkeyPatch, lock_held: list[bool]
+) -> None:
+    seen: list[bool] = []
+
+    class Watching(Runner):
+        def __call__(self, cmd: tuple[str, ...], stdin: bytes | None) -> CommandResult | None:
+            if cmd[: len(PREFIX) + 2] == (*PREFIX, "podman", "run"):
+                seen.append(bool(lock_held))
+            return super().__call__(cmd, stdin)
+
+    if busy:
+
+        def refuse() -> None:
+            raise st.runner.RunnerError("other_run_present")
+
+        monkeypatch.setattr(st.runner, "run_lock", refuse)
+    results, _ = containers(Watching())
+    if busy:
+        assert seen == []
+        assert [results[n] for n in st.CONTAINER_NAMES] == ["not_run"] * 3
+    else:
+        assert seen == [True] * 3

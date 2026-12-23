@@ -29,7 +29,7 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
@@ -680,20 +680,26 @@ def clear_stuck(out: Path, entries: int, *, podman: Sequence[str] = ("podman",))
     and the folder is emptied only after that, as `clear_output` requires. Nothing in the folder
     was checked, so nothing of value is lost: such output may never be read."""
     with run_lock():
-        code, data = _call(
-            [*podman, "ps", "--all", "--format", "{{.Names}}", "--filter", "name=^airlock-run-"],
-            INFO_LIMIT,
-        )
-        if code != 0:
-            raise RunnerError("podman_unavailable")
-        names = data.decode("ascii", "replace").split()
-        if any(_RUN_NAME.fullmatch(n) is None for n in names):
-            raise RunnerError("cleanup_failed")
-        for name in names:
-            remove_container(podman, name)
-        restore_output_root(out, OUTPUT_MODE)
-        clear_output(out, entries)
-        return len(names)
+        return clear_leftovers(out, entries, podman=podman)
+
+
+def clear_leftovers(out: Path, entries: int, *, podman: Sequence[str] = ("podman",)) -> int:
+    """`clear_stuck` for a caller that holds the run lock. A container left in any state
+    (`Created`, running, stopped), as after a WSL stop, is removed."""
+    code, data = _call(
+        [*podman, "ps", "--all", "--format", "{{.Names}}", "--filter", "name=^airlock-run-"],
+        INFO_LIMIT,
+    )
+    if code != 0:
+        raise RunnerError("podman_unavailable")
+    names = data.decode("ascii", "replace").split()
+    if any(_RUN_NAME.fullmatch(n) is None for n in names):
+        raise RunnerError("cleanup_failed")
+    for name in names:
+        remove_container(podman, name)
+    restore_output_root(out, OUTPUT_MODE)
+    clear_output(out, entries)
+    return len(names)
 
 
 def _discard(out: Path, mode: int, entries: int) -> None:
@@ -718,20 +724,36 @@ def run_container(
     and for an empty output folder until the output is checked or emptied: two runs can never
     pass those checks together, or share an output folder.
     """
-    name = "airlock-run-" + secrets.token_hex(8)
-    argv = podman_argv(config, paths, image_digest, name)
+    # Bad arguments are refused before the lock is taken.
+    podman_argv(config, paths, image_digest, _RUN_PREFIX + "0" * 16)
     with run_lock():
-        return _locked_run(config, argv, podman, name, Path(paths.out))
+        return locked_run(config, paths, image_digest, podman=podman)
 
 
-def _locked_run(
-    config: Config, argv: list[str], podman: Sequence[str], name: str, out: Path
+_RUN_PREFIX = "airlock-run-"
+
+
+def locked_run(
+    config: Config,
+    paths: RunPaths,
+    image_digest: str,
+    *,
+    podman: Sequence[str] = ("podman",),
+    before_start: Callable[[], None] | None = None,
 ) -> RunResult:
+    """`run_container` for a caller that holds the run lock (`run_lock`) itself and keeps it for
+    what it does with the output. `before_start` is called after every check, right before the
+    container starts; if it raises, none starts."""
+    name = _RUN_PREFIX + secrets.token_hex(8)
+    argv = podman_argv(config, paths, image_digest, name)
+    out = Path(paths.out)
     run = config.run
     output_bytes = size_bytes(run.output_size)
     check_podman(podman, run)
     check_no_run(podman)
     mode = check_output_area(out, output_bytes, run.output_entries)
+    if before_start is not None:
+        before_start()
     try:
         result = supervise(
             [*podman, *argv[1:]], podman, name, run.time_limit, size_bytes(run.log_size)
