@@ -9,7 +9,7 @@ from decision_bench import held_out
 from decision_bench.baseline import RULES
 from decision_bench.exact_checks import CHECKS
 from decision_bench.per_question import ALARM_SHARE, NOT_SCORED
-from decision_bench.questions import KIT_WORDING, YES_IDS
+from decision_bench.questions import KIT_WORDING, MIXED_WORDING, YES_IDS
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, can_be_seen
 from decision_bench.score import FREE_SCORES, SCREEN_MIN_PAIRS, score
 
@@ -388,6 +388,20 @@ def render_bench(run: Mapping[str, Any]) -> str:
             "The run goes on with `--resume` and this file's `.json`.",
             "",
         ]
+    if calculated := facts.get("calculated"):
+        lines += [
+            "**Calculated, not run:** no model was asked. The answers are those of the runs "
+            f"`{calculated['runs']['table']}` (every question) and "
+            f"`{calculated['runs']['lines']}` (the small difference question, with computed "
+            "lines). A real run may differ; the times are those of the two runs added.",
+            "",
+        ]
+    if facts.get("wording") == MIXED_WORDING:
+        lines += [
+            "Each ask of this wording is two requests, one without and one with computed lines; "
+            "the times below are both together.",
+            "",
+        ]
     if _unverified(facts):
         why = (facts.get("sheet_verification") or {}).get("why")
         lines += [
@@ -635,6 +649,7 @@ def compare(
                 "model": facts["sheet"]["name"],
                 "label": facts["label"],
                 "wording": facts.get("wording", KIT_WORDING),
+                "calculated": bool(facts.get("calculated")),
                 "calibrated_on": held[k].facts if held else None,
                 "kind": facts["sheet"]["kind"],
                 "test_only": facts["sheet"]["test_only"],
@@ -696,6 +711,8 @@ def render_compare(cmp: Mapping[str, Any]) -> str:
         name = row["model"] + (f" ({row['label']})" if row["label"] else "")
         if row["wording"] != KIT_WORDING:
             name += f", {row['wording']} wording"
+        if row.get("calculated"):
+            name += ", calculated, not run"
         if row.get("unverified"):
             name += ", unverified"
         if row["test_only"]:

@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from decision_bench import bench_report, exact_checks, gguf, held_out, report, variants
+from decision_bench import bench_report, exact_checks, gguf, held_out, mix, report, variants
 from decision_bench import pack as packs
 from decision_bench.baseline import evaluate as baseline_of
 from decision_bench.bench import ResumeError, run_bench
@@ -554,6 +554,26 @@ def _load_results(paths: Sequence[Path]) -> list[dict[str, Any]] | None:
     return runs
 
 
+def cmd_bench_mix(args: argparse.Namespace) -> int:
+    try:
+        first = json.loads(args.first.read_text(encoding="utf-8"))
+        second = json.loads(args.second.read_text(encoding="utf-8"))
+        model = str(first["facts"]["sheet"]["name"])
+        stem = run_stem(f"bench-{model}", "mix-calculated")
+        data = mix.combine(first, second, stem)
+    except mix.MixError as err:
+        _say(f"REFUSED: {err}")
+        return 1
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as err:
+        _say(f"REFUSED: the files cannot be read as benchmark results ({type(err).__name__})")
+        return 1
+    md, js = report.write(args.out / "bench", stem, bench_report.render_bench(data), data)
+    _say("Calculated from two finished runs; no model was run.")
+    _say(f"Report: {md}")
+    _say(f"Data:   {js}")
+    return 0
+
+
 def cmd_bench_compare(args: argparse.Namespace) -> int:
     runs = _load_results(args.runs)
     calibration = _load_results(args.calibrate_on)
@@ -748,6 +768,15 @@ def parser() -> argparse.ArgumentParser:
     )
     b.add_argument("--tcp", action="store_true", help="listen on 127.0.0.1, not a socket")
     b.set_defaults(func=cmd_bench)
+
+    bm = sub.add_parser(
+        "bench-mix",
+        help="put the reworded-mixed result together from two finished runs, without a model",
+    )
+    bm.add_argument("first", type=Path, help="the JSON file of the reworded run")
+    bm.add_argument("second", type=Path, help="the JSON file of the reworded-facts run")
+    bm.add_argument("--out", type=Path, default=Path("reports"))
+    bm.set_defaults(func=cmd_bench_mix)
 
     bc = sub.add_parser("bench-compare", help="one table across benchmark results")
     bc.add_argument("runs", type=Path, nargs="+", help="the JSON files of benchmark runs")

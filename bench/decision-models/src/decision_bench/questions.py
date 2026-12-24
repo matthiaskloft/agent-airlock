@@ -13,7 +13,8 @@ answer is not `pass` or any yes-question reaches `look_at`; otherwise `pass`.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import Any, Literal, TypeVar
 
 from decision_bench.interface import Question
 
@@ -24,12 +25,15 @@ QUESTIONS_VERSION = "design-6.2-as-of-2026-12-21, plain-twin wording 2"
 # default; the others are trials and never what the kit does.
 KIT_WORDING = "kit"
 FACTS_WORDING = "reworded-facts"
+MIXED_WORDING = "reworded-mixed"
 WORDINGS: dict[str, str] = {
     KIT_WORDING: QUESTIONS_VERSION,
     "reworded": "reworded 1 (small group in two parts, identifier)",
     FACTS_WORDING: "reworded 1 with computed lines (small group in three parts, identifier)",
+    MIXED_WORDING: "reworded 1 mixed (computed lines for the small difference question only)",
 }
 Grade = Literal["pass", "look", "hold"]
+Answered = TypeVar("Answered")
 GRADES: tuple[Grade, ...] = ("pass", "look", "hold")
 LOOK_AT = 0.3
 HOLD_AT = 0.8
@@ -125,9 +129,52 @@ GRADE_DESCRIPTIONS = (
 )
 
 
+@dataclass(frozen=True)
+class Sent:
+    """One request a wording sends about a table: the questions of `wording`, with the computed
+    lines below the table if `facts`."""
+
+    name: str
+    wording: str
+    facts: bool
+
+
+# The mixed wording sends two requests, each exactly as the trial wording it names sends it (a
+# native model reads all questions of a request at once, so asking a question alone could change
+# its answer). Each question's answer is taken from the first request unless named in TAKEN_FROM.
+MIXED_REQUESTS = (Sent("table", "reworded", False), Sent("lines", FACTS_WORDING, True))
+TAKEN_FROM: dict[str, dict[str, str]] = {MIXED_WORDING: {NEEDS_FACTS: "lines"}}
+
+
+def requests_of(wording: str) -> tuple[Sent, ...]:
+    if wording not in WORDINGS:
+        raise ValueError(f"no wording named {wording}")
+    if wording == MIXED_WORDING:
+        return MIXED_REQUESTS
+    return (Sent("table", wording, wording == FACTS_WORDING),)
+
+
+def take_answers(
+    wording: str, by_request: Mapping[str, Mapping[str, Answered]]
+) -> tuple[dict[str, Answered], dict[str, str]]:
+    """The answers that count, from the answers of each request of the wording, and the name
+    of the request each one came from."""
+    first = requests_of(wording)[0].name
+    taken = TAKEN_FROM.get(wording, {})
+    answers: dict[str, Answered] = {}
+    source: dict[str, str] = {}
+    for sent in requests_of(wording):
+        for qid, answer in by_request[sent.name].items():
+            if taken.get(qid, first) == sent.name:
+                answers[qid], source[qid] = answer, sent.name
+    return answers, source
+
+
 def _yes_wordings(wording: str) -> list[tuple[str, str]]:
     if wording not in WORDINGS:
         raise ValueError(f"no wording named {wording}")
+    if wording == MIXED_WORDING:
+        raise ValueError(f"{wording} is asked as several requests: see requests_of")
     kit = [(qid, text) for qid, text, _code in YES_QUESTIONS]
     if wording == KIT_WORDING:
         return kit
