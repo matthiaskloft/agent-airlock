@@ -1,20 +1,20 @@
 """A measurement by hand for the vault on Windows, run by the owner on their own computer.
 
 The probes on GitHub's machine could not measure an ordinary window of an account under User
-Account Control. This does, with a practice disk of invented files and a WSL instance of its own,
-both made here and removed here. It touches no other disk, instance or setting and lists no
-folder. The kit is not used and need not be installed.
+Account Control. This does, with a ready-made practice disk of invented files (made and checked
+by the vault-hand workflow) and a WSL instance of its own, made here and removed here. It only
+ever attaches its own copy of that disk, read-only. It formats and encrypts nothing. The kit is
+not used and need not be installed.
 
-Start it from an ordinary window, never from an administrator's:
+Start it from an ordinary PowerShell window, never from an administrator's:
 
     uv run --no-project python .github/vault_hand.py                      (shows the plan only)
-    uv run --no-project python .github/vault_hand.py --apply --image FILE
+    uv run --no-project python .github/vault_hand.py --apply --image UBUNTU --disk PRACTICE
     uv run --no-project python .github/vault_hand.py --clean              (after a broken run)
 
-It prints questions for you, and results as `name = yes`, `no` or `not measured`.
-
-Not shown by it: the kit's own helper, holder and password prompt, the real runner instance and
-its settings, the kit's full container command, log-off, sleep and restart.
+Not shown by it: the kit's own helper, holder and password prompt; that an ordinary caller reads
+a volume which BitLocker unlocked in the administrator's window (inferred); the real runner
+instance and its settings; the kit's full container command; log-off, sleep and restart.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import ctypes
 import hashlib
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -40,17 +41,21 @@ IMAGE_URL = (
     "ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz"
 )
 IMAGE_SHA256 = "8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea"
+# The practice disk: the workflow run that made it, and its SHA-256 from that run's log.
+DISK_RUN = ""
+DISK_SHA256 = ""
 CONTAINER_IMAGE = "localhost/airlock-hand"
 PACKAGES = "podman uidmap dbus-user-session"  # what the kit installs, as far as a container needs
 PARENT = "/srv/airlock-vault"
 MOUNT = PARENT + "/disk"
 UNIT = "airlock-vault.service"
-INVENTED = "invented data of the airlock hand test"  # vault_hand.ps1 writes the same line
+INVENTED = "invented data of the airlock hand test"  # vault_hand_disk.ps1 writes the same line
 HELPER = Path(__file__).with_name("vault_hand.ps1")
+ROOT = Path(__file__).resolve().parent.parent
 # Written first into the new folder. Cleaning touches nothing in a folder without it.
 MARKER = "made-by-vault-hand"
-# Every file this run or the elevated window makes in the folder. Cleaning removes these names.
-MADE = ("vault.vhdx", "request", "stop")
+# Every file this run makes in the folder. Cleaning removes these names.
+MADE = ("practice.vhdx", "stop")
 WSL_CONF = (
     "[boot]\nsystemd=true\n\n[automount]\nenabled=false\n\n"
     "[interop]\nenabled=false\nappendWindowsPath=false\n"
@@ -61,6 +66,38 @@ TABLES = (
     'while IFS= read -r line; do echo "$n|$line"; done 2>/dev/null <$p/mountinfo; '
     "done | sort -u"
 )
+# What runs in the administrator's window: the instance needs a moment to boot.
+ELEVATED = "sleep 15; XDG_RUNTIME_DIR=/run/user/$(id -u) podman ps"
+LETTERS = ("V", "W", "X", "Y", "T", "R")
+STEPS = (
+    "pipe", "other_account", "modules", "declare", "attach", "disk_number",
+    "disk_not_read_only", "volume", "label_or_size", "letter", "wait",
+)  # fmt: skip
+# All the administrator's window may say. Anything else ends the test.
+SAYABLE = {
+    "attached": ("1",),
+    "read_only": ("True", "False"),
+    "letter": LETTERS,
+    "ready": ("1",),
+    "done": ("1",),
+    "error": STEPS,
+}
+CLOSED = "closing the administrator's window by its X detaches the disk"
+MOUNTED = (
+    "ordinary window: mount works",
+    "ordinary window: read-only in every mount table that shows it",
+    "ordinary window: container reads the disk",
+    "ordinary window: container cannot write",
+    "ordinary window: every mount namespace shows the disk",
+    "ordinary window: the command's mount namespace differs from that of process 1",
+)
+UNMOUNTED = (
+    "ordinary window: unmount works",
+    "ordinary window: no mount table names the disk afterwards",
+)
+LEFT_BEHIND = "ordinary window: the mount left behind can be unmounted"
+PODMAN_ELEVATED = "Podman ran in an administrator's window"
+ANSWERS = "ordinary window: a command answers after an administrator's window started WSL"
 
 
 class StopError(Exception):
@@ -72,9 +109,14 @@ def say(name: str, good: bool | None) -> None:
     print(f"{name} = {word}", flush=True)
 
 
-def ask(text: str) -> str:
+def ask(step: str, text: str) -> str:
+    """`step` names the question for the rehearsal; a person reads the text."""
     print(f"\n>> {text}", flush=True)
-    return input(">> then press Enter (or type skip): ").strip().lower()
+    return input(">> then press Enter (or type what is asked): ").strip().lower()
+
+
+def is_elevated() -> bool:
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
 
 
 def decode(data: bytes) -> str:
@@ -84,13 +126,14 @@ def decode(data: bytes) -> str:
     return data.decode("utf-8", "replace").strip()
 
 
-def read_log(text: str) -> dict[str, str]:
-    """The helper's `key=value` lines; an unfinished last line is left out."""
+def read_pipe(data: bytes) -> dict[str, str]:
+    """The window's `key=value` lines. An unfinished last line is left out."""
     found: dict[str, str] = {}
-    for line in text.split("\n")[:-1]:
-        key, separator, value = line.partition("=")
-        if separator:
-            found[key] = value
+    for line in data.split(b"\n")[:-1]:
+        key, _, value = line.decode("utf-8", "replace").partition("=")
+        if value not in SAYABLE.get(key, ()):
+            raise StopError("pipe_said_something_else")
+        found[key] = value
     return found
 
 
@@ -116,13 +159,19 @@ def holding(table: str, device: str) -> set[str]:
     return found
 
 
+def namespaces(table: str) -> set[str]:
+    return {line.partition("|")[0] for line in table.splitlines() if "|" in line}
+
+
 def read_only(found: Sequence[tuple[str, str, str]]) -> bool:
     return len(found) > 0 and all("ro" in options.split(",") for _, _, options in found)
 
 
 def container_argv(uid: str) -> list[str]:
     """The flags of runner.podman_argv that decide whether /data is readable and writable."""
-    script = 'cat /data/invented.txt; if touch /data/wrote 2>/dev/null; then echo "WROTE"; fi'
+    script = (
+        "echo RAN; cat /data/invented.txt; if touch /data/wrote 2>/dev/null; then echo WROTE; fi"
+    )
     return [
         *as_user(uid), "podman", "run", "--rm", "--network=none", "--read-only", "--cap-drop=ALL",
         "--security-opt=no-new-privileges", "--userns=keep-id:uid=65534,gid=65534",
@@ -184,8 +233,29 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def check_file(path: Path, expected: str, code: str) -> None:
+    if not path.is_file() or sha256(path) != expected:
+        raise StopError(code)
+
+
+def checkout_facts(runner: Runner) -> list[str]:
+    """What the owner compares before the administrator prompt. Refuses a changed checkout."""
+    git = ["git", "-C", str(ROOT)]
+    code, changes = runner([*git, "status", "--porcelain"])
+    if code != 0:
+        raise StopError("git_does_not_answer")
+    if changes:
+        raise StopError("checkout_has_changes")
+    commit = need(runner([*git, "rev-parse", "HEAD"]), "git_does_not_answer")
+    return [
+        f"commit = {commit}",
+        f"SHA-256 of vault_hand.py = {sha256(Path(__file__))}",
+        f"SHA-256 of vault_hand.ps1 = {sha256(HELPER)}",
+    ]
+
+
 def instance_exists(runner: Runner) -> bool:
-    if runner(["wsl.exe", "--status"])[0] != 0:
+    if runner(["wsl.exe", "--version"])[0] != 0:
         raise StopError("wsl_missing_install_it_yourself")
     code, said = runner(["wsl.exe", "--list", "--quiet"])
     if code is None:
@@ -218,75 +288,82 @@ def wait_for(look: Callable[[], object], seconds: float) -> bool:
             return True
         if time.monotonic() > end:
             return False
-        time.sleep(1)
+        time.sleep(0.5)
+
+
+def system_folder() -> Path:
+    """Asked of Windows, not of the environment."""
+    buffer = ctypes.create_unicode_buffer(260)
+    if not ctypes.WinDLL("kernel32").GetSystemDirectoryW(buffer, 260):
+        raise StopError("no_system_folder")
+    return Path(buffer.value)
 
 
 class Pipe:
-    """What an elevated window says, as `key=value` lines. It only reads."""
+    """Where the administrator's window speaks. This end only reads."""
 
     def __init__(self) -> None:
         self.name = "airlock-hand-" + secrets.token_hex(16)
         self.data = bytearray()
+        self.connected = threading.Event()
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.CreateNamedPipeW.restype = ctypes.c_void_p
         # Inbound, the first of this name, no client from another computer.
-        handle = kernel.CreateNamedPipeW(
+        self.handle = kernel.CreateNamedPipeW(
             rf"\\.\pipe\{self.name}", 0x00080001, 0x8, 1, 0, 4096, 0, None
         )
-        if handle is None or handle == ctypes.c_void_p(-1).value:
+        if self.handle is None or self.handle == ctypes.c_void_p(-1).value:
             raise StopError("no_pipe")
-        self.reader = threading.Thread(target=self.read, args=(kernel, handle), daemon=True)
+        self.reader = threading.Thread(target=self.read, args=(kernel,), daemon=True)
         self.reader.start()
 
-    def read(self, kernel: ctypes.WinDLL, handle: int) -> None:
-        pointer = ctypes.c_void_p(handle)
-        kernel.ConnectNamedPipe(pointer, None)  # also fine if the client is there already
+    def read(self, kernel: ctypes.WinDLL) -> None:
+        pointer = ctypes.c_void_p(self.handle)
+        # False with 535 means the client was there already.
+        if kernel.ConnectNamedPipe(pointer, None) or ctypes.get_last_error() == 535:
+            self.connected.set()
         buffer = ctypes.create_string_buffer(4096)
         count = ctypes.c_uint32()
         while kernel.ReadFile(pointer, buffer, 4096, ctypes.byref(count), None) and count.value:
+            self.connected.set()
             self.data += buffer.raw[: count.value]
         kernel.CloseHandle(pointer)
 
     def facts(self) -> dict[str, str]:
-        return read_log(bytes(self.data).decode("utf-8", "replace"))
+        return read_pipe(bytes(self.data))
 
 
 class Window:
-    """The elevated window: one start of vault_hand.ps1. It is given a mode, never a path."""
+    """The administrator's window: one start of vault_hand.ps1. It is given no path."""
 
-    def __init__(self, folder: Path, mode: str) -> None:
-        self.folder = folder
+    def __init__(self) -> None:
         self.pipe = Pipe()
-        sid = need(run(["whoami.exe", "/user", "/fo", "csv", "/nh"]), "no_account_id")
+        system = system_folder()
+        sid = need(run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"]), "no_account_id")
         argv = [
-            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HELPER), "-Mode", mode,
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HELPER),
             "-Sid", sid.rsplit(",", 1)[-1].strip('"'), "-Launcher", str(os.getpid()),
             "-Pipe", self.pipe.name,
         ]  # fmt: skip
-        shell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         started = ctypes.windll.shell32.ShellExecuteW(
             None, "runas", str(shell), subprocess.list2cmdline(argv), None, 1
         )
         if started <= 32:
             raise StopError("administrator_prompt_refused")
+        if not wait_for(self.pipe.connected.is_set, 60):
+            raise StopError(
+                "window_did_not_connect_look_at_the_administrator_window_it_shows_why_and_stays"
+            )
 
-    def facts(self) -> dict[str, str]:
-        return self.pipe.facts()
-
-    def wait(self, key: str, seconds: float = 420) -> str:
-        wait_for(lambda: {key, "error"} & set(self.facts()), seconds)
-        found = self.facts()
+    def wait(self, key: str, seconds: float = 120) -> str:
+        wait_for(lambda: {key, "error"} & set(self.pipe.facts()), seconds)
+        found = self.pipe.facts()
+        if "error" in found:
+            raise StopError("administrator_window_stopped_at_" + found["error"])
         if key not in found:
-            raise StopError("elevated_window_" + found.get("error", "silent"))
+            raise StopError("administrator_window_is_silent")
         return found[key]
-
-    def request(self, name: str) -> None:
-        (self.folder / name).write_text(name, encoding="ascii")
-
-
-def check_image(image: Path) -> None:
-    if not image.is_file() or sha256(image) != IMAGE_SHA256:
-        raise StopError("image_missing_or_not_the_pinned_one")
 
 
 def make_instance(folder: Path, image: Path) -> str:
@@ -303,8 +380,10 @@ def make_instance(folder: Path, image: Path) -> str:
     uid = need(run(inside(USER, "id", "-u")), "setup_failed")
     apt = f"apt-get update && apt-get install -y --no-install-recommends {PACKAGES}"
     ask(
-        "The test instance needs Podman, which is a download from Ubuntu. In a second ordinary "
-        f'window run\n\n   wsl.exe -d {DISTRO} -u root -- sh -c "{apt}"\n\nand wait for it'
+        "podman",
+        "The test instance needs Podman, which is a download from Ubuntu. Open a second ordinary "
+        f'PowerShell window and run\n\n   wsl.exe -d {DISTRO} -u root -- sh -c "{apt}"\n\n'
+        "and wait until it has finished",
     )
     need(run([*as_user(uid), "podman", "--version"]), "podman_not_installed")
     need(run(inside("root", "loginctl", "enable-linger", USER)), "linger_failed")
@@ -320,7 +399,7 @@ def make_instance(folder: Path, image: Path) -> str:
 
 
 def boot(uid: str) -> None:
-    """Start the instance afresh, so that Podman has not run in it."""
+    """Start the instance afresh."""
     run(["wsl.exe", "--terminate", DISTRO])
     time.sleep(3)
     active = inside("root", "systemctl", "is-active", UNIT)
@@ -329,96 +408,135 @@ def boot(uid: str) -> None:
         raise StopError("instance_did_not_start")
 
 
-def round_of(name: str, uid: str, letter: str, keep: bool = False) -> str | None:
-    """Mount as the holder would, look at the tables, read in a container, unmount and prove it."""
+def look() -> str | None:
+    """Every mount table, or None if the look itself failed."""
+    code, table = run(inside("root", "sh", "-c", TABLES))
+    return table if code == 0 and table else None
+
+
+def mount_command(uid: str, letter: str) -> list[str]:
     options = f"ro,nosuid,nodev,noexec,uid={uid},gid={uid},umask=077"
-    mount = inside("root", "mount", "-t", "drvfs", "-o", options, letter + ":", MOUNT)
-    code = run(mount)[0]
-    found = mounted_at(run(inside("root", "sh", "-c", TABLES))[1], MOUNT)
-    worked = code == 0 and len(found) > 0
-    say(f"{name}: ordinary caller's mount works", worked)
-    if not worked:
-        return None
-    say(f"{name}: read-only in every mount table that shows it", read_only(found))
-    code, said = run(container_argv(uid), timeout=300)
-    say(f"{name}: container reads the disk", code == 0 and INVENTED in said)
-    say(f"{name}: container cannot write", code == 0 and "WROTE" not in said)
-    table = run(inside("root", "sh", "-c", TABLES))[1]
-    device = found[0][1]
-    seen = holding(table, device)
-    namespace = ("readlink", "/proc/self/ns/mnt")
-    for label, argv in (
-        ("the mounting command", inside("root", *namespace)),
-        ("the instance's first process", inside("root", "readlink", "/proc/1/ns/mnt")),
-        ("Podman", [*as_user(uid), "podman", "unshare", *namespace]),
-    ):
-        code, space = run(argv)
-        say(f"{name}: shown in the table of {label}", space in seen if code == 0 else None)
-    if not keep:
-        unmount(name, device)
+    return inside("root", "mount", "-t", "drvfs", "-o", options, letter + ":", MOUNT)
+
+
+def mount_round(uid: str, letter: str) -> str | None:
+    """Mount as the holder would and judge it. Returns the device number while mounted."""
+    answers: dict[str, bool | None] = dict.fromkeys(MOUNTED)
+    works, only_read, reads, writes_not, everywhere, differs = MOUNTED
+    device = None
+    before = look()
+    if before is not None and not mounted_at(before, MOUNT):
+        code = run(mount_command(uid, letter))[0]
+        table = look()
+        if code is not None and table is not None:
+            found = mounted_at(table, MOUNT)
+            answers[works] = code == 0 and len(found) > 0
+            if answers[works]:
+                device = found[0][1]
+                answers[only_read] = read_only(found)
+                code, said = run(container_argv(uid), timeout=300)
+                if code == 0 and "RAN" in said:
+                    answers[reads] = INVENTED in said
+                    answers[writes_not] = "WROTE" not in said if answers[reads] else None
+                table = look()
+                if table is not None:
+                    answers[everywhere] = namespaces(table) <= holding(table, device)
+                mine = run(inside("root", "readlink", "/proc/self/ns/mnt"))
+                first = run(inside("root", "readlink", "/proc/1/ns/mnt"))
+                if mine[0] == 0 and first[0] == 0:
+                    answers[differs] = mine[1] != first[1]
+    for name, good in answers.items():
+        say(name, good)
     return device
 
 
-def unmount(name: str, device: str) -> None:
+def unmount(device: str) -> tuple[bool | None, bool | None]:
+    """(umount worked, no table names the disk afterwards)."""
     code = run(inside("root", "umount", MOUNT))[0]
-    look, table = run(inside("root", "sh", "-c", TABLES))
-    proof = not holding(table, device) if look == 0 else None
-    say(f"{name}: unmount works", code == 0)
-    say(f"{name}: no mount table names the disk afterwards", proof)
+    table = look()
+    worked = None if code is None else code == 0
+    return worked, None if table is None else not holding(table, device)
 
 
-def shutdown_by_owner() -> bool:
-    answer = ask(
-        "Next WSL's virtual machine must be stopped. It ends everything that runs in EVERY WSL "
-        "distribution, so save that first. Then run in an ordinary window\n\n   wsl.exe "
-        "--shutdown"
-    )
-    return answer != "skip"
+def closing(window: Window, disk: Path) -> None:
+    """The counter-checks: attached right before, and the window ended without a word."""
+    attached = not opens_alone(disk) and "error" not in window.pipe.facts()
+    ask("close", "Now close the administrator's window with its X")
+    ended = wait_for(lambda: not window.pipe.reader.is_alive(), 30)
+    quiet = not {"done", "error"} & set(window.pipe.facts())
+    good = wait_for(lambda: opens_alone(disk), 30) if attached and ended and quiet else None
+    say(CLOSED, good)
 
 
 def measure(folder: Path, uid: str) -> None:
-    disk = folder / "vault.vhdx"
-    fresh = shutdown_by_owner()
-    say("WSL was started afresh by an ordinary window", fresh or None)
-    boot(uid)
-    ask("Windows will ask for administrator rights. Allow it, and leave the new window open")
-    window = Window(folder, "run")
-    letter = window.wait("letter")
+    disk = folder / "practice.vhdx"
+    ask("uac", "Windows will ask for administrator rights. Allow it, and leave the new window open")
+    window = Window()
     window.wait("ready")
-    say("elevated window: disk made, attached read-only and unlocked", True)
+    say("the disk reports read-only", window.wait("read_only") == "True")
+    say("the practice disk is attached, with the expected label and size", True)
+    letter = window.wait("letter")
 
-    round_of("Podman not yet run", uid, letter)
     boot(uid)
-    run([*as_user(uid), "podman", "ps", "--all"], timeout=300)
-    round_of("Podman ran before", uid, letter)
+    if run([*as_user(uid), "podman", "ps", "--all"], timeout=300)[0] != 0:
+        raise StopError("podman_does_not_run")
+    device = mount_round(uid, letter)
+    proof = unmount(device) if device else (None, None)
+    for name, good in zip(UNMOUNTED, proof, strict=True):
+        say(name, good)
 
-    if shutdown_by_owner():
-        window.request("request")
-        window.wait("started")
-        answers = run(inside("root", "true"), timeout=30)[0] == 0
-        say("after an administrator's window started WSL: ordinary command answers", answers)
-        if answers:
-            round_of("WSL started elevated", uid, letter)
-    else:
-        say("after an administrator's window started WSL: ordinary command answers", None)
+    # Mounted again, so that the closed window leaves a mount behind.
+    before = look()
+    found = []
+    if before is not None and not mounted_at(before, MOUNT):
+        run(mount_command(uid, letter))
+        table = look()
+        found = mounted_at(table, MOUNT) if table is not None else []
+    closing(window, disk)
+    gone = None
+    if found:
+        worked, none_left = unmount(found[0][1])
+        gone = None if worked is None or none_left is None else worked and none_left
+    say(LEFT_BEHIND, gone)
 
-    device = None
-    if run(inside("root", "true"), timeout=30)[0] == 0:
-        device = round_of("before closing the window", uid, letter, keep=True)
-    ask("Now close the administrator's window with its X")
-    gone = wait_for(lambda: opens_alone(disk), 30)
-    say("closing the window by its X detaches the disk", gone and "done" not in window.facts())
-    if device is None:
-        say("the mount left behind can be unmounted", None)
-    else:
-        unmount("after the window was closed", device)
-    if gone:
-        ask("A second administrator prompt follows, to see whether the disk is locked")
-        check = Window(folder, "check")
-        say("the disk is locked when attached again", check.wait("locked") == "Locked")
-        check.wait("done", 60)
-    else:
-        say("the disk is locked when attached again", None)
+
+def running() -> bool | None:
+    code, said = run(["wsl.exe", "--list", "--running", "--quiet"])
+    if code is None:
+        return None
+    return code == 0 and DISTRO.lower() in said.lower().split()
+
+
+def elevated_round() -> None:
+    """Last and optional: afterwards WSL needs one --shutdown."""
+    started = f"wsl.exe -d {DISTRO} -u {USER} --exec sh -c '{ELEVATED}'; $LASTEXITCODE"
+    answer = ask(
+        "stop",
+        "Optional last part (type skip to leave it out). It shows what happens when an "
+        "administrator's window has started WSL. It ends everything that runs in EVERY WSL "
+        "distribution, so save that first. Then run in an ordinary window\n\n   wsl.exe "
+        "--shutdown",
+    )
+    if answer == "skip" or running() is not False:
+        say(PODMAN_ELEVATED, None)
+        say(ANSWERS, None)
+        return
+    number = ask(
+        "admin",
+        "Open a second PowerShell window as administrator and run\n\n   "
+        f"{started}\n\nType here the last number it prints",
+    )
+    ran = number == "0"
+    say(PODMAN_ELEVATED, True if ran else None)
+    good = None
+    if ran and running():
+        code, said = run(inside("root", "true"), timeout=30)
+        if code == 0:
+            good = True
+        elif code is None or "WSAETIMEDOUT" in said:
+            good = False
+    say(ANSWERS, good)
+    print("\nRun wsl.exe --shutdown once more when the test has ended.", flush=True)
 
 
 def clean(folder: Path, runner: Runner = run) -> bool:
@@ -427,11 +545,10 @@ def clean(folder: Path, runner: Runner = run) -> bool:
         return True
     if not (folder / MARKER).exists():
         return False
-    (folder / "stop").write_text("stop", encoding="ascii")
-    disk = folder / "vault.vhdx"
-    if disk.exists() and not wait_for(lambda: opens_alone(disk), 30):
-        ask("The practice disk is still attached. Allow the administrator prompt that follows")
-        Window(folder, "clean").wait("done", 120)
+    (folder / "stop").write_text("stop", encoding="ascii")  # the window lets the disk go
+    disk = folder / "practice.vhdx"
+    if disk.exists() and not wait_for(lambda: opens_alone(disk), 20):
+        return False
     # The instance is this test's only if its disk lies in the test folder.
     if (folder / "instance" / "ext4.vhdx").exists():
         runner(["wsl.exe", "--unregister", DISTRO], timeout=300)
@@ -448,17 +565,56 @@ def clean(folder: Path, runner: Runner = run) -> bool:
     return not folder.exists()
 
 
-PLAN = f"""This would, with --apply:
-  make a new folder {FOLDER} in your user folder, and in it
-  a WSL instance {DISTRO} from the Ubuntu image you downloaded (--image), and
-  a practice disk (BitLocker, invented files, a password made for the test and never shown).
-It asks you to install Podman into that instance (a download), to run wsl.exe --shutdown twice
-(which ends what runs in every distribution), to allow two administrator prompts and to close
-one window. At the end it removes the folder, the instance and the disk. About 30 minutes.
+PLAN = """THE VAULT HAND TEST. This is the plan only. Nothing was changed.
 
-The image is {IMAGE_URL}
-SHA-256 {IMAGE_SHA256}
-Nothing was changed."""
+BEFORE YOU START
+ 1. Detach (eject) every disk file that holds real data, and keep it detached for the whole test.
+ 2. Quit all agent programs (Claude, Codex, Copilot, Cursor and others).
+ 3. Use an ordinary PowerShell window, not one "as administrator".
+ 4. Use exactly the commit the reviewer names, with nothing changed in the folder.
+ 5. Save your work in every WSL window you have.
+
+WHAT IT MAKES, and removes again at the end
+ A folder {folder} in your user folder. In it a small WSL system named {distro}, and a copy
+ of the practice disk, which holds only invented files. No password, no encryption.
+
+YOU DOWNLOAD TWO FILES
+ The Ubuntu image: {image}
+   its SHA-256 is {image_sha}
+ The practice disk: the artifact "practice-disk" of the run {disk_run}
+   unzip it; the file inside has the SHA-256 {disk_sha}
+
+WHAT YOU WILL SEE
+ A commit number and two long numbers: compare them with the ones the reviewer gave you.
+ A request to install Podman into the test system with one command, in a second window.
+ ONE question of Windows for administrator rights, then a second window. Leave it open until
+ you are asked to close it with its X.
+ An optional last part: you stop WSL, and open an administrator's PowerShell yourself (a second
+ question of Windows). It needs one more "wsl.exe --shutdown" afterwards.
+ It takes about half an hour.
+
+WHAT TO SEND BACK
+ Every line with " = " in it. They hold no file names and no user names.
+
+IF IT BREAKS OFF
+ 1. Close the administrator's window, if one is open.
+ 2. Run the same command with --clean instead of --apply.
+ 3. If that says not everything is removed:
+      wsl.exe --unregister {distro}
+      restart the computer
+      delete the folder {folder} in your user folder
+"""
+
+
+def plan() -> str:
+    return PLAN.format(
+        folder=FOLDER,
+        distro=DISTRO,
+        image=IMAGE_URL,
+        image_sha=IMAGE_SHA256,
+        disk_run=DISK_RUN or "(not set yet)",
+        disk_sha=DISK_SHA256 or "(not set yet)",
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -466,25 +622,32 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--clean", action="store_true")
     parser.add_argument("--image", type=Path)
+    parser.add_argument("--disk", type=Path)
     options = parser.parse_args(argv)
     if not (options.apply or options.clean):
-        print(PLAN)
+        print(plan())
         return 0
     folder = Path.home() / FOLDER
     try:
         if sys.platform != "win32":
             raise StopError("windows_only")
-        if ctypes.windll.shell32.IsUserAnAdmin():
+        if is_elevated():
             raise StopError("start_from_an_ordinary_window")
         if options.clean:
             say("everything the test made is removed", clean(folder))
             return 0
-        if options.image is None:
-            raise StopError("image_argument_missing")
-        check_image(options.image)
+        if options.image is None or options.disk is None:
+            raise StopError("image_and_disk_arguments_missing")
+        if not DISK_SHA256:
+            raise StopError("practice_disk_hash_not_set")
+        check_file(options.image, IMAGE_SHA256, "image_is_not_the_pinned_one")
+        check_file(options.disk, DISK_SHA256, "disk_is_not_the_practice_disk")
+        facts = checkout_facts(run)
         refuse_existing(folder, run)
-    except StopError as stop:
-        print(f"stopped = {stop}")
+        print("\n".join(facts))
+        ask("compare", "Compare these three with the values the reviewer gave you. Ctrl-C if not")
+    except (StopError, KeyboardInterrupt) as stop:
+        print(f"stopped = {stop or 'interrupted'}")
         return 1
     except Exception as error:  # its message could name a path
         print(f"stopped = unexpected_{type(error).__name__}")
@@ -493,8 +656,16 @@ def main(argv: list[str]) -> int:
     try:
         folder.mkdir()
         (folder / MARKER).write_text(MARKER, encoding="ascii")
+        disk = folder / "practice.vhdx"
+        shutil.copyfile(options.disk, disk)
+        check_file(disk, DISK_SHA256, "copy_of_the_disk_differs")
         uid = make_instance(folder, options.image.resolve())
         measure(folder, uid)
+        # Everything else is measured; the disk copy is not needed any more.
+        (folder / "stop").write_text("stop", encoding="ascii")
+        with contextlib.suppress(OSError):
+            disk.unlink()
+        elevated_round()
     except KeyboardInterrupt:
         print("stopped = interrupted")
         code = 1
@@ -511,7 +682,7 @@ def main(argv: list[str]) -> int:
             removed = False
         say("everything the test made is removed", removed)
         if not removed:
-            print("Run the script again with --clean. If WSL does not answer, --shutdown first.")
+            print("See IF IT BREAKS OFF in the plan.")
     return code
 
 

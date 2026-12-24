@@ -1,15 +1,10 @@
 name: vault-probe2
 
 # The second probe for the vault on Windows (.github/vault_probe2.py says what it measures), on a
-# disposable machine after a real install, with invented files. About 20 minutes. Only when the
-# probe itself changes, or by hand.
+# disposable machine after a real install, with invented files. About 20 minutes. By hand only:
+# its questions are answered.
 
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/vault-probe2.yml"
-      - ".github/vault_probe2.py"
-      - ".github/vault_probe2_helper.ps1"
   workflow_dispatch:
 
 permissions:
