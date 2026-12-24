@@ -140,7 +140,10 @@ def quoted(text: object) -> str:
 
 
 def drive_present() -> bool:
-    return Path(f"{LETTER}:\\").exists()
+    try:
+        return Path(f"{LETTER}:\\").exists()
+    except OSError:  # a locked BitLocker drive is there, and refuses the look
+        return True
 
 
 def wait_for(look: Callable[[], object], seconds: float = 20.0) -> bool:
@@ -203,7 +206,8 @@ def child(job_file: str) -> int:
     for job in jobs:
         try:
             if "run" in job:
-                done = subprocess.run(job["run"], capture_output=True, timeout=180, check=False)
+                limit = job.get("timeout", 180)
+                done = subprocess.run(job["run"], capture_output=True, timeout=limit, check=False)
                 out.append([done.returncode, decode(done.stdout + done.stderr)])
             elif "open" in job:
                 out.append(exclusive_open(job["open"]))
@@ -247,7 +251,7 @@ class _ProcessInformation(ctypes.Structure):
     ]
 
 
-def run_unelevated(command_line: str, timeout: int = 600) -> None:
+def run_unelevated(command_line: str, adjust: bool, timeout: int = 600) -> None:
     """Run a command under this account with the administrators' group for refusals only and at
     medium integrity: what an ordinary window of an administrator has. Raises OSError."""
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -286,39 +290,40 @@ def run_unelevated(command_line: str, timeout: int = 600) -> None:
         advapi.SetTokenInformation(low, 25, ctypes.byref(label), size),
         "SetTokenInformation(integrity)",
     )
-    # An administrator's default access list names the group this token may no longer use.
-    user = ctypes.create_string_buffer(256)
-    got = ctypes.c_uint32()
-    check(
-        advapi.GetTokenInformation(token, 1, user, len(user), ctypes.byref(got)),
-        "GetTokenInformation(user)",
-    )
-    user_sid = pointer(_SidAndAttributes.from_buffer(user).sid)
-    text = ctypes.c_wchar_p()
-    check(advapi.ConvertSidToStringSidW(user_sid, ctypes.byref(text)), "ConvertSidToString")
-    descriptor = pointer()
-    check(
-        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            f"D:(A;;GA;;;{text.value})(A;;GA;;;SY)", 1, ctypes.byref(descriptor), None
-        ),
-        "ConvertStringSecurityDescriptor",
-    )
-    present, defaulted, dacl = ctypes.c_int(), ctypes.c_int(), pointer()
-    check(
-        advapi.GetSecurityDescriptorDacl(
-            descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
-        ),
-        "GetSecurityDescriptorDacl",
-    )
-    check(
-        advapi.SetTokenInformation(low, 6, ctypes.byref(dacl), ctypes.sizeof(dacl)),
-        "SetTokenInformation(default list)",
-    )
-    owner_sid = pointer(user_sid.value)
-    check(
-        advapi.SetTokenInformation(low, 4, ctypes.byref(owner_sid), ctypes.sizeof(owner_sid)),
-        "SetTokenInformation(owner)",
-    )
+    if adjust:
+        # An administrator's default access list names the group this token may no longer use.
+        user = ctypes.create_string_buffer(256)
+        got = ctypes.c_uint32()
+        check(
+            advapi.GetTokenInformation(token, 1, user, len(user), ctypes.byref(got)),
+            "GetTokenInformation(user)",
+        )
+        user_sid = pointer(_SidAndAttributes.from_buffer(user).sid)
+        text = ctypes.c_wchar_p()
+        check(advapi.ConvertSidToStringSidW(user_sid, ctypes.byref(text)), "ConvertSidToString")
+        descriptor = pointer()
+        check(
+            advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                f"D:(A;;GA;;;{text.value})(A;;GA;;;SY)", 1, ctypes.byref(descriptor), None
+            ),
+            "ConvertStringSecurityDescriptor",
+        )
+        present, defaulted, dacl = ctypes.c_int(), ctypes.c_int(), pointer()
+        check(
+            advapi.GetSecurityDescriptorDacl(
+                descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+            ),
+            "GetSecurityDescriptorDacl",
+        )
+        check(
+            advapi.SetTokenInformation(low, 6, ctypes.byref(dacl), ctypes.sizeof(dacl)),
+            "SetTokenInformation(default list)",
+        )
+        owner_sid = pointer(user_sid.value)
+        check(
+            advapi.SetTokenInformation(low, 4, ctypes.byref(owner_sid), ctypes.sizeof(owner_sid)),
+            "SetTokenInformation(owner)",
+        )
     startup = _StartupInfo()
     startup.cb = ctypes.sizeof(startup)
     process = _ProcessInformation()
@@ -472,6 +477,7 @@ class Probe:
         self.user = (*plain, "env", f"XDG_RUNTIME_DIR=/run/user/{self.uid}")
         self.image = config.image_digests[0]
         self.jobs = 0
+        self.adjust = True
 
     def run(self, prefix: Sequence[str], *command: str, timeout: int = 90) -> tuple[int, str]:
         done = HOST.run([*prefix, *command], timeout=timeout)
@@ -486,7 +492,7 @@ class Probe:
         job_file.write_text(json.dumps(jobs), encoding="utf-8")
         line = subprocess.list2cmdline([sys.executable, __file__, "--child", str(job_file)])
         try:
-            run_unelevated(line)
+            run_unelevated(line, self.adjust)
             return json.loads(Path(f"{job_file}.out").read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:  # each job then reports it
             return [f"failed: {error}"] * len(jobs)
@@ -798,7 +804,11 @@ class Probe:
                 )
                 self.unelevated({"run": [*self.root, "umount", MOUNT]})
                 left = self.tables()
-                t.answer(f"unelevated_unmount_leaves_none_{first}_first", not left, left)
+                t.answer(
+                    f"unelevated_unmount_leaves_none_{first}_first",
+                    not left and mounted[0] == 0,
+                    left,
+                )
         finally:
             helper.stop()
             helper.kill()
@@ -864,6 +874,102 @@ class Probe:
             helper.stop()
             helper.kill()
 
+    # The second run: only what the first one left open.
+
+    def check_lock(self) -> None:
+        """When does a lock without force work on a disk attached read-only?"""
+        t = self.tally
+        variants = (
+            ("read_only_nothing_mounted", ()),
+            ("read_only_after_mount_and_unmount", ("mount", "unmount")),
+            ("read_only_after_mount_unmount_and_terminate", ("mount", "unmount", "terminate")),
+            ("read_write_counter_check", ()),
+        )
+        for name, steps in variants:
+            switches = ("-ReadWrite",) if name.startswith("read_write") else ()
+            helper = Helper(self.disk, name, *switches)
+            if not helper.ready():
+                t.info(f"lock_{name}", helper.facts())
+                helper.kill()
+                continue
+            for step in steps:
+                if step == "mount":
+                    self.wait_boot()
+                    t.info(f"mount_{name}", self.mount())
+                elif step == "unmount":
+                    self.unmount()
+                else:
+                    self.restart_instance()
+            facts = helper.stop()
+            t.answer(
+                f"lock_without_force_{name}",
+                facts.get("lock_unforced") == "ok",
+                f"{facts.get('lock_unforced')}; forced {facts.get('lock_forced', 'not needed')}; "
+                f"at the end {facts.get('lock_status_at_end')}",
+            )
+            helper.kill()
+            self.cleanup()
+
+    def check_podman_first(self) -> None:
+        """Podman's own namespace exists before the disk is mounted: the unit's purpose."""
+        t = self.tally
+        helper = Helper(self.disk, "podman-first")
+        if not helper.ready():
+            t.info("podman_first", helper.facts())
+            helper.kill()
+            return
+        self.restart_instance()
+        self.wait_boot()
+        self.run(self.user, "podman", "ps", "--all", timeout=150)
+        code, said = self.mount()
+        lines = self.tables()
+        t.info("tables_podman_first", lines)
+        read_only = all(" ro," in line for line in lines)
+        t.answer(
+            "read_only_in_every_table",
+            lines and read_only,
+            f"mount exit {code} {said}; in {namespaces(lines)}",
+        )
+        code, said = self.run((), *self.container_command(), timeout=150)
+        t.answer("container_reads_podman_first", self.reads(code, said), said[-300:])
+        self.unmount()
+        left = self.tables()
+        t.answer("unmount_reaches_every_table", not left, left)
+        helper.stop()
+        helper.kill()
+
+    def check_unelevated_start(self) -> None:
+        """Which kind of non-elevated token can run a command in the instance at all, when the
+        virtual machine is started by it and when an elevated caller started it."""
+        t = self.tally
+        true = {"run": [*self.root, "true"], "timeout": 60}
+        working = None
+        for adjust in (False, True):
+            self.adjust = adjust
+            for first in ("unelevated", "elevated"):
+                HOST.run(["wsl.exe", "--shutdown"], timeout=120)
+                time.sleep(5)
+                if first == "elevated":
+                    self.wait_boot()
+                got = self.unelevated(true)[0]
+                good = isinstance(got, list) and got[0] == 0
+                t.answer(f"unelevated_runs_a_command_{first}_first_adjusted_{adjust}", good, got)
+                if good and working is None:
+                    working = adjust
+        if working is None:
+            t.info("unelevated", "no token of this kind runs a command here: not measurable")
+            return
+        self.adjust = working
+        for kill in (True, False):
+            got = self.unelevated({"eof": self.root, "kill": kill})[0]
+            how = "killed" if kill else "closed"
+            if isinstance(got, dict):
+                good = got["started"] and not got["eof_before"] and got["eof"]
+                t.answer(f"end_of_input_{how}_unelevated", good, got)
+            else:
+                t.info(f"end_of_input_{how}_unelevated", got)
+        self.check_unelevated()
+
 
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--child"]:
@@ -881,12 +987,10 @@ def main(argv: list[str]) -> int:
     disk.create()
     probe.share_parent_at_boot()
     parts = (
-        probe.check_read_only,
+        probe.check_lock,
         probe.check_cut_off,
-        probe.check_handle,
-        probe.check_input_and_terminate,
-        probe.check_unelevated,
-        probe.check_virtiofs,
+        probe.check_podman_first,
+        probe.check_unelevated_start,
     )
     for part in parts:
         print(f"== {part.__name__}", flush=True)
