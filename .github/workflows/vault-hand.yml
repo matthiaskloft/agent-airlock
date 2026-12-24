@@ -1,0 +1,62 @@
+name: vault-hand
+
+# The test by hand for the vault on Windows (.github/vault_hand.py): makes the practice disk an
+# owner downloads, and runs the whole script once on a disposable machine. Invented files only.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/vault-hand.yml"
+      - ".github/vault_hand*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  disk:
+    name: Practice disk (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make and check the disk
+        shell: powershell
+        run: ./.github/vault_hand_disk.ps1 -Out "$env:RUNNER_TEMP\practice"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: practice-disk
+          path: ${{ runner.temp }}/practice/practice.vhdx
+          retention-days: 60
+
+  rehearsal:
+    name: The hand test, once (windows-latest)
+    needs: disk
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      # The same pinned image as in vault_hand.py.
+      IMAGE_URL: https://cloud-images.ubuntu.com/wsl/releases/noble/20240423/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: practice-disk
+          path: ${{ runner.temp }}/practice
+      - name: Download the pinned image (the script checks its hash)
+        shell: pwsh
+        run: curl.exe --fail --location --output "$env:RUNNER_TEMP\ubuntu.tar.gz" $env:IMAGE_URL
+      - name: The whole script
+        timeout-minutes: 20
+        shell: pwsh
+        run: uv run --no-project python .github/vault_hand_rehearsal.py "$env:RUNNER_TEMP\ubuntu.tar.gz" "$env:RUNNER_TEMP\practice\practice.vhdx"
