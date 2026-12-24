@@ -153,8 +153,11 @@ def _record(
     return out
 
 
-def combine(first: Mapping[str, Any], second: Mapping[str, Any], run_name: str) -> dict[str, Any]:
-    """The mixed result from the two runs' files, in either order."""
+def combine(
+    first: Mapping[str, Any], second: Mapping[str, Any], run_name: str, label: str = ""
+) -> dict[str, Any]:
+    """The mixed result from the two runs' files, in either order. `label` is the result's own:
+    a source run's label is never taken over."""
     found = {_source(first): first, _source(second): second}
     sent = requests_of(MIXED_WORDING)
     if len(found) != len(sent):
@@ -181,6 +184,7 @@ def combine(first: Mapping[str, Any], second: Mapping[str, Any], run_name: str) 
     prints["questions"] = facts["questions"] = WORDINGS[MIXED_WORDING]
     facts["wording"] = MIXED_WORDING
     facts["run_name"] = run_name
+    facts["label"] = label
     facts["calculated"] = {"runs": names}
     facts["started"] = min(run["facts"]["started"] for run in runs.values())
     facts["finished"] = max(run["facts"]["finished"] for run in runs.values())

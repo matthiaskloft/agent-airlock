@@ -250,13 +250,16 @@ def test_the_mix_is_refused_when_the_runs_differ(
 
     refused("one run of", plain, plain)
     refused("one run of", plain, mixed)
-    for part in ("model file", "set of tables", "pack", "sheet", "tool code", "threads", "look at"):
+    parts = ("model file", "set of tables", "pack", "sheet", "tool code", "threads", "look at")
+    for part in (*parts, "order seed", "machine", "server program"):
         other = altered(lambda r, p=part: r["facts"]["fingerprint"].update({p: "other"}))
         refused(f"another {part}", plain, other)
     refused("does not record its pack", plain,
             altered(lambda r: r["facts"]["fingerprint"].pop("pack")))  # fmt: skip
     refused("partial", plain, altered(lambda r: r.update(kind=bench_module.PARTIAL_KIND)))
     refused("did not finish", plain, altered(lambda r: r["facts"].update(failure="stopped")))
+    later = altered(lambda r: r["records"][0]["asks"].append(None))  # the first ask was made
+    refused("did not finish", plain, later)
     refused("did not finish", plain,
             altered(lambda r: r["records"][0].update(status="not_asked")))  # fmt: skip
     refused("same backend", plain,
@@ -276,6 +279,7 @@ def test_the_command_puts_the_mix_together(
     fake_command: list[str],
     runtime: Runtime,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pack, items = builtin_pack(), chosen()
     settings = settings_for(tmp_path, fake_command, runtime)
@@ -283,12 +287,24 @@ def test_the_command_puts_the_mix_together(
     for wording in ("reworded", FACTS_WORDING):
         path = tmp_path / f"{wording}.json"
         data = run_bench(settings, pack, items, repeats=1, wording=wording)
+        data["facts"]["label"] = "source"
         path.write_text(json.dumps(data), encoding="utf-8")
         paths.append(str(path))
     out = tmp_path / "reports"
     assert cli.main(["bench-mix", *paths, "--out", str(out)]) == 0
     assert "no model was run" in capsys.readouterr().out
     (made,) = (out / "bench").glob("*mix-calculated.json")
+    assert json.loads(made.read_text(encoding="utf-8"))["facts"]["label"] == ""
+    named = tmp_path / "named"
+    assert cli.main(["bench-mix", *paths, "--out", str(named), "--label", "final"]) == 0
+    (kept,) = (named / "bench").glob("*mix-calculated-final.json")
+    before = kept.read_bytes()
+    assert json.loads(before)["facts"]["label"] == "final"
+    with monkeypatch.context() as frozen:  # the same name again: the same second, say
+        frozen.setattr(cli, "run_stem", lambda *_: kept.stem)
+        assert cli.main(["bench-mix", *paths, "--out", str(named)]) == 1
+    assert kept.read_bytes() == before
+    assert "nothing is overwritten" in capsys.readouterr().out.split("REFUSED")[-1]
     assert cli.main(["bench-compare", str(made), paths[0], "--out", str(out)]) == 0
     (report,) = (out / "bench" / "comparisons").glob("*.md")
     assert "calculated, not run" in report.read_text(encoding="utf-8")

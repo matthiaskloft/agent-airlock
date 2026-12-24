@@ -559,15 +559,19 @@ def cmd_bench_mix(args: argparse.Namespace) -> int:
         first = json.loads(args.first.read_text(encoding="utf-8"))
         second = json.loads(args.second.read_text(encoding="utf-8"))
         model = str(first["facts"]["sheet"]["name"])
-        stem = run_stem(f"bench-{model}", "mix-calculated")
-        data = mix.combine(first, second, stem)
+        stem = run_stem(f"bench-{model}-mix-calculated", args.label)
+        data = mix.combine(first, second, stem, args.label)
     except mix.MixError as err:
         _say(f"REFUSED: {err}")
         return 1
     except (OSError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as err:
         _say(f"REFUSED: the files cannot be read as benchmark results ({type(err).__name__})")
         return 1
-    md, js = report.write(args.out / "bench", stem, bench_report.render_bench(data), data)
+    folder = args.out / "bench"
+    if any((folder / f"{stem}{suffix}").exists() for suffix in (".json", ".md")):
+        _say(f"REFUSED: {stem} exists already in {folder}; nothing is overwritten")
+        return 1
+    md, js = report.write(folder, stem, bench_report.render_bench(data), data)
     _say("Calculated from two finished runs; no model was run.")
     _say(f"Report: {md}")
     _say(f"Data:   {js}")
@@ -776,6 +780,7 @@ def parser() -> argparse.ArgumentParser:
     bm.add_argument("first", type=Path, help="the JSON file of the reworded run")
     bm.add_argument("second", type=Path, help="the JSON file of the reworded-facts run")
     bm.add_argument("--out", type=Path, default=Path("reports"))
+    bm.add_argument("--label", default="", help="a short word for the report's name")
     bm.set_defaults(func=cmd_bench_mix)
 
     bc = sub.add_parser("bench-compare", help="one table across benchmark results")

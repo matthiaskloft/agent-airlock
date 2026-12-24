@@ -322,24 +322,29 @@ as the trial wording sends it: `reworded` without computed lines, and `reworded-
 Every answer is taken from the first, except the question about small differences
 (`q_small_difference`), which is taken from the second; which question comes from which request is
 listed in `questions.py`. Both prompts must fit the context, and if either request fails, the ask
-failed. A run takes about twice as long as `reworded`, somewhat more than that, because the second
-prompt is longer. Each record names the request of every answer, both prompts' hashes and both
-times.
+failed. A run takes about two and a half times as long as `reworded` (2.2 to 2.6 in finished runs).
+Each record names the request of every answer, and per request both hashes (the table as shown, and
+the whole request) and the time.
 
 This mix was **chosen by looking at the screening tables** (the built-in pack's default seed, group
 seed 1), so what it does there says nothing about other tables. It still needs confirming on
-tables that no run has used, for example those of a study made with another `--seed`.
+tables that no run has used, for example those of a study made with another `--seed`. Runs of
+another pack are refused by `--calibrate-on`, so such a confirmation needs its own earlier run of
+that same seed (for example with `--per-type 4`), one for each model and wording. Without it, scale
+and cutoff come from the judged tables.
 
 The same result can be put together from a finished `reworded` run and a finished `reworded-facts`
 run, without a model. It is marked **calculated, not run** in the file, its report and the
-comparison, and a later real run can be compared with it:
+comparison, and a later real run can be compared with it. Its records hold only the hash of the
+table as shown per request, not the hash of the whole request that a real mixed run also holds:
 
 ```powershell
 python -m uv run decision-bench bench-mix reports\bench\<reworded run>.json reports\bench\<reworded-facts run>.json
 ```
 
 It is refused unless both runs finished and share the model file, sheet, pack, tables, settings,
-backend, machine, server program and version of this tool.
+backend, machine, server program and version of this tool. `--label` names the result; the labels
+of the two runs are not taken over.
 
 To see what the benchmark asks about, without a model:
 
