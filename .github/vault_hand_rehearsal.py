@@ -53,6 +53,24 @@ def failures(raw: dict[str, bool | None]) -> list[str]:
     ]
 
 
+def pipe_that_knows_its_client(vh):
+    """vh.Pipe, which also notes the process at its other end. It asks before it starts to read:
+    on this handle a question waits behind a pending read, which would hang the rehearsal."""
+
+    class Pipe(vh.Pipe):
+        client = 0
+
+        def read(self, kernel) -> None:
+            handle = ctypes.c_void_p(self.handle)
+            kernel.ConnectNamedPipe(handle, None)  # the reader below finds it connected
+            client = ctypes.c_uint32()
+            if kernel.GetNamedPipeClientProcessId(handle, ctypes.byref(client)):
+                self.client = client.value
+            super().read(kernel)
+
+    return Pipe
+
+
 def normal_end(vh, disk: Path) -> bool:
     """The way the owner's run does not reach when its window is closed by the X: the stop
     file, after which the window takes its letter away and closes its handle."""
@@ -122,13 +140,11 @@ def rehearse(vh, image: Path, disk: Path) -> int:
             apt = f"apt-get update && apt-get install -y --no-install-recommends {vh.PACKAGES}"
             run(["wsl.exe", "-d", vh.DISTRO, "-u", "root", "--", "sh", "-c", apt], 900)
         elif step == "close":
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            client = ctypes.c_uint32()
-            handle = ctypes.c_void_p(windows[-1].pipe.handle)
-            if not kernel.GetNamedPipeClientProcessId(handle, ctypes.byref(client)):
+            client = windows[-1].pipe.client
+            if not client:  # 0 would not be the window
                 raise OSError("no process at the pipe")
-            print(f"killing the window's process {client.value} instead of the X", flush=True)
-            os.kill(client.value, signal.SIGTERM)
+            print(f"killing the window's process {client} instead of the X", flush=True)
+            os.kill(client, signal.SIGTERM)
         elif step == "stop":
             run(["wsl.exe", "--shutdown"])
         elif step == "admin":
@@ -136,6 +152,7 @@ def rehearse(vh, image: Path, disk: Path) -> int:
         return ""
 
     vh.say, vh.run, vh.Window, vh.ask = say, run, Window, ask
+    vh.Pipe = pipe_that_knows_its_client(vh)
     vh.is_elevated = lambda: False
     vh.DISK_SHA256 = vh.sha256(disk)
     print(vh.plan())

@@ -204,3 +204,12 @@ def test_a_held_helper_can_be_read_and_not_changed(tmp_path: Path) -> None:
     with pytest.raises(PermissionError):
         script.unlink()
     vh.ctypes.WinDLL("kernel32").CloseHandle(vh.ctypes.c_void_p(handle))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows pipe")
+def test_the_rehearsal_learns_the_client_of_a_pipe_while_it_stays_open() -> None:
+    pipe = rehearsal.pipe_that_knows_its_client(vh)()
+    with open(rf"\\.\pipe\{pipe.name}", "wb", buffering=0) as client:
+        client.write(b"ready=1\n")
+        assert vh.wait_for(lambda: pipe.facts(), 10)  # the reader now waits for more
+        assert pipe.client == os.getpid()
