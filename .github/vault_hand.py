@@ -42,8 +42,8 @@ IMAGE_URL = (
 )
 IMAGE_SHA256 = "8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea"
 # The practice disk: the workflow run that made it, and its SHA-256 from that run's log.
-DISK_RUN = ""
-DISK_SHA256 = ""
+DISK_RUN = "https://github.com/matthiaskloft/agent-airlock/actions/runs/51481857781"
+DISK_SHA256 = "abf6fd4446425e4d31fb65bf1f76b2df3e756aa961af5cf4b85f1fd8d51a895d"
 CONTAINER_IMAGE = "localhost/airlock-hand"
 PACKAGES = "podman uidmap dbus-user-session"  # what the kit installs, as far as a container needs
 PARENT = "/srv/airlock-vault"
@@ -281,6 +281,17 @@ def opens_alone(path: Path) -> bool:
     return True
 
 
+def hold_for_reading(path: Path) -> int:
+    """A handle that lets others read the file and nothing else, until this program ends. What
+    was hashed is then what the administrator's window runs."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel.CreateFileW(str(path), 0x80000000, 1, None, 3, 0, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise StopError("the_helper_script_is_open_for_writing_elsewhere")
+    return handle
+
+
 def wait_for(look: Callable[[], object], seconds: float) -> bool:
     end = time.monotonic() + seconds
     while True:
@@ -338,16 +349,9 @@ class Window:
 
     def __init__(self) -> None:
         self.pipe = Pipe()
-        system = system_folder()
-        sid = need(run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"]), "no_account_id")
-        argv = [
-            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HELPER),
-            "-Sid", sid.rsplit(",", 1)[-1].strip('"'), "-Launcher", str(os.getpid()),
-            "-Pipe", self.pipe.name,
-        ]  # fmt: skip
-        shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        argv = subprocess.list2cmdline(helper_argv(self.pipe.name))
         started = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", str(shell), subprocess.list2cmdline(argv), None, 1
+            None, "runas", str(powershell()), argv, None, 1
         )
         if started <= 32:
             raise StopError("administrator_prompt_refused")
@@ -366,6 +370,21 @@ class Window:
         return found[key]
 
 
+def helper_argv(pipe: str) -> list[str]:
+    """What PowerShell is given: the script, who started it and where to speak. No path of ours."""
+    system = system_folder()
+    sid = need(run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"]), "no_account_id")
+    return [
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HELPER),
+        "-Sid", sid.rsplit(",", 1)[-1].strip('"'), "-Launcher", str(os.getpid()),
+        "-Pipe", pipe,
+    ]  # fmt: skip
+
+
+def powershell() -> Path:
+    return system_folder() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+
+
 def make_instance(folder: Path, image: Path) -> str:
     """The throwaway instance. Returns the uid of its user."""
     target = str(folder / "instance")
@@ -375,7 +394,7 @@ def make_instance(folder: Path, image: Path) -> str:
     )
     need(run(inside("root", "tee", "/etc/wsl.conf"), stdin=WSL_CONF.encode()), "setup_failed")
     need(run(["wsl.exe", "--terminate", DISTRO]), "setup_failed")
-    useradd = ("useradd", "--create-home", "--user-group", "--shell", "/bin/sh", USER)
+    useradd = ("/usr/sbin/useradd", "--create-home", "--user-group", "--shell", "/bin/sh", USER)
     need(run(inside("root", *useradd), timeout=300), "setup_failed")
     uid = need(run(inside(USER, "id", "-u")), "setup_failed")
     apt = f"apt-get update && apt-get install -y --no-install-recommends {PACKAGES}"
@@ -642,6 +661,7 @@ def main(argv: list[str]) -> int:
             raise StopError("practice_disk_hash_not_set")
         check_file(options.image, IMAGE_SHA256, "image_is_not_the_pinned_one")
         check_file(options.disk, DISK_SHA256, "disk_is_not_the_practice_disk")
+        hold_for_reading(HELPER)
         facts = checkout_facts(run)
         refuse_existing(folder, run)
         print("\n".join(facts))

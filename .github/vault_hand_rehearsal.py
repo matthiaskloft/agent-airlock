@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import importlib.util
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -52,6 +53,24 @@ def failures(raw: dict[str, bool | None]) -> list[str]:
     ]
 
 
+def normal_end(vh, disk: Path) -> bool:
+    """The way the owner's run does not reach when its window is closed by the X: the stop
+    file, after which the window takes its letter away and closes its handle."""
+    folder = Path.home() / vh.FOLDER
+    folder.mkdir()
+    try:
+        copy = folder / "practice.vhdx"
+        shutil.copyfile(disk, copy)
+        window = vh.Window()
+        window.wait("ready")
+        attached = not vh.opens_alone(copy)
+        (folder / "stop").write_text("stop", encoding="ascii")
+        window.wait("done", 60)
+        return attached and vh.wait_for(lambda: vh.opens_alone(copy), 30)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def rehearse(vh, image: Path, disk: Path) -> int:
     raw: dict[str, bool | None] = {}
     windows: list[object] = []
@@ -67,10 +86,35 @@ def rehearse(vh, image: Path, disk: Path) -> int:
             print(f"debug {list(argv)[:8]} exit {code} {said[:300]!r}", flush=True)
         return code, said
 
+    def why() -> None:
+        """The window's console cannot be read here, so the script is started again with its
+        output captured, to show the reason it gives."""
+        pipe = vh.Pipe()
+        argv = [str(vh.powershell()), *vh.helper_argv(pipe.name)]
+        try:
+            done = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False
+            )
+            said = vh.decode(done.stdout) + " | " + vh.decode(done.stderr)
+        except subprocess.TimeoutExpired as late:
+            said = "still running after 60 s " + vh.decode(late.stdout or b"")
+        print(f"debug window again {said[:1500]!r} pipe {bytes(pipe.data)!r}", flush=True)
+
     class Window(real_window):
         def __init__(self) -> None:
-            super().__init__()
+            try:
+                super().__init__()
+            except vh.StopError:
+                why()
+                raise
             windows.append(self)
+
+        def wait(self, key: str, seconds: float = 120) -> str:
+            try:
+                return super().wait(key, seconds)
+            except vh.StopError:
+                why()
+                raise
 
     def ask(step: str, text: str) -> str:
         print(f"\n>> [{step}] {text}", flush=True)
@@ -98,11 +142,16 @@ def rehearse(vh, image: Path, disk: Path) -> int:
     code = vh.main(["--apply", "--image", str(image), "--disk", str(disk)])
     # A second look: the cleaning left nothing, and saying so again does no harm.
     code = code or vh.main(["--clean"])
+    try:
+        say("the window ends by itself and lets the disk go", normal_end(vh, disk))
+    except vh.StopError as stop:
+        print(f"stopped = {stop}")
+        code = 1
     wrong = failures(raw)
     print(
         f"== the script ended with {code}; {len(raw)} lines; own steps that did not work: {wrong}"
     )
-    return 1 if code or wrong or len(raw) < 14 else 0
+    return 1 if code or wrong or len(raw) < 15 else 0
 
 
 def main(argv: list[str]) -> int:

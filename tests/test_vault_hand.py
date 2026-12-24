@@ -191,3 +191,16 @@ def test_the_pipe_gives_what_a_client_writes() -> None:
     pipe.reader.join(timeout=10)
     assert pipe.connected.is_set()
     assert pipe.facts() == {"letter": "V", "ready": "1"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows share modes")
+def test_a_held_helper_can_be_read_and_not_changed(tmp_path: Path) -> None:
+    script = tmp_path / "helper.ps1"
+    script.write_text("x")
+    handle = vh.hold_for_reading(script)
+    assert script.read_text() == "x"
+    with pytest.raises(PermissionError):
+        script.write_text("y")
+    with pytest.raises(PermissionError):
+        script.unlink()
+    vh.ctypes.WinDLL("kernel32").CloseHandle(vh.ctypes.c_void_p(handle))

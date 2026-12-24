@@ -114,15 +114,22 @@ try {
     if ($disk.Size -ne 256MB -or $label -cne "HANDTEST") { throw $step }
 
     $step = "letter"
-    $used = foreach ($drive in [IO.DriveInfo]::GetDrives()) { $drive.Name.Substring(0, 1).ToUpperInvariant() }
+    $letters = "V", "W", "X", "Y", "T", "R"
     $letter = $null
-    foreach ($candidate in "V", "W", "X", "Y", "T", "R") {
-        if ($used -notcontains $candidate) { $letter = $candidate; break }
+    if ([int][char]$partition.DriveLetter -ne 0) {
+        # Windows may remember a letter from an earlier attach: use it, and leave it alone.
+        if ($letters -notcontains [string]$partition.DriveLetter) { throw "another letter" }
+        $letter = [string]$partition.DriveLetter
+    } else {
+        $used = foreach ($drive in [IO.DriveInfo]::GetDrives()) { $drive.Name.Substring(0, 1).ToUpperInvariant() }
+        foreach ($candidate in $letters) {
+            if ($used -notcontains $candidate) { $letter = $candidate; break }
+        }
+        if (-not $letter) { throw "no free letter" }
+        Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition.PartitionNumber `
+            -AccessPath "${letter}:\"
+        $assigned = "${letter}:\"
     }
-    if (-not $letter) { throw "no free letter" }
-    Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition.PartitionNumber `
-        -AccessPath "${letter}:\"
-    $assigned = "${letter}:\"
     Write-Line "letter" $letter
     Write-Line "ready" "1"
     [Console]::WriteLine("The practice disk is attached. Leave this window open until you are asked to close it.")
