@@ -2029,9 +2029,11 @@ by the password its owner types, mounted read-only into the runner instance, and
 The data stay in the disk file; the kit copies none of them and never writes into a vault. A
 plain Linux host has no vaults.
 
-The measurements this rests on are WSL on a disposable Windows machine
-(`.github/vault_probe.py`, "the probe"; it ran elevated only). What has not been measured is
-marked **to measure**.
+The measurements this rests on are WSL on a disposable Windows machine, by two probes:
+`.github/vault_probe.py` ("the first probe", elevated only) and `.github/vault_probe2.py` ("the
+second probe"). What this section says about the behaviour of Windows, WSL and Podman is marked:
+**[measured]** (seen on that machine, not on an owner's computer), **[inferred]** (it should
+follow from what was seen) or **[not tested]**. What the kit is to do carries no mark.
 
 ### 13.1 Threat model
 
@@ -2154,7 +2156,10 @@ a strict pattern by the helper. The helper
   (`Storage`, `BitLocker`) by their full path;
 - **never calls `Add-Type`**, which would compile in the account's temporary folder. Calls into
   Windows that have no command are declared by reflection, in memory;
-- starts no program but `wsl.exe` from `System32`, and only for the emergency of 13.6;
+- starts no program but `wsl.exe` from `System32`, and that only to stop the runner instance
+  (`--terminate`) after the launcher has died or passed its time limit (13.6). It never runs a
+  command in an instance. A virtual machine that an elevated caller started leaves ordinary
+  callers without an answer (13.5), so the helper must not be the one that starts it;
 - reads nothing from the pipe as a command. The one thing the pipe can tell it is "close now": a
   byte, or the end of the pipe. The worst another program can do with it is close the vault;
 - shows mode, label and disk file in its window before it asks for anything.
@@ -2187,7 +2192,7 @@ that sleep does not stretch them.
 
 | # | Who | Step | A refusal leaves |
 |---|---|---|---|
-| 1 | launcher | owner settings and helper files trusted and current; the label exists | nothing opened |
+| 1 | launcher | owner settings and helper files trusted and current; the label exists; **a command runs in the runner instance** within a short time limit (below) | nothing opened |
 | 2 | holder | **takes the vault lock**; runner instance ready: swap off, the parent folder shared, the run lock free, the ledger holds no open run (`run_open`), no run container running (a stopped one is removed under the run lock), nothing mounted at the place and no drive mounted in **any process's** mount table | lock given up |
 | 3 | launcher | vault not `simulated`: no known agent program runs (13.8); the disk file exists and is not attached | nothing opened |
 | 4 | helper | not attached; attach **read-only**, **without a drive letter**, **tied to the helper's handle** (below); the disk reports read-only | detached |
@@ -2201,30 +2206,46 @@ that sleep does not stretch them.
 The helper remembers the disk number and the volume of its own attachment and acts on those
 only; in mode `close` it acts on the disk that the listed file is attached as.
 
-**Tied to the handle** (**to measure**). A disk attached through Windows' virtual-disk interface
-(`AttachVirtualDisk`) without the flag for a permanent lifetime is expected to be detached by
-Windows when the last handle closes, so also when the helper is killed, its window is closed or
-its user logs off. Then no handler has to run at that moment, and nothing stays open because a
-part died. If it does not work so, the attachment is an ordinary one, and **a disk whose helper
-was ended stays open until `airlock vault close` or a restart**; no handler at log-off is relied
-on.
+**The first command.** Before anything is opened, the launcher runs a command that does nothing
+in the runner instance, with a time limit of 30 seconds. If it does not come back, the launcher
+refuses with `instance_unreachable` and the way out: close what uses WSL, run
+`wsl.exe --shutdown` (this ends what runs in every distribution), and start again from an
+ordinary window. **[measured]** A caller without administrator rights ran a command when its own
+command had started WSL's virtual machine, and got `Wsl/Service/WSAETIMEDOUT` when an elevated
+caller had started it. The ordinary caller there was a token made from an elevated one;
+**[not tested]** an ordinary window of an account under User Account Control.
 
-**Also to measure:** read-only attach and BitLocker unlock of it; unlock by volume path without
-a letter and a letter on a read-only disk; that an ordinary account can tell an attached disk
-file by failing to open it for itself alone (the launcher retries for some seconds, since a
-virus scanner holds files briefly).
+**Tied to the handle.** A disk attached through Windows' virtual-disk interface
+(`AttachVirtualDisk`) without the flag for a permanent lifetime is detached by Windows when the
+last handle closes. **[measured]** A killed helper's disk was detached, also while a program in
+WSL had a file of it open, and was locked when attached again; an attachment with the permanent
+flag survived the kill. **[inferred]** The same happens when the helper's window is closed or
+its user logs off; **[not tested]** both, which the rehearsal of 13.10 covers. No handler has to
+run at that moment.
 
-**The place in the runner instance.** Rootless Podman does not see a disk mounted after its
-first start (the probe). So on a Windows host `install` and `update` give the runner instance a
+**[measured]** also: a read-only attachment reports read-only and Windows refuses a write to it;
+BitLocker unlocks it by volume path without a letter, and a letter can then be assigned; WSL
+mounts it and a container reads it and cannot write. A disk file that is not attached can be
+opened for one caller alone, and an attached one cannot (error 32), by an elevated and by an
+ordinary caller; the launcher retries for some seconds, since a virus scanner holds files
+briefly. A disk whose read-write session was cut off (a forced dismount after writes) unlocked
+and opened read-only afterwards with its content unchanged and not marked dirty.
+
+**The place in the runner instance.** **[measured]** Rootless Podman does not see a disk mounted
+after its first start (first probe). With the unit below, a mount made after Podman's first
+start was in all mount tables read-only, a container read it, and the unmount reached all of
+them (second probe, elevated caller). So on a Windows host `install` and `update` give the runner instance a
 unit that runs before the user's manager, and with it before Podman: `/srv/airlock-vault`
 (root's, 0755) is bound onto itself and made a shared mount. `doctor` checks it
 (`vault_parent_shared`). The folder, the unit file and `/home` (the parent of the runner user's
 home) join `linux.ROOT_FOLDERS`, the folders checked before root writes there.
 
-**Elevated and ordinary callers** (**to measure**). WSL gives the commands of an elevated and of
-an ordinary Windows caller separate mount namespaces. The probe ran elevated; the launcher will
-not be. Whether a mount made by the holder reaches Podman, also when Podman first ran for an
-elevated caller, is not known. For that reason every look for a drive mount, in step 2, in the
+**Elevated and ordinary callers.** **[not tested]** WSL is understood to give the commands of an
+elevated and of an ordinary Windows caller separate mount namespaces. The probes mounted for an
+elevated caller only; the launcher is not elevated. Whether a mount made by an ordinary caller's
+holder reaches Podman, also when Podman first ran for an elevated caller, is not known; the
+owner measures it by hand (`.github/vault_hand.py`) before the code relies on it. For that
+reason every look for a drive mount, in step 2, in the
 closing and in `doctor`, goes through **every process's** mount table, not one.
 
 **Swap.** WSL's swap is a file on the unencrypted disk. `/proc/swaps` in the runner instance must
@@ -2238,13 +2259,18 @@ in this order.
 
 1. **holder**, on the launcher's word or at the end of its input: end and remove every run
    container and confirm it gone; unmount; check that no process's mount table still names the
-   drive, at any path (an unmount reports success while a container still has the disk, the
-   probe). The output area is not touched. Report `released` or why not.
+   drive, at any path (**[measured]** an unmount reports success while a container still has the
+   disk, first probe). A **dead mount**, whose disk is already detached, is unmounted the same
+   way: **[measured]** it stays listed and reading gives "No such device"; **[not tested]** that
+   unmounting removes it from all tables. The output area is not touched. Report `released` or
+   why not.
 2. **launcher:** if the holder does not answer in time, stop the runner instance
    (`wsl.exe --terminate`). Then tell the helper to close.
 3. **helper:** lock without force, a few tries over 30 seconds; if something still has a file
-   open, lock with force (nothing can be lost, the disk is read-only). Close the attachment.
-   Check that the image reports not attached. Report `closed`, or `closed-forced`.
+   open, lock with force (nothing can be lost, the disk is read-only). **[measured]** Locking
+   without force worked four times of four in one run and was refused once in another
+   (`0x80070005`), which did not happen again. Close the attachment. Check that the image
+   reports not attached. Report `closed`, or `closed-forced`.
 4. **launcher:** check that the disk file can be opened for itself alone and that the letter no
    longer leads to the volume. Only then print `vault <label> closed`, with `(forced)` if so.
 
@@ -2263,13 +2289,15 @@ is not a restart.)
 | launcher (killed, window closed) | holder, at the end of its input | step 1 |
 | | helper, at the end of the pipe or of the launcher's process | gives the holder 30 seconds, then stops the runner instance, locks with force, detaches |
 | holder or its `wsl.exe` | launcher | stops the runner instance, then tells the helper to close |
-| helper (killed, window closed, log-off) | Windows | detaches with the handle (**to measure**) |
-| | launcher | tells the holder to release, checks, reports |
+| helper (killed, window closed, log-off) | Windows | detaches with the handle (**[measured]** when killed; **[inferred]** for the window and log-off) |
+| | launcher | tells the holder to release, which unmounts the dead mount; checks, reports |
 | nothing; the time limit passes | helper | as for a dead launcher. The limit is the owner's maximum `time_limit` plus 15 minutes |
 
-Stopping the runner instance ends whatever else runs in it. Whether the holder's input ends when
-its `wsl.exe` is killed, and whether an elevated window can stop an instance of an ordinary one,
-are **to measure**; the helper's lock and detach need neither.
+Stopping the runner instance ends whatever else runs in it. **[measured]** The holder's input
+ends when an elevated `wsl.exe` is killed or its input is closed, and an ordinary caller's
+`--terminate` stops an instance that an elevated one started. **[not tested]** The end of input
+for an ordinary caller's `wsl.exe`, and an elevated window stopping an instance of an ordinary
+one; the helper's lock and detach need neither.
 
 ### 13.7 What can be left, and what the next command does
 
@@ -2277,7 +2305,7 @@ are **to measure**; the helper's lock and detach need neither.
 
 | Left behind | From | Next `vault try` or `run` | Other commands |
 |---|---|---|---|
-| attached (locked or unlocked) | only if the attachment is not tied to the handle: helper ended, no restart | refuse (step 3) | `doctor`: `vaults_closed` wrong |
+| attached (locked or unlocked) | a helper that is still running (not closed, or hung), or the owner's own attachment | refuse (step 3) | `doctor`: `vaults_closed` wrong |
 | mounted in the instance | holder and launcher killed | refuse (step 2) | `doctor`: `runner_drives_not_mounted` wrong (no lock holder) |
 | mounted, a container running | `wsl.exe` killed (that does not end the container, the probe) | refuse (step 2) | `preview` removes the container and runs; it mounts no vault |
 | a mount whose disk is gone | helper ended while mounted | refuse (step 2) | `doctor` wrong |
@@ -2288,8 +2316,7 @@ are **to measure**; the helper's lock and detach need neither.
 `airlock vault close <label>` clears the first four: the holder's step 1 (it refuses while
 another holder has the vault lock), then the helper in mode `close`, then step 4. Nothing is
 ever cleared by opening again. `update` refuses while the vault lock is held. There is no
-watcher: with an attachment that is not tied to a handle, a vault left open with no kit running
-stays open until a person or a restart ends it.
+watcher: an attachment the owner made by hand stays until the owner or a restart ends it.
 
 ### 13.8 Agent programs on Windows
 

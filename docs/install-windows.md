@@ -933,6 +933,11 @@ can read it. Quit agents on this computer first.
    uv run airlock vault try rehearsal
    ```
 
+**If a command refuses with `instance_unreachable`**, WSL did not answer your ordinary window,
+for instance because an administrator's window had started it. Close what uses WSL, run
+`wsl.exe --shutdown` (this ends what runs in every distribution), and try again from an ordinary
+window.
+
 **If a command says a vault is open or not closed**, run:
 
 ```powershell
