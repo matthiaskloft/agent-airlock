@@ -75,7 +75,7 @@ def test_cleaning_keeps_what_it_did_not_make(tmp_path: Path) -> None:
     folder = tmp_path / "test"
     folder.mkdir()
     (folder / vh.MARKER).write_text("x")
-    (folder / "run.log").write_text("x")
+    (folder / "request").write_text("x")
     (folder / "someone-elses").write_text("x")
     fake = Fake()
     assert not vh.clean(folder, fake)
@@ -119,6 +119,22 @@ def test_the_container_flags_are_the_kits() -> None:
 
 def test_both_files_agree_on_names_and_data() -> None:
     helper = (ROOT / ".github" / "vault_hand.ps1").read_text(encoding="ascii")
-    for shared in (vh.DISTRO, vh.USER, vh.FOLDER, vh.INVENTED, "diskpart.txt", "vault.vhdx"):
+    for shared in (vh.DISTRO, vh.USER, vh.FOLDER, vh.INVENTED, "vault.vhdx", "airlock-hand-"):
         assert shared in helper
     assert "Add-Type" not in helper.replace("No Add-Type", "")
+
+
+def test_the_elevated_window_writes_no_file_and_takes_no_module_from_the_account() -> None:
+    helper = (ROOT / ".github" / "vault_hand.ps1").read_text(encoding="ascii")
+    for writing in ("AppendAllText", "Set-Content", "Out-File", "Remove-Item", " /s "):
+        assert writing not in helper
+    assert helper.index("$env:PSModulePath") < helper.index("Import-Module")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows pipe")
+def test_the_pipe_gives_what_a_client_writes() -> None:
+    pipe = vh.Pipe()
+    with open(rf"\\.\pipe\{pipe.name}", "wb", buffering=0) as client:
+        client.write(b"letter=V\nready=1\nhalf")
+    pipe.reader.join(timeout=10)
+    assert pipe.facts() == {"letter": "V", "ready": "1"}

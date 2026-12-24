@@ -24,8 +24,10 @@ import contextlib
 import ctypes
 import hashlib
 import os
+import secrets
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -48,7 +50,7 @@ HELPER = Path(__file__).with_name("vault_hand.ps1")
 # Written first into the new folder. Cleaning touches nothing in a folder without it.
 MARKER = "made-by-vault-hand"
 # Every file this run or the elevated window makes in the folder. Cleaning removes these names.
-MADE = ("vault.vhdx", "diskpart.txt", "run.log", "check.log", "clean.log", "request", "stop")
+MADE = ("vault.vhdx", "request", "stop")
 WSL_CONF = (
     "[boot]\nsystemd=true\n\n[automount]\nenabled=false\n\n"
     "[interop]\nenabled=false\nappendWindowsPath=false\n"
@@ -219,16 +221,47 @@ def wait_for(look: Callable[[], object], seconds: float) -> bool:
         time.sleep(1)
 
 
+class Pipe:
+    """What an elevated window says, as `key=value` lines. It only reads."""
+
+    def __init__(self) -> None:
+        self.name = "airlock-hand-" + secrets.token_hex(16)
+        self.data = bytearray()
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateNamedPipeW.restype = ctypes.c_void_p
+        # Inbound, the first of this name, no client from another computer.
+        handle = kernel.CreateNamedPipeW(
+            rf"\\.\pipe\{self.name}", 0x00080001, 0x8, 1, 0, 4096, 0, None
+        )
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            raise StopError("no_pipe")
+        self.reader = threading.Thread(target=self.read, args=(kernel, handle), daemon=True)
+        self.reader.start()
+
+    def read(self, kernel: ctypes.WinDLL, handle: int) -> None:
+        pointer = ctypes.c_void_p(handle)
+        kernel.ConnectNamedPipe(pointer, None)  # also fine if the client is there already
+        buffer = ctypes.create_string_buffer(4096)
+        count = ctypes.c_uint32()
+        while kernel.ReadFile(pointer, buffer, 4096, ctypes.byref(count), None) and count.value:
+            self.data += buffer.raw[: count.value]
+        kernel.CloseHandle(pointer)
+
+    def facts(self) -> dict[str, str]:
+        return read_log(bytes(self.data).decode("utf-8", "replace"))
+
+
 class Window:
     """The elevated window: one start of vault_hand.ps1. It is given a mode, never a path."""
 
     def __init__(self, folder: Path, mode: str) -> None:
         self.folder = folder
-        self.log = folder / f"{mode}.log"
+        self.pipe = Pipe()
         sid = need(run(["whoami.exe", "/user", "/fo", "csv", "/nh"]), "no_account_id")
         argv = [
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HELPER), "-Mode", mode,
             "-Sid", sid.rsplit(",", 1)[-1].strip('"'), "-Launcher", str(os.getpid()),
+            "-Pipe", self.pipe.name,
         ]  # fmt: skip
         shell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         started = ctypes.windll.shell32.ShellExecuteW(
@@ -238,10 +271,7 @@ class Window:
             raise StopError("administrator_prompt_refused")
 
     def facts(self) -> dict[str, str]:
-        try:
-            return read_log(self.log.read_text(encoding="utf-8-sig", errors="replace"))
-        except OSError:
-            return {}
+        return self.pipe.facts()
 
     def wait(self, key: str, seconds: float = 420) -> str:
         wait_for(lambda: {key, "error"} & set(self.facts()), seconds)

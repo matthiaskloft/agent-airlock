@@ -2,33 +2,49 @@
 # disk of invented files in the test's own folder and nothing else. It takes a mode, never a path.
 # The password is made here, is used here and is never written or shown.
 # No Add-Type: the calls into virtdisk.dll are declared by reflection, in memory.
+# It writes no file by name in the test folder, which the ordinary account can change: what it
+# has to say goes into the pipe of the ordinary window, and it only looks whether files exist.
 param(
     [Parameter(Mandatory = $true)][ValidateSet("run", "check", "clean")][string]$Mode,
     [Parameter(Mandatory = $true)][string]$Sid,
-    [Parameter(Mandatory = $true)][int]$Launcher
+    [Parameter(Mandatory = $true)][int]$Launcher,
+    [Parameter(Mandatory = $true)][ValidatePattern("^airlock-hand-[0-9a-f]{32}$")][string]$Pipe
 )
+
+# First of all: the account's own module folders must not be searched by this window.
+$env:PSModulePath = "$PSHOME\Modules"
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $distro = "airlock-hand-test"
-$folder = Join-Path $env:USERPROFILE "airlock-hand-test"
-$image = Join-Path $folder "vault.vhdx"
-$log = Join-Path $folder "$Mode.log"
-$stop = Join-Path $folder "stop"
-$request = Join-Path $folder "request"
+$folder = [IO.Path]::Combine($env:USERPROFILE, "airlock-hand-test")
+$image = [IO.Path]::Combine($folder, "vault.vhdx")
+$stop = [IO.Path]::Combine($folder, "stop")
+$request = [IO.Path]::Combine($folder, "request")
+$writer = $null
 $step = "start"
 
 function Write-Line([string]$Key, $Value) {
     $text = ([string]$Value) -replace "[\r\n]+", " "
-    [IO.File]::AppendAllText($log, "$Key=$text`n")
+    if ($writer) { $writer.Write("$Key=$text`n") }
 }
 
 try {
+    $step = "modules"
+    foreach ($module in "Microsoft.PowerShell.Management", "Microsoft.PowerShell.Utility") {
+        Import-Module "$PSHOME\Modules\$module\$module.psd1"
+    }
+    $step = "pipe"
+    # Anonymous: the other end cannot act in the name of this window.
+    $client = New-Object IO.Pipes.NamedPipeClientStream(".", $Pipe, [IO.Pipes.PipeDirection]::Out,
+        [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Anonymous)
+    $client.Connect(30000)
+    $writer = New-Object IO.StreamWriter($client, (New-Object Text.UTF8Encoding $false))
+    $writer.AutoFlush = $true
     $step = "other_account"
     # Another account would see other WSL instances and another folder.
     if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $Sid) { throw $step }
     $step = "modules"
-    $env:PSModulePath = "$PSHOME\Modules"
     Import-Module "$PSHOME\Modules\Storage\Storage.psd1"
     Import-Module "$PSHOME\Modules\BitLocker\BitLocker.psd1"
     Write-Host "Airlock vault hand test, mode $Mode. Only the practice disk is used."
@@ -78,16 +94,18 @@ try {
 
         $step = "disk_not_made"
         if (Test-Path $image) { throw $step }
-        $script = Join-Path $folder "diskpart.txt"
+        # On its input, never in a file that could be changed before diskpart reads it.
+        $OutputEncoding = [Text.Encoding]::GetEncoding(
+            [Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
         @(
             "create vdisk file=`"$image`" maximum=256 type=expandable",
             "attach vdisk",
             "convert gpt",
             "create partition primary",
             "format fs=ntfs label=HANDTEST quick",
-            "assign letter=$letter"
-        ) | Set-Content -Path $script -Encoding Default
-        & "$env:SystemRoot\System32\diskpart.exe" /s $script | Out-Null
+            "assign letter=$letter",
+            "exit"
+        ) | & "$env:SystemRoot\System32\diskpart.exe" | Out-Null
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$drive\")) { throw $step }
 
         $step = "bitlocker_refused"
@@ -152,11 +170,12 @@ try {
 
     $step = "wait"
     $end = (Get-Date).AddMinutes(60)
+    $started = $false
     while ((Get-Date) -lt $end -and -not (Test-Path $stop) -and
         (Get-Process -Id $Launcher -ErrorAction SilentlyContinue)) {
-        if (Test-Path $request) {
+        if (-not $started -and (Test-Path $request)) {
             # The one request: start WSL from this elevated window, and Podman in the test instance.
-            Remove-Item $request
+            $started = $true
             & "$env:SystemRoot\System32\wsl.exe" -d $distro --exec /bin/true
             Start-Sleep -Seconds 15
             & "$env:SystemRoot\System32\wsl.exe" -d $distro -u airlockhand --exec sh -c `
