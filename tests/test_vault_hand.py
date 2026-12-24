@@ -131,6 +131,20 @@ def test_the_elevated_window_writes_no_file_and_takes_no_module_from_the_account
     assert helper.index("$env:PSModulePath") < helper.index("Import-Module")
 
 
+def test_the_disk_is_proven_to_be_the_practice_disk_before_it_is_encrypted() -> None:
+    helper = (ROOT / ".github" / "vault_hand.ps1").read_text(encoding="ascii")
+    before = helper[: helper.index("Enable-BitLocker")]
+    looks = (
+        "Get-DiskImage -ImagePath $image | Get-Disk",
+        "$partition.DiskNumber -ne $disk.Number",
+        "$disk.Size -ne 256MB",
+        '-cne "HANDTEST"',
+    )
+    for look in looks:
+        assert look in before
+    assert helper.count("Enable-BitLocker") == 1
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="a Windows pipe")
 def test_the_pipe_gives_what_a_client_writes() -> None:
     pipe = vh.Pipe()

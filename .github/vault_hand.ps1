@@ -106,7 +106,12 @@ try {
             "assign letter=$letter",
             "exit"
         ) | & "$env:SystemRoot\System32\diskpart.exe" | Out-Null
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$drive\")) { throw $step }
+        # diskpart's exit code says little, and another disk may have taken the letter. Encrypting
+        # the wrong one with a password nobody keeps would destroy it: every look must agree.
+        $disk = Get-DiskImage -ImagePath $image | Get-Disk
+        $partition = Get-Partition -DriveLetter $letter
+        if (@($disk).Count -ne 1 -or $disk.Size -ne 256MB -or $partition.DiskNumber -ne $disk.Number -or
+            (Get-Volume -DriveLetter $letter).FileSystemLabel -cne "HANDTEST") { throw $step }
 
         $step = "bitlocker_refused"
         Enable-BitLocker -MountPoint $drive -EncryptionMethod XtsAes256 -UsedSpaceOnly `
