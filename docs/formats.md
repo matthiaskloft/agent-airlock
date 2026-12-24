@@ -2200,7 +2200,7 @@ that sleep does not stretch them.
 | 6 | helper | password; unlock by volume path; fully encrypted and protection on; the access list of the top folder (13.3) | locked, detached |
 | 7 | helper | assign a drive letter; report letter and volume | locked, detached |
 | 8 | launcher | the check for agent programs again (typing takes time); the letter leads to the reported volume | closed |
-| 9 | holder | mount `ro,nosuid,nodev,noexec`, owned by the runner user, mode 077, at `/srv/airlock-vault/disk`; exactly one mount there, read-only, of that letter; marker; `folder` is a real folder, reached through real folders only | unmounted, closed |
+| 9 | holder | mount `ro,nosuid,nodev,noexec`, owned by the runner user, umask 077, at `/srv/airlock-vault/disk`; exactly one mount there, `9p` with `aname=drvfs` and that letter's path, read-only in every mount table; marker; `folder` is a real folder, reached through real folders only | unmounted, closed |
 | 10 | use | under the run lock: mount table and marker again, then the container, with `folder` as `/data` read-only | closed |
 
 The helper remembers the disk number and the volume of its own attachment and acts on those
@@ -2210,18 +2210,26 @@ only; in mode `close` it acts on the disk that the listed file is attached as.
 in the runner instance, with a time limit of 30 seconds. If it does not come back, the launcher
 refuses with `instance_unreachable` and the way out: close what uses WSL, run
 `wsl.exe --shutdown` (this ends what runs in every distribution), and start again from an
-ordinary window. **[measured]** A caller without administrator rights ran a command when its own
-command had started WSL's virtual machine, and got `Wsl/Service/WSAETIMEDOUT` when an elevated
-caller had started it. The ordinary caller there was a token made from an elevated one;
-**[not tested]** an ordinary window of an account under User Account Control.
+ordinary window. **[measured]** A caller without administrator rights ran a command **once**,
+when its own command had started WSL's virtual machine. The other tries failed: with a token
+that was not adjusted the program did not start (`0xc0000142`), and after an elevated caller had
+started the machine the command timed out (`Wsl/Service/WSAETIMEDOUT`). That ordinary caller was
+a token made from an elevated one; **[not tested]** an ordinary window of an account under User
+Account Control.
+
+**Elevated commands of the kit can be that elevated caller.** `airlock settings --apply` runs
+elevated and enters the instance, as `install`, `update`, `provision`, `doctor` and `selftest`
+may. One that started the virtual machine says at its end that `wsl.exe --shutdown` is needed
+before the next vault is opened. The first command stays the guard.
 
 **Tied to the handle.** A disk attached through Windows' virtual-disk interface
 (`AttachVirtualDisk`) without the flag for a permanent lifetime is detached by Windows when the
 last handle closes. **[measured]** A killed helper's disk was detached, also while a program in
 WSL had a file of it open, and was locked when attached again; an attachment with the permanent
 flag survived the kill. **[inferred]** The same happens when the helper's window is closed or
-its user logs off; **[not tested]** both, which the rehearsal of 13.10 covers. No handler has to
-run at that moment.
+its user logs off; **[not tested]** both, which the rehearsal of 13.10 covers. (Closing the window
+was tried in the second probe's first run and showed nothing: the posted close message did not
+end the process.) No handler has to run at that moment.
 
 **[measured]** also: a read-only attachment reports read-only and Windows refuses a write to it;
 BitLocker unlocks it by volume path without a letter, and a letter can then be assigned; WSL
@@ -2229,7 +2237,16 @@ mounts it and a container reads it and cannot write. A disk file that is not att
 opened for one caller alone, and an attached one cannot (error 32), by an elevated and by an
 ordinary caller; the launcher retries for some seconds, since a virus scanner holds files
 briefly. A disk whose read-write session was cut off (a forced dismount after writes) unlocked
-and opened read-only afterwards with its content unchanged and not marked dirty.
+and opened read-only afterwards with its content unchanged and not marked dirty. **[inferred]**
+An ordinary caller reads a volume that was unlocked in the elevated window.
+
+**How a drive is served.** **[measured]** WSL served the drive as `9p`, with `aname=drvfs` and
+the drive's path in the mount's options; with `virtiofs` asked for in `.wslconfig`, the mount
+named no drive letter, and a propagated copy of the read-only mount was read-write. The kit
+opens a vault only when the drive is served as `9p` with `aname=drvfs` and the expected path;
+anything else is refused (`drive_served_otherwise`) and closed. A drive mount is recognised by
+its type and mount point, not by a letter alone, and read-only is checked in every mount table.
+Each mount form has its own test.
 
 **The place in the runner instance.** **[measured]** Rootless Podman does not see a disk mounted
 after its first start (first probe). With the unit below, a mount made after Podman's first
@@ -2268,8 +2285,8 @@ in this order.
    (`wsl.exe --terminate`). Then tell the helper to close.
 3. **helper:** lock without force, a few tries over 30 seconds; if something still has a file
    open, lock with force (nothing can be lost, the disk is read-only). **[measured]** Locking
-   without force worked four times of four in one run and was refused once in another
-   (`0x80070005`), which did not happen again. Close the attachment. Check that the image
+   without force worked in all three read-only cases and in the one read-write counter-check of
+   one run; another run refused it once (`0x80070005`), which did not happen again. Close the attachment. Check that the image
    reports not attached. Report `closed`, or `closed-forced`.
 4. **launcher:** check that the disk file can be opened for itself alone and that the letter no
    longer leads to the volume. Only then print `vault <label> closed`, with `(forced)` if so.
@@ -2297,7 +2314,9 @@ Stopping the runner instance ends whatever else runs in it. **[measured]** The h
 ends when an elevated `wsl.exe` is killed or its input is closed, and an ordinary caller's
 `--terminate` stops an instance that an elevated one started. **[not tested]** The end of input
 for an ordinary caller's `wsl.exe`, and an elevated window stopping an instance of an ordinary
-one; the helper's lock and detach need neither.
+one; the helper's lock and detach need neither. **[not tested]** Whether `--terminate` starts
+WSL's virtual machine, elevated, when nothing runs: the helper looks first
+(`wsl.exe --list --running`) and leaves an instance that is not running alone.
 
 ### 13.7 What can be left, and what the next command does
 
@@ -2315,7 +2334,10 @@ one; the helper's lock and detach need neither.
 
 `airlock vault close <label>` clears the first four: the holder's step 1 (it refuses while
 another holder has the vault lock), then the helper in mode `close`, then step 4. Nothing is
-ever cleared by opening again. `update` refuses while the vault lock is held. There is no
+ever cleared by opening again. **[not measured]** What the helper in mode `close` can do to the
+handle-bound attachment of a helper that hangs. If it cannot detach it, `vault close` says to
+close that helper's window or end its process, which detaches (measured for a killed process).
+`update` refuses while the vault lock is held. There is no
 watcher: an attachment the owner made by hand stays until the owner or a restart ends it.
 
 ### 13.8 Agent programs on Windows
@@ -2334,7 +2356,8 @@ not found. A process list that cannot be read refuses (`processes_unreadable`).
 runner instance: drive mounts only at `/srv/airlock-vault/disk` (and a container's `/data` of
 it), read-only, all of one letter, **while the vault lock is held**, judged over every process's
 mount table. Then the check is `ok` with the note `vault open`. Every way WSL serves a drive
-(`drvfs`, `9p`, `virtiofs`) counts as a drive. In the agent instance there is no exception.
+(`drvfs`, `9p`, `virtiofs`) counts as a drive, and `drives_not_mounted` recognises all three and
+looks at every process's mount table. In the agent instance there is no exception.
 `doctor` also reports `vaults_closed`, `vault_helper_current` and `vault_parent_shared`. Another
 distribution of the owner's that starts while a vault is open may mount the drive by itself; the
 kit does not look into it.
@@ -2394,7 +2417,12 @@ class VaultNotClosed(Exception): ...
 | next command, `close` | each row of 13.7; `close` with an outdated helper | each row the kills above leave |
 | doctor | each variant of the exception, and the counter-cases | wrong for a read-write mount, another place, no lock holder; the agent instance's mounts unchanged while open |
 | agent programs | the process list, each name, a script host | a harmless program copied under a listed name is found |
-| password | it appears in no argument, environment, pipe line or output | the script types it into the helper's console; search the output and the process list for it |
+| password | it appears in no argument, environment, pipe line or output | the script types it into the helper's console; search the output, the process list and PowerShell's event log for it |
+| how a drive is served | each mount form, read-only and read-write copies | `virtiofs` asked for: refused and closed |
+| the helper's surroundings | the fixed module path | a decoy module and a decoy profile in the account's folders are not loaded |
+| two parts die at once | each pair | launcher and holder's `wsl.exe` killed together; launcher and helper |
+| the letter | the letter leads elsewhere | a `subst` on the letter is refused and closed |
+| time limit | the wall clock, with a clock that jumps | the limit runs out while a container holds the disk: closed |
 
 The CI script types the password into the helper's real console window (`WriteConsoleInput`), so
 the helper needs no second way in for tests. **The rehearsal on an owner's machine**, with a
