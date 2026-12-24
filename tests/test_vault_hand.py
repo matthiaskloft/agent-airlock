@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -213,3 +215,103 @@ def test_the_rehearsal_learns_the_client_of_a_pipe_while_it_stays_open() -> None
         client.write(b"ready=1\n")
         assert vh.wait_for(lambda: pipe.facts(), 10)  # the reader now waits for more
         assert pipe.client == os.getpid()
+
+
+def script_with_fakes(monkeypatch, run, asked=lambda step: ""):
+    """The script's functions with no command, question or wait that is real."""
+    said: list[tuple[str, bool | None]] = []
+    monkeypatch.setattr(vh, "run", run)
+    monkeypatch.setattr(vh, "say", lambda name, good: said.append((name, good)))
+    monkeypatch.setattr(vh, "ask", lambda step, text: asked(step))
+    return said
+
+
+def test_each_answer_is_printed_before_the_next_step(monkeypatch) -> None:
+    def run(argv, timeout=120, stdin=None):
+        if "podman" in argv:
+            raise KeyboardInterrupt  # breaks off at the container
+        if vh.TABLES in argv:
+            return 0, TABLE if mounted else "mnt:[1]|1 0 0:1 / / rw - ext4 x rw"
+        mounted.append(1)
+        return 0, ""
+
+    mounted: list[int] = []
+    said = script_with_fakes(monkeypatch, run)
+    with pytest.raises(KeyboardInterrupt):
+        vh.mount_round("1000", "V")
+    assert said == [(vh.MOUNTED[0], True), (vh.MOUNTED[1], True)]
+
+
+@pytest.mark.parametrize(("good", "umount", "names"), [(True, 0, False), (False, 1, True)])
+def test_the_closed_window_and_the_mount_left_behind(monkeypatch, good, umount, names) -> None:
+    reader = SimpleNamespace(is_alive=lambda: False)
+    window = SimpleNamespace(pipe=SimpleNamespace(reader=reader, facts=dict))
+
+    states = iter([False, True])  # attached right before, free afterwards
+    said = script_with_fakes(monkeypatch, lambda argv, **k: (umount, ""))
+    monkeypatch.setattr(vh, "opens_alone", lambda path: next(states))
+    vh.closing(window, Path("disk"))
+    assert said == [(vh.CLOSED, True)]
+    monkeypatch.setattr(vh, "look", lambda: TABLE if names else "mnt:[1]|1 0 0:1 / / rw - e x rw")
+    assert vh.unmount() is good
+    assert vh.gone("0:52") is good
+
+
+@pytest.mark.parametrize(
+    ("running", "number", "answered", "expected"),
+    [
+        ([False, True], "0", (0, ""), [True, True]),
+        ([False, True], "0", (None, ""), [True, False]),
+        ([False], "1", (0, ""), [None, None]),
+        ([True], "0", (0, ""), [None, None]),
+    ],
+)
+def test_the_elevated_round(monkeypatch, running, number, answered, expected) -> None:
+    states = iter(running)
+    said = script_with_fakes(
+        monkeypatch, lambda argv, **k: answered, lambda step: number if step == "admin" else ""
+    )
+    monkeypatch.setattr(vh, "running", lambda: next(states))
+    vh.elevated_round()
+    assert said == list(zip((vh.PODMAN_ELEVATED, vh.ANSWERS), expected, strict=True))
+
+
+def test_the_window_ending_by_itself(monkeypatch, tmp_path: Path) -> None:
+    (tmp_path / "disk").write_text("x")
+    folder = tmp_path / vh.FOLDER
+
+    class Window:
+        def wait(self, key: str, seconds: float = 120) -> str:
+            assert key != "done" or (folder / "stop").exists()
+            return "1"
+
+    states = iter([False, True])
+    monkeypatch.setattr(vh, "Window", Window)
+    monkeypatch.setattr(vh, "opens_alone", lambda path: next(states))
+    monkeypatch.setattr(rehearsal.Path, "home", lambda: tmp_path)
+    assert rehearsal.normal_end(vh, tmp_path / "disk")
+    assert not folder.exists()
+
+
+def test_a_step_that_hangs_is_named_and_ends_the_run(capsys) -> None:
+    ended = threading.Event()
+    watch = rehearsal.Watchdog(ended.set)
+    watch.step("the first", 30)
+    watch.step("the second", 0.05)  # replaces the first
+    assert ended.wait(5)
+    assert "no end of the step 'the second'" in capsys.readouterr().out
+
+
+def test_every_command_step_has_a_limit_of_its_own() -> None:
+    limits = {
+        rehearsal.limit_for(vh, argv)
+        for argv in (
+            ["wsl.exe", "--import", "x"],
+            ["wsl.exe", "--", "sh", "-c", "apt-get update"],
+            [*vh.as_user("1000"), "podman", "import", "-", "i"],
+            vh.container_argv("1000"),
+            vh.inside(vh.USER, "sh", "-c", vh.ELEVATED),
+        )
+    }
+    assert len(limits) == 5
+    assert rehearsal.limit_for(vh, vh.inside("root", "true"))[1] == 60

@@ -439,9 +439,15 @@ def mount_command(uid: str, letter: str) -> list[str]:
 
 
 def mount_round(uid: str, letter: str) -> str | None:
-    """Mount as the holder would and judge it. Returns the device number while mounted."""
-    answers: dict[str, bool | None] = dict.fromkeys(MOUNTED)
+    """Mount as the holder would and judge it. Each answer is printed as soon as it is there.
+    Returns the device number while mounted."""
+    open_answers = list(MOUNTED)
     works, only_read, reads, writes_not, everywhere, differs = MOUNTED
+
+    def answer(name: str, good: bool | None) -> None:
+        open_answers.remove(name)
+        say(name, good)
+
     device = None
     before = look()
     if before is not None and not mounted_at(before, MOUNT):
@@ -449,32 +455,37 @@ def mount_round(uid: str, letter: str) -> str | None:
         table = look()
         if code is not None and table is not None:
             found = mounted_at(table, MOUNT)
-            answers[works] = code == 0 and len(found) > 0
-            if answers[works]:
+            mounted = code == 0 and len(found) > 0
+            answer(works, mounted)
+            if mounted:
                 device = found[0][1]
-                answers[only_read] = read_only(found)
+                answer(only_read, read_only(found))
                 code, said = run(container_argv(uid), timeout=300)
                 if code == 0 and "RAN" in said:
-                    answers[reads] = INVENTED in said
-                    answers[writes_not] = "WROTE" not in said if answers[reads] else None
+                    read = INVENTED in said
+                    answer(reads, read)
+                    answer(writes_not, "WROTE" not in said if read else None)
                 table = look()
                 if table is not None:
-                    answers[everywhere] = namespaces(table) <= holding(table, device)
+                    answer(everywhere, namespaces(table) <= holding(table, device))
                 mine = run(inside("root", "readlink", "/proc/self/ns/mnt"))
                 first = run(inside("root", "readlink", "/proc/1/ns/mnt"))
                 if mine[0] == 0 and first[0] == 0:
-                    answers[differs] = mine[1] != first[1]
-    for name, good in answers.items():
-        say(name, good)
+                    answer(differs, mine[1] != first[1])
+    for name in list(open_answers):
+        answer(name, None)
     return device
 
 
-def unmount(device: str) -> tuple[bool | None, bool | None]:
-    """(umount worked, no table names the disk afterwards)."""
+def unmount() -> bool | None:
     code = run(inside("root", "umount", MOUNT))[0]
+    return None if code is None else code == 0
+
+
+def gone(device: str) -> bool | None:
+    """Whether no mount table names the disk any more."""
     table = look()
-    worked = None if code is None else code == 0
-    return worked, None if table is None else not holding(table, device)
+    return None if table is None else not holding(table, device)
 
 
 def closing(window: Window, disk: Path) -> None:
@@ -500,9 +511,8 @@ def measure(folder: Path, uid: str) -> None:
     if run([*as_user(uid), "podman", "ps", "--all"], timeout=300)[0] != 0:
         raise StopError("podman_does_not_run")
     device = mount_round(uid, letter)
-    proof = unmount(device) if device else (None, None)
-    for name, good in zip(UNMOUNTED, proof, strict=True):
-        say(name, good)
+    say(UNMOUNTED[0], unmount() if device else None)
+    say(UNMOUNTED[1], gone(device) if device else None)
 
     # Mounted again, so that the closed window leaves a mount behind.
     before = look()
@@ -512,11 +522,11 @@ def measure(folder: Path, uid: str) -> None:
         table = look()
         found = mounted_at(table, MOUNT) if table is not None else []
     closing(window, disk)
-    gone = None
+    cleared = None
     if found:
-        worked, none_left = unmount(found[0][1])
-        gone = None if worked is None or none_left is None else worked and none_left
-    say(LEFT_BEHIND, gone)
+        worked, none_left = unmount(), gone(found[0][1])
+        cleared = None if worked is None or none_left is None else worked and none_left
+    say(LEFT_BEHIND, cleared)
 
 
 def running() -> bool | None:

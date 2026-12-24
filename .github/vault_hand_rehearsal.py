@@ -11,14 +11,17 @@ Usage: vault_hand_rehearsal.py <ubuntu image> <practice disk>
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import faulthandler
 import importlib.util
 import os
 import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 KILLED = "killing the administrator's window detaches the disk"
@@ -28,6 +31,48 @@ FACTS = (
     "ordinary window: the command's mount namespace differs from that of process 1",
     "ordinary window: the mount left behind can be unmounted",
 )
+
+
+class Watchdog:
+    """A time limit for the step that is running, so that a hang ends the run at once and says
+    where. The next step replaces it."""
+
+    def __init__(self, stop: Callable[[], object] = lambda: os._exit(3)) -> None:
+        self.stop = stop
+        self.timer: threading.Timer | None = None
+
+    def step(self, name: str, seconds: float) -> None:
+        self.done()
+        self.timer = threading.Timer(seconds, self.fire, (name, seconds))
+        self.timer.daemon = True
+        self.timer.start()
+
+    def done(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+
+    def fire(self, name: str, seconds: float) -> None:
+        print(f"stopped = no end of the step '{name}' after {seconds} s", flush=True)
+        with contextlib.suppress(Exception):  # where each thread stands
+            faulthandler.dump_traceback(file=sys.__stdout__)
+        self.stop()
+
+
+def limit_for(vh, argv: Sequence[str]) -> tuple[str, int]:
+    """The name of a command's step and the seconds it may take: a minute, more for the few
+    that have been seen to take longer."""
+    words = list(argv)
+    if "--import" in words:
+        return "import the instance", 240
+    if any("apt-get" in word for word in words):
+        return "install Podman", 300
+    if "podman" in words and "import" in words:
+        return "import the container image", 240
+    if "podman" in words and "run" in words:
+        return "run the container", 240
+    if vh.ELEVATED in words:
+        return "Podman in the administrator's place", 90
+    return "command " + " ".join(words[-3:])[:80], 60
 
 
 def load():
@@ -92,21 +137,30 @@ def normal_end(vh, disk: Path) -> bool:
 def rehearse(vh, image: Path, disk: Path) -> int:
     raw: dict[str, bool | None] = {}
     windows: list[object] = []
-    real_say, real_run, real_window = vh.say, vh.run, vh.Window
+    watch = Watchdog()
+    real_say, real_run, real_window, real_clean = vh.say, vh.run, vh.Window, vh.clean
 
     def say(name: str, good: bool | None) -> None:
         raw[name] = good
         real_say(*printed(vh, name, good))
+        watch.step(f"after the answer '{name}'", 90)
 
     def run(argv: Sequence[str], timeout: int = 120, stdin=None):
-        code, said = real_run(argv, timeout, stdin)
+        label, limit = limit_for(vh, argv)
+        watch.step(label, limit + 30)  # the command's own limit acts first
+        code, said = real_run(argv, min(timeout, limit), stdin)
         if "sh" not in argv or vh.TABLES not in argv:
             print(f"debug {list(argv)[:8]} exit {code} {said[:300]!r}", flush=True)
+        watch.step(f"after {label}", 90)
         return code, said
+
+    def clean(folder: Path, runner=None) -> bool:
+        return real_clean(folder, run)
 
     def why() -> None:
         """The window's console cannot be read here, so the script is started again with its
         output captured, to show the reason it gives."""
+        watch.step("start the window's script again to see why", 90)
         pipe = vh.Pipe()
         argv = [str(vh.powershell()), *vh.helper_argv(pipe.name)]
         try:
@@ -120,6 +174,7 @@ def rehearse(vh, image: Path, disk: Path) -> int:
 
     class Window(real_window):
         def __init__(self) -> None:
+            watch.step("start the administrator's window", 90)
             try:
                 super().__init__()
             except vh.StopError:
@@ -128,14 +183,16 @@ def rehearse(vh, image: Path, disk: Path) -> int:
             windows.append(self)
 
         def wait(self, key: str, seconds: float = 120) -> str:
+            watch.step(f"wait for the window to say '{key}'", 75)
             try:
-                return super().wait(key, seconds)
+                return super().wait(key, min(seconds, 60))
             except vh.StopError:
                 why()
                 raise
 
     def ask(step: str, text: str) -> str:
         print(f"\n>> [{step}] {text}", flush=True)
+        watch.step(f"question '{step}'", 90)
         if step == "podman":
             apt = f"apt-get update && apt-get install -y --no-install-recommends {vh.PACKAGES}"
             run(["wsl.exe", "-d", vh.DISTRO, "-u", "root", "--", "sh", "-c", apt], 900)
@@ -151,7 +208,7 @@ def rehearse(vh, image: Path, disk: Path) -> int:
             return str(run(vh.inside(vh.USER, "sh", "-c", vh.ELEVATED), 300)[0])
         return ""
 
-    vh.say, vh.run, vh.Window, vh.ask = say, run, Window, ask
+    vh.say, vh.run, vh.Window, vh.ask, vh.clean = say, run, Window, ask, clean
     vh.Pipe = pipe_that_knows_its_client(vh)
     vh.is_elevated = lambda: False
     vh.DISK_SHA256 = vh.sha256(disk)
@@ -161,14 +218,15 @@ def rehearse(vh, image: Path, disk: Path) -> int:
     code = code or vh.main(["--clean"])
     try:
         say("the window ends by itself and lets the disk go", normal_end(vh, disk))
-    except vh.StopError as stop:
-        print(f"stopped = {stop}")
+    except Exception as stop:  # a rehearsal shows whatever it was
+        print(f"stopped = {stop!r}", flush=True)
         code = 1
+    watch.done()
     wrong = failures(raw)
     print(
         f"== the script ended with {code}; {len(raw)} lines; own steps that did not work: {wrong}"
     )
-    return 1 if code or wrong or len(raw) < 15 else 0
+    return 1 if code or wrong or len(raw) < 16 else 0
 
 
 def main(argv: list[str]) -> int:
