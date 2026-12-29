@@ -13,6 +13,10 @@ So a model's lean to the first option cannot raise its score, a one-ask run is b
 the second ask tells whether the grade holds when the options are turned round. (A native
 model's yes/no answer has no order to turn round; its grade question does.)
 
+**Requests.** A wording is one request per ask, or (`reworded-mixed`) two, with the answers
+taken from both (`questions.take_answers`). Both prompts must fit, and if one request fails,
+the whole ask failed.
+
 **Asks.** Every instance has one slot per ask. The first ask is the one scored; later asks
 only measure whether the grade holds. A request that fails is recorded in its slot and counts
 against the model; it does not wipe the other asks.
@@ -51,10 +55,9 @@ from decision_bench.checks import (
     server_settings,
     unpinned_refusal,
 )
-from decision_bench.interface import DecisionRequest, ProtocolError, ask
+from decision_bench.interface import Answer, DecisionRequest, ProtocolError, ask
 from decision_bench.pack import Item, Pack
 from decision_bench.questions import (
-    FACTS_WORDING,
     HOLD_AT,
     KIT_WORDING,
     LOOK_AT,
@@ -63,6 +66,8 @@ from decision_bench.questions import (
     grade_only,
     kit_grade,
     question_set,
+    requests_of,
+    take_answers,
 )
 from decision_bench.scenario.leaks import TYPES, can_be_seen
 from decision_bench.scenario.table import MASKED
@@ -157,19 +162,21 @@ def fingerprint(
     s: Settings,
     pack: Pack,
     items: Sequence[Item],
-    states: Mapping[str, str],
+    states: Mapping[str, Mapping[str, str]],
     identity: Mapping[str, Any],
     run: Mapping[str, Any],
     wording: str = KIT_WORDING,
 ) -> dict[str, Any]:
     """Everything that shapes an answer, part by part, so that a partial file of another run
-    is refused with the part that differs."""
+    is refused with the part that differs. `states`: per request name, each instance's table
+    as that request shows it."""
     prompts = hashlib.sha256()
-    for item in items:
-        prompts.update(states[item.id].encode("utf-8") + b"\0")
-    for reverse in (False, True):
-        for q in question_set(pack.mask_below, reverse, wording, pack.units):
-            prompts.update(json.dumps(asdict(q), sort_keys=True).encode("utf-8"))
+    for sent in requests_of(wording):
+        for item in items:
+            prompts.update(states[sent.name][item.id].encode("utf-8") + b"\0")
+        for reverse in (False, True):
+            for q in question_set(pack.mask_below, reverse, sent.wording, pack.units):
+                prompts.update(json.dumps(asdict(q), sort_keys=True).encode("utf-8"))
     return {
         "set of tables": [i.id for i in items],
         "tool version": __version__,
@@ -191,6 +198,12 @@ def fingerprint(
         "order of the options": ORDER_SCHEME,
         **{k.replace("_", " "): v for k, v in run.items()},
     }
+
+
+def prompt_hash(request: DecisionRequest) -> str:
+    """A hash of all a request says: the table as shown and the questions with their options."""
+    said = [request.state, [asdict(q) for q in request.questions]]
+    return hashlib.sha256(json.dumps(said, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _check_resume(resume: Mapping[str, Any], ours: Mapping[str, Any]) -> None:
@@ -240,13 +253,20 @@ def run_bench(
     identity = executable_identity(s)
     verification = result_verification(s, identity, allow_unverified)
     started = dt.datetime.now(dt.UTC)
+    sent_requests = requests_of(wording)
+    mixed = len(sent_requests) > 1
     questions = {
-        reverse: question_set(pack.mask_below, reverse, wording, pack.units)
+        (sent.name, reverse): question_set(pack.mask_below, reverse, sent.wording, pack.units)
+        for sent in sent_requests
         for reverse in (False, True)
     }
     ordinary = s.sheet.kind == "ordinary"
     run = {"repeats": repeats, "order_seed": order_seed, "look_at": look_at, "hold_at": hold_at}
-    states = {i.id: pack.state(i.table, facts=wording == FACTS_WORDING) for i in items}
+    states = {
+        sent.name: {i.id: pack.state(i.table, facts=sent.facts) for i in items}
+        for sent in sent_requests
+    }
+    shown = states[sent_requests[0].name]  # what a record's surface and hash describe
     prints = fingerprint(s, pack, items, states, identity, run, wording)
     plan = order_plan(items, repeats)
     records: dict[str, dict[str, Any]]
@@ -258,7 +278,7 @@ def run_bench(
         say(f"Going on from a partial file: {done} asks already made.")
     else:
         records = {
-            i.id: _new_record(i, pack.mask_below, pack.min_units, plan[i.id], states[i.id])
+            i.id: _new_record(i, pack.mask_below, pack.min_units, plan[i.id], shown[i.id])
             for i in items
         }
     limit = fit_limit(s, wording)
@@ -310,8 +330,14 @@ def run_bench(
             )
             fitting = []
             for item in items:
-                n = token_count(server.client, states[item.id])
+                counted = {
+                    name: token_count(server.client, per_item[item.id])
+                    for name, per_item in states.items()
+                }
+                n = max(counted.values())  # every request's prompt must fit
                 records[item.id]["tokens"] = n
+                if mixed:
+                    records[item.id]["request_tokens"] = counted
                 if n > limit:
                     records[item.id]["status"] = "too_long"
                 else:
@@ -319,7 +345,8 @@ def run_bench(
                     fitting.append(item)
             say(
                 f"{len(fitting)} of {len(items)} tables fit (at most {limit} tokens of table); "
-                f"asking each {repeats} times."
+                f"asking each {repeats} times"
+                + (f", with {len(sent_requests)} requests each time." if mixed else ".")
             )
             rng = random.Random(order_seed)
 
@@ -328,38 +355,71 @@ def run_bench(
                 nonlocal failure, asked_now
                 record = records[item.id]
                 reverse = bool(record["reversed"][rep])
-                request = DecisionRequest(states[item.id], questions[reverse])
                 t0 = time.monotonic()
-                try:
-                    answers = ask(adapter, request)
-                except (ProtocolError, ServerError) as err:
+                got: dict[str, dict[str, Answer]] = {}
+                said: list[dict[str, Any]] = []  # recorded for a wording of several requests
+                error: Exception | None = None
+                for sent in sent_requests:
+                    state = states[sent.name][item.id]
+                    request = DecisionRequest(state, questions[sent.name, reverse])
+                    t1 = time.monotonic()
+                    try:
+                        got[sent.name] = ask(adapter, request)
+                    except (ProtocolError, ServerError) as err:
+                        error = err
+                    said.append(
+                        {
+                            "name": sent.name,
+                            "shown": shown_hash(state),
+                            "prompt": prompt_hash(request),
+                            "seconds": time.monotonic() - t1,
+                            "ok": error is None,
+                        }
+                    )
+                    if error is not None:
+                        break  # one failed request fails the ask
+                slot: dict[str, Any]
+                if error is not None:
                     if not server.alive():
                         failure = (
                             f"the server stopped while table {item.id} was asked "
-                            f"({type(err).__name__}: {err})"
+                            f"({type(error).__name__}: {error})"
                         )
                         return False
-                    record["asks"][rep] = {
+                    which = f"request {said[-1]['name']}: " if mixed else ""
+                    slot = {
                         "reversed": reverse,
                         "ok": False,
-                        "error_kind": "server" if isinstance(err, ServerError) else "answer",
-                        "error": f"{type(err).__name__}: {err}",
+                        "error_kind": "server" if isinstance(error, ServerError) else "answer",
+                        "error": f"{which}{type(error).__name__}: {error}",
                         "seconds": time.monotonic() - t0,
                     }
                 else:
+                    answers, source = take_answers(wording, got)
                     probs = fold_parts({q: dict(a.probabilities) for q, a in answers.items()})
-                    record["asks"][rep] = {
+                    slot = {
                         "reversed": reverse,
                         "ok": True,
                         "seconds": time.monotonic() - t0,
                         "answers": probs,
                         "grade": kit_grade(probs, look_at, hold_at),
                         "grade_only": grade_only(probs),
+                        # of every answer received, also one not taken
                         "validity": min(
-                            (a.validity for a in answers.values() if a.validity is not None),
+                            (
+                                a.validity
+                                for one in got.values()
+                                for a in one.values()
+                                if a.validity is not None
+                            ),
                             default=None,
                         ),
                     }
+                    if mixed:
+                        slot["from"] = source
+                if mixed:
+                    slot["requests"] = said
+                record["asks"][rep] = slot
                 asked_now += 1
                 if checkpoint and asked_now % CHECKPOINT_EVERY == 0:
                     checkpoint(result(partial=True))

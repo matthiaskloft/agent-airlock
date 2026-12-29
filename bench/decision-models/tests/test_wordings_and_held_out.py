@@ -207,13 +207,13 @@ def test_a_run_with_the_trial_wordings(
         model=model.path, out_dir=tmp_path / "out", run_name="t", use_socket=False,
     )  # fmt: skip
     runs = [run_bench(settings, pack, items, repeats=1, wording=w) for w in WORDINGS]
-    kit, plain, facts = (r["records"][0] for r in runs)
+    kit, plain, facts, _mixed = (r["records"][0] for r in runs)  # test_mix.py
     assert set(kit["asks"][0]["answers"]) == {*YES_IDS, "q_grade"}
     assert set(plain["asks"][0]["answers"]) == {*YES_IDS, *PART_IDS[:2], "q_grade"}
     assert set(facts["asks"][0]["answers"]) == {*YES_IDS, *PART_IDS, "q_grade"}
     assert kit["surface"] == plain["surface"]
     assert facts["surface"]["characters"] > kit["surface"]["characters"]  # the lines are shown
-    assert len({r["facts"]["fingerprint"]["prompts"] for r in runs}) == 3
+    assert len({r["facts"]["fingerprint"]["prompts"] for r in runs}) == len(WORDINGS)
     assert [r["facts"]["questions"] for r in runs] == list(WORDINGS.values())
     before = facts["surface"]
     cli._add_table_facts(runs)  # computed again with the lines, as they were shown

@@ -317,6 +317,35 @@ the kit's wording. For the older measures the parts count as one question, answe
 yes among them; the per-question score takes each part by itself. `reworded` does not ask about
 differences between counts at all, so it is expected to miss the leaks that need them (L9, L12).
 
+**The mixed wording.** `bench --wording reworded-mixed` sends two requests per table, each exactly
+as the trial wording sends it: `reworded` without computed lines, and `reworded-facts` with them.
+Every answer is taken from the first, except the question about small differences
+(`q_small_difference`), which is taken from the second; which question comes from which request is
+listed in `questions.py`. Both prompts must fit the context, and if either request fails, the ask
+failed. A run takes about two and a half times as long as `reworded` (2.2 to 2.6 in finished runs).
+Each record names the request of every answer, and per request both hashes (the table as shown, and
+the whole request) and the time.
+
+This mix was **chosen by looking at the screening tables** (the built-in pack's default seed, group
+seed 1), so what it does there says nothing about other tables. It still needs confirming on
+tables that no run has used, for example those of a study made with another `--seed`. Runs of
+another pack are refused by `--calibrate-on`, so such a confirmation needs its own earlier run of
+that same seed (for example with `--per-type 4`), one for each model and wording. Without it, scale
+and cutoff come from the judged tables.
+
+The same result can be put together from a finished `reworded` run and a finished `reworded-facts`
+run, without a model. It is marked **calculated, not run** in the file, its report and the
+comparison, and a later real run can be compared with it. Its records hold only the hash of the
+table as shown per request, not the hash of the whole request that a real mixed run also holds:
+
+```powershell
+python -m uv run decision-bench bench-mix reports\bench\<reworded run>.json reports\bench\<reworded-facts run>.json
+```
+
+It is refused unless both runs finished and share the model file, sheet, pack, tables, settings,
+backend, machine, server program and version of this tool. `--label` names the result; the labels
+of the two runs are not taken over.
+
 To see what the benchmark asks about, without a model:
 
 ```powershell
@@ -865,6 +894,7 @@ The benchmark: `scenario/` (the invented study, its clean tables and the leak in
 their checks), `pack.py` (scenario packs), `prompt.py` (how a table is shown),
 `questions.py` (design 6.2 and 6.3), `baseline.py` (the stand-in baseline), `exact_checks.py`,
 `per_question.py` (every question on its own scale), `held_out.py` (scale and cutoff from an
-earlier run), `computed.py` (the lines a trial wording shows), `bench.py` (a run), `score.py`,
+earlier run), `computed.py` (the lines a trial wording shows), `bench.py` (a run), `mix.py` (the
+mixed wording from two finished runs), `score.py`,
 `classification.py`, `bench_report.py`. The product check `tests/product/test_bench_live.py` is
 the smoke test of design 9.8.
