@@ -117,13 +117,45 @@ def show_change(old: OwnerSettings | None, new: OwnerSettings, out: Out) -> None
     if not changes:
         out("no value changes, only the text of the file (its comments or layout)")
         return
-    out(f"{len(changes)} of {len(owner.values(new))} values change (now -> new):")
+    total = len({name for name, _ in (*owner.values(old), *owner.values(new))})
+    out(f"{len(changes)} of {total} values change (now -> new):")
     for name, before, after in changes:
         out(f"  {name}: {before} -> {after}")
     out(
         "an approval given under the old settings no longer counts where a value it binds"
         " changes: `check` refuses it, and it has to be asked for again"
     )
+
+
+def _vault_refusal(
+    here: OwnerSettings | None,
+    runner: OwnerSettings | None,
+    new: OwnerSettings,
+    attached: Callable[[str], bool] | None,
+) -> str | None:
+    """Why the vault tables hold the change back, or None. A label that stays keeps its id and
+    whether its data is invented; and nothing changes while a disk file of a vault in force is
+    attached, since a vault taken out of the settings while open would be one no command knows."""
+    in_force = [vault for old in (here, runner) if old is not None for vault in old.vaults]
+    for vault in in_force:
+        kept = new.vault(vault.label)
+        if kept is not None and (kept.id, kept.simulated) != (vault.id, vault.simulated):
+            return (
+                f"vault_identity: vault.{vault.label}.id and .simulated are not changed; give"
+                " another disk another label"
+            )
+    if in_force and attached is None and sys.platform == "win32":
+        from agent_airlock.hosts.windows_disk import is_attached
+
+        attached = is_attached
+    if attached is not None:
+        for vault in in_force:
+            if attached(vault.file):
+                return (
+                    f"vault_attached: the disk file of vault {vault.label} is attached; close it"
+                    f" first (airlock vault close {vault.label})"
+                )
+    return None
 
 
 def change(
@@ -135,6 +167,7 @@ def change(
     ask: Callable[[str], str],
     *,
     apply: bool,
+    attached: Callable[[str], bool] | None = None,
 ) -> int:
     """`airlock settings`. 0 done or nothing to do, 1 refused, 2 stopped part-way."""
     try:
@@ -186,6 +219,10 @@ def change(
             out("changing it needs a new installation (docs/formats.md, section 1.4)")
             return EXIT_REFUSED
     in_force = runner.settings if runner.settings is not None else here.settings
+    held_back = _vault_refusal(here.settings, runner.settings, new, attached)
+    if held_back is not None:
+        out(f"refused: {held_back}; nothing was changed")
+        return EXIT_REFUSED
     show_change(in_force, new, out)
     out(f"file: {here.path}")
     out(f"now SHA-256 {pins.digest(here.data) if here.data is not None else 'none'}")

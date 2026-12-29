@@ -69,3 +69,11 @@ runner_user = "runner"
 
 [hosts.linux]
 user = "runner"
+
+# Vaults, on a Windows host only (docs/install-windows.md, section 10): any number of tables
+# [vault.<label>], each naming one BitLocker-encrypted disk file. Every key is required.
+# [vault.rehearsal]
+# file = 'D:\vaults\rehearsal.vhdx'        # a local drive, ends in .vhdx
+# id = "0123456789abcdef0123456789abcdef"  # 32 hex digits you draw once
+# folder = "data"                          # what becomes /data; "" for the whole disk
+# simulated = true                         # invented data only
