@@ -2022,7 +2022,8 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 
 **Planned. No vault is built yet**, and no command of this section exists. Whatever this section
 says the kit does is planned, and it becomes the specification of the code that follows. Built
-already are only `doctor`'s drive check (section 8), over every process's and thread's mount table and each way
+already are only `doctor`'s drive check (section 8), over every process's and thread's mount table
+and each way
 WSL serves a drive, and `/home` among the folders checked before root writes into the runner host.
 
 A **vault** is a disk file (VHDX) with one NTFS volume encrypted by BitLocker. It holds
@@ -2079,7 +2080,8 @@ simulated = true                         # invented data only; the disk says so 
 - Two vaults may not share an `id`, nor a `file` compared without case.
 - A file without any vault table stays valid. A project's file cannot name a vault.
 - The owner may name further agent programs, for all vaults. The names are added to the kit's
-  own list (13.8) and never take one away. Each is a process's file name. There are at most 64 names, each of the form
+  own list (13.8) and never take one away. Each is a process's file name. There are at most 64
+  names, each of the form
   `[A-Za-z0-9][A-Za-z0-9._ +-]{0,63}`, compared without case. A project's file with this table is
   refused, as with every table of the owner's.
 
@@ -2095,7 +2097,8 @@ simulated = true                         # invented data only; the disk says so 
 - A kit from before this section refuses a settings file with a vault table: run `airlock update`
   first.
 
-An approval names the label and nothing else of the vault (section 9). **A precondition of `run`:** before it may open a vault that is not `simulated`, approvals
+An approval names the label and nothing else of the vault (section 9). **A precondition of `run`:**
+before it may open a vault that is not `simulated`, approvals
 and starts bind `id` and `simulated`, so that pointing a label at another disk ends an
 approval. That changes the ledger's format and is not part of this section.
 
@@ -2145,7 +2148,8 @@ looked at.
 | **Helper**: a PowerShell script in its own window | administrator | attach, ask for the password, unlock, lock, detach. Nothing else |
 | Use: `vault try`, later `run` | the runner user | checks the mount and the marker again, runs the container |
 
-**The vault lock** is an exclusive `flock` on `/run/agent-airlock/vault.lock`, a file (0600) in a folder (0700), both root's. **The run lock** (section 7) is found from the runner user's uid,
+**The vault lock** is an exclusive `flock` on `/run/agent-airlock/vault.lock`, a file (0600) in a
+folder (0700), both root's. **The run lock** (section 7) is found from the runner user's uid,
 `/run/user/<uid>/agent-airlock-run.lock`, never from a variable of the caller; a use whose
 `XDG_RUNTIME_DIR` is another folder is refused. Podman is rootless and the runner user's, so the
 holder looks at and ends containers as that user (`runuser`, with that runtime folder).
@@ -2220,7 +2224,8 @@ that sleep does not stretch them.
 | 10 | use | under the run lock: mount table and marker again, then the container, with `folder` as `/data` read-only | closed |
 
 **The letter is looked at twice.** A drive letter can mean something else in the ordinary
-session than in the elevated one (a network drive, `subst`) **[inferred]**, and the ordinary session is the one
+session than in the elevated one (a network drive, `subst`) **[inferred]**, and the ordinary session
+is the one
 the runner instance is served from. So the helper reports the serial number of the volume it
 unlocked, and the launcher refuses a letter at which it sees another one.
 
@@ -2241,7 +2246,8 @@ after an elevated window had run Podman. That case is **not settled**: the comma
 whether the instance ran may itself have started the machine first. The time limit and the refusal
 stay.
 
-**Elevated commands of the kit may be that elevated caller** (not settled, see above). `airlock settings --apply` runs
+**Elevated commands of the kit may be that elevated caller** (not settled, see above). `airlock
+settings --apply` runs
 elevated and enters the instance, as `install`, `update`, `provision`, `doctor` and `selftest`
 may. One that started the virtual machine says at its end that `wsl.exe --shutdown` is needed
 before the next vault is opened, and that it empties the output area. The first command stays the guard.
@@ -2251,7 +2257,8 @@ before the next vault is opened, and that it empties the output area. The first 
 last handle closes. **[measured]** A killed helper's disk was detached, also while a program in
 WSL had a file of it open, and was locked when attached again; an attachment with the permanent
 flag survived the kill. **[measured]** Closing the elevated window by
-its X detached the disk (hand test, once). **[inferred]** The same happens when the window's user logs off; **[not tested]**, like sleep and
+its X detached the disk (hand test, once). **[inferred]** The same happens when the window's user
+logs off; **[not tested]**, like sleep and
 restart, which the rehearsal of 13.10 covers. No handler has to run at that moment.
 
 **[measured]** also: a read-only attachment reports read-only and Windows refuses a write to it;
@@ -2275,25 +2282,29 @@ Each mount form has its own test.
 **The place in the runner instance.** **[measured]** Rootless Podman does not see a disk mounted
 after its first start (first probe). With the unit below, a mount made after Podman's first
 start was in all mount tables read-only, a container read it, and the unmount reached all of
-them (second probe, elevated caller). So on a Windows host `install` and `update` give the runner instance a
+them (second probe, elevated caller). So on a Windows host `install` and `update` give the runner
+instance a
 unit that runs before the user's manager, and with it before Podman: `/srv/airlock-vault`
 (root's, 0755) is bound onto itself and made a shared mount. `doctor` checks it
 (`vault_parent_shared`). The folder, the unit file and `/home` (the parent of the runner user's
 home) join `linux.ROOT_FOLDERS`, the folders checked before root writes there.
 
 **The ordinary caller.** **[measured]** (hand test, once, one computer) From an ordinary window,
-with a throwaway instance and the unit above: a disk attached by an elevated window was mounted in the runner instance, was
+with a throwaway instance and the unit above: a disk attached by an elevated window was mounted in
+the runner instance, was
 read-only in every mount table that showed it, a container read it and could not write, the
 unmount worked and no mount table named the disk afterwards; after the elevated window was closed
 by its X the mount left behind could be unmounted. **[measured]** there also: **not every mount
 namespace showed the disk**, and the command's namespace was that of process 1. So no single mount
 table answers whether the disk is mounted: the look after closing, the read-only check and
-`doctor`'s drive check read the mount table of **every process and thread**, and the kit does not rely on a mount
+`doctor`'s drive check read the mount table of **every process and thread**, and the kit does not
+rely on a mount
 reaching all of them. **[not tested]** A mount made after Podman had first run for an elevated
 caller.
 
 **Swap.** WSL's swap is a file on the unencrypted disk. `/proc/swaps` in the runner instance must
-name none (`swap_on`). The owner sets `[wsl2] swap=0` in `.wslconfig` and restarts WSL, which empties the output
+name none (`swap_on`). The owner sets `[wsl2] swap=0` in `.wslconfig` and restarts WSL, which
+empties the output
 area; the kit
 never writes that file.
 
@@ -2303,10 +2314,13 @@ Closing runs after success, every refusal above, every error, Ctrl-C, a signal, 
 an agent program that appears (13.8), in this order.
 
 1. **holder**, on the launcher's word or at the end of its input: end and remove every run
-   container and confirm it gone; unmount; check that no mount table of any process or thread still names the drive, at any path (**[measured]** an unmount reports success while a container still has the
+   container and confirm it gone; unmount; check that no mount table of any process or thread
+   still names the drive, at any path (**[measured]** an unmount reports success while a
+   container still has the
    disk, first probe). A **dead mount**, whose disk is already detached, is unmounted the same
    way: **[measured]** it stays listed and reading gives "No such device"; **[not tested]** that
-   unmounting removes it from all tables. Step 1 does not touch the output area. Report `released` or why not.
+   unmounting removes it from all tables. Step 1 does not touch the output area. Report
+   `released` or why not.
 2. **launcher:** if the holder does not answer in time, stop the runner instance
    (`wsl.exe --terminate`; this empties the output area). Then tell the helper to close.
 3. **helper:** lock without force, a few tries over 30 seconds; if something still has a file
@@ -2314,7 +2328,8 @@ an agent program that appears (13.8), in this order.
    A disk that does not, such as one the owner attached and may be writing to, is left as it
    is: `not-closed`, with the manual steps. **[measured]** Locking
    without force worked in all three read-only cases and in the one read-write counter-check of
-   one run; another run refused it once (`0x80070005`), which did not happen again. Close the attachment. Check that the image
+   one run; another run refused it once (`0x80070005`), which did not happen again. Close the
+   attachment. Check that the image
    reports not attached. Report `closed`, or `closed-forced`.
 4. **launcher:** check that the disk file can be opened for itself alone and that the letter no
    longer leads to the volume. This exclusive open on the Windows side is **the proof** that
@@ -2324,7 +2339,8 @@ an agent program that appears (13.8), in this order.
 If any step fails, the command prints `VAULT <LABEL> IS NOT CLOSED`, which step failed, and the
 manual part, and ends with exit code 2; the helper's window stays open with the same text.
 Manual: close windows and programs that use the drive; `wsl.exe --terminate <runner instance>`,
-and only if that does not help `wsl.exe --shutdown` (both empty the output area); in an administrator's PowerShell
+and only if that does not help `wsl.exe --shutdown` (both empty the output area); in an
+administrator's PowerShell
 `Dismount-DiskImage -ImagePath <file>`; check that `Get-DiskImage -ImagePath <file>` shows
 `Attached` as `False`; if not, **Restart** the computer. ("Shut down" with Windows' fast startup
 is not a restart.)
@@ -2413,7 +2429,8 @@ says that the check is off.
 `doctor` and `selftest` keep treating every Windows drive as wrong, with one exception in the
 runner instance: drive mounts only at `/srv/airlock-vault/disk` (and a container's `/data` of
 it), read-only, all of one letter, **while the vault lock is held**, judged over the mount table
-of every process and thread. Then the check is `ok` with the note `vault open`. Every way WSL serves a drive
+of every process and thread. Then the check is `ok` with the note `vault open`. Every way WSL serves
+a drive
 (`drvfs`, `9p`, `virtiofs`) counts as a drive, and `drives_not_mounted` recognises all three and
 looks at the mount table of every process and thread. In the agent instance there is no exception.
 `doctor` also reports `vaults_closed`, `vault_helper_current` and `vault_parent_shared`. Another
@@ -2438,7 +2455,8 @@ vault <label> closed
 The script counts entries, reads one byte of the first ordinary file it finds into nothing, and
 tries to create a file in `/data`, only after the mount table has shown read-only. The kit takes
 only lines of that fixed form from its output and shows no other output and no error message of
-the container, which could name a file. Exit code 0 only with three times `yes` and closed. For a vault of invented data every line
+the container, which could name a file. Exit code 0 only with three times `yes` and closed. For a
+vault of invented data every line
 about the vault calls it so (`vault <label> (simulated) closed`), and so does the ledger entry of
 a planned `run`.
 
