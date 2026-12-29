@@ -840,7 +840,7 @@ def test_a_link_that_appears_after_the_plan_leaves_the_old_kit_whole() -> None:
 
 def test_every_folder_above_what_an_update_writes_is_checked() -> None:
     runner = {"/", "/etc", "/opt", "/usr", "/usr/local", "/usr/local/bin"}
-    assert runner | {"/srv", "/srv/airlock", "/var", "/var/lib"} <= set(linux.ROOT_FOLDERS)
+    assert runner | {"/home", "/srv", "/srv/airlock", "/var", "/var/lib"} <= set(linux.ROOT_FOLDERS)
     agent = {"/", "/etc", "/usr", "/usr/local", "/usr/local/sbin"}
     assert agent | {"/srv", "/var", "/var/lib", "/var/lib/airlock-agent"} <= set(
         windows.AGENT_FOLDERS

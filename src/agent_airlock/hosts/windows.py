@@ -110,13 +110,16 @@ _IDS_RE = re.compile(r"(0|[1-9][0-9]{0,9})( (0|[1-9][0-9]{0,9}))*\n?", re.ASCII)
 # own folder of Windows drivers. Other 9p mounts of WSL are not drives.
 _DRVFS_OPTION = re.compile(r"(?:^|[,;])aname=drvfs(?:[,;]|$)")
 _WSL_VIRTIOFS = ("/usr/lib/wsl/drivers",)
-# Prints the mount table of every process, run as root: a table shows only what its own process
-# can reach, so one table answers for no other. A process that has gone is passed over; one
-# that is there and cannot be read ends the script with 3. No double quotes: it is handed
-# through wsl.exe as it is.
+# Prints the mount table of every process and thread, run as root: a table shows only what its
+# own thread can reach, so one table answers for no other. A table is read once for each pair of
+# mount namespace and root folder. A thread that has gone is passed over; one that is there and
+# cannot be read ends the script with 3. No double quotes: it is handed through wsl.exe as it is.
 MOUNT_TABLES_SCRIPT = (
-    "for p in /proc/[0-9]*; do cat $p/mounts 2>/dev/null && continue; "
-    "readlink $p/ns/mnt >/dev/null 2>&1 && exit 3; done; cat /proc/self/mounts"
+    "s=' '; for t in /proc/[0-9]*/task/[0-9]*; do "
+    "set -- $(stat -L -c %d-%i $t/ns/mnt $t/root 2>/dev/null); k=; test $# = 2 && k=$1+$2; "
+    "test $k && case $s in *' '$k' '*) continue;; esac; "
+    "if cat $t/mounts 2>/dev/null; then test $k && s=$s$k' '; continue; fi; "
+    "readlink $t/ns/mnt >/dev/null 2>&1 && exit 3; done; cat /proc/self/mounts"
 )
 
 
@@ -865,7 +868,8 @@ class _Host:
             inner = self.run(_inside(self.dist, "root", ["ls", "-A", "/mnt/" + entry]))
             if inner.returncode != 0 or inner.stdout != b"":
                 return WRONG
-        # A drive can be mounted anywhere, not only under /mnt, and in any mount namespace.
+        # A drive can be mounted anywhere, not only under /mnt, and in any mount namespace
+        # of any process or thread.
         mounts = self.run(_inside(self.dist, "root", ["sh", "-c", MOUNT_TABLES_SCRIPT]))
         if mounts.returncode != 0:
             return WRONG

@@ -6,11 +6,12 @@ import contextlib
 import errno
 import io
 import os
+import secrets
 import stat
 import subprocess
 import sys
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -1640,16 +1641,95 @@ def test_a_drive_is_found_in_every_form_wsl_serves_it(line: str, status: str) ->
     assert found["runner_drives_not_mounted"] == status
 
 
-def test_the_drive_check_reads_the_table_of_every_process() -> None:
-    assert "in /proc/[0-9]*;" in MOUNT_TABLES_SCRIPT
+def test_the_drive_check_reads_the_table_of_every_process_and_thread() -> None:
+    assert "in /proc/[0-9]*/task/[0-9]*;" in MOUNT_TABLES_SCRIPT
     assert '"' not in MOUNT_TABLES_SCRIPT and "\n" not in MOUNT_TABLES_SCRIPT
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
-def test_the_mount_table_script_prints_tables_on_linux() -> None:
-    done = subprocess.run(
-        ["sh", "-c", MOUNT_TABLES_SCRIPT], capture_output=True, check=False, timeout=60
+ON_LINUX = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+
+
+def run_tables_script(env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["sh", "-c", MOUNT_TABLES_SCRIPT], capture_output=True, check=False, timeout=60, env=env
     )
+
+
+@ON_LINUX
+def test_the_mount_table_script_prints_tables_on_linux() -> None:
+    done = run_tables_script()
     lines = done.stdout.decode().splitlines()
     assert done.returncode == 0 and lines
     assert all(len(line.split(" ")) == 6 for line in lines)
+
+
+# Each holds a tmpfs of a name of its own in a mount namespace of its own, says "ready" with
+# its process number, and stays until its input ends.
+HOLD_AS_PROCESS = """
+import os, subprocess, sys
+subprocess.run(["mount", "-t", "tmpfs", sys.argv[1], "/mnt"], check=True)
+print("ready", os.getpid(), flush=True)
+sys.stdin.read()
+"""
+HOLD_AS_THREAD = """
+import ctypes, os, subprocess, sys, threading
+def hold():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(0x00020000) != 0:  # CLONE_NEWNS, this thread alone
+        os._exit(1)
+    subprocess.run(["mount", "--make-rprivate", "/"], check=True)
+    subprocess.run(["mount", "-t", "tmpfs", sys.argv[1], "/mnt"], check=True)
+    print("ready", os.getpid(), flush=True)
+    sys.stdin.read()
+thread = threading.Thread(target=hold)
+thread.start()
+thread.join()
+"""
+
+
+@contextlib.contextmanager
+def holding(program: str, name: str) -> Iterator[int]:
+    """The program in a new mount namespace, without rights where the host allows that and
+    else with sudo's. In CI one of the two has to work."""
+    for prefix in (["unshare", "--user", "--map-root-user"], ["sudo", "-n", "unshare"]):
+        held = subprocess.Popen(
+            [*prefix, "--mount", sys.executable, "-I", "-c", program, name],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert held.stdin is not None and held.stdout is not None
+        said = held.stdout.readline().split()
+        try:
+            if said[:1] == [b"ready"]:
+                yield int(said[1])
+                return
+        finally:
+            held.stdin.close()
+            held.wait(timeout=30)
+            held.stdout.close()
+    if os.environ.get("CI"):
+        pytest.fail("no way to make a mount namespace")
+    pytest.skip("no way to make a mount namespace")
+
+
+@ON_LINUX
+@pytest.mark.parametrize("program", [HOLD_AS_PROCESS, HOLD_AS_THREAD], ids=["process", "thread"])
+def test_the_mount_table_script_reaches_another_mount_namespace(program: str) -> None:
+    name = "airlock-test-" + secrets.token_hex(8)
+    with holding(program, name) as pid:
+        # Neither this process nor the holder's first thread has it, when a thread holds it.
+        assert name not in Path("/proc/self/mounts").read_text()
+        if program is HOLD_AS_THREAD:
+            assert name not in Path(f"/proc/{pid}/mounts").read_text()
+        done = run_tables_script()
+    assert done.returncode == 0 and f"\n{name} " in done.stdout.decode()
+
+
+@ON_LINUX
+def test_the_mount_table_script_says_3_for_a_table_it_cannot_read(tmp_path: Path) -> None:
+    refusing = tmp_path / "cat"
+    refusing.write_text("#!/bin/sh\nexit 1\n")
+    refusing.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    assert run_tables_script(env).returncode == 3

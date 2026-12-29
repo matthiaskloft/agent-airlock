@@ -436,7 +436,7 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `*_default_user` | a plain `wsl.exe -d <instance> --exec /usr/bin/id -u` (no `-u`) runs as the instance's user, not root: who a session actually is, not only what the file says |
 | `*_wsl_files_owned` | `/etc/wsl.conf` and the marker are regular files, `root:root`, mode exactly `0644`; the agent's probe record likewise when it exists. For the agent instance also: every folder the kit writes into there, up to `/`, is root's and writable by root alone ("A folder is refused") |
 | `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. For the agent user `agent_no_route_to_root` goes further |
-| `*_drives_not_mounted` | every drive folder under `/mnt` is empty, and no mount table of any process names a drive, in any of the ways WSL serves one (`drvfs`, `9p` with `aname=drvfs`, `virtiofs`; [formats.md](formats.md), section 8) |
+| `*_drives_not_mounted` | every drive folder under `/mnt` is empty, and no mount table of any process or thread names a drive, in any of the ways WSL serves one (`drvfs`, `9p` with `aname=drvfs`, `virtiofs`; [formats.md](formats.md), section 8) |
 | `agent_uid_unique` | the agent user's uid is 47000, `/etc/subuid` and `/etc/subgid` hold no line for it (by name or number), and `getent passwd 47000` in the runner instance finds no one |
 | `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot`, `/etc/airlock-agent.nft` and `/usr/local/sbin/airlock-agent-shell` are byte for byte what install writes, `root:root`, modes `0755`, `0644` and `0755`, and the agent user's shell (`getent passwd`) is that waiting shell |
 | `agent_net_rules_loaded` | the boot script's marker is there (doctor waits up to 20 s for it first), and `nft list table inet airlock_agent` shows the `output` chain with its one jump for uid 47000 (`meta skuid 47000 jump agent`), the `agent` chain, its loopback refusal, its IPv6 refusal and its refusal of the blocked set, each as nft lists it (observed: `reject with icmpv6 port-unreachable`; nft leaves out the implied `meta nfproto ipv6`). Read from configuration: the self-test's connection attempts are the proof |
@@ -714,7 +714,9 @@ runner instance, `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`, `user@.serv
 `/opt/airlock`, `/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
 agent instance `/`, `/etc`, `/usr`, `/usr/local`, `/usr/local/sbin`, `/srv`, `/var`, `/var/lib` and
 `/var/lib/airlock-agent`: each that exists must be a real folder, root's, that neither its
-group nor others may write to. An instance that `install` creates is checked right after its import.
+group nor others may write to. A `/home` that is a link, or that its group or others may write to, is
+refused; a home folder that lies elsewhere is not covered by this entry. An instance that
+`install` creates is checked right after its import.
 `doctor` checks the same, under `runner_install_files_owned` and `agent_wsl_files_owned`. Find out
 first why it is not, since someone who could write there could have changed what lies below. Then,
 in the instance the message names:
@@ -861,16 +863,20 @@ command exists yet;** these are the owner's steps once it does.
 
 A vault is a disk file with BitLocker. While it is open, every program under your Windows account
 can read it. Quit agents on this computer first. The planned command looks for the common ones and
-refuses while one runs. That is a reminder and not a wall, and a renamed program or an editor's
+refuses while one runs, also its tray, background and updater processes, so quit those
+first. That is a reminder and not a wall, and a renamed program or an editor's
 extension is not recognised ([formats.md](formats.md#13-vaults-on-a-windows-host), section 13.8).
+
+Ending the runner instance (`wsl.exe --terminate`), `wsl.exe --shutdown` and a restart empty
+the output area. Release or clear an output before any of the steps below that do one of them.
 
 **Once per computer**
 
 1. Update the installed kit (`airlock update`, section 6), then end the runner instance once so
-   that its new boot unit takes effect.
+   that its new boot unit takes effect (this empties the output area).
 2. Turn off WSL's swap. Open `.wslconfig` in your user folder, add the two lines below, save, and
-   run `wsl.exe --shutdown`. This changes every WSL distribution you have, and ends what runs in
-   them. The kit never edits this file.
+   run `wsl.exe --shutdown`. This changes every WSL distribution you have, ends what runs in
+   them and empties the output area. The kit never edits this file.
 
    ```ini
    [wsl2]
@@ -938,7 +944,8 @@ extension is not recognised ([formats.md](formats.md#13-vaults-on-a-windows-host
 
 **If a command refuses with `instance_unreachable`**, WSL did not answer your ordinary window,
 for instance because an administrator's window had started it. Close what uses WSL, run
-`wsl.exe --shutdown` (this ends what runs in every distribution), and try again from an ordinary
+`wsl.exe --shutdown` (this ends what runs in every distribution and empties the output area),
+and try again from an ordinary
 window.
 
 **If a command says a vault is open or not closed**, run:
@@ -949,7 +956,7 @@ uv run airlock vault close rehearsal
 
 If that fails too: close every window that shows the drive, run
 `wsl.exe --terminate airlock-runner-offline` (only if that does not help,
-`wsl.exe --shutdown`), then in an administrator's PowerShell
+`wsl.exe --shutdown`; both empty the output area), then in an administrator's PowerShell
 `Dismount-DiskImage -ImagePath <the disk file>`, and check that
 `Get-DiskImage -ImagePath <the disk file>` shows `Attached` as `False`. Otherwise **Restart**
 the computer. "Shut down" is not a restart where Windows' fast startup is on.
