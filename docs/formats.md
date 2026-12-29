@@ -2020,9 +2020,10 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 
 ## 13 Vaults on a Windows host
 
-**Design. No vault is built yet**, and no command of this section exists. It becomes the
-specification of the code that follows. What is built already is `doctor`'s drive check (section 8):
-every process's mount table, and each way WSL serves a drive.
+**Planned. No vault is built yet**, and no command of this section exists. Whatever this section
+says the kit does is planned, and it becomes the specification of the code that follows. Built
+already are only `doctor`'s drive check (section 8), over every process's mount table and each way
+WSL serves a drive, and `/home` among the folders checked before root writes into the runner host.
 
 A **vault** is a disk file (VHDX) with one NTFS volume encrypted by BitLocker. It holds
 confidential data. It is open for one use at a time: attached to Windows **read-only**, unlocked
@@ -2052,8 +2053,9 @@ reaches, and from being left open by mistake, an error or an interruption.
 | **Any program under the owner's Windows account** | **nothing**. While the vault is open it can read the drive and enter the runner instance as root. At any time it can read the disk file, and it can show a window that looks like the helper's, take the password, and open the disk file itself |
 | A program that can act as administrator, or as root in any WSL instance | nothing |
 
-The check for agent programs (13.8) catches an owner who forgot to quit one. It does not stop a
-program that means to get at the data. Windows' elevation prompt is not treated as a wall:
+The check for agent programs (13.8) is a reminder against mistakes, not a wall. It catches an
+owner who forgot to quit one, and it does not stop a program that means to get at the data. It is
+off for a vault of invented data. Windows' elevation prompt is not treated as a wall either.
 Microsoft does not call it one, and a program under the same account has known ways around it.
 
 ### 13.2 The owner's settings
@@ -2066,7 +2068,7 @@ ledger's `VAULT_PATTERN` (section 6). Every key is required.
 file = 'D:\vaults\rehearsal.vhdx'        # a local drive, ends in .vhdx
 id = "0123456789abcdef0123456789abcdef"  # 32 lower-case hex digits, drawn once by the owner
 folder = "data"                          # what becomes /data; "" for the whole disk
-simulated = true                         # invented data: no check for agent programs
+simulated = true                         # invented data only; the disk says so too (13.8)
 ```
 
 - `file` is a drive letter, a colon, a backslash and names separated by backslashes, at most 240
@@ -2076,6 +2078,15 @@ simulated = true                         # invented data: no check for agent pro
 - `folder` is empty or plain names (section 11.3, step 5) separated by `/`.
 - Two vaults may not share an `id`, nor a `file` compared without case.
 - A file without any vault table stays valid. A project's file cannot name a vault.
+- The owner may name further agent programs, for all vaults. The names are added to the kit's
+  own list (13.8) and never take one away. Each is a process's file name, at most 64 of the form
+  `[A-Za-z0-9][A-Za-z0-9._ +-]{0,63}`, compared without case. A project's file with this table is
+  refused, as with every table of the owner's.
+
+  ```toml
+  [agents]
+  programs = ["myagent.exe"]
+  ```
 - `airlock settings` shows each vault's values under `vault.<label>.<key>` and may add or remove a
   vault on an installed host. It refuses to change `id` or `simulated` of a label that stays
   (`vault_identity`), and it refuses any change while the disk file of a vault in force is
@@ -2097,12 +2108,15 @@ each line):
 airlock-vault 1
 label rehearsal
 id 0123456789abcdef0123456789abcdef
+simulated yes
 ```
 
 It is compared byte for byte, after unlocking, inside the runner instance, on the very mount the
 container will see, and again right before the container starts. A missing or different marker
-closes the vault and refuses (`marker_missing`, `marker_differs`). It says which vault this is.
-It is no secret and no signature.
+closes the vault and refuses (`marker_missing`, `marker_differs`). It says which vault this is,
+and in its last line, `simulated yes` or `simulated no`, whether the data are invented. It is no
+secret and no signature. A last line that says otherwise than the owner's settings closes the
+vault and refuses (`simulated_differs`), whichever of the two says `yes`.
 
 **The kit never formats, partitions, encrypts, resizes, deletes or writes into a vault.** The
 owner makes the disk file and turns on BitLocker with Windows' own tools
@@ -2161,8 +2175,9 @@ a strict pattern by the helper. The helper
   (`--terminate`) after the launcher has died or passed its time limit (13.6). It never runs a
   command in an instance. A virtual machine that an elevated caller started leaves ordinary
   callers without an answer (13.5), so the helper must not be the one that starts it;
-- reads nothing from the pipe as a command. The one thing the pipe can tell it is "close now": a
-  byte, or the end of the pipe. The worst another program can do with it is close the vault;
+- takes two things from the pipe and nothing else. One byte, `g`, after it has said `ready`,
+  lets it attach. Any other byte, and the end of the pipe, mean "close now". The launcher takes
+  only the process it has started as the other end;
 - shows mode, label and disk file in its window before it asks for anything.
 
 A policy of the computer can forbid such a script (execution policy set by group policy, or
@@ -2181,7 +2196,7 @@ in an argument, a file, a log, an environment variable, the pipe or a message.
 **The pipe.** The launcher creates it under a random name, for the first instance only, with a
 handle no child inherits, and takes a client only if it is the process it has just started. The
 helper connects without letting the server act in its name, and waits on the server's process as
-well as on the pipe. It sends fixed status lines (`attached`, `opened <letter> <volume>`,
+well as on the pipe. It sends fixed status lines (`ready`, `attached`, `opened <letter> <volume>`,
 `closed`, `closed-forced`, `error <code>`, `not-closed <code>`), which the launcher reads
 against that fixed list. After its last status line it does nothing more.
 
@@ -2195,13 +2210,13 @@ that sleep does not stretch them.
 |---|---|---|---|
 | 1 | launcher | owner settings and helper files trusted and current; the label exists; **a command runs in the runner instance** within a short time limit (below) | nothing opened |
 | 2 | holder | **takes the vault lock**; runner instance ready: swap off, the parent folder shared, the run lock free, the ledger holds no open run (`run_open`), no run container running (a stopped one is removed under the run lock), nothing mounted at the place and no drive mounted in **any process's** mount table | lock given up |
-| 3 | launcher | vault not `simulated`: no known agent program runs (13.8); the disk file exists and is not attached | nothing opened |
-| 4 | helper | not attached; attach **read-only**, **without a drive letter**, **tied to the helper's handle** (below); the disk reports read-only | detached |
+| 3 | launcher | unless the settings say `simulated`, no listed agent program runs (13.8), before the elevation prompt; the disk file exists and is not attached | nothing opened |
+| 4 | helper, launcher | the helper connects and says `ready`; the launcher looks for agent programs again and only then lets it go on; not attached; attach **read-only**, **without a drive letter**, **tied to the helper's handle** (below); the disk reports read-only | detached |
 | 5 | helper | the disk is found by the number of this attachment; exactly one BitLocker volume, locked, auto-unlock off | detached |
 | 6 | helper | password; unlock by volume path; fully encrypted and protection on; the access list of the top folder (13.3) | locked, detached |
 | 7 | helper | assign a drive letter; report the letter, the volume and the volume's serial number | locked, detached |
-| 8 | launcher | the check for agent programs again (typing takes time); the serial number the launcher sees at that letter is the reported one (`letter_differs`) | closed |
-| 9 | holder | mount `ro,nosuid,nodev,noexec`, owned by the runner user, umask 077, at `/srv/airlock-vault/disk`; exactly one mount there, `9p` with `aname=drvfs` and that letter's path, read-only in every mount table; marker; `folder` is a real folder, reached through real folders only | unmounted, closed |
+| 8 | launcher | the serial number the launcher sees at that letter is the reported one (`letter_differs`) | closed |
+| 9 | holder, launcher | mount `ro,nosuid,nodev,noexec`, owned by the runner user, umask 077, at `/srv/airlock-vault/disk`; exactly one mount there, `9p` with `aname=drvfs` and that letter's path, read-only in every mount table; marker, with its line on invented data; `folder` is a real folder, reached through real folders only | unmounted, closed |
 | 10 | use | under the run lock: mount table and marker again, then the container, with `folder` as `/data` read-only | closed |
 
 **The letter is looked at twice.** A drive letter can mean something else in the ordinary
@@ -2282,8 +2297,8 @@ never writes that file.
 
 ### 13.6 Closing
 
-Closing runs after success, every refusal above, every error, Ctrl-C, a signal and a time-out,
-in this order.
+Closing runs after success, every refusal above, every error, Ctrl-C, a signal, a time-out and
+an agent program that appears (13.8), in this order.
 
 1. **holder**, on the launcher's word or at the end of its input: end and remove every run
    container and confirm it gone; unmount; check that no process's mount table still names the
@@ -2353,13 +2368,31 @@ watcher: an attachment the owner made by hand stays until the owner or a restart
 
 ### 13.8 Agent programs on Windows
 
-Only for a vault with `simulated = false`, the launcher lists the processes (name and, for a
-script host such as `node.exe` or `python.exe`, the command line) and refuses (`agent_running`,
-naming the program from the fixed list, never a command line) if one is on the kit's list: the
-programs of Claude (desktop and command line), Codex, Cursor, Windsurf, Copilot's command line,
-Gemini's command line and aider. The list is fixed. An agent that lives inside an editor's own
-process, an agent in a browser, one in another WSL distribution and one under another name are
-not found. A process list that cannot be read refuses (`processes_unreadable`).
+A reminder against mistakes, not a wall (13.1). The launcher lists all processes it can see, by
+name, and for a script host such as `node.exe` or `python.exe` also by its command line, which it
+never shows. The kit's list names the programs of Claude (desktop and command line), Codex,
+Cursor, Windsurf, Copilot's command line, Gemini's command line and aider. The owner adds further
+ones (13.2). The project cannot change the list. A program on it refuses with `agent_running`,
+which names the program from the list and neither its path nor its arguments. A list of processes
+that cannot be read refuses (`processes_unreadable`).
+
+**Not recognised.** A renamed program, an agent that lives inside an editor as an extension, an
+agent in a browser or in another WSL distribution, and a process the account cannot see, such as
+one of another account.
+
+**When it looks.** Before the elevation prompt (step 3), again right before the disk is attached
+(step 4), and then every 5 seconds for as long as the vault is open.
+
+**A program that appears while the vault is open** closes it in the order of 13.6, and the command
+ends with `agent_running`. What runs in the vault at that moment is interrupted as by Ctrl-C. The
+container is ended and removed, nothing of its output is read or released, the run gets its end
+entry in the ledger, and nothing resumes by itself. The owner quits the program and starts again.
+
+**Invented data.** The check is off only if **both** the owner's settings entry of the vault and
+the last line of the marker on its disk say `simulated`. A project can set neither. The mark on
+the disk can be read only once the disk is mounted, so the looks of steps 3 and 4 go by the
+settings entry, and a disk that does not agree closes the vault at once (`simulated_differs`).
+The summary shown before opening says that the check is off.
 
 ### 13.9 Doctor, self-test, trying a vault, and `run`
 
@@ -2391,7 +2424,9 @@ vault <label> closed
 The script counts entries, reads one byte of the first ordinary file it finds into nothing, and
 tries to create a file in `/data`, only after the mount table has shown read-only. The kit takes
 only lines of that fixed form from its output and shows no other output and no error message of
-the container, which could name a file. Exit code 0 only with three times `yes` and closed.
+the container, which could name a file. Exit code 0 only with three times `yes` and closed. For a vault of invented data every line
+about the vault calls it so (`vault <label> (simulated) closed`), and so does the ledger entry of
+a planned `run`.
 
 **For the planned `run`.** On the Windows side a context manager does 13.5 and 13.6:
 
@@ -2427,7 +2462,7 @@ class VaultNotClosed(Exception): ...
 | closing | an interruption before and after every step; every part silent past its limit; a busy volume; a detach that fails gives NOT CLOSED | open and `try`; kill the launcher, the holder's `wsl.exe`, the helper, in turn; terminate the instance while open |
 | next command, `close` | each row of 13.7; `close` with an outdated helper | each row the kills above leave |
 | doctor | each variant of the exception, and the counter-cases | wrong for a read-write mount, another place, no lock holder; the agent instance's mounts unchanged while open |
-| agent programs | the process list, each name, a script host | a harmless program copied under a listed name is found |
+| agent programs | found and not found, each name, a script host, a name of the owner's; one that appears between the first two looks, and one that appears while open; a list that cannot be read; a project's file with the table refused; each combination of the two marks of invented data | a harmless program copied under a listed name is found, before opening and while open |
 | password | it appears in no argument, environment, pipe line or output | the script types it into the helper's console; search the output, the process list and PowerShell's event log for it |
 | how a drive is served | each mount form, read-only and read-write copies | `virtiofs` asked for: refused and closed |
 | the helper's surroundings | the fixed module path | a decoy module and a decoy profile in the account's folders are not loaded |

@@ -860,7 +860,9 @@ The design is in [formats.md](formats.md#13-vaults-on-a-windows-host). **No `air
 command exists yet;** these are the owner's steps once it does.
 
 A vault is a disk file with BitLocker. While it is open, every program under your Windows account
-can read it. Quit agents on this computer first.
+can read it. Quit agents on this computer first. The planned command looks for the common ones and
+refuses while one runs. That is a reminder and not a wall, and a renamed program or an editor's
+extension is not recognised ([formats.md](formats.md#13-vaults-on-a-windows-host), section 13.8).
 
 **Once per computer**
 
@@ -886,7 +888,8 @@ can read it. Quit agents on this computer first.
    ```
 
 5. Add the vault to your settings draft and apply it (section 1). `simulated = true` only for
-   invented data; try everything first with such a disk.
+   invented data; try everything first with such a disk. The marker file of the next step repeats
+   the value, and the check for agent programs is off only if both say that the data are invented.
 
    ```toml
    [vault.rehearsal]
@@ -1111,10 +1114,10 @@ Known limits:
 - **Agent sessions on Windows are outside every wall.** Any program under the owner's
   Windows account can enter any WSL instance as root (`wsl.exe -d <name> -u root`). An agent
   running on Windows (a desktop or terminal client, a coding agent) is therefore outside all of
-  the measures above. Such sessions must be closed while the vault is open. Proposed for later:
-  the runner refuses to open the vault while an agent process is running on Windows. Open
-  question, to be tested later: how a desktop or terminal client on Windows drives an agent
-  whose processes live in the hardened agent instance.
+  the measures above. Such sessions must be closed while the vault is open. Planned with the
+  vault (section 10): the kit refuses to open a vault while a listed agent program runs, as a
+  reminder. Open question, to be tested later: how a desktop or terminal client on Windows drives
+  an agent whose processes live in the hardened agent instance.
 - **The start-up gap is not closed, only emptied.** For about 2 s after each start of the agent
   instance, a program started as the agent user with `wsl.exe --exec` (or a `wsl.exe -d`
   session) runs with WSL's shares mounted and no rules: it can use the open network and the
