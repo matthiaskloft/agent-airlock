@@ -1122,7 +1122,7 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 | `agent_interop_off` | it has `[interop] enabled = false` and `appendWindowsPath = false` |
 | `agent_user_exists` | `id -u <agent_user>` exits 0 there and prints a decimal number above 0 (uid 0: `wrong`) |
 | `agent_user_no_sudo` | the user exists with a uid above 0; `id -nG <agent_user>` exits 0 and names none of `root`, `sudo`, `admin`, `wheel`, `adm`, `docker`, `podman`, `lxd`, `incus`; `id -G <agent_user>` and `id -g <agent_user>` exit 0 and print decimal ids none of which is 0 (gid 0 is `wrong` whatever the group is called); and, as that user, `sh -c` with the fixed script `SUDO_PROBE` exits 0 and prints exactly `absent` (no `sudo` on the user's `PATH`: `ok`) or exactly `present`, and then `sudo -n true` exits 1; any other answer is `wrong` |
-| `agent_drives_not_mounted` | `ls -A /mnt` exits 0, and for every entry that is a single ASCII letter `ls -A /mnt/<letter>` exits 0 with empty output; and `cat /proc/mounts` exits 0 with at least one line, every line has at least four space-separated fields, and no line has filesystem type `drvfs`, or type `9p` with an option `aname=drvfs` (wherever it is mounted). Any other exit code, a missing `/mnt` or a non-empty drive folder is `wrong`. The `/proc/mounts` pattern is taken from WSL's documented behaviour (WSL's own 9p mounts, such as its driver folders, have other `aname` values and are not flagged); it has not yet been checked against a real instance |
+| `agent_drives_not_mounted` | `ls -A /mnt` exits 0, and for every entry that is a single ASCII letter `ls -A /mnt/<letter>` exits 0 with empty output; and the fixed script `MOUNT_TABLES_SCRIPT`, which prints the mount table (`/proc/<pid>/mounts`) of **every process**, exits 0 with at least one line, every line has at least four space-separated fields, and no line is a drive: type `drvfs`; type `9p` with an option `aname=drvfs`; or type `virtiofs` anywhere but `/usr/lib/wsl/drivers` (such a line names no drive letter). Any other exit code, a missing `/mnt` or a non-empty drive folder is `wrong`. A table shows only what its own process can reach, so every one is read; a process that has gone is passed over, one that is there and cannot be read ends the script with 3. The `9p` form was seen on a real instance; WSL's own 9p mounts, such as its driver folders, have other `aname` values and are not flagged |
 | `runner_distribution_exists` | as above for the runner distribution |
 | `runner_distribution_wsl2` | as above |
 | `runner_automount_off` | as above, in the runner's `/etc/wsl.conf` |
@@ -2020,8 +2020,9 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 
 ## 13 Vaults on a Windows host
 
-**Design. None of this section is built.** It becomes the specification of the code that follows,
-and until then no command in it exists.
+**Design. No vault is built yet**, and no command of this section exists. It becomes the
+specification of the code that follows. What is built already is `doctor`'s drive check (section 8):
+every process's mount table, and each way WSL serves a drive.
 
 A **vault** is a disk file (VHDX) with one NTFS volume encrypted by BitLocker. It holds
 confidential data. It is open for one use at a time: attached to Windows **read-only**, unlocked
@@ -2233,8 +2234,8 @@ before the next vault is opened. The first command stays the guard.
 (`AttachVirtualDisk`) without the flag for a permanent lifetime is detached by Windows when the
 last handle closes. **[measured]** A killed helper's disk was detached, also while a program in
 WSL had a file of it open, and was locked when attached again; an attachment with the permanent
-flag survived the kill. **[measured]** Closing the elevated window by its X detached the disk (hand test, once).
-**[inferred]** The same happens when the window's user logs off; **[not tested]**, like sleep and
+flag survived the kill. **[measured]** Closing the elevated window by
+its X detached the disk (hand test, once). **[inferred]** The same happens when the window's user logs off; **[not tested]**, like sleep and
 restart, which the rehearsal of 13.10 covers. No handler has to run at that moment.
 
 **[measured]** also: a read-only attachment reports read-only and Windows refuses a write to it;

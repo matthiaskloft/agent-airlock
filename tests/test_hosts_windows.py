@@ -23,6 +23,7 @@ from agent_airlock.hosts.windows import (
     CHECK_NAMES,
     COMMAND_TIMEOUT,
     LISTING_TIMEOUT,
+    MOUNT_TABLES_SCRIPT,
     SHARE_CHECKS,
     SUDO_PROBE,
     WRONG,
@@ -248,7 +249,7 @@ class Fake:
             return self.agent_gids if agent else self.runner_gids
         if cmd[:2] == ["id", "-g"]:
             return self.agent_gid if agent else self.runner_gid
-        if cmd == ["cat", "/proc/mounts"]:
+        if cmd in (["cat", "/proc/mounts"], ["sh", "-c", MOUNT_TABLES_SCRIPT]):
             return self.agent_mounts if agent else self.runner_mounts
         if cmd[:3] == ["find", "/", "("]:  # windows.folder_probe
             return self.agent_folders if agent else ok(b"")
@@ -808,6 +809,7 @@ ALLOWED_INSIDE = [
     ["id", "-G", "{user}"],
     ["id", "-g", "{user}"],
     ["cat", "/proc/mounts"],
+    ["sh", "-c", MOUNT_TABLES_SCRIPT],
     ["sh", "-c", SUDO_PROBE],
     ["sudo", "-n", "true"],
     ["ls", "-A", "/mnt"],
@@ -1618,3 +1620,36 @@ def test_what_the_privileged_scan_lists_and_strips(
     assert lines[-1] == "scanned 1"
     assert lines[:-1] == ([f"privileged {oct(mode & 0o7777)} /prog"] if listed else [])
     assert changes == ((["capability"] if cap else []) + ["0o755"] if changed else [])
+
+
+@pytest.mark.parametrize(
+    ("line", "status"),
+    [
+        ("C:\\ /srv/airlock-vault/disk 9p ro,aname=drvfs;path=V:\\ 0 0", "wrong"),
+        ("drvfs /anywhere virtiofs ro,relatime 0 0", "wrong"),
+        ("x /srv/x virtiofs rw,relatime 0 0", "wrong"),
+        ("drvfs /usr/lib/wsl/drivers/x virtiofs rw 0 0", "wrong"),
+        ("drivers /usr/lib/wsl/drivers virtiofs ro 0 0", "ok"),
+        ("none /usr/lib/wsl/drivers 9p ro,aname=drivers 0 0", "ok"),
+    ],
+)
+def test_a_drive_is_found_in_every_form_wsl_serves_it(line: str, status: str) -> None:
+    table = ok((MOUNTS + line + "\n").encode())
+    found = statuses(Fake(agent_mounts=table, runner_mounts=table))
+    assert found["agent_drives_not_mounted"] == status
+    assert found["runner_drives_not_mounted"] == status
+
+
+def test_the_drive_check_reads_the_table_of_every_process() -> None:
+    assert "in /proc/[0-9]*;" in MOUNT_TABLES_SCRIPT
+    assert '"' not in MOUNT_TABLES_SCRIPT and "\n" not in MOUNT_TABLES_SCRIPT
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_the_mount_table_script_prints_tables_on_linux() -> None:
+    done = subprocess.run(
+        ["sh", "-c", MOUNT_TABLES_SCRIPT], capture_output=True, check=False, timeout=60
+    )
+    lines = done.stdout.decode().splitlines()
+    assert done.returncode == 0 and lines
+    assert all(len(line.split(" ")) == 6 for line in lines)

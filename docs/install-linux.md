@@ -373,7 +373,7 @@ cannot start a run.
 and `update` write files as root and, before the first change and in the dry run, check `/`, `/etc`,
 `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it, `/etc/agent-airlock`,
 `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`, `/opt/airlock`,
-`/opt/airlock/wheels`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`: each that exists must be a real folder, root's, that neither its group nor
+`/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`: each that exists must be a real folder, root's, that neither its group nor
 others may write to. `doctor` checks the same and reports it as `install_files_owned` `wrong`, with
 a `note` line naming the folder. Some systems ship one otherwise (older
 Debian: `/usr/local` as `root:staff` with mode 2775). Find out first why it is so, since someone who

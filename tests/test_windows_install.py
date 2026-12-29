@@ -777,6 +777,7 @@ def test_commands_are_lists_and_no_shell_is_used() -> None:
             # The shells are doctor's fixed probes, texts of the kit.
             assert argv[8:] in {
                 ("sh", "-c", SUDO_PROBE),
+                ("sh", "-c", windows.MOUNT_TABLES_SCRIPT),
             }, argv
 
 

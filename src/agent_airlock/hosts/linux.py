@@ -254,7 +254,7 @@ def find_loose(paths: tuple[str, ...] = KIT_PATHS) -> tuple[str, ...]:
 
 
 # Every folder of the runner host that the kit writes into, and every folder above it.
-ROOT_FOLDERS = folders_to(
+_WRITTEN_FOLDERS = folders_to(
     (
         DELEGATE_PATH,
         OUTPUT_UNIT_PATH,
@@ -266,6 +266,9 @@ ROOT_FOLDERS = folders_to(
         OUTPUT_AREA,  # the mount point, likewise
     )
 )
+# And /home, above the runner user's home: nothing is written there as root, but whoever can
+# write to it can put another home in place of that user's.
+ROOT_FOLDERS = tuple(sorted({*_WRITTEN_FOLDERS, "/home"}))
 
 
 def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:

@@ -436,7 +436,7 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `*_default_user` | a plain `wsl.exe -d <instance> --exec /usr/bin/id -u` (no `-u`) runs as the instance's user, not root: who a session actually is, not only what the file says |
 | `*_wsl_files_owned` | `/etc/wsl.conf` and the marker are regular files, `root:root`, mode exactly `0644`; the agent's probe record likewise when it exists. For the agent instance also: every folder the kit writes into there, up to `/`, is root's and writable by root alone ("A folder is refused") |
 | `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. For the agent user `agent_no_route_to_root` goes further |
-| `*_drives_not_mounted` | no `drvfs` mount and no `9p` mount with `aname=drvfs` in `/proc/mounts` (the old check, kept as its own line) |
+| `*_drives_not_mounted` | every drive folder under `/mnt` is empty, and no mount table of any process names a drive, in any of the ways WSL serves one (`drvfs`, `9p` with `aname=drvfs`, `virtiofs`; [formats.md](formats.md), section 8) |
 | `agent_uid_unique` | the agent user's uid is 47000, `/etc/subuid` and `/etc/subgid` hold no line for it (by name or number), and `getent passwd 47000` in the runner instance finds no one |
 | `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot`, `/etc/airlock-agent.nft` and `/usr/local/sbin/airlock-agent-shell` are byte for byte what install writes, `root:root`, modes `0755`, `0644` and `0755`, and the agent user's shell (`getent passwd`) is that waiting shell |
 | `agent_net_rules_loaded` | the boot script's marker is there (doctor waits up to 20 s for it first), and `nft list table inet airlock_agent` shows the `output` chain with its one jump for uid 47000 (`meta skuid 47000 jump agent`), the `agent` chain, its loopback refusal, its IPv6 refusal and its refusal of the blocked set, each as nft lists it (observed: `reject with icmpv6 port-unreachable`; nft leaves out the implied `meta nfproto ipv6`). Read from configuration: the self-test's connection attempts are the proof |
@@ -711,7 +711,7 @@ names (`airlock clear` if the output area is not empty) and run `update --apply`
 and `update` write files as root and, before the first change and in the dry run, check, in the
 runner instance, `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it,
 `/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`,
-`/opt/airlock`, `/opt/airlock/wheels`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
+`/opt/airlock`, `/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
 agent instance `/`, `/etc`, `/usr`, `/usr/local`, `/usr/local/sbin`, `/srv`, `/var`, `/var/lib` and
 `/var/lib/airlock-agent`: each that exists must be a real folder, root's, that neither its
 group nor others may write to. An instance that `install` creates is checked right after its import.
