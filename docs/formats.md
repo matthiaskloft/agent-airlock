@@ -2029,11 +2029,11 @@ by the password its owner types, mounted read-only into the runner instance, and
 The data stay in the disk file; the kit copies none of them and never writes into a vault. A
 plain Linux host has no vaults.
 
-The measurements this rests on are WSL on a disposable Windows machine, by two probes:
-`.github/vault_probe.py` ("the first probe", elevated only) and `.github/vault_probe2.py` ("the
-second probe"). What this section says about the behaviour of Windows, WSL and Podman is marked:
-**[measured]** (seen on that machine, not on an owner's computer), **[inferred]** (it should
-follow from what was seen) or **[not tested]**. What the kit is to do carries no mark.
+The measurements this rests on are WSL on a disposable Windows machine, by two probes with an
+administrator's rights ("the first probe", "the second probe"), and a hand test on one Windows 11
+computer from an ordinary window ("the hand test", run once). What this section says about the
+behaviour of Windows, WSL and Podman is marked: **[measured]** (seen there), **[inferred]** (it
+should follow from what was seen) or **[not tested]**. What the kit is to do carries no mark.
 
 ### 13.1 Threat model
 
@@ -2198,10 +2198,15 @@ that sleep does not stretch them.
 | 4 | helper | not attached; attach **read-only**, **without a drive letter**, **tied to the helper's handle** (below); the disk reports read-only | detached |
 | 5 | helper | the disk is found by the number of this attachment; exactly one BitLocker volume, locked, auto-unlock off | detached |
 | 6 | helper | password; unlock by volume path; fully encrypted and protection on; the access list of the top folder (13.3) | locked, detached |
-| 7 | helper | assign a drive letter; report letter and volume | locked, detached |
-| 8 | launcher | the check for agent programs again (typing takes time); the letter leads to the reported volume | closed |
+| 7 | helper | assign a drive letter; report the letter, the volume and the volume's serial number | locked, detached |
+| 8 | launcher | the check for agent programs again (typing takes time); the serial number the launcher sees at that letter is the reported one (`letter_differs`) | closed |
 | 9 | holder | mount `ro,nosuid,nodev,noexec`, owned by the runner user, umask 077, at `/srv/airlock-vault/disk`; exactly one mount there, `9p` with `aname=drvfs` and that letter's path, read-only in every mount table; marker; `folder` is a real folder, reached through real folders only | unmounted, closed |
 | 10 | use | under the run lock: mount table and marker again, then the container, with `folder` as `/data` read-only | closed |
+
+**The letter is looked at twice.** A drive letter can mean something else in the ordinary
+session than in the elevated one (a network drive, `subst`), and the ordinary session is the one
+the runner instance is served from. So the helper reports the serial number of the volume it
+unlocked, and the launcher refuses a letter at which it sees another one.
 
 The helper remembers the disk number and the volume of its own attachment and acts on those
 only; in mode `close` it acts on the disk that the listed file is attached as.
@@ -2214,8 +2219,10 @@ ordinary window. **[measured]** A caller without administrator rights ran a comm
 when its own command had started WSL's virtual machine. The other tries failed: with a token
 that was not adjusted the program did not start (`0xc0000142`), and after an elevated caller had
 started the machine the command timed out (`Wsl/Service/WSAETIMEDOUT`). That ordinary caller was
-a token made from an elevated one; **[not tested]** an ordinary window of an account under User
-Account Control.
+a token made from an elevated one. **[measured]** In the hand test an ordinary command answered
+after an elevated window had run Podman. That case is **not settled**: the command that looked
+whether the instance ran may itself have started the machine first. The time limit and the refusal
+stay.
 
 **Elevated commands of the kit can be that elevated caller.** `airlock settings --apply` runs
 elevated and enters the instance, as `install`, `update`, `provision`, `doctor` and `selftest`
@@ -2226,10 +2233,9 @@ before the next vault is opened. The first command stays the guard.
 (`AttachVirtualDisk`) without the flag for a permanent lifetime is detached by Windows when the
 last handle closes. **[measured]** A killed helper's disk was detached, also while a program in
 WSL had a file of it open, and was locked when attached again; an attachment with the permanent
-flag survived the kill. **[inferred]** The same happens when the helper's window is closed or
-its user logs off; **[not tested]** both, which the rehearsal of 13.10 covers. (Closing the window
-was tried in the second probe's first run and showed nothing: the posted close message did not
-end the process.) No handler has to run at that moment.
+flag survived the kill. **[measured]** Closing the elevated window by its X detached the disk (hand test, once).
+**[inferred]** The same happens when the window's user logs off; **[not tested]**, like sleep and
+restart, which the rehearsal of 13.10 covers. No handler has to run at that moment.
 
 **[measured]** also: a read-only attachment reports read-only and Windows refuses a write to it;
 BitLocker unlocks it by volume path without a letter, and a letter can then be assigned; WSL
@@ -2238,7 +2244,8 @@ opened for one caller alone, and an attached one cannot (error 32), by an elevat
 ordinary caller; the launcher retries for some seconds, since a virus scanner holds files
 briefly. A disk whose read-write session was cut off (a forced dismount after writes) unlocked
 and opened read-only afterwards with its content unchanged and not marked dirty. **[inferred]**
-An ordinary caller reads a volume that was unlocked in the elevated window.
+An ordinary caller reads a BitLocker volume that was unlocked in the elevated window: the hand
+test used a disk without BitLocker.
 
 **How a drive is served.** **[measured]** WSL served the drive as `9p`, with `aname=drvfs` and
 the drive's path in the mount's options; with `virtiofs` asked for in `.wslconfig`, the mount
@@ -2257,13 +2264,16 @@ unit that runs before the user's manager, and with it before Podman: `/srv/airlo
 (`vault_parent_shared`). The folder, the unit file and `/home` (the parent of the runner user's
 home) join `linux.ROOT_FOLDERS`, the folders checked before root writes there.
 
-**Elevated and ordinary callers.** **[not tested]** WSL is understood to give the commands of an
-elevated and of an ordinary Windows caller separate mount namespaces. The probes mounted for an
-elevated caller only; the launcher is not elevated. Whether a mount made by an ordinary caller's
-holder reaches Podman, also when Podman first ran for an elevated caller, is not known; the
-owner measures it by hand (`.github/vault_hand.py`) before the code relies on it. For that
-reason every look for a drive mount, in step 2, in the
-closing and in `doctor`, goes through **every process's** mount table, not one.
+**The ordinary caller.** **[measured]** (hand test, once, one computer) From an ordinary window,
+with the unit above: a disk attached by an elevated window was mounted in the runner instance, was
+read-only in every mount table that showed it, a container read it and could not write, the
+unmount worked and no mount table named the disk afterwards; after the elevated window was closed
+by its X the mount left behind could be unmounted. **[measured]** there also: **not every mount
+namespace showed the disk**, and the command's namespace was that of process 1. So no single mount
+table answers whether the disk is mounted: the proof after closing, the read-only check and
+`doctor`'s drive check read **every process's** mount table, and the kit does not rely on a mount
+reaching all of them. **[not tested]** A mount made after Podman had first run for an elevated
+caller.
 
 **Swap.** WSL's swap is a file on the unencrypted disk. `/proc/swaps` in the runner instance must
 name none (`swap_on`). The owner sets `[wsl2] swap=0` in `.wslconfig` and restarts WSL; the kit
@@ -2306,7 +2316,7 @@ is not a restart.)
 | launcher (killed, window closed) | holder, at the end of its input | step 1 |
 | | helper, at the end of the pipe or of the launcher's process | gives the holder 30 seconds, then stops the runner instance, locks with force, detaches |
 | holder or its `wsl.exe` | launcher | stops the runner instance, then tells the helper to close |
-| helper (killed, window closed, log-off) | Windows | detaches with the handle (**[measured]** when killed; **[inferred]** for the window and log-off) |
+| helper (killed, window closed, log-off) | Windows | detaches with the handle (**[measured]** when killed and when its window is closed; **[inferred]** for log-off) |
 | | launcher | tells the holder to release, which unmounts the dead mount; checks, reports |
 | nothing; the time limit passes | helper | as for a dead launcher. The limit is the owner's maximum `time_limit` plus 15 minutes |
 
@@ -2421,7 +2431,7 @@ class VaultNotClosed(Exception): ...
 | how a drive is served | each mount form, read-only and read-write copies | `virtiofs` asked for: refused and closed |
 | the helper's surroundings | the fixed module path | a decoy module and a decoy profile in the account's folders are not loaded |
 | two parts die at once | each pair | launcher and holder's `wsl.exe` killed together; launcher and helper |
-| the letter | the letter leads elsewhere | a `subst` on the letter is refused and closed |
+| the letter | the letter leads elsewhere; a serial number that differs | a `subst` on the letter in the ordinary session is refused and closed |
 | time limit | the wall clock, with a clock that jumps | the limit runs out while a container holds the disk: closed |
 
 The CI script types the password into the helper's real console window (`WriteConsoleInput`), so
