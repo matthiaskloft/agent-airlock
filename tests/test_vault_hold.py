@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -41,13 +42,16 @@ class Fake(vault_hold.System):
         self.mounted: list[str] = []
         self.after_mount = [drive()]
         self.containers: list[tuple[str, str]] = []
-        self.files = {f"{vault.MOUNT}/{vault.MARKER_NAME}": vault.marker("rehearsal", ID)}
+        self.files = {
+            f"{vault.MOUNT}/{vault.MARKER_NAME}": vault.marker("rehearsal", ID, FOUND.simulated)
+        }
         self.folders = {f"{vault.MOUNT}/data"}
         self.ran: list[list[str]] = []
         self.locks: set[str] = set()
         self.held: set[str] = set()
         self.swap = "Filename\tType\tSize\tUsed\tPriority\n"
         self.run_is_open = False
+        self.left: bool | None = False
         self.mount_code = 0
         self.stubborn = False  # an unmount that leaves the disk in another table
         self.podman_down = False
@@ -94,6 +98,9 @@ class Fake(vault_hold.System):
 
     def open_run(self) -> bool:
         return self.run_is_open
+
+    def output_left(self) -> bool | None:
+        return self.left
 
     @contextlib.contextmanager
     def lock(self, path: str, code: str) -> Iterator[None]:
@@ -350,3 +357,31 @@ def test_the_real_mount_tables_are_read_on_linux() -> None:
     tables = system.tables()
     assert tables and vault.parse_table(Path("/proc/self/mountinfo").read_text()) is not None
     assert not vault.place_taken(tables) and system.own_table()
+
+
+@pytest.mark.parametrize(
+    ("left", "code"), [(True, "output_unreleased"), (None, "output_unreadable")]
+)
+def test_a_vault_is_not_opened_while_the_output_area_holds_something(left, code) -> None:
+    fake = Fake()
+    fake.left = left
+    with pytest.raises(vault_hold.HoldError, match=code):
+        vault_hold.Holder(fake, FOUND, USER).ready()
+
+
+@pytest.mark.parametrize("settings", [True, False])
+def test_the_disk_and_the_settings_must_agree_on_invented_data(settings: bool) -> None:
+    fake = Fake()
+    found = dataclasses.replace(FOUND, simulated=settings)
+    path = f"{vault.MOUNT}/{vault.MARKER_NAME}"
+    fake.files[path] = vault.marker(found.label, found.id, not settings)
+    with pytest.raises(vault_hold.HoldError, match="simulated_differs"):
+        vault_hold.check_contents(fake, found)
+    fake.files[path] = vault.marker(found.label, found.id, settings)
+    vault_hold.check_contents(fake, found)
+
+
+def test_the_marker_bytes_are_those_of_the_design() -> None:
+    assert vault.marker("rehearsal", ID, True) == (
+        f"airlock-vault 1\nlabel rehearsal\nid {ID}\nsimulated yes\n".encode()
+    )

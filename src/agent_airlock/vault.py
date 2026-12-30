@@ -37,6 +37,9 @@ REFUSALS = frozenset(
         "place_busy",
         "drive_mounted",
         "tables_unreadable",
+        "simulated_differs",
+        "output_unreleased",
+        "output_unreadable",
         "mount_failed",
         "drive_served_otherwise",
         "mount_writable",
@@ -52,10 +55,11 @@ REFUSALS = frozenset(
 )
 
 
-def marker(label: str, vault_id: str) -> bytes:
+def marker(label: str, vault_id: str, simulated: bool) -> bytes:
     """What lies in MARKER_NAME at the top of a vault, byte for byte. It says which vault this
-    is; it is no secret and no signature."""
-    return f"airlock-vault 1\nlabel {label}\nid {vault_id}\n".encode("ascii")
+    is, and whether its data are invented; it is no secret and no signature."""
+    mark = "yes" if simulated else "no"
+    return f"airlock-vault 1\nlabel {label}\nid {vault_id}\nsimulated {mark}\n".encode("ascii")
 
 
 def unit(uid: int | str) -> bytes:

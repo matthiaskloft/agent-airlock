@@ -1733,6 +1733,53 @@ def test_the_mount_table_script_reaches_another_mount_namespace(program: str) ->
     assert done.returncode == 0 and f"\n{name} " in done.stdout.decode()
 
 
+# Two tasks of one mount namespace with different root folders: the parent, and a child that
+# changed into a folder holding the mount. Runs the script from inside, with the rights to
+# tell both apart.
+TWO_ROOTS = """
+import os, subprocess, sys, tempfile
+top = tempfile.mkdtemp()
+os.mkdir(top + "/inner")
+subprocess.run(["mount", "-t", "tmpfs", sys.argv[1], top + "/inner"], check=True)
+ready, done = os.pipe()
+wait, release = os.pipe()
+if os.fork() == 0:
+    os.close(release)
+    os.chroot(top)
+    os.write(done, b"x")
+    os.read(wait, 1)
+    os._exit(0)
+os.read(ready, 1)
+out = subprocess.run(["sh", "-c", sys.argv[2]], capture_output=True, check=True).stdout
+os.write(release, b"x")
+os.wait()
+print(top)
+sys.stdout.flush()
+sys.stdout.buffer.write(out)
+"""
+
+
+@ON_LINUX
+def test_the_mount_table_script_reads_each_root_folder_of_a_namespace() -> None:
+    name = "airlock-test-" + secrets.token_hex(8)
+    for prefix in (["unshare", "--user", "--map-root-user"], ["sudo", "-n", "unshare"]):
+        done = subprocess.run(
+            [*prefix, "--mount", sys.executable, "-I", "-c", TWO_ROOTS, name, MOUNT_TABLES_SCRIPT],
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        if done.returncode == 0:
+            break
+    else:
+        if os.environ.get("CI"):
+            pytest.fail("no way to make a mount namespace")
+        pytest.skip("no way to make a mount namespace")
+    top, *lines = done.stdout.decode().splitlines()
+    points = {line.split(" ")[1] for line in lines if line.startswith(name + " ")}
+    assert points == {f"{top}/inner", "/inner"}
+
+
 @ON_LINUX
 def test_the_mount_table_script_says_3_for_a_table_it_cannot_read(tmp_path: Path) -> None:
     refusing = tmp_path / "cat"

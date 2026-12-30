@@ -1621,16 +1621,6 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
         help="after an interrupted run: remove its containers and empty the output area",
     )
     p.set_defaults(func=cmd_clear)
-    if not launcher:
-        # Inside a Windows host's runner instance: the parts of a vault's opening, started by
-        # the launcher there, never by a person.
-        for name, role in (
-            ("vault-hold", "hold a vault mounted until told to release it (root)"),
-            ("vault-try-inside", "try the mounted vault in a container (the runner user)"),
-        ):
-            p = sub.add_parser(name, help=role)
-            p.add_argument("label")
-            p.set_defaults(func=None)
     return parser
 
 
@@ -1761,11 +1751,6 @@ def _main(args: argparse.Namespace) -> int:
     }
     if args.command in alone:
         return alone[args.command](args)
-    if args.command in ("vault-hold", "vault-try-inside"):
-        from agent_airlock import vault_inside  # imports what only Linux has
-
-        inside = vault_inside.hold if args.command == "vault-hold" else vault_inside.try_inside
-        return inside(args.label)
     state = owner.state()
     if state.settings is None:
         if args.command == "doctor":

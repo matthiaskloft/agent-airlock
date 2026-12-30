@@ -14,6 +14,7 @@ answers with fixed lines: `ready`, `mounted`, `released`, `error <code>`, `not-r
 from __future__ import annotations
 
 import contextlib
+import glob
 import importlib
 import os
 import re
@@ -29,6 +30,7 @@ from typing import Any
 from agent_airlock import ledger, runner, vault, zone
 from agent_airlock.config import Config, Vault
 from agent_airlock.files import ReadError, read_limited
+from agent_airlock.hosts import linux
 from agent_airlock.hosts.windows import FIXED_PATH
 
 _MOUNT_COMMAND = re.compile(r"mount ([D-Z])")
@@ -52,6 +54,16 @@ class RunnerUser:
     home: str
 
 
+def _table_key(task: str) -> tuple[int, int, int] | None:
+    """What a task's mount table depends on: its mount namespace and its root folder."""
+    try:
+        namespace = os.stat(f"{task}/ns/mnt")
+        root = os.stat(f"{task}/root")
+    except OSError:
+        return None
+    return namespace.st_ino, root.st_dev, root.st_ino
+
+
 class System:
     """What the holder and the use read and run. Tests put a fake in its place."""
 
@@ -71,19 +83,24 @@ class System:
         return RunnerUser(name, entry.pw_uid, entry.pw_gid, entry.pw_dir)
 
     def tables(self) -> list[list[vault.Mount]] | None:
-        """The mount table of every process. None if one that is there cannot be read."""
+        """The mount tables of every process and thread, each table once. None if one that is
+        there cannot be read."""
         found: list[list[vault.Mount]] = []
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
+        done: set[tuple[int, int, int]] = set()
+        for task in glob.glob("/proc/[0-9]*/task/[0-9]*"):
+            key = _table_key(task)
+            if key is not None and key in done:
                 continue
             try:
-                text = Path(f"/proc/{name}/mountinfo").read_bytes().decode("utf-8", "replace")
+                text = Path(f"{task}/mountinfo").read_bytes().decode("utf-8", "replace")
             except OSError:
                 try:
-                    os.readlink(f"/proc/{name}/ns/mnt")
+                    os.readlink(f"{task}/ns/mnt")
                 except OSError:
                     continue  # gone, or a zombie
                 return None
+            if key is not None and _table_key(task) == key:
+                done.add(key)
             if not text:
                 continue  # a root with nothing mounted below it
             table = vault.parse_table(text)
@@ -91,6 +108,14 @@ class System:
                 return None
             found.append(table)
         return found or None
+
+    def output_left(self) -> bool | None:
+        """Whether the output area holds anything. None if that cannot be told."""
+        try:
+            with os.scandir(linux.OUTPUT_AREA) as entries:
+                return next(entries, None) is not None
+        except OSError:
+            return None
 
     def own_table(self) -> list[vault.Mount]:
         text = Path("/proc/self/mountinfo").read_bytes().decode("utf-8", "replace")
@@ -124,7 +149,7 @@ class System:
         """An exclusive flock on a file, not waited for. Raises HoldError(code) if it is held or
         cannot be opened without following a link."""
         fcntl: Any = importlib.import_module("fcntl")
-        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(path, flags, 0o600)
@@ -197,6 +222,11 @@ class Holder:
         with system.lock(run_lock_path(self.user), "run_present"):
             if system.open_run():
                 raise HoldError("run_open")
+            left = system.output_left()
+            if left is None:
+                raise HoldError("output_unreadable")
+            if left:  # stopping the instance, which closing may need, empties the area
+                raise HoldError("output_unreleased")
             containers = self._containers()
             if containers is None:
                 raise HoldError("podman_unavailable")
@@ -255,8 +285,10 @@ def check_contents(system: System, found: Vault) -> None:
         data = system.read(f"{vault.MOUNT}/{vault.MARKER_NAME}", MAX_MARKER)
     except ReadError as err:
         raise HoldError("marker_missing" if str(err) == "absent" else "marker_differs") from None
-    if data != vault.marker(found.label, found.id):
-        raise HoldError("marker_differs")
+    if data != vault.marker(found.label, found.id, found.simulated):
+        # The right vault, but the disk and the settings disagree on whether it is invented data.
+        other = vault.marker(found.label, found.id, not found.simulated)
+        raise HoldError("simulated_differs" if data == other else "marker_differs")
     path = vault.MOUNT
     for part in found.folder.split("/") if found.folder else ():
         path += "/" + part

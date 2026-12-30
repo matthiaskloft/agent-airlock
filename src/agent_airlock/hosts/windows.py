@@ -123,7 +123,9 @@ MOUNT_TABLES_SCRIPT = (
     "s=' '; for t in /proc/[0-9]*/task/[0-9]*; do "
     "set -- $(stat -L -c %d-%i $t/ns/mnt $t/root 2>/dev/null); k=; test $# = 2 && k=$1+$2; "
     "test $k && case $s in *' '$k' '*) continue;; esac; "
-    "if cat $t/mounts 2>/dev/null; then test $k && s=$s$k' '; continue; fi; "
+    "if cat $t/mounts 2>/dev/null; then "
+    "set -- $(stat -L -c %d-%i $t/ns/mnt $t/root 2>/dev/null); "
+    "test $# = 2 && test $k && test $1+$2 = $k && s=$s$k' '; continue; fi; "
     "readlink $t/ns/mnt >/dev/null 2>&1 && exit 3; done; cat /proc/self/mounts"
 )
 
