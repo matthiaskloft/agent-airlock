@@ -373,8 +373,10 @@ cannot start a run.
 and `update` write files as root and, before the first change and in the dry run, check `/`, `/etc`,
 `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it, `/etc/agent-airlock`,
 `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`, `/opt/airlock`,
-`/opt/airlock/wheels`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`: each that exists must be a real folder, root's, that neither its group nor
-others may write to. `doctor` checks the same and reports it as `install_files_owned` `wrong`, with
+`/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`: each that exists must be a real folder, root's, that neither its group nor
+others may write to. So a `/home` that is a link, or that its group or others may write to,
+is refused; a home folder that lies elsewhere is not covered by this entry. `doctor` checks the
+same and reports it as `install_files_owned` `wrong`, with
 a `note` line naming the folder. Some systems ship one otherwise (older
 Debian: `/usr/local` as `root:staff` with mode 2775). Find out first why it is so, since someone who
 could write there could have changed what lies below; then, for the folder the message names:

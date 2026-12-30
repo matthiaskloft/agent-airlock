@@ -37,10 +37,10 @@ The diagram is the design. What exists today is marked in the table; everything 
 
 | Part | Status | What it does or is to do |
 |---|---|---|
-| Runner | command and supervised run built | The container command is built and checked: one image, identified by its digest, no network, data read-only, one writable folder. A run is limited in memory, processes, CPU, wall-clock time, output size and kept messages, and refused before it starts on a host where podman does not report what the limits need (see [docs/formats.md](docs/formats.md), section 7). Fetching the code at a commit, a `run` command and placing the writable folder inside the vault are planned. |
+| Runner | command and supervised run built | The container command is built and checked: one image, identified by its digest, no network, data read-only, one writable folder. A run is limited in memory, processes, CPU, wall-clock time, output size and kept messages, and refused before it starts on a host where podman does not report what the limits need (see [docs/formats.md](docs/formats.md), section 7). Fetching the code at a commit and a `run` command are planned. |
 | Gate | built (core) | Checks each export against a shape that a person approved on stand-in data, and each value against rules for its kind (small counts masked, rounding). It shows what differs. No model takes part. A person's approval is recorded in the ledger with the commit (one that `preview` ran on stand-in data), the shape, the settings, the image list, the whole `[run]` section and `[limits]`. `check` passes an export only if the ledger records a run that produced it and that matches an approval no other run used. The disclosure rules, images and host names come from the owner's settings file, which only an administrator may write; the project's file cannot change them. This holds only if the ledger path used by `approve` and `check` is fixed outside the agent's reach and the agent cannot run `approve`; the installed launcher on Windows fixes the path, a stored head is not built yet. There is no `run` command yet, so nothing records real runs: a passing `check` shows that the ledger is consistent, not that a run happened. The gate cannot look inside the images. See `docs/formats.md`, section 9. |
 | Agent zone | planned | Is to be where the agent works, unable to see the vault, start programs of the host or reach the container engine. Today `doctor` only reports some of these conditions on Windows. |
-| Vault | planned | Is to be an encrypted folder, open only during a run. |
+| Vault | planned | Is to be an encrypted disk file, opened read-only for a run and closed after it. |
 | Ledger | built | One line per file that crosses, per approval and per run, each line carrying the hash of the one before. `approve` writes approvals; runs are to be written by the planned `run`. |
 | Self-test | run in CI on real hosts (GitHub's Ubuntu and Windows machines, WSL 3.0.5) | Checks an installation with invented marker data, one named check at a time: no Windows drives or programs in the agent instance, no network and no privileges in the container, a planted secret stays out of everything the kit prints or keeps, and the owner's `shape`, `approve`, `check` and `ledger-verify` work through the installed launcher. On a Windows host every check is `ok` but WSL's own shares in the runner instance (`runner_no_shared_mounts`), which install cannot remove and `doctor` reports by name; the agent instance closes them for itself. What a green run proves and what it does not: `docs/install-windows.md`, section 9. See `docs/install-windows.md` and `docs/install-linux.md`. |
 
@@ -87,7 +87,7 @@ not for this tool.
 
 ## Hosts
 
-One image and one gate everywhere. A host supplies a container runtime, an encrypted folder and a
+One image and one gate everywhere. A host supplies a container runtime, encrypted storage and a
 way to keep the agent out. Built so far: the runner host on Windows (two WSL instances, rootless Podman) and on Linux (rootless Podman), with `install`/`provision`, `doctor` and `selftest`, tested in CI on real machines. Vaults and the other hosts are planned:
 
 | Host | Runtime | Vault | Agent zone |

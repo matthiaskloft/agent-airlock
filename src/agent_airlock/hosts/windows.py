@@ -105,9 +105,33 @@ _CONF_SECTION_LINE = re.compile(r"\[([^\]]*)\]")
 # right before a line feed (a file written on Windows).
 _CONF_BYTES = re.compile(rb"(?:[\x20-\x7e\t\n]|\r\n)*")
 _IDS_RE = re.compile(r"(0|[1-9][0-9]{0,9})( (0|[1-9][0-9]{0,9}))*\n?", re.ASCII)
-# A Windows drive mount in /proc/mounts: type drvfs, or 9p served as drvfs (WSL's documented
-# form; not yet checked against a real instance). Other 9p mounts of WSL are not drives.
+# A Windows drive mount in a mount table, in each way WSL serves one: type drvfs; 9p served as
+# drvfs; virtiofs, whose line names no drive letter, so every virtiofs mount counts but WSL's
+# own folder of Windows drivers. Other 9p mounts of WSL are not drives.
 _DRVFS_OPTION = re.compile(r"(?:^|[,;])aname=drvfs(?:[,;]|$)")
+_WSL_VIRTIOFS = ("/usr/lib/wsl/drivers",)
+# Prints the mount table of every process and thread, run as root: a table shows only what its
+# own thread can reach, so one table answers for no other. A table is read once for each pair of
+# mount namespace and root folder. A thread that has gone is passed over; one that is there and
+# cannot be read ends the script with 3. No double quotes: it is handed through wsl.exe as it is.
+MOUNT_TABLES_SCRIPT = (
+    "s=' '; for t in /proc/[0-9]*/task/[0-9]*; do "
+    "set -- $(stat -L -c %d-%i $t/ns/mnt $t/root 2>/dev/null); k=; test $# = 2 && k=$1+$2; "
+    "test $k && case $s in *' '$k' '*) continue;; esac; "
+    "if cat $t/mounts 2>/dev/null; then test $k && s=$s$k' '; continue; fi; "
+    "readlink $t/ns/mnt >/dev/null 2>&1 && exit 3; done; cat /proc/self/mounts"
+)
+
+
+def is_drive_mount(point: str, kind: str, options: str) -> bool:
+    """Whether a line of a mount table, by its mount point, type and options, is a drive."""
+    if kind == "drvfs":
+        return True
+    if kind == "9p":
+        return _DRVFS_OPTION.search(options) is not None
+    return kind == "virtiofs" and point not in _WSL_VIRTIOFS
+
+
 # Files install writes in each instance (root's, mode 0644). The probe record exists only in
 # an agent instance made by an install that ran the counter-test.
 CONF_PATH = "/etc/wsl.conf"
@@ -844,8 +868,9 @@ class _Host:
             inner = self.run(_inside(self.dist, "root", ["ls", "-A", "/mnt/" + entry]))
             if inner.returncode != 0 or inner.stdout != b"":
                 return WRONG
-        # A drive can be mounted anywhere, not only under /mnt.
-        mounts = self.run(_inside(self.dist, "root", ["cat", "/proc/mounts"]))
+        # A drive can be mounted anywhere, not only under /mnt, and in any mount namespace
+        # of any process or thread.
+        mounts = self.run(_inside(self.dist, "root", ["sh", "-c", MOUNT_TABLES_SCRIPT]))
         if mounts.returncode != 0:
             return WRONG
         text = _decode_utf8(mounts.stdout)
@@ -855,8 +880,7 @@ class _Host:
             fields = line.split(" ")
             if len(fields) < 4:
                 return WRONG
-            kind, options = fields[2], fields[3]
-            if kind == "drvfs" or (kind == "9p" and _DRVFS_OPTION.search(options)):
+            if is_drive_mount(fields[1], fields[2], fields[3]):
                 return WRONG
         return OK
 

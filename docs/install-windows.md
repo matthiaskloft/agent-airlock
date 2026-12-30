@@ -436,7 +436,7 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `*_default_user` | a plain `wsl.exe -d <instance> --exec /usr/bin/id -u` (no `-u`) runs as the instance's user, not root: who a session actually is, not only what the file says |
 | `*_wsl_files_owned` | `/etc/wsl.conf` and the marker are regular files, `root:root`, mode exactly `0644`; the agent's probe record likewise when it exists. For the agent instance also: every folder the kit writes into there, up to `/`, is root's and writable by root alone ("A folder is refused") |
 | `*_user_no_sudo` | the user is in no privileged group (`sudo`, `admin`, `wheel`, `root`, gid 0, ...) and either finds no `sudo` on its `PATH` or `sudo -n true` exits 1. For the agent user `agent_no_route_to_root` goes further |
-| `*_drives_not_mounted` | no `drvfs` mount and no `9p` mount with `aname=drvfs` in `/proc/mounts` (the old check, kept as its own line) |
+| `*_drives_not_mounted` | every drive folder under `/mnt` is empty, and no mount table of any process or thread names a drive, in any of the ways WSL serves one (`drvfs`, `9p` with `aname=drvfs`, `virtiofs`; [formats.md](formats.md), section 8) |
 | `agent_uid_unique` | the agent user's uid is 47000, `/etc/subuid` and `/etc/subgid` hold no line for it (by name or number), and `getent passwd 47000` in the runner instance finds no one |
 | `agent_boot_files_exact` | `/usr/local/sbin/airlock-agent-boot`, `/etc/airlock-agent.nft` and `/usr/local/sbin/airlock-agent-shell` are byte for byte what install writes, `root:root`, modes `0755`, `0644` and `0755`, and the agent user's shell (`getent passwd`) is that waiting shell |
 | `agent_net_rules_loaded` | the boot script's marker is there (doctor waits up to 20 s for it first), and `nft list table inet airlock_agent` shows the `output` chain with its one jump for uid 47000 (`meta skuid 47000 jump agent`), the `agent` chain, its loopback refusal, its IPv6 refusal and its refusal of the blocked set, each as nft lists it (observed: `reject with icmpv6 port-unreachable`; nft leaves out the implied `meta nfproto ipv6`). Read from configuration: the self-test's connection attempts are the proof |
@@ -711,10 +711,12 @@ names (`airlock clear` if the output area is not empty) and run `update --apply`
 and `update` write files as root and, before the first change and in the dry run, check, in the
 runner instance, `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it,
 `/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`,
-`/opt/airlock`, `/opt/airlock/wheels`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
+`/opt/airlock`, `/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
 agent instance `/`, `/etc`, `/usr`, `/usr/local`, `/usr/local/sbin`, `/srv`, `/var`, `/var/lib` and
 `/var/lib/airlock-agent`: each that exists must be a real folder, root's, that neither its
-group nor others may write to. An instance that `install` creates is checked right after its import.
+group nor others may write to. A `/home` that is a link, or that its group or others may write to, is
+refused; a home folder that lies elsewhere is not covered by this entry. An instance that
+`install` creates is checked right after its import.
 `doctor` checks the same, under `runner_install_files_owned` and `agent_wsl_files_owned`. Find out
 first why it is not, since someone who could write there could have changed what lies below. Then,
 in the instance the message names:
@@ -853,6 +855,111 @@ It does not show:
 - Anything inside the image beyond `sh`, `cat`, `printf`, `grep`, `id` and `wget` behaving.
 - That it still holds later: a Windows update, a WSL update or a change by root can undo any
   of it. Run the self-test again after each.
+
+## 10 Vaults (designed, not built yet)
+
+The design is in [formats.md](formats.md#13-vaults-on-a-windows-host). **No `airlock vault`
+command exists yet;** these are the owner's steps once it does.
+
+A vault is a disk file with BitLocker. While it is open, every program under your Windows account
+can read it. Quit agents on this computer first. The planned command looks for the common ones and
+refuses while one runs, also its tray, background and updater processes, so quit those
+first. That is a reminder and not a wall, and a renamed program or an editor's
+extension is not recognised ([formats.md](formats.md#13-vaults-on-a-windows-host), section 13.8).
+
+Ending the runner instance (`wsl.exe --terminate`), `wsl.exe --shutdown` and a restart empty
+the output area. Release or clear an output before any of the steps below that do one of them.
+
+**Once per computer**
+
+1. Update the installed kit (`airlock update`, section 6), then end the runner instance once so
+   that its new boot unit takes effect (this empties the output area).
+2. Turn off WSL's swap. Open `.wslconfig` in your user folder, add the two lines below, save, and
+   run `wsl.exe --shutdown`. This changes every WSL distribution you have, ends what runs in
+   them and empties the output area. The kit never edits this file.
+
+   ```ini
+   [wsl2]
+   swap=0
+   ```
+
+3. Encrypt your Windows drive too, if it is not: memory can be written to it.
+
+**Once per vault**
+
+4. Draw an ID:
+
+   ```powershell
+   [guid]::NewGuid().ToString("N")
+   ```
+
+5. Add the vault to your settings draft and apply it (section 1). `simulated = true` only for
+   invented data; try everything first with such a disk. The marker file of the next step repeats
+   the value, and the check for agent programs is off only if both say that the data are invented.
+
+   ```toml
+   [vault.rehearsal]
+   file = 'D:\vaults\rehearsal.vhdx'
+   id = "<the 32 digits>"
+   folder = "data"
+   simulated = true
+   ```
+
+6. Make the marker file in a folder of your choice:
+
+   ```powershell
+   uv run airlock vault marker rehearsal C:\Airlock
+   ```
+
+7. Prepare the disk with Windows' own tools. A new one: in Disk Management, *Action*,
+   *Create VHD* (VHDX, dynamically expanding), initialise it (GPT), make one NTFS volume, turn on
+   BitLocker with a password and keep the recovery key somewhere else. An existing encrypted disk
+   file is opened as you usually do. Then:
+   - leave **automatic unlocking off**;
+   - copy `airlock-vault.txt` to the top of the disk, and the data into their folder;
+   - restrict the top of the disk to your own account, Administrators and SYSTEM (*Properties*,
+     *Security*, *Advanced*: remove every other entry, and apply to what is inside). Without
+     this, other accounts of the computer can read an open vault;
+   - eject the disk. Keep the file out of folders that a cloud service synchronises.
+
+8. In a window **started as administrator**, look first, then install the helper. The dry run
+   prints the SHA-256 of the script. What is installed runs as administrator, so use a checkout
+   you trust. Repeat this after every change of a vault and every update of the kit.
+
+   ```powershell
+   uv run airlock vault setup
+   ```
+
+   ```powershell
+   uv run airlock vault setup --apply
+   ```
+
+9. In your ordinary window, try it. Windows asks for administrator rights once, and the new
+   window asks for the disk's password once. It must end with `vault rehearsal closed`. Type the
+   password only into a window that your own `airlock` command has just opened.
+
+   ```powershell
+   uv run airlock vault try rehearsal
+   ```
+
+**If a command refuses with `instance_unreachable`**, WSL did not answer your ordinary window,
+for instance because an administrator's window had started it. Close what uses WSL, run
+`wsl.exe --shutdown` (this ends what runs in every distribution and empties the output area),
+and try again from an ordinary
+window.
+
+**If a command says a vault is open or not closed**, run:
+
+```powershell
+uv run airlock vault close rehearsal
+```
+
+If that fails too: close every window that shows the drive, run
+`wsl.exe --terminate airlock-runner-offline` (only if that does not help,
+`wsl.exe --shutdown`; both empty the output area), then in an administrator's PowerShell
+`Dismount-DiskImage -ImagePath <the disk file>`, and check that
+`Get-DiskImage -ImagePath <the disk file>` shows `Attached` as `False`. Otherwise **Restart**
+the computer. "Shut down" is not a restart where Windows' fast startup is on.
 
 ## What was tested and what was not
 
@@ -1014,10 +1121,10 @@ Known limits:
 - **Agent sessions on Windows are outside every wall.** Any program under the owner's
   Windows account can enter any WSL instance as root (`wsl.exe -d <name> -u root`). An agent
   running on Windows (a desktop or terminal client, a coding agent) is therefore outside all of
-  the measures above. Such sessions must be closed while the vault is open. Proposed for later:
-  the runner refuses to open the vault while an agent process is running on Windows. Open
-  question, to be tested later: how a desktop or terminal client on Windows drives an agent
-  whose processes live in the hardened agent instance.
+  the measures above. Such sessions must be closed while the vault is open. Planned with the
+  vault (section 10): the kit refuses to open a vault while a listed agent program runs, as a
+  reminder. Open question, to be tested later: how a desktop or terminal client on Windows drives
+  an agent whose processes live in the hardened agent instance.
 - **The start-up gap is not closed, only emptied.** For about 2 s after each start of the agent
   instance, a program started as the agent user with `wsl.exe --exec` (or a `wsl.exe -d`
   session) runs with WSL's shares mounted and no rules: it can use the open network and the
