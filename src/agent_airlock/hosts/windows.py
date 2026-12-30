@@ -128,12 +128,13 @@ def drive_letter(options: str) -> str | None:
 # Prints the mount table of every process and thread, run as root: a table shows only what its
 # own thread can reach, so one table answers for no other. A thread that has gone is passed
 # over; for one that is there and cannot be read a line `unreadable` is printed, which is no line
-# of a table. A line `complete` follows the last table: a listing without it is cut off. Lines that
-# are alike are sent once. No double quotes: it is handed through wsl.exe as it is.
+# of a table. Lines that are alike are sent once, sorted. Two lines that are no table lines say
+# that the listing is whole: `complete`, sorted in with the rest, after the last table was read,
+# and `end`, the last line, after the sort. No double quotes: it is handed through wsl.exe as it is.
 MOUNT_TABLES_SCRIPT = (
     "(for t in /proc/[0-9]*/task/[0-9]*; do cat $t/mounts 2>/dev/null && continue; "
     "readlink $t/ns/mnt >/dev/null 2>&1 && echo unreadable; done; "
-    "cat /proc/self/mounts && echo complete) | LC_ALL=C sort -u"
+    "cat /proc/self/mounts && echo complete) | LC_ALL=C sort -u && echo end"
 )
 
 
@@ -891,8 +892,10 @@ class _Host:
         if text is None:
             return WRONG
         lines = text.splitlines()
+        if not lines or lines.pop() != "end" or "complete" not in lines:
+            return WRONG
         tables = [line for line in lines if line != "complete"]
-        if not tables or len(tables) == len(lines):
+        if not tables:
             return WRONG
         drives: list[list[str]] = []
         for line in tables:

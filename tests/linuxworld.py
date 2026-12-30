@@ -176,7 +176,7 @@ class LinuxWorld:
         if cmd == ("cat", "/proc/mounts"):
             return ok(MOUNTS)
         if cmd == ("sh", "-c", windows.MOUNT_TABLES_SCRIPT):
-            return ok(MOUNTS + b"complete\n")
+            return ok(MOUNTS + b"complete\nend\n")
         if cmd in (("cat", "/etc/subuid"), ("cat", "/etc/subgid")):
             table = self.subuid if cmd[1] == "/etc/subuid" else self.subgid
             return ok("".join(f"{o}:{s}:{c}\n" for o, (s, c) in table.items()).encode())

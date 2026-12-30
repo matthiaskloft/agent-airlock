@@ -258,7 +258,7 @@ class Fake:
             return self.agent_mounts if agent else self.runner_mounts
         if cmd == ["sh", "-c", MOUNT_TABLES_SCRIPT]:
             found = self.agent_mounts if agent else self.runner_mounts
-            end = b"complete\n" if self.listing_ends else b""
+            end = b"complete\nend\n" if self.listing_ends else b""
             return CommandResult(found.returncode, found.stdout + end, found.stderr)
         if cmd[:3] == ["find", "/", "("]:  # windows.folder_probe
             return self.agent_folders if agent else ok(b"")
@@ -1825,6 +1825,7 @@ def test_the_mount_table_script_marks_a_table_it_cannot_read(tmp_path: Path) -> 
     done = run_tables_script(failing(tmp_path, "cat"))
     lines = done.stdout.decode().splitlines()
     assert done.returncode == 0 and "unreadable" in lines and "complete" not in lines
+    assert lines[-1] == "end"
 
 
 @ON_LINUX
@@ -1835,7 +1836,7 @@ def test_the_mount_table_script_fails_if_its_lines_cannot_be_sorted(tmp_path: Pa
 @ON_LINUX
 def test_the_mount_table_script_sends_each_line_once() -> None:
     lines = run_tables_script().stdout.decode().splitlines()
-    assert len(lines) == len(set(lines)) and "complete" in lines
+    assert len(lines) == len(set(lines)) and "complete" in lines and lines[-1] == "end"
 
 
 @pytest.mark.parametrize(
@@ -1850,7 +1851,9 @@ def test_the_drive_check_is_wrong_for_a_listing_that_is_not_whole(table: Command
 
 
 @pytest.mark.parametrize(
-    "table", [MOUNTS, MOUNTS[:-20], ""], ids=["whole-lines", "mid-line", "none"]
+    "table",
+    [MOUNTS, MOUNTS[:-20], "", MOUNTS + "complete\n", MOUNTS + "end\n", "complete\nend\n"],
+    ids=["whole-lines", "mid-line", "none", "after-complete", "no-complete", "no-tables"],
 )
 def test_the_drive_check_is_wrong_for_a_cut_off_listing(table: str) -> None:
     fake = Fake(agent_mounts=ok(table.encode()), runner_mounts=ok(table.encode()))
