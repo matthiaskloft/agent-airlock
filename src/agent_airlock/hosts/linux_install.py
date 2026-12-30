@@ -23,7 +23,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from agent_airlock import zone
+from agent_airlock import vault, zone
 from agent_airlock.code import MIN_GIT, git_new_enough
 from agent_airlock.config import RunSettings, size_bytes
 from agent_airlock.hosts import agent_room, linux
@@ -526,6 +526,40 @@ def _subid_steps(target: Target, host: Host, uid: int | None, *, fresh: bool) ->
     return steps
 
 
+def vault_folder_step(target: Target) -> Step:
+    return Step(
+        "make the folder a vault is mounted below, root's",
+        target.root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", vault.PARENT),
+        target.instance,
+    )
+
+
+def vault_enable_step(target: Target) -> Step:
+    return Step(
+        "make it a shared mount, now and at every start, before Podman runs",
+        target.root("systemctl", "enable", "--now", vault.UNIT),
+        target.instance,
+    )
+
+
+def _vault_steps(
+    target: Target, host: Host, uid: int | str, *, fresh: bool, plan: Plan
+) -> list[Step]:
+    unit = vault.unit(uid)
+    missing = True
+    if not fresh and isinstance(uid, int):
+        missing = _read_state(host, target, vault.UNIT_PATH, unit)
+    steps = [vault_folder_step(target)]
+    if missing:
+        steps += [
+            *_write(target, "describe the vault's mount point", vault.UNIT_PATH, unit),
+            Step("reload systemd", target.root("systemctl", "daemon-reload"), target.instance),
+        ]
+    else:
+        plan.notes.append(f"{vault.UNIT_PATH} is in place; kept")
+    return [*steps, vault_enable_step(target)]
+
+
 def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) -> Plan:
     """Phase B: the output area, the kit, the configuration, the launcher, the kit pin."""
     check_settings(settings)
@@ -657,6 +691,8 @@ def rest_plan(target: Target, host: Host, settings: Settings, *, fresh: bool) ->
             where,
         )
     )
+    if where:  # a Windows host's runner instance: the place a vault is mounted at
+        plan.steps += _vault_steps(target, host, uid, fresh=fresh, plan=plan)
     if not kit_missing:
         plan.notes.append("the pinned kit is installed; kept")
     else:

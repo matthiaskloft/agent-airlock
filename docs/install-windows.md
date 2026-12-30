@@ -711,7 +711,7 @@ names (`airlock clear` if the output area is not empty) and run `update --apply`
 and `update` write files as root and, before the first change and in the dry run, check, in the
 runner instance, `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it,
 `/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`,
-`/opt/airlock`, `/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
+`/opt/airlock`, `/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/srv/airlock-vault`, `/var` and `/var/lib`, and in the
 agent instance `/`, `/etc`, `/usr`, `/usr/local`, `/usr/local/sbin`, `/srv`, `/var`, `/var/lib` and
 `/var/lib/airlock-agent`: each that exists must be a real folder, root's, that neither its
 group nor others may write to. A `/home` that is a link, or that its group or others may write to, is

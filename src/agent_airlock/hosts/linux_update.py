@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from agent_airlock import runner, zone
+from agent_airlock import runner, vault, zone
 from agent_airlock.hosts import linux, linux_install
 from agent_airlock.hosts.command import Host
 from agent_airlock.hosts.linux import Target
@@ -406,6 +406,10 @@ def _file_steps(
         # start, and doctor measures the mounted area.
         steps += swap(target, linux.OUTPUT_UNIT_PATH, unit, "0644", "replace the mount unit")
         steps.append(reload)
+    if target.instance and _cat(target, host, vault.UNIT_PATH) != vault.unit(uid):
+        steps.append(linux_install.vault_folder_step(target))
+        steps += swap(target, vault.UNIT_PATH, vault.unit(uid), "0644", "replace the vault's unit")
+        steps += [reload, linux_install.vault_enable_step(target)]
     copies = [
         (path, data, what)
         for path, data, what in (

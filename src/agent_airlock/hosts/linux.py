@@ -27,7 +27,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from agent_airlock import owner, pins, runner, zone
+from agent_airlock import owner, pins, runner, vault, zone
 from agent_airlock.code import git_new_enough
 from agent_airlock.hosts.windows import (
     FIXED_PATH,
@@ -268,7 +268,8 @@ _WRITTEN_FOLDERS = folders_to(
 )
 # And /home, above the runner user's home: nothing is written there as root, but whoever can
 # write to it can put another home in place of that user's.
-ROOT_FOLDERS = tuple(sorted({*_WRITTEN_FOLDERS, "/home"}))
+# And, in a Windows host's runner instance, the folder a vault is mounted below.
+ROOT_FOLDERS = tuple(sorted({*_WRITTEN_FOLDERS, "/home", vault.PARENT}))
 
 
 def owned_files(wheel: str) -> tuple[tuple[str, str, str], ...]:

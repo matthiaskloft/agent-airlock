@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_airlock import vault
 from agent_airlock.config import WindowsHost
 from agent_airlock.hosts import agent_room, windows
 from agent_airlock.hosts.windows import (
@@ -143,6 +144,7 @@ DATA_PROBE = ["find", agent_room.DATA_PATH, "-maxdepth", "0", "-type", "d", "-us
               "-group", AGENT_U, "-perm", "0700", "-print"]  # fmt: skip
 BENEATH = ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-c",
            agent_room.UNDER_HOME]  # fmt: skip
+PROPAGATION = ["findmnt", "-n", "-o", "PROPAGATION", vault.PARENT]
 FINDMNT = ["findmnt", "-n", "-r", "-o", "SOURCE", "-M", agent_room.HOME_PATH]
 
 
@@ -153,6 +155,7 @@ class Fake:
     version: CommandResult = field(default_factory=ok)
     quiet: CommandResult | None = None
     verbose: CommandResult | None = None
+    vault_parent: CommandResult = field(default_factory=lambda: ok(b"shared\n"))
     agent_conf: CommandResult = field(default_factory=lambda: ok(GOOD_CONF.encode()))
     agent_id: CommandResult = field(default_factory=lambda: ok(f"{AGENT_UID}\n".encode()))
     agent_groups: CommandResult = field(default_factory=lambda: ok(b"alice users\n"))
@@ -296,6 +299,8 @@ class Fake:
             return self.beneath
         if cmd == FINDMNT:
             return self.home_source
+        if cmd == PROPAGATION:
+            return self.vault_parent
         expected_mode = (
             "0755" if cmd[1:2] in ([agent_room.BOOT_PATH], [agent_room.SHELL_PATH]) else "0644"
         )
@@ -324,7 +329,7 @@ def test_all_ok() -> None:
 
 
 def test_check_names_fixed() -> None:
-    assert len(CHECK_NAMES) == 31
+    assert len(CHECK_NAMES) == 32
     assert CHECK_NAMES[0] == "wsl_installed"
     assert CHECK_NAMES[-1] == "runner_no_listeners"
     assert SHARE_CHECKS == ("runner_no_shared_mounts",)
@@ -533,6 +538,7 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
         {"agent_wsl_files_owned"},
     ),
     ("runner_no_shared_mounts", Fake(runner_mounts=ok(OBSERVED_MOUNTS.encode())), set()),
+    ("runner_vault_parent_shared", Fake(vault_parent=ok(b"private\n")), set()),
     (
         "runner_no_listeners",
         Fake(
@@ -846,6 +852,7 @@ ALLOWED_INSIDE = [
     [*DATA_PROBE[:7], "{user}", "-group", "{user}", *DATA_PROBE[10:]],
     BENEATH,
     FINDMNT,
+    PROPAGATION,
 ]  # fmt: skip
 ALLOWED_OUTSIDE = [
     ["wsl.exe", "--version"],
@@ -1733,3 +1740,54 @@ def test_the_mount_table_script_says_3_for_a_table_it_cannot_read(tmp_path: Path
     refusing.chmod(0o755)
     env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
     assert run_tables_script(env).returncode == 3
+
+
+# --- an open vault in the runner instance ------------------------------------------------------
+
+VAULT_LINE = (
+    "X:\\134 {point} 9p {access},nosuid,noatime,aname=drvfs;path=X:\\134;uid=1000,msize=65536 0 0\n"
+)
+
+
+def vault_table(point: str = vault.MOUNT, access: str = "ro") -> CommandResult:
+    return ok((MOUNTS + VAULT_LINE.format(point=point, access=access)).encode())
+
+
+@dataclass
+class Locked(Fake):
+    """A fake host that answers for the vault lock."""
+
+    lock_file: bool = True
+    held: bool = True
+
+    def __call__(self, argv: Sequence[str]) -> CommandResult:
+        if vault.LOCK_PATH in argv:
+            self.calls.append(list(argv))
+            if "test" in argv:
+                return ok() if self.lock_file else CommandResult(1, b"", b"")
+            return CommandResult(3 if self.held else 0, b"", b"")
+        return super().__call__(argv)
+
+
+@pytest.mark.parametrize(
+    ("fake", "status"),
+    [
+        (Locked(runner_mounts=vault_table()), "ok"),
+        (Locked(runner_mounts=vault_table("/data")), "ok"),
+        (Locked(runner_mounts=vault_table(), held=False), "wrong"),
+        (Locked(runner_mounts=vault_table(), lock_file=False), "wrong"),
+        (Locked(runner_mounts=vault_table(access="rw")), "wrong"),
+        (Locked(runner_mounts=vault_table("/srv/elsewhere")), "wrong"),
+    ],
+    ids=["open", "in-a-container", "no-holder", "no-lock-file", "writable", "elsewhere"],
+)
+def test_the_one_drive_mount_doctor_lets_pass_is_an_open_vault(fake: Locked, status: str) -> None:
+    found = doctor(HOST, fake)
+    (check,) = [c for c in found if c.name == "runner_drives_not_mounted"]
+    assert check.status == status
+    assert ("vault open" in check.found) is (status == "ok")
+
+
+def test_the_agent_instance_has_no_open_vault() -> None:
+    found = statuses(Locked(agent_mounts=vault_table()))
+    assert found["agent_drives_not_mounted"] == "wrong"
