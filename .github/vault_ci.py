@@ -137,6 +137,7 @@ class Machine:
         self.disk = self.work / "practice.vhdx"
         self.wslconfig = Path(os.environ["USERPROFILE"]) / ".wslconfig"
         self.holder: Holder | None = None
+        self.added = False  # the practice vault may be in the owner's settings
 
     def kit(self, *args: str, typed: str = "") -> tuple[int, str]:
         say(f"== airlock {' '.join(args)}")
@@ -252,6 +253,7 @@ class Machine:
             "simulated = true\n"
         ).encode()
         self.make_disk()
+        self.added = True
         if self.settings(start + table)[0] != 0:
             fail("the vault could not be added to the owner's settings")
 
@@ -308,6 +310,7 @@ class Machine:
             fail("the disk file is not free")
         if self.settings(start)[0] != 0:
             fail("the vault could not be taken out of the settings")
+        self.added = False
         say("== vault check: done")
 
     def main(self) -> None:
@@ -328,8 +331,15 @@ class Machine:
             if self.disk.exists():
                 run(["powershell.exe", "-NoProfile", "-Command",
                      f"Dismount-DiskImage -ImagePath '{self.disk}' | Out-Null"])  # fmt: skip
+            try:
+                # After a failure too, and with the disk detached: the step below installs an
+                # older kit, which refuses settings with a vault table.
+                if self.added and self.settings(self.draft.read_bytes())[0] != 0:
+                    say("== the owner's settings could not be put back")
+            finally:
                 shutil.rmtree(self.work, ignore_errors=True)
-            self.wslconfig.unlink(missing_ok=True)
+                self.wslconfig.unlink(missing_ok=True)
+                run(["wsl.exe", "--shutdown"])
 
 
 if __name__ == "__main__":

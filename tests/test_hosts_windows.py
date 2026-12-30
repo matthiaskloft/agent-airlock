@@ -164,6 +164,7 @@ class Fake:
     agent_sudo: CommandResult = field(default_factory=fail)
     agent_probe: CommandResult = field(default_factory=lambda: ok(b"present\n"))
     agent_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
+    listing_ends: bool = True  # False: the listing of all tables is cut off
     agent_mnt: CommandResult = field(default_factory=lambda: ok(b"c\nwsl\nwslg\n"))
     agent_drive: CommandResult = field(default_factory=ok)
     runner_id: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
@@ -253,8 +254,12 @@ class Fake:
             return self.agent_gids if agent else self.runner_gids
         if cmd[:2] == ["id", "-g"]:
             return self.agent_gid if agent else self.runner_gid
-        if cmd in (["cat", "/proc/mounts"], ["sh", "-c", MOUNT_TABLES_SCRIPT]):
+        if cmd == ["cat", "/proc/mounts"]:
             return self.agent_mounts if agent else self.runner_mounts
+        if cmd == ["sh", "-c", MOUNT_TABLES_SCRIPT]:
+            found = self.agent_mounts if agent else self.runner_mounts
+            end = b"complete\n" if self.listing_ends else b""
+            return CommandResult(found.returncode, found.stdout + end, found.stderr)
         if cmd[:3] == ["find", "/", "("]:  # windows.folder_probe
             return self.agent_folders if agent else ok(b"")
         if cmd == ["sh", "-c", SUDO_PROBE]:
@@ -1818,7 +1823,8 @@ def failing(tmp_path: Path, name: str) -> dict[str, str]:
 @ON_LINUX
 def test_the_mount_table_script_marks_a_table_it_cannot_read(tmp_path: Path) -> None:
     done = run_tables_script(failing(tmp_path, "cat"))
-    assert done.returncode == 0 and "unreadable" in done.stdout.decode().splitlines()
+    lines = done.stdout.decode().splitlines()
+    assert done.returncode == 0 and "unreadable" in lines and "complete" not in lines
 
 
 @ON_LINUX
@@ -1829,7 +1835,7 @@ def test_the_mount_table_script_fails_if_its_lines_cannot_be_sorted(tmp_path: Pa
 @ON_LINUX
 def test_the_mount_table_script_sends_each_line_once() -> None:
     lines = run_tables_script().stdout.decode().splitlines()
-    assert len(lines) == len(set(lines))
+    assert len(lines) == len(set(lines)) and "complete" in lines
 
 
 @pytest.mark.parametrize(
@@ -1839,6 +1845,17 @@ def test_the_mount_table_script_sends_each_line_once() -> None:
 )
 def test_the_drive_check_is_wrong_for_a_listing_that_is_not_whole(table: CommandResult) -> None:
     found = statuses(Fake(agent_mounts=table, runner_mounts=table))
+    assert found["agent_drives_not_mounted"] == "wrong"
+    assert found["runner_drives_not_mounted"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "table", [MOUNTS, MOUNTS[:-20], ""], ids=["whole-lines", "mid-line", "none"]
+)
+def test_the_drive_check_is_wrong_for_a_cut_off_listing(table: str) -> None:
+    fake = Fake(agent_mounts=ok(table.encode()), runner_mounts=ok(table.encode()))
+    fake.listing_ends = False
+    found = statuses(fake)
     assert found["agent_drives_not_mounted"] == "wrong"
     assert found["runner_drives_not_mounted"] == "wrong"
 

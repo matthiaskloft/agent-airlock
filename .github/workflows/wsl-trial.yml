@@ -27,6 +27,7 @@ on:
       - ".github/approve_ci.py"
       - ".github/update_ci.py"
       - ".github/preview_ci.py"
+      - ".github/vault_ci.py"
   push:
     branches: [main]
   schedule:

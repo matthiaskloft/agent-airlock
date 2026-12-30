@@ -66,9 +66,21 @@ class Fake(vault_hold.System):
         self.podman_down = False
         self.unreadable = False
         self.images = True
+        self.holding = False  # signals are held
+        self.held_during: list[str] = []  # the commands run meanwhile
+
+    @contextlib.contextmanager
+    def signals_held(self) -> Iterator[None]:
+        self.holding = True
+        try:
+            yield
+        finally:
+            self.holding = False
 
     def run(self, argv: list[str]) -> tuple[int, bytes]:
         self.ran.append(argv)
+        if self.holding:
+            self.held_during.append(argv[0])
         if argv[0] == "mount":
             if self.mount_code == 0:
                 self.mounted = list(self.after_mount)
@@ -196,6 +208,10 @@ def test_a_stopped_run_container_is_removed_before_the_mount() -> None:
             "drive_served_otherwise",
         ),
         ({"after_mount": [drive().replace("path=V:", "path=W:")]}, "drive_served_otherwise"),
+        (
+            {"after_mount": [drive(), drive("/mnt/x").replace("path=V:", "path=W:")]},
+            "drive_served_otherwise",
+        ),
         ({"after_mount": [drive(), drive("/mnt/x").replace("=drvfs", "=drvfsx")]}, None),
         ({"files": {}}, "marker_missing"),
         ({"files": {f"{vault.MOUNT}/{vault.MARKER_NAME}": b"airlock-vault 1\n"}}, "marker_differs"),
@@ -579,3 +595,9 @@ def test_the_commands_get_the_kits_search_path(monkeypatch) -> None:
 
 def test_the_unit_does_nothing_where_the_place_is_mounted_already() -> None:
     assert f"ConditionPathIsMountPoint=!{vault.PARENT}\n".encode() in vault.unit(1000)
+
+
+def test_the_mount_command_runs_with_the_signals_held() -> None:
+    fake = Fake()
+    vault_hold.Holder(fake, FOUND, USER).mount("V")
+    assert fake.held_during == ["mount"] and not fake.holding

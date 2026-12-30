@@ -1123,7 +1123,7 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 | `agent_interop_off` | it has `[interop] enabled = false` and `appendWindowsPath = false` |
 | `agent_user_exists` | `id -u <agent_user>` exits 0 there and prints a decimal number above 0 (uid 0: `wrong`) |
 | `agent_user_no_sudo` | the user exists with a uid above 0; `id -nG <agent_user>` exits 0 and names none of `root`, `sudo`, `admin`, `wheel`, `adm`, `docker`, `podman`, `lxd`, `incus`; `id -G <agent_user>` and `id -g <agent_user>` exit 0 and print decimal ids none of which is 0 (gid 0 is `wrong` whatever the group is called); and, as that user, `sh -c` with the fixed script `SUDO_PROBE` exits 0 and prints exactly `absent` (no `sudo` on the user's `PATH`: `ok`) or exactly `present`, and then `sudo -n true` exits 1; any other answer is `wrong` |
-| `agent_drives_not_mounted` | `ls -A /mnt` exits 0, and for every entry that is a single ASCII letter `ls -A /mnt/<letter>` exits 0 with empty output; and the fixed script `MOUNT_TABLES_SCRIPT`, which prints the mount tables (`/proc/<pid>/task/<tid>/mounts`) of **every process and thread**, exits 0 with at least one line, sends lines that are alike once, every line has at least four space-separated fields, and no line is a drive: type `drvfs`; type `9p` with an option `aname=drvfs`; or type `virtiofs` anywhere but `/usr/lib/wsl/drivers` (such a line names no drive letter). Any other exit code, a missing `/mnt` or a non-empty drive folder is `wrong`. A table shows only what its own process can reach, so every one is read; a process that has gone is passed over, for one that is there and cannot be read the script prints a line that is no table line, which makes the check `wrong`, as does a listing that could not be sorted. The `9p` form was seen on a real instance; WSL's own 9p mounts, such as its driver folders, have other `aname` values and are not flagged |
+| `agent_drives_not_mounted` | `ls -A /mnt` exits 0, and for every entry that is a single ASCII letter `ls -A /mnt/<letter>` exits 0 with empty output; and the fixed script `MOUNT_TABLES_SCRIPT`, which prints the mount tables (`/proc/<pid>/task/<tid>/mounts`) of **every process and thread**, exits 0 with at least one line, sends lines that are alike once, ends its listing with a line `complete`, which must be there and is no table line, and every other line has at least four space-separated fields, and no line is a drive: type `drvfs`; type `9p` with an option `aname=drvfs`; or type `virtiofs` anywhere but `/usr/lib/wsl/drivers` (such a line names no drive letter). Any other exit code, a missing `/mnt` or a non-empty drive folder is `wrong`. A table shows only what its own process can reach, so every one is read; a process that has gone is passed over, for one that is there and cannot be read the script prints a line that is no table line, which makes the check `wrong`, as does a listing that could not be sorted. The `9p` form was seen on a real instance; WSL's own 9p mounts, such as its driver folders, have other `aname` values and are not flagged |
 | `runner_distribution_exists` | as above for the runner distribution |
 | `runner_distribution_wsl2` | as above |
 | `runner_automount_off` | as above, in the runner's `/etc/wsl.conf` |
@@ -2327,7 +2327,8 @@ an agent program that appears (13.8), in this order.
    way: **[measured]** it stays listed and reading gives "No such device"; **[not tested]** that
    unmounting removes it from all tables. A mount command that is given up, for its time or an
    interruption, is ended with everything in its session; signals wait while it runs; and after
-   one that did not succeed the tables are looked at twice. Step 1 does not touch the output
+   one that did not succeed the tables are looked at twice, a second apart (**[not tested]** on a
+   real host whether that is enough). Step 1 does not touch the output
    area. Report
    `released` or why not.
 2. **launcher:** if the holder does not answer in time, stop the runner instance
@@ -2391,6 +2392,9 @@ the output (planned) or `airlock clear`; `output_unreadable` that the area canno
 | a container in state `Created` | WSL stopped (the probe) | removed under the run lock, then go on | as `preview` does (12.3) |
 | an open run in the ledger | a run that ended without its end entry | refuse (`run_open`); nothing is cleared | closed by a person (`closed_by_person`, section 6) |
 | nothing attached | restart, `--shutdown` (the output area is emptied) | go on | |
+
+**Until `airlock vault close` exists**, the way out after a killed holder is ending the runner
+instance (`wsl.exe --terminate <runner instance>`; this empties the output area).
 
 `airlock vault close <label>` clears the first four, except an attachment that does not report
 read-only (13.6): the holder's step 1 (it refuses while
