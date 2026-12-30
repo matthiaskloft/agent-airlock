@@ -425,6 +425,18 @@ def _file_steps(
     return steps
 
 
+def _vault_steps(target: Target, host: Host, uid: int) -> list[Step]:
+    """Where the vault's unit is in place already, start it all the same: an update that stopped
+    between writing the file and starting it left the file and nothing else. A unit that differs
+    is replaced and started among the file steps."""
+    if not target.instance or _cat(target, host, vault.UNIT_PATH) != vault.unit(uid):
+        return []
+    return [
+        Step("reload systemd", target.root("systemctl", "daemon-reload"), target.instance),
+        linux_install.vault_enable_step(target),
+    ]
+
+
 def _folder_steps(target: Target, host: Host) -> list[Step]:
     """Make the folders of the runner user that are missing. They run before the launcher
     refuses: one that cannot be made leaves the installed kit whole."""
@@ -491,6 +503,7 @@ def make_plan(
         linux_install.leftover_venv(target, host, venv)  # refused if it is not root's folder
         plan.build_steps = build_steps(target, settings, venv)
     base.steps += _folder_steps(target, host)
+    base.steps += _vault_steps(target, host, uid)
     steps = _file_steps(target, host, settings, uid)
     steps += parts.agent_steps(state.unfinished)
     pin = linux.kit_pin(settings.wheel, settings.wheel_sha256)

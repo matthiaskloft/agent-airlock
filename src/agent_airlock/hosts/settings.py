@@ -131,7 +131,7 @@ def _vault_refusal(
     here: OwnerSettings | None,
     runner: OwnerSettings | None,
     new: OwnerSettings,
-    attached: Callable[[str], bool] | None,
+    asked: Callable[[str], int] | None,
 ) -> str | None:
     """Why the vault tables hold the change back, or None. A label that stays keeps its id and
     whether its data is invented; and nothing changes while a disk file of a vault in force is
@@ -144,16 +144,27 @@ def _vault_refusal(
                 f"vault_identity: vault.{vault.label}.id and .simulated are not changed; give"
                 " another disk another label"
             )
-    if in_force and attached is None and sys.platform == "win32":
-        from agent_airlock.hosts.windows_disk import is_attached
+    if in_force and asked is None and sys.platform == "win32":
+        from agent_airlock.hosts.windows_disk import open_error
 
-        attached = is_attached
-    if attached is not None:
+        asked = open_error
+    if asked is not None:
+        from agent_airlock.hosts.windows_disk import IN_USE
+
         for vault in in_force:
-            if attached(vault.file):
+            error = asked(vault.file)
+            if error in IN_USE:
                 return (
-                    f"vault_attached: the disk file of vault {vault.label} is attached; close it"
-                    f" first (airlock vault close {vault.label})"
+                    f"vault_attached: the disk file of vault {vault.label} is attached or in"
+                    " use; close what has it first"
+                )
+            # A file that cannot be opened for another reason does not keep its vault in the
+            # settings: taking the vault out stays possible.
+            if error and new.vault(vault.label) is not None:
+                return (
+                    f"vault_file_unreadable: the disk file of vault {vault.label} cannot be"
+                    f" opened (Windows error {error}); put that right, or take the vault out of"
+                    " the settings"
                 )
     return None
 
@@ -167,7 +178,7 @@ def change(
     ask: Callable[[str], str],
     *,
     apply: bool,
-    attached: Callable[[str], bool] | None = None,
+    disk_error: Callable[[str], int] | None = None,
 ) -> int:
     """`airlock settings`. 0 done or nothing to do, 1 refused, 2 stopped part-way."""
     try:
@@ -219,7 +230,7 @@ def change(
             out("changing it needs a new installation (docs/formats.md, section 1.4)")
             return EXIT_REFUSED
     in_force = runner.settings if runner.settings is not None else here.settings
-    held_back = _vault_refusal(here.settings, runner.settings, new, attached)
+    held_back = _vault_refusal(here.settings, runner.settings, new, disk_error)
     if held_back is not None:
         out(f"refused: {held_back}; nothing was changed")
         return EXIT_REFUSED

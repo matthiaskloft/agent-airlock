@@ -113,19 +113,19 @@ def test_the_change_of_settings_shows_each_value_of_a_vault() -> None:
 def test_a_label_keeps_its_id_and_whether_it_is_invented() -> None:
     old = parsed(table())
     for new in (parsed(table(id=f'"{OTHER}"')), parsed(table(simulated="false"))):
-        refusal = _vault_refusal(old, None, new, lambda _file: False)
+        refusal = _vault_refusal(old, None, new, lambda _file: 0)
         assert refusal is not None and refusal.startswith("vault_identity")
-        assert _vault_refusal(None, old, new, lambda _file: False) == refusal
+        assert _vault_refusal(None, old, new, lambda _file: 0) == refusal
     moved = parsed(table(file=r"'E:\moved.vhdx'"))
-    assert _vault_refusal(old, old, moved, lambda _file: False) is None
+    assert _vault_refusal(old, old, moved, lambda _file: 0) is None
 
 
 def test_nothing_changes_while_a_vaults_disk_file_is_attached() -> None:
     old = parsed(table())
     without = replace(old, vaults=())
-    refusal = _vault_refusal(old, None, without, lambda _file: True)
+    refusal = _vault_refusal(old, None, without, lambda _file: 32)
     assert refusal is not None and refusal.startswith("vault_attached")
-    assert _vault_refusal(without, None, old, lambda _file: True) is None  # a new one
+    assert _vault_refusal(without, None, old, lambda _file: 32) is None  # a new one
 
 
 def test_attached_unless_the_file_opens_alone() -> None:
@@ -136,11 +136,11 @@ def test_attached_unless_the_file_opens_alone() -> None:
     def quiet(_seconds: float) -> None:
         return None
 
-    assert not windows_disk.is_attached("x", answers(0), quiet)
-    assert not windows_disk.is_attached("x", answers(2), quiet)
-    assert not windows_disk.is_attached("x", answers(32, 32, 0), quiet)  # a scanner lets go
-    assert windows_disk.is_attached("x", answers(32), quiet)
-    assert windows_disk.is_attached("x", answers(5), quiet)  # cannot tell
+    assert windows_disk.open_error("x", answers(0), quiet) == 0
+    assert windows_disk.open_error("x", answers(2), quiet) == 0
+    assert windows_disk.open_error("x", answers(32, 32, 0), quiet) == 0  # a scanner lets go
+    assert windows_disk.open_error("x", answers(32), quiet) == 32
+    assert windows_disk.open_error("x", answers(5), quiet) == 5
 
 
 def test_the_owner_adds_agent_programs_and_they_are_shown() -> None:
@@ -163,3 +163,19 @@ def test_an_agent_list_that_is_not_allowed_is_refused(value: str) -> None:
 def test_a_projects_file_cannot_name_agent_programs() -> None:
     with pytest.raises(ConfigError, match=r"\[agents\]"):
         parse_config("[agents]\nprograms = []\n", parsed())
+
+
+def test_a_file_that_cannot_be_opened_for_another_reason_keeps_no_vault_in_the_settings() -> None:
+    old = parsed(table())
+    without = replace(old, vaults=())
+    assert _vault_refusal(old, None, without, lambda _file: 5) is None
+    refusal = _vault_refusal(old, None, old, lambda _file: 5)
+    assert refusal is not None and refusal.startswith("vault_file_unreadable")
+    assert "Windows error 5" in refusal
+    in_use = _vault_refusal(old, None, without, lambda _file: 32)
+    assert in_use is not None and "airlock vault" not in in_use
+
+
+def test_a_projects_file_cannot_name_a_vault() -> None:
+    with pytest.raises(ConfigError, match=r"\[vault\]"):
+        parse_config(table(), parsed())

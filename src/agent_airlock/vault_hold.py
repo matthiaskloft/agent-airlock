@@ -19,6 +19,7 @@ import importlib
 import os
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import time
@@ -31,7 +32,7 @@ from agent_airlock import ledger, runner, vault, zone
 from agent_airlock.config import Config, Vault
 from agent_airlock.files import ReadError, read_limited
 from agent_airlock.hosts import linux
-from agent_airlock.hosts.windows import FIXED_PATH
+from agent_airlock.hosts.windows import FIXED_PATH, drive_letter
 
 _MOUNT_COMMAND = re.compile(r"mount ([D-Z])")
 _STOPPED = ("exited", "created", "configured", "stopped")
@@ -54,19 +55,52 @@ class RunnerUser:
     home: str
 
 
+def _end_session(proc: subprocess.Popen[bytes]) -> None:
+    killpg = getattr(os, "killpg", None)
+    if killpg is not None:
+        with contextlib.suppress(OSError):
+            killpg(proc.pid, getattr(signal, "SIGKILL", 9))
+    proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+        proc.communicate(timeout=10)
+
+
 class System:
     """What the holder and the use read and run. Tests put a fake in its place."""
 
     def run(self, argv: list[str]) -> tuple[int, bytes]:
+        """Run a command with the kit's own search path, in a session of its own: a signal to
+        the terminal's group does not stop an unmount, and a command that is given up, for its
+        time or an interruption, goes with everything it started there."""
         try:
-            # A session of its own: a signal to the terminal's group must not stop an unmount.
-            done = subprocess.run(
-                argv, capture_output=True, timeout=COMMAND_TIMEOUT, check=False,
-                start_new_session=True,
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                env={**os.environ, "PATH": FIXED_PATH},
             )  # fmt: skip
-        except (subprocess.TimeoutExpired, OSError):
+        except OSError:
             return 127, b""
-        return done.returncode, done.stdout
+        try:
+            out, _ = proc.communicate(timeout=COMMAND_TIMEOUT)
+        except BaseException as err:
+            _end_session(proc)
+            if isinstance(err, subprocess.TimeoutExpired):
+                return 127, b""
+            raise
+        return proc.returncode, out
+
+    @contextlib.contextmanager
+    def signals_held(self) -> Iterator[None]:
+        """SIGINT, SIGTERM and SIGHUP wait until the end of this block."""
+        if not hasattr(signal, "pthread_sigmask"):
+            yield
+            return
+        held = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}  # type: ignore[attr-defined,unused-ignore]
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, held)  # type: ignore[attr-defined,unused-ignore]
+        try:
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)  # type: ignore[attr-defined,unused-ignore]
 
     def user(self, name: str) -> RunnerUser:
         pwd: Any = importlib.import_module("pwd")
@@ -84,11 +118,15 @@ class System:
         for task in glob.glob("/proc/[0-9]*/task/[0-9]*"):
             try:
                 text = Path(f"{task}/mountinfo").read_bytes().decode("utf-8", "replace")
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # gone
             except OSError:
                 try:
                     os.readlink(f"{task}/ns/mnt")
-                except OSError:
+                except (FileNotFoundError, ProcessLookupError):
                     continue  # gone, or a zombie
+                except OSError:
+                    return None  # there, and not to be read
                 return None
             if not text or text in done:
                 continue  # a root with nothing mounted below it, or a table already kept
@@ -188,6 +226,7 @@ class Holder:
         self.system = system
         self.vault = found
         self.user = user
+        self.unsure = False  # a mount command was given up or failed: it may still take effect
 
     def _podman(self, *args: str) -> tuple[int, bytes]:
         """Podman is rootless and the runner user's: asked as that user, with its runtime
@@ -248,7 +287,10 @@ class Holder:
 
     def mount(self, letter: str) -> None:
         """Step 9 of section 13.5. Raises HoldError; what was mounted is left for release."""
-        code, _ = self.system.run(mount_command(self.user, letter))
+        self.unsure = True
+        with self.system.signals_held():
+            code, _ = self.system.run(mount_command(self.user, letter))
+        self.unsure = code != 0
         if code != 0:
             raise HoldError("mount_failed")
         tables = self.system.tables()
@@ -259,21 +301,31 @@ class Holder:
             raise HoldError(problem)
         check_contents(self.system, self.vault)
 
+    def _end_containers(self) -> str | None:
+        """List and remove the run containers: None, or the code of what failed."""
+        containers = self._containers()
+        if containers is None:
+            return "podman_unavailable"
+        return None if self._remove([ident for ident, _ in containers]) else "container_left"
+
     def release(self) -> str | None:
         """Step 1 of section 13.6. None once no process's mount table names a drive, else the
-        code of what failed. The unmount is tried also when a container could not be removed."""
-        containers = self._containers()
+        code of what failed. Each try ends the run containers first, and unmounts also when
+        that failed."""
+        # After a mount command that did not succeed, one look is not enough.
+        wanted, clean = 2 if self.unsure else 1, 0
         failed = None
-        if containers is None:
-            failed = "podman_unavailable"
-        elif not self._remove([ident for ident, _ in containers]):
-            failed = "container_left"
         for attempt in range(UNMOUNT_TRIES):
             if attempt:
                 self.system.sleep(1.0)
+            failed = self._end_containers()
             tables = self.system.tables()
             if tables is not None and not vault.place_taken(tables) and not vault.any_drive(tables):
-                return failed
+                clean += 1
+                if clean >= wanted:
+                    return failed
+                continue
+            clean = 0
             # Also when the tables cannot be read. An unmount reports success while a container
             # still has the disk: the tables are what counts, not this exit code.
             self.system.run(["umount", vault.MOUNT])
@@ -339,6 +391,8 @@ def serve(
                     status = 0
             except HoldError as err:
                 say(f"error {err}")
+            except KeyboardInterrupt:
+                say("error interrupted")
             finally:
                 try:
                     closing()
@@ -354,6 +408,8 @@ def serve(
                     say("released")
     except HoldError as err:
         say(f"error {err}")
+    except KeyboardInterrupt:  # before anything was mounted
+        say("error interrupted")
     return status
 
 
@@ -389,10 +445,10 @@ def verify(system: System, found: Vault) -> None:
     here = [m for m in system.own_table() if m.point == vault.MOUNT]
     if len(here) != 1:
         raise HoldError("mount_failed")
-    letter = re.search(r"path=([A-Za-z]):\\", here[0].super_options)
+    letter = drive_letter(here[0].super_options)
     if letter is None:
         raise HoldError("drive_served_otherwise")
-    problem = vault.mount_problem(tables, letter.group(1))
+    problem = vault.mount_problem(tables, letter)
     if problem is not None:
         raise HoldError(problem)
     check_contents(system, found)

@@ -1123,7 +1123,7 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 | `agent_interop_off` | it has `[interop] enabled = false` and `appendWindowsPath = false` |
 | `agent_user_exists` | `id -u <agent_user>` exits 0 there and prints a decimal number above 0 (uid 0: `wrong`) |
 | `agent_user_no_sudo` | the user exists with a uid above 0; `id -nG <agent_user>` exits 0 and names none of `root`, `sudo`, `admin`, `wheel`, `adm`, `docker`, `podman`, `lxd`, `incus`; `id -G <agent_user>` and `id -g <agent_user>` exit 0 and print decimal ids none of which is 0 (gid 0 is `wrong` whatever the group is called); and, as that user, `sh -c` with the fixed script `SUDO_PROBE` exits 0 and prints exactly `absent` (no `sudo` on the user's `PATH`: `ok`) or exactly `present`, and then `sudo -n true` exits 1; any other answer is `wrong` |
-| `agent_drives_not_mounted` | `ls -A /mnt` exits 0, and for every entry that is a single ASCII letter `ls -A /mnt/<letter>` exits 0 with empty output; and the fixed script `MOUNT_TABLES_SCRIPT`, which prints the mount tables (`/proc/<pid>/task/<tid>/mounts`) of **every process and thread**, exits 0 with at least one line, every line has at least four space-separated fields, and no line is a drive: type `drvfs`; type `9p` with an option `aname=drvfs`; or type `virtiofs` anywhere but `/usr/lib/wsl/drivers` (such a line names no drive letter). Any other exit code, a missing `/mnt` or a non-empty drive folder is `wrong`. A table shows only what its own process can reach, so every one is read; a process that has gone is passed over, one that is there and cannot be read ends the script with 3. The `9p` form was seen on a real instance; WSL's own 9p mounts, such as its driver folders, have other `aname` values and are not flagged |
+| `agent_drives_not_mounted` | `ls -A /mnt` exits 0, and for every entry that is a single ASCII letter `ls -A /mnt/<letter>` exits 0 with empty output; and the fixed script `MOUNT_TABLES_SCRIPT`, which prints the mount tables (`/proc/<pid>/task/<tid>/mounts`) of **every process and thread**, exits 0 with at least one line, sends lines that are alike once, every line has at least four space-separated fields, and no line is a drive: type `drvfs`; type `9p` with an option `aname=drvfs`; or type `virtiofs` anywhere but `/usr/lib/wsl/drivers` (such a line names no drive letter). Any other exit code, a missing `/mnt` or a non-empty drive folder is `wrong`. A table shows only what its own process can reach, so every one is read; a process that has gone is passed over, for one that is there and cannot be read the script prints a line that is no table line, which makes the check `wrong`, as does a listing that could not be sorted. The `9p` form was seen on a real instance; WSL's own 9p mounts, such as its driver folders, have other `aname` values and are not flagged |
 | `runner_distribution_exists` | as above for the runner distribution |
 | `runner_distribution_wsl2` | as above |
 | `runner_automount_off` | as above, in the runner's `/etc/wsl.conf` |
@@ -2095,8 +2095,9 @@ simulated = true                         # invented data only; the disk says so 
 - `airlock settings` shows each vault's values under `vault.<label>.<key>` and may add or remove a
   vault on an installed host. It refuses to change `id` or `simulated` of a label that stays
   (`vault_identity`), and it refuses any change while the disk file of a vault in force is
-  attached (`vault_attached`): a vault taken out of the settings while open would be one no
-  command knows.
+  attached or in use (`vault_attached`): a vault taken out of the settings while open would be one
+  no command knows. A file that cannot be opened for another reason refuses a change that keeps
+  its vault, with Windows' error number (`vault_file_unreadable`), and not one that removes it.
 - A kit from before this section refuses a settings file with a vault table: run `airlock update`
   first.
 
@@ -2275,7 +2276,8 @@ An ordinary caller reads a BitLocker volume that was unlocked in the elevated wi
 test used a disk without BitLocker.
 
 **How a drive is served.** **[measured]** WSL served the drive as `9p`, with `aname=drvfs` and
-the drive's path in the mount's options; with `virtiofs` asked for in `.wslconfig`, the mount
+the drive's path in the mount's options (for `mount -t drvfs <letter>:` recorded as
+`path=<letter>:`, for WSL's own drives with a backslash behind it); with `virtiofs` asked for in `.wslconfig`, the mount
 named no drive letter, and a propagated copy of the read-only mount was read-write. The kit
 opens a vault only when the drive is served as `9p` with `aname=drvfs` and the expected path;
 anything else is refused (`drive_served_otherwise`) and closed. A drive mount is recognised by
@@ -2288,7 +2290,8 @@ start was in all mount tables read-only, a container read it, and the unmount re
 them (second probe, elevated caller). So on a Windows host `install` and `update` give the runner
 instance a
 unit that runs before the user's manager, and with it before Podman: `/srv/airlock-vault`
-(root's, 0755) is bound onto itself and made a shared mount. `doctor` checks it
+(root's, 0755) is bound onto itself and made a shared mount; the unit does nothing where that
+folder is a mount point already. `doctor` checks it
 (`runner_vault_parent_shared`). The folder, the unit file and `/home` (the parent of the runner user's
 home) join `linux.ROOT_FOLDERS`, the folders checked before root writes there.
 
@@ -2317,12 +2320,15 @@ Closing runs after success, every refusal above, every error, Ctrl-C, a signal, 
 an agent program that appears (13.8), in this order.
 
 1. **holder**, on the launcher's word or at the end of its input: end and remove every run
-   container and confirm it gone; unmount; check that no mount table of any process or thread
+   container and confirm it gone, again before each try of the unmount; unmount; check that no mount table of any process or thread
    still names the drive, at any path (**[measured]** an unmount reports success while a
    container still has the
    disk, first probe). A **dead mount**, whose disk is already detached, is unmounted the same
    way: **[measured]** it stays listed and reading gives "No such device"; **[not tested]** that
-   unmounting removes it from all tables. Step 1 does not touch the output area. Report
+   unmounting removes it from all tables. A mount command that is given up, for its time or an
+   interruption, is ended with everything in its session; signals wait while it runs; and after
+   one that did not succeed the tables are looked at twice. Step 1 does not touch the output
+   area. Report
    `released` or why not.
 2. **launcher:** if the holder does not answer in time, stop the runner instance
    (`wsl.exe --terminate`; this empties the output area). Then tell the helper to close.

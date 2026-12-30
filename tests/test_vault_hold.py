@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -24,7 +25,13 @@ TEMPLATE = (Path(__file__).parents[1] / "templates" / "owner.toml").read_text(en
 
 ROOT_LINE = "20 1 8:1 / / rw,relatime - ext4 /dev/sda rw"
 PARENT_LINE = f"30 20 8:1 /srv/airlock-vault {vault.PARENT} rw shared:5 - ext4 /dev/sda rw"
-DRIVE = "40 30 0:60 / {point} {options},nosuid - 9p V:\\134 rw,aname=drvfs;path=V:\\134;uid=1000"
+# As WSL recorded `mount -t drvfs -o ro,... V:` on a disposable machine (/proc/<pid>/mountinfo):
+# the path ends at the colon.
+RECORDED = (
+    "- 9p V: ro,aname=drvfs;path=V:;uid=1001;gid=1002;umask=077;symlinkroot=/mnt/,"
+    "cache=0x5,access=client,msize=65536,trans=fd,rfd=3,wfd=3"
+)
+DRIVE = "40 30 0:60 / {point} {options},nosuid,nodev,noexec,relatime shared:292 " + RECORDED
 
 
 def table(*lines: str) -> list[vault.Mount]:
@@ -185,7 +192,7 @@ def test_a_stopped_run_container_is_removed_before_the_mount() -> None:
         ({"after_mount": [drive(options="rw")]}, "mount_writable"),
         ({"after_mount": [drive(), drive("/data", "rw")]}, "mount_writable"),
         (
-            {"after_mount": [drive().replace("9p V:\\134 rw,aname=drvfs;", "virtiofs x rw,")]},
+            {"after_mount": [drive().replace("9p V: ro,aname=drvfs;", "virtiofs x rw,")]},
             "drive_served_otherwise",
         ),
         ({"after_mount": [drive().replace("path=V:", "path=W:")]}, "drive_served_otherwise"),
@@ -234,9 +241,8 @@ def test_an_interruption_closes(at: int) -> None:
         raise KeyboardInterrupt
 
     said: list[str] = []
-    with pytest.raises(KeyboardInterrupt):
-        vault_hold.serve(fake, FOUND, USER, 60, read, said.append)
-    assert said[-1] == "released" and fake.mounted == []
+    assert vault_hold.serve(fake, FOUND, USER, 60, read, said.append) == 1
+    assert said[-2:] == ["error interrupted", "released"] and fake.mounted == []
 
 
 def test_a_disk_still_named_by_a_table_is_not_released() -> None:
@@ -460,3 +466,116 @@ def test_a_signal_during_the_closing_does_not_cut_it_short() -> None:
         for each, handler in before.items():
             signal.signal(each, handler)
     assert fake.mounted == [] and said[-1] == "released"
+
+
+@pytest.mark.parametrize("path", ["V:", "V:\\", "V:\\134"])
+def test_the_drives_letter_is_read_with_and_without_a_backslash(path: str) -> None:
+    (mount,) = [m for m in table(drive().replace("path=V:;", f"path={path};")) if m.drive]
+    assert vault.served_as_expected(mount, "v") and not vault.served_as_expected(mount, "W")
+
+
+@pytest.mark.parametrize("path", ["V:x", "V:\\data", "VV:"])
+def test_a_path_below_a_drive_is_no_drives_root(path: str) -> None:
+    (mount,) = [m for m in table(drive().replace("path=V:;", f"path={path};")) if m.drive]
+    assert not vault.served_as_expected(mount, "V")
+
+
+@pytest.mark.parametrize("code, looks", [(0, 1), (127, 2)])
+def test_after_a_mount_that_did_not_succeed_one_look_is_not_enough(code: int, looks: int) -> None:
+    fake = Fake()
+    fake.mount_code = code
+    holder = vault_hold.Holder(fake, FOUND, USER)
+    with contextlib.suppress(vault_hold.HoldError):
+        holder.mount("V")
+    fake.mounted, seen = [], []
+    plain = fake.tables
+    fake.tables = lambda: seen.append(1) or plain()  # type: ignore[method-assign,func-returns-value]
+    assert holder.release() is None and len(seen) == looks
+
+
+def test_a_mount_that_appears_after_the_first_look_is_taken_away() -> None:
+    fake = Fake()
+    fake.mount_code = 127
+    holder = vault_hold.Holder(fake, FOUND, USER)
+    with pytest.raises(vault_hold.HoldError, match="mount_failed"):
+        holder.mount("V")
+
+    def late(_seconds: float) -> None:
+        fake.sleep = lambda _s2: None  # type: ignore[method-assign]
+        fake.mounted = [drive()]
+
+    fake.sleep = late  # type: ignore[method-assign]
+    assert holder.release() is None and fake.mounted == []
+
+
+def test_each_try_of_the_closing_lists_the_containers_again() -> None:
+    fake = Fake()
+    fake.mounted, fake.stubborn = [drive()], True
+    vault_hold.Holder(fake, FOUND, USER).release()
+    assert sum("ps" in argv for argv in fake.ran) >= vault_hold.UNMOUNT_TRIES
+
+
+def test_an_interruption_before_the_mount_ends_with_a_status_line() -> None:
+    fake = Fake()
+
+    def interrupted() -> str:
+        raise KeyboardInterrupt
+
+    fake.swaps = interrupted  # type: ignore[method-assign]
+    said: list[str] = []
+    assert vault_hold.serve(fake, FOUND, USER, 60, lambda _wait: None, said.append) == 1
+    assert said == ["error interrupted"] and "interrupted" in vault.REFUSALS
+
+
+@pytest.mark.parametrize("refused", ["read", "both"])
+def test_a_table_that_may_not_be_read_is_no_answer(monkeypatch, refused: str) -> None:
+    def read(_path: Path) -> bytes:
+        raise PermissionError
+
+    def readlink(_path: str) -> str:
+        if refused == "both":
+            raise PermissionError
+        return "mnt:[1]"
+
+    monkeypatch.setattr(vault_hold.glob, "glob", lambda _pattern: ["/proc/9/task/9"])
+    monkeypatch.setattr(vault_hold.Path, "read_bytes", read)
+    monkeypatch.setattr(vault_hold.os, "readlink", readlink)
+    assert vault_hold.System().tables() is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and signal masks")
+def test_a_command_given_up_goes_with_what_it_started(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(vault_hold, "COMMAND_TIMEOUT", 1)
+    mark = tmp_path / "late"
+    code, _ = vault_hold.System().run(["sh", "-c", f"(sleep 3; : > {mark}) & wait"])
+    time.sleep(4)
+    assert code == 127 and not mark.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="signal masks")
+def test_signals_wait_until_the_block_ends() -> None:
+    seen: list[str] = []
+    before = signal.signal(signal.SIGTERM, lambda *_: seen.append("signal"))
+    try:
+        with vault_hold.System().signals_held():
+            os.kill(os.getpid(), signal.SIGTERM)
+            seen.append("inside")
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert seen == ["inside", "signal"]
+
+
+def test_the_commands_get_the_kits_search_path(monkeypatch) -> None:
+    given: dict[str, object] = {}
+
+    def popen(argv, **kwargs):
+        given.update(kwargs)
+        raise OSError
+
+    monkeypatch.setattr(vault_hold.subprocess, "Popen", popen)
+    assert vault_hold.System().run(["mount"]) == (127, b"")
+    assert given["env"]["PATH"] == vault_hold.FIXED_PATH and given["start_new_session"] is True
+
+
+def test_the_unit_does_nothing_where_the_place_is_mounted_already() -> None:
+    assert f"ConditionPathIsMountPoint=!{vault.PARENT}\n".encode() in vault.unit(1000)

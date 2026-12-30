@@ -7,7 +7,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from agent_airlock.hosts.windows import is_drive_mount
+from agent_airlock.hosts.windows import drive_letter, is_drive_mount
 
 MARKER_NAME = "airlock-vault.txt"
 
@@ -38,6 +38,7 @@ REFUSALS = frozenset(
         "drive_mounted",
         "tables_unreadable",
         "simulated_differs",
+        "interrupted",
         "output_unreleased",
         "output_unreadable",
         "mount_failed",
@@ -69,6 +70,7 @@ def unit(uid: int | str) -> bytes:
         "# mount made while Podman runs reaches it.\n"
         "[Unit]\n"
         "Description=agent-airlock vault mount point\n"
+        f"ConditionPathIsMountPoint=!{PARENT}\n"
         f"Before=user@{uid}.service\n"
         "\n"
         "[Service]\n"
@@ -131,11 +133,7 @@ def parse_table(text: str) -> list[Mount] | None:
 def served_as_expected(mount: Mount, letter: str) -> bool:
     """Whether the drive is served the one way the kit accepts: 9p with `aname=drvfs` and the
     path of this letter."""
-    path = re.escape(letter.upper() + ":\\")
-    return mount.kind == "9p" and (
-        re.search(rf"(?:^|[,;])aname=drvfs;path={path}(?:[,;]|$)", mount.super_options, re.I)
-        is not None
-    )
+    return mount.kind == "9p" and drive_letter(mount.super_options) == letter.upper()
 
 
 def mount_problem(tables: Sequence[Sequence[Mount]], letter: str) -> str | None:

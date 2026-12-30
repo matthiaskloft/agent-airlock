@@ -365,6 +365,13 @@ jobs:
           "== airlock clear (forwarded), then the output area"
           uv run airlock --config "$env:RUNNER_TEMP\airlock.toml" clear; "clear exit $LASTEXITCODE"
           wsl.exe -d $r -u runner --exec /bin/ls -la /srv/airlock/out
+      - name: A practice disk as a vault; the holder, the container, doctor and every closing
+        # .github/vault_ci.py. Invented files, no encryption. Leaves the settings, the
+        # instances' disks and .wslconfig as it found them, for the step below.
+        if: always()
+        timeout-minutes: 10
+        shell: pwsh
+        run: uv run python .github/vault_ci.py "$env:RUNNER_TEMP\airlock.toml" "$env:RUNNER_TEMP\owner-draft.toml"
       - name: An installed older kit is updated; ledger, shapes and images stay; then the self-test
         # 7a30ee4 is from before a run got its code folder. Last in the job: it removes the kit
         # the steps above checked (.github/update_ci.py).

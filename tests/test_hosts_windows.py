@@ -1808,24 +1808,59 @@ def test_the_mount_table_script_reads_the_table_of_every_thread(tmp_path: Path) 
     assert {f"/proc/{held.pid}/task/{task}/mounts" for task in tasks} <= asked
 
 
+def failing(tmp_path: Path, name: str) -> dict[str, str]:
+    tool = tmp_path / name
+    tool.write_text("#!/bin/sh\nexit 1\n")
+    tool.chmod(0o755)
+    return {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+
+
 @ON_LINUX
-def test_the_mount_table_script_says_3_for_a_table_it_cannot_read(tmp_path: Path) -> None:
-    refusing = tmp_path / "cat"
-    refusing.write_text("#!/bin/sh\nexit 1\n")
-    refusing.chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
-    assert run_tables_script(env).returncode == 3
+def test_the_mount_table_script_marks_a_table_it_cannot_read(tmp_path: Path) -> None:
+    done = run_tables_script(failing(tmp_path, "cat"))
+    assert done.returncode == 0 and "unreadable" in done.stdout.decode().splitlines()
+
+
+@ON_LINUX
+def test_the_mount_table_script_fails_if_its_lines_cannot_be_sorted(tmp_path: Path) -> None:
+    assert run_tables_script(failing(tmp_path, "sort")).returncode != 0
+
+
+@ON_LINUX
+def test_the_mount_table_script_sends_each_line_once() -> None:
+    lines = run_tables_script().stdout.decode().splitlines()
+    assert len(lines) == len(set(lines))
+
+
+@pytest.mark.parametrize(
+    "table",
+    [ok(b"unreadable\n" + MOUNTS.encode()), ok(b""), CommandResult(1, MOUNTS.encode(), b"")],
+    ids=["a-marker", "nothing", "sort-failed"],
+)
+def test_the_drive_check_is_wrong_for_a_listing_that_is_not_whole(table: CommandResult) -> None:
+    found = statuses(Fake(agent_mounts=table, runner_mounts=table))
+    assert found["agent_drives_not_mounted"] == "wrong"
+    assert found["runner_drives_not_mounted"] == "wrong"
 
 
 # --- an open vault in the runner instance ------------------------------------------------------
 
+# A line of /proc/mounts for a drive mounted as the holder mounts one: WSL records `path=X:`
+# (the recorded form; see test_vault_hold.py).
 VAULT_LINE = (
-    "X:\\134 {point} 9p {access},nosuid,noatime,aname=drvfs;path=X:\\134;uid=1000,msize=65536 0 0\n"
+    "X: {point} 9p {access},nosuid,nodev,noexec,relatime,aname=drvfs;path=X:;uid=1001;gid=1002,"
+    "cache=0x5,access=client,msize=65536,trans=fd,rfd=3,wfd=3 0 0\n"
 )
 
 
 def vault_table(point: str = vault.MOUNT, access: str = "ro") -> CommandResult:
     return ok((MOUNTS + VAULT_LINE.format(point=point, access=access)).encode())
+
+
+def beside(table: CommandResult, point: str, old: str, new: str) -> CommandResult:
+    """The table with a second drive line at `point`, one thing about it changed."""
+    second = VAULT_LINE.format(point=point, access="ro").replace(old, new)
+    return ok(table.stdout + second.encode())
 
 
 @dataclass
@@ -1853,8 +1888,21 @@ class Locked(Fake):
         (Locked(runner_mounts=vault_table(), lock_file=False), "wrong"),
         (Locked(runner_mounts=vault_table(access="rw")), "wrong"),
         (Locked(runner_mounts=vault_table("/srv/elsewhere")), "wrong"),
+        (Locked(runner_mounts=beside(vault_table(), "/data", "path=X:", "path=W:")), "wrong"),
+        (Locked(runner_mounts=beside(vault_table(), "/data", "9p", "drvfs")), "wrong"),
+        (Locked(runner_mounts=beside(vault_table(), "/data", "9p", "virtiofs")), "wrong"),
     ],
-    ids=["open", "in-a-container", "no-holder", "no-lock-file", "writable", "elsewhere"],
+    ids=[
+        "open",
+        "in-a-container",
+        "no-holder",
+        "no-lock-file",
+        "writable",
+        "elsewhere",
+        "two-letters",
+        "another-type",
+        "one-served-otherwise",
+    ],
 )
 def test_the_one_drive_mount_doctor_lets_pass_is_an_open_vault(fake: Locked, status: str) -> None:
     found = doctor(HOST, fake)

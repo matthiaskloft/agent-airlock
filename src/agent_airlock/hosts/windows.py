@@ -112,16 +112,28 @@ _IDS_RE = re.compile(r"(0|[1-9][0-9]{0,9})( (0|[1-9][0-9]{0,9}))*\n?", re.ASCII)
 # A Windows drive mount in a mount table, in each way WSL serves one: type drvfs; 9p served as
 # drvfs; virtiofs, whose line names no drive letter, so every virtiofs mount counts but WSL's
 # own folder of Windows drivers. Other 9p mounts of WSL are not drives.
-_VAULT_PATH = re.compile(r"[,;]aname=drvfs;path=([A-Za-z]):(?:\\134|\\)(?:[,;]|$)")
 _DRVFS_OPTION = re.compile(r"(?:^|[,;])aname=drvfs(?:[,;]|$)")
 _WSL_VIRTIOFS = ("/usr/lib/wsl/drivers",)
+# The letter a drive served as drvfs names. `mount -t drvfs X:` records `path=X:` and no more;
+# WSL's own drives record a backslash behind it, which /proc/mounts prints as \134.
+_DRVFS_LETTER = re.compile(r"(?:^|[,;])aname=drvfs;path=([A-Za-z]):(?:\\134|\\)?(?=[,;]|$)")
+
+
+def drive_letter(options: str) -> str | None:
+    """The drive letter a mount's options name, or None."""
+    found = _DRVFS_LETTER.search(options)
+    return None if found is None else found.group(1).upper()
+
+
 # Prints the mount table of every process and thread, run as root: a table shows only what its
 # own thread can reach, so one table answers for no other. A thread that has gone is passed
-# over; one that is there and cannot be read ends the script with 3. No double quotes: it is
-# handed through wsl.exe as it is.
+# over; for one that is there and cannot be read a line `unreadable` is printed, which is no line
+# of a table. Lines that are alike are sent once. No double quotes: it is handed through wsl.exe
+# as it is.
 MOUNT_TABLES_SCRIPT = (
-    "for t in /proc/[0-9]*/task/[0-9]*; do cat $t/mounts 2>/dev/null && continue; "
-    "readlink $t/ns/mnt >/dev/null 2>&1 && exit 3; done; cat /proc/self/mounts"
+    "(for t in /proc/[0-9]*/task/[0-9]*; do cat $t/mounts 2>/dev/null && continue; "
+    "readlink $t/ns/mnt >/dev/null 2>&1 && echo unreadable; done; cat /proc/self/mounts) "
+    "| sort -u"
 )
 
 
@@ -910,15 +922,17 @@ class _Host:
         letters = set()
         for fields in drives:
             point, kind, options = fields[1], fields[2], fields[3]
-            letter = _VAULT_PATH.search(options)
+            letter = drive_letter(options)
             if point not in (vault.MOUNT, "/data") or kind != "9p" or letter is None:
                 return False
             if options.split(",")[0] != "ro":
                 return False
-            letters.add(letter.group(1).upper())
+            letters.add(letter)
         if len(letters) != 1:
             return False
-        # flock would make a lock file that is not there: looked for first.
+        # flock would make a lock file that is not there: looked for first. It takes a free lock
+        # for an instant. That happens only while a drive is mounted and no holder has the lock,
+        # and a holder starting then is refused for the mounted drive anyway.
         if self.run(_inside(self.dist, "root", ["test", "-f", vault.LOCK_PATH])).returncode != 0:
             return False
         held = self.run(

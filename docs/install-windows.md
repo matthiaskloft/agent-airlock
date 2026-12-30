@@ -857,7 +857,7 @@ It does not show:
 - That it still holds later: a Windows update, a WSL update or a change by root can undo any
   of it. Run the self-test again after each.
 
-## 10 Vaults (designed, not built yet)
+## 10 Vaults (no command opens one yet)
 
 The design is in [formats.md](formats.md#13-vaults-on-a-windows-host). **No `airlock vault`
 command exists yet;** these are the owner's steps once it does.
@@ -873,8 +873,10 @@ the output area. Release or clear an output before any of the steps below that d
 
 **Once per computer**
 
-1. Update the installed kit (`airlock update`, section 6), then end the runner instance once so
-   that its new boot unit takes effect (this empties the output area).
+1. Install the kit, or update an installed one (`airlock update`, section 6). After either, end
+   the runner instance once (`wsl.exe --terminate airlock-runner-offline`; this empties the
+   output area): `doctor`'s `runner_vault_parent_shared` can be `ok` before Podman, which was
+   already running, sees the shared mount.
 2. Turn off WSL's swap. Open `.wslconfig` in your user folder, add the two lines below, save, and
    run `wsl.exe --shutdown`. This changes every WSL distribution you have, ends what runs in
    them and empties the output area. The kit never edits this file.

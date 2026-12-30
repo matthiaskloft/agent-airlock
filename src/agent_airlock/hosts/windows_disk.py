@@ -33,17 +33,21 @@ def open_alone(path: str) -> int:
     return 0
 
 
-def is_attached(
+# Another handle is on the file, as an attachment holds one.
+IN_USE = (32, 33)
+
+
+def open_error(
     path: str,
     ask: Callable[[str], int] = open_alone,
     sleep: Callable[[float], None] = time.sleep,
-) -> bool:
-    """False only if the file could be opened alone, or there is no such file. Anything else,
-    also an error that says nothing about attaching, counts as attached: a refusal is the safe
-    answer."""
+) -> int:
+    """0 if the file could be opened alone or there is no such file, else Windows' error code of
+    the last try. One of IN_USE: taken for attached."""
+    error = 0
     for _ in range(int(RETRY_SECONDS / RETRY_PAUSE)):
         error = ask(path)
         if error == 0 or error in _NOT_FOUND:
-            return False
+            return 0
         sleep(RETRY_PAUSE)
-    return True
+    return error
