@@ -62,16 +62,24 @@ def _found(label: str) -> tuple[OwnerSettings, Vault] | str:
     return "unknown_vault" if found is None else (state.settings, found)
 
 
+def _signals() -> tuple[int, ...]:
+    return (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # type: ignore[attr-defined,unused-ignore]
+
+
+def _ignore_signals() -> None:
+    for each in _signals():
+        signal.signal(each, signal.SIG_IGN)
+
+
 def _interrupt_once() -> None:
-    """A signal ends what is being done, so that the closing runs; a second one does not cut
-    the closing short."""
+    """A signal ends what is being done, so that the closing runs; no later one cuts the
+    closing short."""
 
     def interrupt(number: int, _frame: object) -> None:
-        for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # type: ignore[attr-defined,unused-ignore]
-            signal.signal(each, signal.SIG_IGN)
+        _ignore_signals()
         raise KeyboardInterrupt(number)
 
-    for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # type: ignore[attr-defined,unused-ignore]
+    for each in _signals():
         signal.signal(each, interrupt)
 
 
@@ -93,7 +101,9 @@ def hold(label: str) -> int:
         return 1
     _interrupt_once()
     wait = settings.maximum.time_limit + vault_hold.MARGIN_SECONDS
-    return vault_hold.serve(system, vault_found, user, wait, Lines().read, _say)
+    return vault_hold.serve(
+        system, vault_found, user, wait, Lines().read, _say, closing=_ignore_signals
+    )
 
 
 def try_inside(label: str) -> int:

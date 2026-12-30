@@ -109,7 +109,8 @@ def _plain(text: str) -> str:
 def parse_table(text: str) -> list[Mount] | None:
     """The mounts of one mount table, or None if a line is not in the kernel's form."""
     found: list[Mount] = []
-    for line in text.splitlines():
+    # At line feeds alone: the kernel escapes those in a path, and no other separator.
+    for line in text.removesuffix("\n").split("\n"):
         head, separator, tail = line.partition(" - ")
         fields, rest = head.split(" "), tail.split(" ")
         if not separator or len(fields) < 6 or len(rest) < 3:

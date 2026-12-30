@@ -59,7 +59,11 @@ class System:
 
     def run(self, argv: list[str]) -> tuple[int, bytes]:
         try:
-            done = subprocess.run(argv, capture_output=True, timeout=COMMAND_TIMEOUT, check=False)
+            # A session of its own: a signal to the terminal's group must not stop an unmount.
+            done = subprocess.run(
+                argv, capture_output=True, timeout=COMMAND_TIMEOUT, check=False,
+                start_new_session=True,
+            )  # fmt: skip
         except (subprocess.TimeoutExpired, OSError):
             return 127, b""
         return done.returncode, done.stdout
@@ -131,18 +135,32 @@ class System:
             raise HoldError("ledger_unreadable") from None
 
     @contextlib.contextmanager
-    def lock(self, path: str, code: str) -> Iterator[None]:
+    def lock(self, path: str, code: str, owner: RunnerUser | None = None) -> Iterator[None]:
         """An exclusive flock on a file, not waited for. Raises HoldError(code) if it is held or
-        cannot be opened without following a link."""
+        cannot be opened without following a link. Without `owner` it is root's own lock, its
+        folder made if missing. With `owner` it is that user's file in a folder of theirs that
+        is there already: root makes no folder, and leaves the file theirs, or their next run
+        could not open it."""
         fcntl: Any = importlib.import_module("fcntl")
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        folder = os.path.dirname(path)
         try:
-            fd = os.open(path, flags, 0o600)
+            if owner is None:
+                os.makedirs(folder, mode=0o700, exist_ok=True)
+            else:
+                info = os.lstat(folder)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner.uid:
+                    raise HoldError(code)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(path, flags | getattr(os, "O_CLOEXEC", 0), 0o600)
         except OSError:
             raise HoldError(code) from None
         try:
             try:
+                found = os.fstat(fd)
+                if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
+                    raise HoldError(code)
+                if owner is not None:
+                    os.fchown(fd, owner.uid, owner.gid)  # type: ignore[attr-defined,unused-ignore]
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 raise HoldError(code) from None
@@ -205,7 +223,7 @@ class Holder:
             raise HoldError("swap_on")
         if not vault.parent_shared(system.own_table()):
             raise HoldError("parent_not_shared")
-        with system.lock(run_lock_path(self.user), "run_present"):
+        with system.lock(run_lock_path(self.user), "run_present", self.user):
             if system.open_run():
                 raise HoldError("run_open")
             left = system.output_left()
@@ -251,17 +269,20 @@ class Holder:
         elif not self._remove([ident for ident, _ in containers]):
             failed = "container_left"
         for attempt in range(UNMOUNT_TRIES):
-            tables = self.system.tables()
-            if tables is None:
-                return "tables_unreadable"
-            if not vault.place_taken(tables) and not vault.any_drive(tables):
-                return failed
             if attempt:
                 self.system.sleep(1.0)
-            # An unmount reports success while a container still has the disk: the tables are
-            # what counts, not this exit code.
+            tables = self.system.tables()
+            if tables is not None and not vault.place_taken(tables) and not vault.any_drive(tables):
+                return failed
+            # Also when the tables cannot be read. An unmount reports success while a container
+            # still has the disk: the tables are what counts, not this exit code.
             self.system.run(["umount", vault.MOUNT])
-        return failed or "still_mounted"
+        tables = self.system.tables()
+        if tables is None:
+            return "tables_unreadable"
+        if vault.place_taken(tables) or vault.any_drive(tables):
+            return failed or "still_mounted"
+        return failed
 
 
 def check_contents(system: System, found: Vault) -> None:
@@ -289,9 +310,11 @@ def serve(
     wait: float,
     read: Callable[[float], str | None],
     say: Callable[[str], None],
+    closing: Callable[[], None] = lambda: None,
 ) -> int:
-    """The holder. `read(seconds)` gives the next line of its input, or None at its end or after
-    that long. 0: the vault was mounted and released; 1 otherwise."""
+    """The holder. `closing` is called first thing when the closing begins: from then on no
+    signal may cut it short. `read(seconds)` gives the next line of its input, or None at its
+    end or after that long. 0: the vault was mounted and released; 1 otherwise."""
     holder = Holder(system, found, user)
     status = 1
     try:
@@ -317,6 +340,10 @@ def serve(
             except HoldError as err:
                 say(f"error {err}")
             finally:
+                try:
+                    closing()
+                except KeyboardInterrupt:  # one that came just before: now ignored, so go on
+                    closing()
                 # Also after an interruption, a signal and a refusal. Without a mount of this
                 # holder there is nothing of its own to take away.
                 if entered:

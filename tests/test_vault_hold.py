@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -11,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_airlock import runner, vault, vault_hold
+from agent_airlock import runner, vault, vault_hold, vault_inside
 from agent_airlock.config import Vault, owner_config, parse_owner
 from agent_airlock.files import ReadError
 
@@ -103,7 +105,8 @@ class Fake(vault_hold.System):
         return self.left
 
     @contextlib.contextmanager
-    def lock(self, path: str, code: str) -> Iterator[None]:
+    def lock(self, path: str, code: str, owner=None) -> Iterator[None]:
+        assert (owner is USER) == path.startswith("/run/user/")
         if path in self.held:
             raise vault_hold.HoldError(code)
         self.locks.add(path)
@@ -385,3 +388,75 @@ def test_the_marker_bytes_are_those_of_the_design() -> None:
     assert vault.marker("rehearsal", ID, True) == (
         f"airlock-vault 1\nlabel rehearsal\nid {ID}\nsimulated yes\n".encode()
     )
+
+
+def test_the_closing_is_announced_before_anything_is_closed() -> None:
+    fake = Fake()
+    order: list[str] = []
+    words = iter(["mount V", "release"])
+    vault_hold.serve(
+        fake, FOUND, USER, 60, lambda _seconds: next(words), order.append,
+        closing=lambda: order.append(f"closing after {len(fake.ran)}"),
+    )  # fmt: skip
+    at = next(line for line in order if line.startswith("closing"))
+    assert not any(argv[0] == "umount" for argv in fake.ran[: int(at.split()[-1])])
+
+
+@pytest.mark.parametrize("reads_again", [True, False])
+def test_the_unmount_runs_also_while_the_tables_cannot_be_read(reads_again: bool) -> None:
+    fake = Fake()
+    words = iter(["mount V", "release"])
+
+    def read(_seconds: float) -> str:
+        word = next(words)
+        fake.unreadable = word == "release"
+        return word
+
+    def sleep(_seconds: float) -> None:
+        fake.unreadable = not reads_again
+
+    fake.sleep = sleep  # type: ignore[method-assign]
+    said: list[str] = []
+    vault_hold.serve(fake, FOUND, USER, 60, read, said.append)
+    assert any(argv[0] == "umount" for argv in fake.ran) and fake.mounted == []
+    assert said[-1] == ("released" if reads_again else "not-released tables_unreadable")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock and owners")
+def test_a_lock_for_a_user_is_left_theirs_and_no_folder_is_made(tmp_path: Path) -> None:
+    system = vault_hold.System()
+    me = vault_hold.RunnerUser("me", os.getuid(), os.getgid(), str(tmp_path))
+    with system.lock(str(tmp_path / "run.lock"), "run_present", me):
+        assert (tmp_path / "run.lock").stat().st_uid == os.getuid()
+    with (
+        pytest.raises(vault_hold.HoldError),
+        system.lock(str(tmp_path / "none" / "run.lock"), "run_present", me),
+    ):
+        pass
+    assert not (tmp_path / "none").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="signals of Linux")
+def test_a_signal_during_the_closing_does_not_cut_it_short() -> None:
+    before = {each: signal.getsignal(each) for each in vault_inside._signals()}
+    fake = Fake()
+    plain = fake.run
+
+    def run(argv: list[str]) -> tuple[int, bytes]:
+        if argv[0] == "umount":
+            os.kill(os.getpid(), signal.SIGTERM)
+        return plain(argv)
+
+    fake.run = run  # type: ignore[method-assign]
+    said: list[str] = []
+    words = iter(["mount V", "release"])
+    try:
+        vault_inside._interrupt_once()
+        vault_hold.serve(
+            fake, FOUND, USER, 60, lambda _seconds: next(words), said.append,
+            closing=vault_inside._ignore_signals,
+        )  # fmt: skip
+    finally:
+        for each, handler in before.items():
+            signal.signal(each, handler)
+    assert fake.mounted == [] and said[-1] == "released"

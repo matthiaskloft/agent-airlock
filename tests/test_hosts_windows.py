@@ -1734,8 +1734,7 @@ def test_the_mount_table_script_reaches_another_mount_namespace(program: str) ->
 
 
 # Two tasks of one mount namespace with different root folders: the parent, and a child that
-# changed into a folder holding the mount. Runs the script from inside, with the rights to
-# tell both apart.
+# changed into a folder holding the mount. Runs the script from inside, with rights over both.
 TWO_ROOTS = """
 import os, subprocess, sys, tempfile
 top = tempfile.mkdtemp()

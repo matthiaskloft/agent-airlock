@@ -116,9 +116,9 @@ _VAULT_PATH = re.compile(r"[,;]aname=drvfs;path=([A-Za-z]):(?:\\134|\\)(?:[,;]|$
 _DRVFS_OPTION = re.compile(r"(?:^|[,;])aname=drvfs(?:[,;]|$)")
 _WSL_VIRTIOFS = ("/usr/lib/wsl/drivers",)
 # Prints the mount table of every process and thread, run as root: a table shows only what its
-# own thread can reach, so one table answers for no other, and none is left out unread. A thread
-# that has gone is passed over; one that is there and cannot be read ends the script with 3. No
-# double quotes: it is handed through wsl.exe as it is.
+# own thread can reach, so one table answers for no other. A thread that has gone is passed
+# over; one that is there and cannot be read ends the script with 3. No double quotes: it is
+# handed through wsl.exe as it is.
 MOUNT_TABLES_SCRIPT = (
     "for t in /proc/[0-9]*/task/[0-9]*; do cat $t/mounts 2>/dev/null && continue; "
     "readlink $t/ns/mnt >/dev/null 2>&1 && exit 3; done; cat /proc/self/mounts"
