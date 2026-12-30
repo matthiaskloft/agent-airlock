@@ -288,6 +288,10 @@ def test_the_command_puts_the_mix_together(
         path = tmp_path / f"{wording}.json"
         data = run_bench(settings, pack, items, repeats=1, wording=wording)
         data["facts"]["label"] = "source"
+        if wording == "reworded":  # a file from before the limit was recorded
+            del data["facts"]["request_timeouts"]
+        else:
+            data["facts"]["request_timeouts"] = [900]
         path.write_text(json.dumps(data), encoding="utf-8")
         paths.append(str(path))
     out = tmp_path / "reports"
@@ -295,6 +299,7 @@ def test_the_command_puts_the_mix_together(
     assert "no model was run" in capsys.readouterr().out
     (made,) = (out / "bench").glob("*mix-calculated.json")
     assert json.loads(made.read_text(encoding="utf-8"))["facts"]["label"] == ""
+    assert json.loads(made.read_text(encoding="utf-8"))["facts"]["request_timeouts"] == [300, 900]
     named = tmp_path / "named"
     assert cli.main(["bench-mix", *paths, "--out", str(named), "--label", "final"]) == 0
     (kept,) = (named / "bench").glob("*mix-calculated-final.json")

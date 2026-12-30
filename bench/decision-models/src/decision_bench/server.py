@@ -63,6 +63,7 @@ class Endpoint:
 
 
 LOG_VERBOSITY = 4
+REQUEST_TIMEOUT = 300  # seconds for one request, unless the run is given another
 
 
 def server_argv(command: Sequence[str], settings: ServerSettings, endpoint: Endpoint) -> list[str]:
@@ -167,7 +168,7 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 @dataclass
 class Client:
     endpoint: Endpoint
-    timeout: float = 300.0
+    timeout: float = REQUEST_TIMEOUT
     requests: int = field(default=0)
 
     def _connection(self, timeout: float) -> http.client.HTTPConnection:

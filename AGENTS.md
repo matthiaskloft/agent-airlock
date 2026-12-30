@@ -59,20 +59,14 @@ consumer accepts it.
 - A change to a format, the writer, the command or the doctor comes with its product check.
 - CI runs the first two on every push; a missing R or Podman fails there instead of skipping.
 - Say in the pull request which product checks ran and which did not.
-- The real Windows install (`windows-install` in `.github/workflows/wsl-trial.yml`, about 15
-  minutes, Windows minutes count double) runs on a pull request only when it changes the WSL side
-  on Windows: `hosts/windows*.py`, `hosts/agent_room.py`, `hosts/plan.py`, `hosts/command.py`,
-  `hosts/settings.py`, `selftest.py`, `cli.py`, `pins.py`, `owner.py`, `config.py`, `zone.py`,
-  `.github/preview_ci.py`,
-  that workflow or the scripts it runs (the `paths` list there; keep the two lists equal). It also runs on merge into `main` and weekly.
-- Counting CI before a merge: a job that did not run is not a pass. A missing or skipped
-  `wsl-trial` run counts only if `git diff --name-only <base>...<head>` touches none of those
-  paths; otherwise `Windows half for real` must have run and passed on the head commit itself.
-  The filter is the workflow's own `paths:`, which is safe only while `main` requires no checks
-  (it has no branch protection or ruleset now): a required check of a workflow that does not run
-  stays pending and blocks merging. If a check is ever made required, filter per job instead (a
-  small job that lists the changed files, feeding each job's `if`; a skipped job counts as
-  passed on GitHub, so the counting rule above still applies).
+- The real Windows install (`windows-install` in `.github/workflows/wsl-trial.yml`, about 20
+  minutes) is started by hand only (Actions, "Run workflow", or
+  `gh workflow run wsl-trial.yml --ref <branch>`), with the owner's yes. Ask for it only when a
+  change cannot be trusted without a real Windows host.
+- Counting CI before a merge: a job that did not run is not a pass. When a pull request changes
+  the WSL side on Windows (`hosts/`, `selftest.py`, `cli.py`, `pins.py`, `owner.py`,
+  `config.py`, `zone.py`) and `Windows half for real` did not run on its head commit, say in the
+  pull request that it is not tested on a real Windows host; the owner decides whether it merges.
 - CI minutes are limited. Work through a review round locally (ruff, mypy, pytest,
   `tools/check_public.py`) and push once per round, not once per finding. A newer push to a pull
   request cancels the older run. Start no job by hand that takes more than about 10 minutes

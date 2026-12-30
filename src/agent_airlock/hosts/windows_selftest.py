@@ -550,8 +550,8 @@ def wsl_version_note(found: tuple[int, int, int] | None) -> str:
 
 def unconfirmed(found: tuple[int, int, int]) -> str:
     """Added to a launch check's ok reason on a WSL newer than the one the probe was last
-    confirmed on: information, not a fault (the probe's facts still decide; the weekly live
-    test confirms a new version)."""
+    confirmed on: information, not a fault (the probe's facts still decide; the live test in
+    CI, started by hand, confirms a new version)."""
     if found <= windows_probe.CONFIRMED_WSL:
         return ""
     return (
