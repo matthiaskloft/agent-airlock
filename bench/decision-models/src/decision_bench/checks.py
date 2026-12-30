@@ -19,7 +19,13 @@ from decision_bench.adapter_native import NativeAdapter
 from decision_bench.adapter_ordinary import CODES, OrdinaryAdapter, Scoring, option_lines
 from decision_bench.cases import CASES, KnownCase
 from decision_bench.interface import Adapter, Answer, ask
-from decision_bench.server import RunningServer, ServerError, ServerSettings, running_server
+from decision_bench.server import (
+    REQUEST_TIMEOUT,
+    RunningServer,
+    ServerError,
+    ServerSettings,
+    running_server,
+)
 from decision_bench.sheet import (
     ModelSheet,
     Runtime,
@@ -196,6 +202,7 @@ class Settings:
     run_name: str = ""  # names the log folder; the command line uses it for the report too
     use_socket: bool | None = None
     start_timeout: float = 300.0
+    request_timeout: int = REQUEST_TIMEOUT  # of the benchmark's requests
     cases: tuple[KnownCase, ...] = CASES
     # start a program that matches no pinned archive (its server check is then LOOK at best)
     allow_unpinned: bool = False

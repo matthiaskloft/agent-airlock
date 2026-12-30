@@ -72,7 +72,7 @@ from decision_bench.questions import (
 from decision_bench.scenario.leaks import TYPES, can_be_seen
 from decision_bench.scenario.table import MASKED
 from decision_bench.score import score, shown_hash, surface
-from decision_bench.server import ServerError, running_server
+from decision_bench.server import REQUEST_TIMEOUT, ServerError, running_server
 from decision_bench.sheet import VerifyError, require_verified
 
 # Room left for what the server adds around the state: the native decision prompt (its own
@@ -269,11 +269,14 @@ def run_bench(
     shown = states[sent_requests[0].name]  # what a record's surface and hash describe
     prints = fingerprint(s, pack, items, states, identity, run, wording)
     plan = order_plan(items, repeats)
+    # Not in the fingerprint: a longer limit cannot change an answer, only whether one arrives.
+    timeouts = {s.request_timeout}
     records: dict[str, dict[str, Any]]
     if resume is not None:
         _check_resume(resume, prints)
         verification = _weaker(verification, resume["facts"].get("sheet_verification") or {})
         records = {r["id"]: json.loads(json.dumps(r)) for r in resume["records_raw"]}
+        timeouts |= set(resume["facts"].get("request_timeouts", [REQUEST_TIMEOUT]))
         done = sum(1 for r in records.values() for a in r["asks"] if not _retry(a))
         say(f"Going on from a partial file: {done} asks already made.")
     else:
@@ -298,6 +301,7 @@ def run_bench(
         facts["sheet_verification"] = verification
         facts["selection"] = dict(selection or {})
         facts["order_of_options"] = ORDER_SCHEME
+        facts["request_timeouts"] = sorted(timeouts)  # of this run and those it went on from
         out: dict[str, Any] = {
             "kind": PARTIAL_KIND if partial else "decision-bench benchmark",
             "facts": facts,
@@ -317,6 +321,7 @@ def run_bench(
             use_socket=s.use_socket,
         ) as server:
             placements.append(server.placement)
+            server.client.timeout = s.request_timeout
             server_info = {
                 "build_reported": server.build_info,
                 "endpoint": server.endpoint.describe(),

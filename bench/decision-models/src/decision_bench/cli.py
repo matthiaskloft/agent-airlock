@@ -31,7 +31,7 @@ from decision_bench.scenario.leaks import GUESS_TYPES, KIND, TYPES
 from decision_bench.scenario.study import SEED
 from decision_bench.score import shown_hash, surface
 from decision_bench.separation import best_signs, separating
-from decision_bench.server import ServerError, running_server
+from decision_bench.server import REQUEST_TIMEOUT, ServerError, running_server
 from decision_bench.sheet import (
     LICENCE_USES,
     SheetError,
@@ -52,6 +52,12 @@ EXIT = {"pass": 0, "look": 3, "fail": 1}
 
 def _say(text: str) -> None:
     print(text, flush=True)
+
+
+def _seconds(text: str) -> int:
+    if not text.isdecimal() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"a whole number of seconds, at least 1, not {text!r}")
+    return int(text)
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
@@ -445,6 +451,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         run_name=stem,
         use_socket=False if args.tcp else None,
         allow_unpinned=args.allow_unpinned_program,
+        request_timeout=args.request_timeout,
     )
     _say(
         f"Benchmark of {sheet.name}: {len(items)} tables from {pack.name}, each asked "
@@ -493,6 +500,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
             f"{sc['server_failed']} asks failed on the server side, also when asked again at "
             "the end; they count as failures in this report. To ask them again later: the same "
             f"command with --resume {args.out / 'bench' / partial_stem}.json"
+            " (add a longer --request-timeout if they timed out)"
         )
     elif data["facts"]["failure"] or sc["not_reached"]:
         _say(
@@ -763,6 +771,13 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--out", type=Path, default=Path("reports"))
     b.add_argument("--gpu-layers", type=int, default=None)
     b.add_argument("--threads", type=int, default=None)
+    b.add_argument(
+        "--request-timeout",
+        type=_seconds,
+        default=REQUEST_TIMEOUT,
+        metavar="SECONDS",
+        help=f"time limit for one request to the server (default {REQUEST_TIMEOUT})",
+    )
     b.add_argument("--label", default="", help="a short word for the report's name")
     b.add_argument(
         "--resume",

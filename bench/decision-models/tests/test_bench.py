@@ -985,6 +985,48 @@ def test_a_transient_server_error_is_asked_again_at_the_end(
     assert again["scores"]["answered"] == len(items) and again["scores"]["server_failed"] == 0
 
 
+def test_a_limit_too_short_fails_and_a_longer_one_completes_the_run(
+    tmp_path: Path, fake_command: list[str], runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = make_model(tmp_path, "m", native=True)
+    sheet = big_sheet(model.path, native=True)
+    pack = builtin_pack()
+    items = select(pack, ["L1", "P1"], 1)
+    settings = Settings(
+        command=fake_command, sheet=sheet, runtime=runtime, model=model.path,
+        out_dir=tmp_path / "out", run_name="t", use_socket=False, request_timeout=1,
+    )  # fmt: skip
+    monkeypatch.setattr(bench_module, "RETRY_PAUSE", 0.0)
+    monkeypatch.setenv("FAKE_SLOW_AT", "2,6")  # the second request and its retry
+    partials: list[dict[str, Any]] = []
+    data = run_bench(settings, pack, items, repeats=1, checkpoint=partials.append)
+    assert data["scores"]["server_failed"] == 1
+    assert data["facts"]["request_timeouts"] == [1]
+    assert "longer `--request-timeout`" in render_bench(data)
+    partial = json.loads(json.dumps(partials[-1]))
+    monkeypatch.setenv("FAKE_SLOW_AT", "1")  # as slow as before, within the new limit
+    longer = replace(settings, request_timeout=10)
+    again = run_bench(longer, pack, items, repeats=1, resume=partial)
+    assert again["scores"]["answered"] == len(items) and again["scores"]["server_failed"] == 0
+    assert again["facts"]["request_timeouts"] == [1, 10]
+    assert "Time limit for one request: 1 s, 10 s" in render_bench(again)
+    # a partial file from before the limit was recorded: it ran under 300 s
+    monkeypatch.delenv("FAKE_SLOW_AT")
+    del partial["facts"]["request_timeouts"]
+    old = run_bench(longer, pack, items, repeats=1, resume=partial)
+    assert old["scores"]["answered"] == len(items)
+    assert old["facts"]["request_timeouts"] == [10, 300]
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "soon"])
+def test_a_bad_request_timeout_is_a_usage_error(value: str, capsys: Any) -> None:
+    argv = ["bench", "--server", "s", "--sheet", "s", "--file", "f", "--request-timeout", value]
+    with pytest.raises(SystemExit) as stop:
+        cli.main(argv)
+    assert stop.value.code == 2
+    assert "--request-timeout" in capsys.readouterr().err
+
+
 def test_a_server_error_is_asked_again_on_going_on() -> None:
     from decision_bench.bench import _retry
 
@@ -1035,6 +1077,7 @@ def test_the_command_line(
         "--runtime", str(runtime_file), "bench", "--server", str(launcher),
         "--sheet", str(sheet_file), "--file", str(model.path), "--types", "L2,L9",
         "--per-type", "1", "--repeats", "1", "--out", str(out), "--tcp",
+        "--request-timeout", "400",
     ]  # fmt: skip
     # the fake server matches no pinned archive and the test sheet records no pass of the
     # checks: refused without both switches
@@ -1048,6 +1091,7 @@ def test_the_command_line(
     assert len(results) == 1
     result = json.loads(results[0].read_text(encoding="utf-8"))
     assert result["scores"]["answered"] == 4
+    assert result["facts"]["request_timeouts"] == [400]
     assert result["facts"]["sheet_verification"]["verified"] is False
     assert "**Unverified" in results[0].with_suffix(".md").read_text(encoding="utf-8")
     assert cli.main(["bench-compare", str(results[0]), "--out", str(out)]) == 0
