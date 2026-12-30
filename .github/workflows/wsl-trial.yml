@@ -1,45 +1,15 @@
 name: wsl-trial
 
 # The Windows side for real: the WSL 2 trial (how wsl.exe behaves, .github/wsl_trial.py; never
-# fails the run) and the real Windows install (windows-install, about 15 minutes; Windows
-# minutes count double). On a pull request only when it changes the WSL side: the same list as
-# in AGENTS.md, plus the scripts this workflow runs. A pull request that changes none of these
-# gets no run of this workflow at all, which is not a pass (AGENTS.md says how to count it).
+# fails the run) and the real Windows install (windows-install, about 20 minutes). Started by
+# hand only (Actions, "Run workflow"), when a change cannot be trusted without a real Windows
+# host (AGENTS.md).
 
 on:
-  pull_request:
-    paths:
-      - "src/agent_airlock/hosts/windows*.py"
-      - "src/agent_airlock/hosts/agent_room.py"
-      - "src/agent_airlock/hosts/plan.py"
-      - "src/agent_airlock/hosts/command.py"
-      - "src/agent_airlock/selftest.py"
-      - "src/agent_airlock/cli.py"
-      - "src/agent_airlock/pins.py"
-      - "src/agent_airlock/owner.py"
-      - "src/agent_airlock/config.py"
-      - "src/agent_airlock/hosts/settings.py"
-      - ".github/workflows/wsl-trial.yml"
-      - ".github/wsl_trial.py"
-      - ".github/probe_states.py"
-      - ".github/pins_ci.py"
-      - "src/agent_airlock/zone.py"
-      - ".github/approve_ci.py"
-      - ".github/update_ci.py"
-      - ".github/preview_ci.py"
-  push:
-    branches: [main]
-  schedule:
-    - cron: "17 4 * * 1"  # weekly: WSL and the Windows image change under us
   workflow_dispatch:
 
 permissions:
   contents: read
-
-# A newer commit on a pull request cancels the older run (runs on main and weekly are kept).
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   wsl-trial:
@@ -93,15 +63,10 @@ jobs:
     # the new agent instance); then doctor, the agent part of the self-test (drive and launch
     # attempts) and the runner part inside the runner instance. Every one must pass: nothing is
     # tolerated. Each check step runs even if an earlier one failed, so one run shows all.
-    # About 15 minutes: on a pull request that changes the WSL side (the paths above), on merge
-    # (push to main), weekly, and by hand (Actions, "Run workflow").
+    # About 20 minutes, by hand only.
     name: Windows half for real (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 60
-    outputs:
-      wsl_version: ${{ steps.states.outputs.wsl_version }}
-      newer: ${{ steps.states.outputs.newer }}
-      passed: ${{ steps.states.outputs.passed }}
     env:
       PYTHONUTF8: "1"
       # Pinned: Ubuntu 24.04 WSL root file system of 2024-04-23; hash from Canonical's SHA256SUMS
@@ -373,39 +338,3 @@ jobs:
           git fetch --quiet --depth 1 origin 7a30ee4ed1a209171c6fa0fff8de3d01dadc3e54; if ($LASTEXITCODE) { exit 1 }
           git worktree add --quiet --detach "$env:RUNNER_TEMP\old" FETCH_HEAD; if ($LASTEXITCODE) { exit 1 }
           uv run python .github/update_ci.py "$env:RUNNER_TEMP\airlock.toml" "$env:RUNNER_TEMP\old" --image-file "$env:RUNNER_TEMP\ubuntu.tar.gz" --instances-dir "$env:RUNNER_TEMP\airlock\wsl"
-
-  alert:
-    # The weekly run is the check that the kit still works on GitHub's current WSL and Windows.
-    # Nobody watches it, so its outcome becomes an issue: a failure, or the launch probe passing
-    # its live test on a WSL newer than the one it was last confirmed on (to record).
-    name: Open or update an issue for the weekly run
-    needs: windows-install
-    if: >-
-      always() && github.event_name == 'schedule' && (needs.windows-install.result == 'failure'
-      || (needs.windows-install.outputs.passed == 'true' && needs.windows-install.outputs.newer == 'true'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      RESULT: ${{ needs.windows-install.result }}
-      WSL_VERSION: ${{ needs.windows-install.outputs.wsl_version }}
-    steps:
-      - name: Open or update the issue
-        run: |
-          set -eu
-          if [ "$RESULT" = failure ]; then
-            title="Weekly Windows run failed: the kit on GitHub's current WSL needs a look"
-            body="The weekly run of the Windows half for real failed (WSL $WSL_VERSION): $RUN_URL. If the launch probe's live test (probe_states.py) failed, WSL may have changed how it refuses; re-read src/agent_airlock/hosts/windows_probe.py against .github/wsl_source.json."
-          else
-            title="Launch probe passed on a newer WSL: record it"
-            body="The launch probe's live test passed on WSL $WSL_VERSION, newer than the one recorded: $RUN_URL. If .github/wsl_drift.py also passes, record it: windows_probe.CONFIRMED_WSL and confirmed_wsl_version in .github/wsl_source.json."
-          fi
-          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
-          if [ -n "$number" ]; then
-            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
-          fi

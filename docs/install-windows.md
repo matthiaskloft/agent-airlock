@@ -561,16 +561,16 @@ on <version> yet": information, not a fault (decided for the owner: a `not_run` 
 update would teach ignoring `not_run`). If the installed version cannot be read, the launch
 checks are `not_run`. The version is also shown as an `info` line.
 
-Nobody has to watch for WSL changing under the kit. The Windows job runs weekly on GitHub's
-current WSL, live test included, and `wsl-drift` checks WSL's source weekly. A failure of
-either weekly run opens an issue (or comments on the open one). So does a live test that
-passes on a WSL newer than the recorded one: that is the evidence to record it
-(`windows_probe.CONFIRMED_WSL` and `.github/wsl_source.json`).
+`wsl-drift` checks WSL's source weekly, and a change it finds opens an issue (or comments on the
+open one). The live test on a current WSL is part of the Windows job, which is started by hand
+only: it does not run by itself after WSL changes. When it passes on a WSL newer than the recorded
+one, that is the evidence to record it (`windows_probe.CONFIRMED_WSL` and
+`.github/wsl_source.json`).
 
 The self-test cannot know about such an issue: it reads only this machine. While an issue from
-the weekly Windows run or from `wsl-drift` is open in the repository, do not rely on the launch
-checks (`agent_no_windows_programs`, `runner_no_windows_programs`) until it is closed, whatever
-they say; the other checks are not affected.
+`wsl-drift` is open in the repository, do not rely on the launch checks
+(`agent_no_windows_programs`, `runner_no_windows_programs`) until it is closed, whatever they say;
+the other checks are not affected.
 
 Before the checks the self-test prints `info` lines, which are not checks: the agent
 instance's mounts that are not on the allow-list, the drive script's answer, the `/mnt/wsl`
@@ -1045,8 +1045,7 @@ Real hosts (CI):
   1 as success; the only one that does is `sudo -n true`, and only after a fixed probe has shown
   that `sudo` exists. With interop off in `wsl.conf` (automount off did apply), `binfmt_misc` is
   mounted and the `WSLInterop` handler is still **enabled**.
-- **Windows half** (`windows-install`, same machine; about 15 minutes, so it runs on a pull
-  request only when it changes the WSL side, on merge into `main` and weekly): exactly the owner's commands:
+- **Windows half** (`windows-install`, same machine; about 20 minutes, started by hand only): exactly the owner's commands:
   `airlock install --apply` from a pinned Ubuntu 24.04 image (with the counter-test), the
   pinned test image pulled into the runner user's store by its manifest digest, `airlock
   doctor` and `airlock selftest --image <pin>` (agent part from Windows, runner part forwarded
@@ -1103,8 +1102,8 @@ Known limits:
 - The launch probe could report a refusal although a Windows program can start if WSL kept
   interop live but ended the probe silently after its 10 s wait without `WSL_INTEROP`, as it
   would if `/init` had interop on but the session's flag were off, or if Windows took
-  longer than 10 s. On a WSL newer than the confirmed one this is checked only by the weekly
-  live test, so an open issue from it means the launch checks are not to be relied on.
+  longer than 10 s. On a WSL newer than the confirmed one this is checked only by the live
+  test, which is started by hand.
 
 - The agent instance's closing of WSL's channels (section 4) holds only while no root undoes
   it: root in **any** WSL instance (the runner's, the owner's own distributions) can delete the
