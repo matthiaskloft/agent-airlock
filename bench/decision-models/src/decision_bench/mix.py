@@ -28,6 +28,7 @@ from decision_bench.questions import (
     take_answers,
 )
 from decision_bench.score import score
+from decision_bench.server import REQUEST_TIMEOUT
 
 DIFFERS = ("questions", "prompts")  # the two parts of a fingerprint that must differ
 NEEDED = ("set of tables", "model file", "sheet", "pack", "tool code", "repeats", "look at")
@@ -186,6 +187,9 @@ def combine(
     facts["run_name"] = run_name
     facts["label"] = label
     facts["calculated"] = {"runs": names}
+    facts["request_timeouts"] = sorted(
+        {t for r in runs.values() for t in r["facts"].get("request_timeouts", [REQUEST_TIMEOUT])}
+    )
     facts["started"] = min(run["facts"]["started"] for run in runs.values())
     facts["finished"] = max(run["facts"]["finished"] for run in runs.values())
     unverified = [

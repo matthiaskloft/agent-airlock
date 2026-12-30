@@ -491,7 +491,9 @@ asks again what failed because of the server. A request that fails on the server
 while the server still runs (a timeout, an error reply, for example after the laptop slept)
 is asked once more at the end of the run; if it fails again, it counts against the model in
 that report, the partial file is kept, and the run says to go on with `--resume`, which asks
-it again. A server that dies stops the run at once (it does not mark every later table as
+it again. One request may take 300 seconds; on a slow computer, where long tables time out,
+`--request-timeout SECONDS` (a whole number, at least 1) sets another limit. It may differ
+when you go on with `--resume`, and the report lists every limit used. A server that dies stops the run at once (it does not mark every later table as
 failed); the report says it stopped early and how many tables were not reached.
 
 ```powershell

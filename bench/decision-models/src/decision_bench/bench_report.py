@@ -12,6 +12,7 @@ from decision_bench.per_question import ALARM_SHARE, NOT_SCORED
 from decision_bench.questions import KIT_WORDING, MIXED_WORDING, YES_IDS
 from decision_bench.scenario.leaks import GUESS_TYPES, KIND, can_be_seen
 from decision_bench.score import FREE_SCORES, SCREEN_MIN_PAIRS, score
+from decision_bench.server import REQUEST_TIMEOUT
 
 WEAK_NOTE = (
     "Marked *(few)*: fewer than 20 instances behind the share, or for calibration fewer than "
@@ -420,7 +421,8 @@ def render_bench(run: Mapping[str, Any]) -> str:
             f"**{sc['server_failed']} asks failed on the server side** (a timeout or an error "
             "reply while the server still ran), also when asked again at the end of the run. "
             "They count against the model here; the partial file is kept, and the same command "
-            "with `--resume` asks them again.",
+            "with `--resume` asks them again (if they timed out, add a longer "
+            "`--request-timeout`).",
             "",
         ]
     if facts["failure"] or (sc["not_reached"] and not partial):
@@ -614,6 +616,9 @@ def render_bench(run: Mapping[str, Any]) -> str:
         f"- Questions: {facts['questions']}; each instance asked {facts['repeats']} times, "
         f"order seed {facts['order_seed']}; option order "
         f"{facts.get('order_of_options', 'as written')}.",
+        "- Time limit for one request: "
+        f"{', '.join(f'{t} s' for t in facts.get('request_timeouts', [REQUEST_TIMEOUT]))}"
+        " (every limit used, if the run went on from a partial file or was calculated).",
         f"- Started {facts['started']}, finished {facts['finished']}, on {facts['machine']}.",
         "",
     ]
