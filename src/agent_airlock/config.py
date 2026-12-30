@@ -127,6 +127,8 @@ class OwnerSettings:
     linux: LinuxHost | None
     kit: str | None
     vaults: tuple[Vault, ...] = ()  # in the order of their labels
+    # Agent programs the owner names beyond the kit's own (section 13.8). Never fewer.
+    agents: tuple[str, ...] = ()
 
     def vault(self, label: str) -> Vault | None:
         return next((v for v in self.vaults if v.label == label), None)
@@ -206,6 +208,8 @@ MIN_LOG_BYTES = 1024
 MAX_LOG_BYTES = MIB
 _DIGEST = "sha256:[0-9a-f]{64}"
 MAX_VAULTS = 32
+MAX_PROGRAMS = 64
+_PROGRAM = "[A-Za-z0-9][A-Za-z0-9._ +-]{0,63}"
 MAX_VAULT_FILE = 240
 _VAULT_ID = "[0-9a-f]{32}"
 # A drive letter, a colon, a backslash and names separated by backslashes, ending in .vhdx. No
@@ -370,7 +374,7 @@ _OWNER_EXPORT = ("count_mask_below", "n_base", "count_base", "estimate_digits")
 _OWNER_RUN = ("output_size", "output_entries")
 # Tables of the owner's file that a project's file never has. Tables added to the owner's file
 # later (for the review layer, say) belong here too.
-_OWNER_TABLES = ("limits", "maximum", "image", "hosts", "vault")
+_OWNER_TABLES = ("limits", "maximum", "image", "hosts", "vault", "agents")
 OWNER_ONLY = (
     ": set by the owner, not by the project. It belongs in the owner's settings file, owner.toml;"
     " remove it here (docs/formats.md, section 1.3, has the migration)"
@@ -427,7 +431,7 @@ def parse_owner(text: str) -> OwnerSettings:
     needed: the two names of pins entries, and the host table of a platform not in use (one of the
     two must be there, and both are validated if they are)."""
     data = _parse(text, "owner settings")
-    if set(data) - {"export", "limits", "run", "maximum", "image", "hosts", "vault"}:
+    if set(data) - {"export", "limits", "run", "maximum", "image", "hosts", "vault", "agents"}:
         raise ConfigError("unknown table")
     export = _required(data, "export", set(_OWNER_EXPORT))
     mask = _int(export, "export", "count_mask_below", MIN_COUNT_MASK_BELOW, MAX_BASE)
@@ -466,6 +470,7 @@ def parse_owner(text: str) -> OwnerSettings:
         linux=_linux_host(hosts),
         kit=_pin_name(hosts, "hosts", "kit"),
         vaults=_vaults(data),
+        agents=_agents(data),
     )
 
 
@@ -507,6 +512,17 @@ def _vaults(data: dict[str, Any]) -> tuple[Vault, ...]:
     if len({v.file.casefold() for v in found}) != len(found):
         raise ConfigError("two vaults name the same file")
     return tuple(found)
+
+
+def _agents(data: dict[str, Any]) -> tuple[str, ...]:
+    """The owner's further agent programs, by the file name of a process."""
+    if "agents" not in data:
+        return ()
+    table = _required(data, "agents", {"programs"})
+    names = _str_list(table, "agents", "programs", _PROGRAM, non_empty=False, unique=True)
+    if len(names) > MAX_PROGRAMS:
+        raise ConfigError("agents.programs holds too many names")
+    return names
 
 
 def _owner_only(data: dict[str, Any]) -> list[str]:

@@ -107,8 +107,8 @@ def test_values_cover_every_setting() -> None:
     names = [name for name, _ in owner.values(one)]
     assert len(names) == len(set(names)) == 21
     leaves = 0
-    assert one.vaults == ()  # each vault's values: test_vault_settings.py
-    for f in (f for f in dataclasses.fields(one) if f.name != "vaults"):
+    assert one.vaults == () and one.agents == ()  # shown when set: test_vault_settings.py
+    for f in (f for f in dataclasses.fields(one) if f.name not in ("vaults", "agents")):
         value = getattr(one, f.name)
         leaves += len(dataclasses.fields(value)) if dataclasses.is_dataclass(value) else 1
     assert len(names) == leaves

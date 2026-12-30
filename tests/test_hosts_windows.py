@@ -1780,6 +1780,35 @@ def test_the_mount_table_script_reads_each_root_folder_of_a_namespace() -> None:
     assert points == {f"{top}/inner", "/inner"}
 
 
+THREADS = """
+import threading, sys
+stop = threading.Event()
+for _ in range(3):
+    threading.Thread(target=stop.wait, daemon=True).start()
+print("ready", flush=True)
+sys.stdin.read()
+"""
+
+
+@ON_LINUX
+def test_the_mount_table_script_reads_the_table_of_every_thread(tmp_path: Path) -> None:
+    log = tmp_path / "read"
+    logging = tmp_path / "cat"
+    logging.write_text(f"#!/bin/sh\necho $1 >> {log}\nexec /bin/cat $1\n")
+    logging.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", THREADS], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as held:
+        assert held.stdout is not None and held.stdout.readline() == b"ready\n"
+        tasks = [p.name for p in Path(f"/proc/{held.pid}/task").iterdir()]
+        assert run_tables_script(env).returncode == 0
+        held.communicate(timeout=30)
+    asked = set(log.read_text().splitlines())
+    assert len(tasks) == 4
+    assert {f"/proc/{held.pid}/task/{task}/mounts" for task in tasks} <= asked
+
+
 @ON_LINUX
 def test_the_mount_table_script_says_3_for_a_table_it_cannot_read(tmp_path: Path) -> None:
     refusing = tmp_path / "cat"

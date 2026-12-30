@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from agent_airlock import owner
-from agent_airlock.config import ConfigError, Vault, parse_owner, vault_file_allowed
+from agent_airlock.config import (
+    ConfigError,
+    Vault,
+    parse_config,
+    parse_owner,
+    vault_file_allowed,
+)
 from agent_airlock.hosts import windows_disk
 from agent_airlock.hosts.settings import _vault_refusal
 
@@ -135,3 +141,25 @@ def test_attached_unless_the_file_opens_alone() -> None:
     assert not windows_disk.is_attached("x", answers(32, 32, 0), quiet)  # a scanner lets go
     assert windows_disk.is_attached("x", answers(32), quiet)
     assert windows_disk.is_attached("x", answers(5), quiet)  # cannot tell
+
+
+def test_the_owner_adds_agent_programs_and_they_are_shown() -> None:
+    one = parsed('[agents]\nprograms = ["myagent.exe", "My Tool"]')
+    assert one.agents == ("myagent.exe", "My Tool")
+    assert ("agents.programs", "myagent.exe, My Tool") in owner.values(one)
+    assert parsed().agents == ()
+    assert "agents.programs" not in dict(owner.values(parsed()))
+
+
+@pytest.mark.parametrize(
+    "value",
+    ['["a/b.exe"]', '[""]', '[" x"]', '["x", "x"]', '"x.exe"', str([f"p{i}" for i in range(65)])],
+)
+def test_an_agent_list_that_is_not_allowed_is_refused(value: str) -> None:
+    with pytest.raises(ConfigError):
+        parsed(f"[agents]\nprograms = {value}")
+
+
+def test_a_projects_file_cannot_name_agent_programs() -> None:
+    with pytest.raises(ConfigError, match=r"\[agents\]"):
+        parse_config("[agents]\nprograms = []\n", parsed())

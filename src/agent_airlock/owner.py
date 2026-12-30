@@ -118,6 +118,7 @@ def values(settings: OwnerSettings) -> list[tuple[str, str]]:
         ("hosts.linux.user", settings.linux.user if settings.linux is not None else "none"),
         # getattr of None is None as well: a table that is not there has no value.
         *((f"hosts.windows.{name}", getattr(win, name, None) or "none") for name in names),
+        *([("agents.programs", ", ".join(settings.agents))] if settings.agents else []),
         *(
             (f"vault.{vault.label}.{key}", text)
             for vault in settings.vaults

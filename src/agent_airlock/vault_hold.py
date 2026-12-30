@@ -54,16 +54,6 @@ class RunnerUser:
     home: str
 
 
-def _table_key(task: str) -> tuple[int, int, int] | None:
-    """What a task's mount table depends on: its mount namespace and its root folder."""
-    try:
-        namespace = os.stat(f"{task}/ns/mnt")
-        root = os.stat(f"{task}/root")
-    except OSError:
-        return None
-    return namespace.st_ino, root.st_dev, root.st_ino
-
-
 class System:
     """What the holder and the use read and run. Tests put a fake in its place."""
 
@@ -83,14 +73,11 @@ class System:
         return RunnerUser(name, entry.pw_uid, entry.pw_gid, entry.pw_dir)
 
     def tables(self) -> list[list[vault.Mount]] | None:
-        """The mount tables of every process and thread, each table once. None if one that is
-        there cannot be read."""
+        """The mount tables of every process and thread; one that reads like another is kept
+        once. None if one that is there cannot be read."""
         found: list[list[vault.Mount]] = []
-        done: set[tuple[int, int, int]] = set()
+        done: set[str] = set()
         for task in glob.glob("/proc/[0-9]*/task/[0-9]*"):
-            key = _table_key(task)
-            if key is not None and key in done:
-                continue
             try:
                 text = Path(f"{task}/mountinfo").read_bytes().decode("utf-8", "replace")
             except OSError:
@@ -99,10 +86,9 @@ class System:
                 except OSError:
                     continue  # gone, or a zombie
                 return None
-            if key is not None and _table_key(task) == key:
-                done.add(key)
-            if not text:
-                continue  # a root with nothing mounted below it
+            if not text or text in done:
+                continue  # a root with nothing mounted below it, or a table already kept
+            done.add(text)
             table = vault.parse_table(text)
             if table is None:
                 return None

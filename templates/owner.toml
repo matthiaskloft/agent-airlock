@@ -77,3 +77,8 @@ user = "runner"
 # id = "0123456789abcdef0123456789abcdef"  # 32 hex digits you draw once
 # folder = "data"                          # what becomes /data; "" for the whole disk
 # simulated = true                         # invented data only
+
+# Further programs that count as agents when a vault that is not simulated is opened, by the
+# file name of the process. The kit's own list stays. Planned: no command opens a vault yet.
+# [agents]
+# programs = ["myagent.exe"]
