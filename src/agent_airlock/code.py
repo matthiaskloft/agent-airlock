@@ -11,6 +11,7 @@ that runs nothing the repository or its configuration names (section 11.2).
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import os
 import re
@@ -35,6 +36,8 @@ MAX_FILE_BYTES = 16 * MIB
 MAX_CODE_BYTES = 64 * MIB
 MAX_PATH_CHARS = 200
 MAX_LISTED = 100
+# All trees read on the owner's side by one `Objects` (section 12.7).
+MAX_READ_TREE_BYTES = 8 * MIB
 # The oldest git that reads GIT_CONFIG_GLOBAL; an older one would read the caller's settings.
 MIN_GIT = (2, 32)
 GIT_TIMEOUT = 300
@@ -51,11 +54,11 @@ _DEVICES = frozenset(
     | {f"{name}{digit}" for name in ("com", "lpt") for digit in "0123456789"}
 )
 
-_TREE = "40000"
-_FILE = "100644"
-_EXECUTABLE = "100755"
-_LINK = "120000"
-_SUBMODULE = "160000"
+TREE_MODE = "40000"
+FILE_MODE = "100644"
+EXECUTABLE_MODE = "100755"
+LINK_MODE = "120000"
+SUBMODULE_MODE = "160000"
 
 REASONS: dict[str, str] = {
     "bad_commit": "a commit is named by its 40 lower-case hex digits",
@@ -67,6 +70,7 @@ REASONS: dict[str, str] = {
     "object_format": "the repository does not use SHA-1",
     "not_a_commit": "there is no commit with this ID",
     "incomplete": "something the commit needs is missing",
+    "object_mismatch": "an object of the repository does not have the ID it is stored under",
     "too_large": "the commit or the stream is above a size limit",
     "pack_refused": "the stream is not a pack git accepts",
     "commit_missing": "the stream does not hold the requested commit",
@@ -234,8 +238,9 @@ def _work_tree(repository: Path) -> Path:
     return repository
 
 
-def pack(repository: Path, commit: str) -> bytes:
-    """The stream of `commit`: the commit, its trees and its files. Raises CodeError."""
+def _open_commit(repository: Path, commit: str) -> tuple[str, Path]:
+    """git and the resolved folder of a repository that may be read (section 11.2) and holds
+    `commit`. Raises CodeError."""
     if type(commit) is not str or _COMMIT.fullmatch(commit) is None:
         raise CodeError("bad_commit")
     repository = repository.resolve()
@@ -265,6 +270,12 @@ def pack(repository: Path, commit: str) -> bytes:
     code, kind = _git(git, repository, "cat-file", "-t", commit)
     if code != 0 or kind.strip() != b"commit":
         raise CodeError("not_a_commit")
+    return git, repository
+
+
+def pack(repository: Path, commit: str) -> bytes:
+    """The stream of `commit`: the commit, its trees and its files. Raises CodeError."""
+    git, repository = _open_commit(repository, commit)
     code, listing = _git(
         git, repository, "rev-list", "--objects", "--no-object-names", "--no-walk", commit
     )
@@ -298,6 +309,91 @@ def pack(repository: Path, commit: str) -> bytes:
     if len(stream) > MAX_STREAM_BYTES:
         raise CodeError("too_large")
     return stream
+
+
+# --- reading single objects of a commit ----------------------------------------------------
+
+
+def _object_id(kind: str, data: bytes) -> str:
+    return hashlib.sha1(b"%s %d\0%s" % (kind.encode("ascii"), len(data), data)).hexdigest()
+
+
+class Objects:
+    """Single objects of one commit, read on the owner's side without unpacking anything.
+
+    git does not check content against its ID when it reads, so every object is hashed here:
+    from the requested commit ID down, each is exactly the one its parent names."""
+
+    def __init__(self, repository: Path, commit: str) -> None:
+        self._git, self._repository = _open_commit(repository, commit)
+        self.commit = commit
+        self._tree_bytes = 0
+
+    def sizes(self, oids: Sequence[str], kind: str) -> dict[str, int]:
+        """The size of each object, from its header: no content is read. Raises CodeError if
+        one is missing or not a `kind`."""
+        wanted = list(dict.fromkeys(oids))
+        out = _ok(
+            self._git,
+            self._repository,
+            "cat-file",
+            "--batch-check=%(objecttype) %(objectsize)",
+            input_bytes="".join(oid + "\n" for oid in wanted).encode("ascii"),
+        )
+        lines = out.splitlines()
+        if len(lines) != len(wanted):
+            raise CodeError("git_failed")
+        found: dict[str, int] = {}
+        for oid, line in zip(wanted, lines, strict=True):
+            name, _, size = line.partition(b" ")
+            if name != kind.encode("ascii") or not size.isdigit():
+                raise CodeError("incomplete")
+            found[oid] = int(size)
+        return found
+
+    def read(self, sizes: dict[str, int], kind: str) -> dict[str, bytes]:
+        """The content of the objects `sizes` names, each checked against its ID. The caller has
+        checked the sizes against its limits."""
+        out = _ok(
+            self._git,
+            self._repository,
+            "cat-file",
+            "--batch",
+            input_bytes="".join(oid + "\n" for oid in sizes).encode("ascii"),
+        )
+        found: dict[str, bytes] = {}
+        at = 0
+        for oid, size in sizes.items():
+            header = f"{oid} {kind} {size}\n".encode("ascii")
+            start = at + len(header)
+            data = out[start : start + size]
+            if out[at:start] != header or len(data) != size:
+                raise CodeError("git_failed")
+            if _object_id(kind, data) != oid:
+                raise CodeError("object_mismatch")
+            found[oid] = data
+            at = start + size + 1
+        return found
+
+    def root(self) -> str:
+        """The ID of the commit's tree."""
+        sizes = self.sizes([self.commit], "commit")
+        if sizes[self.commit] > MIB:
+            raise CodeError("too_large")
+        first = self.read(sizes, "commit")[self.commit].split(b"\n", 1)[0]
+        root = first[5:].decode("ascii", errors="replace")
+        if not first.startswith(b"tree ") or _COMMIT.fullmatch(root) is None:
+            raise CodeError("incomplete")
+        return root
+
+    def trees(self, oids: Sequence[str]) -> dict[str, Tree]:
+        """The entries of these trees."""
+        sizes = self.sizes(oids, "tree")
+        self._tree_bytes += sum(sizes.values())
+        if self._tree_bytes > MAX_READ_TREE_BYTES:
+            raise CodeError("too_large")
+        found = self.read(sizes, "tree")
+        return {oid: _tree_entries(data, MAX_TREE_ENTRIES) for oid, data in found.items()}
 
 
 # --- receiving -----------------------------------------------------------------------------
@@ -455,19 +551,19 @@ def _closure(objects: dict[str, tuple[str, bytes]], commit: str) -> tuple[str, d
             trees[oid] = _tree_entries(objects[oid][1], left)
             left -= len(trees[oid])
             for mode, child in trees[oid].values():
-                if mode != _SUBMODULE:
-                    todo.append((child, "tree" if mode == _TREE else "blob"))
+                if mode != SUBMODULE_MODE:
+                    todo.append((child, "tree" if mode == TREE_MODE else "blob"))
     if len(seen) != len(objects):
         raise CodeError("extra_objects")
     return root, trees
 
 
 def _refuse_mode(mode: str, entry: int) -> None:
-    if mode == _LINK:
+    if mode == LINK_MODE:
         raise CodeError("link", entry)
-    if mode == _SUBMODULE:
+    if mode == SUBMODULE_MODE:
         raise CodeError("submodule", entry)
-    if mode not in (_TREE, _FILE, _EXECUTABLE):
+    if mode not in (TREE_MODE, FILE_MODE, EXECUTABLE_MODE):
         raise CodeError("mode_not_allowed", entry)
 
 
@@ -496,7 +592,7 @@ def _plan(
             raise CodeError("name_not_allowed", entry)
         if len(spellings) > MAX_ENTRIES:
             raise CodeError("too_many_files", entry)
-        if mode != _TREE:
+        if mode != TREE_MODE:
             files += 1
             size = len(objects[oid][1])
             total += size
@@ -509,10 +605,10 @@ def _plan(
         plan.append((path, mode, oid))
 
     for number, item in enumerate(listed, start=1):
-        mode, oid = _TREE, root
+        mode, oid = TREE_MODE, root
         parts = item.split("/")
         for depth, part in enumerate(parts, start=1):
-            if mode != _TREE:
+            if mode != TREE_MODE:
                 raise CodeError("listed_missing", number)
             below = trees[oid].get(part.encode("ascii"))
             if below is None:
@@ -520,7 +616,7 @@ def _plan(
             mode, oid = below
             _refuse_mode(mode, number)
             add("/".join(parts[:depth]), mode, oid, number)
-        todo = [(item, oid)] if mode == _TREE else []
+        todo = [(item, oid)] if mode == TREE_MODE else []
         while todo:
             folder, tree = todo.pop()
             for raw, (child_mode, child) in trees[tree].items():
@@ -530,7 +626,7 @@ def _plan(
                     raise CodeError("name_not_allowed", number)
                 path = f"{folder}/{name}"
                 add(path, child_mode, child, number)
-                if child_mode == _TREE:
+                if child_mode == TREE_MODE:
                     todo.append((path, child))
     return plan
 
@@ -545,13 +641,13 @@ def _write(
         folders = [target]
         for path, mode, oid in plan:
             place = target.joinpath(*path.split("/"))
-            if mode == _TREE:
+            if mode == TREE_MODE:
                 os.mkdir(place, 0o700)
                 folders.append(place)
                 continue
             with open(os.open(place, flags, 0o600), "wb") as out:
                 out.write(objects[oid][1])
-            os.chmod(place, 0o500 if mode == _EXECUTABLE else 0o400)
+            os.chmod(place, 0o500 if mode == EXECUTABLE_MODE else 0o400)
         for folder in reversed(folders):
             os.chmod(folder, 0o500)
     except OSError:
@@ -734,6 +830,7 @@ def code_folder(data: bytes, commit: str, listed: Sequence[str], parent: Path) -
 __all__ = [
     "REASONS",
     "CodeError",
+    "Objects",
     "code_folder",
     "find_git",
     "git_environment",

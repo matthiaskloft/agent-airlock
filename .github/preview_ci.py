@@ -6,7 +6,9 @@ Builds an invented mini project in a new git repository and shows, with the owne
    nothing behind, and records nothing;
 2. containers left in the states `Created` and running are removed by the next preview, which
    records the commit; nothing of it is left either;
-3. `approve` refuses that preview's shape for another commit, and another shape for that commit.
+3. `approve` refuses that preview's shape for another commit, and another shape for that commit;
+4. on Linux: `preview` and `approve` take the project's file and the invented data from a commit
+   of a repository that was never checked out.
 
 Standard library only: on Linux the runner user runs this file, outside the checkout, with the
 installed launcher; on Windows approve_ci.py imports it. Run it standalone as
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -120,6 +123,18 @@ def make_project(base: Path, export: bytes) -> Project:
     bad = _commit(repo, BAD, export)
     good = _commit(repo, GOOD, export)
     return Project(config, repo, standin, good, other, bad)
+
+
+def fetched_commit(project: Project, base: Path) -> tuple[str, Path]:
+    """A commit that holds the project's file and the invented data too, and a bare clone of
+    the repository with it."""
+    shutil.copy(project.config, project.repo / "airlock.toml")
+    shutil.copytree(project.standin, project.repo / "invented")
+    _git(project.repo, "add", "airlock.toml", "invented")
+    _git(project.repo, "commit", "-q", "-m", "invented")
+    bare = base / "fetched.git"
+    _git(project.repo, "clone", "-q", "--bare", "--no-hardlinks", ".", str(bare))
+    return _git(project.repo, "rev-parse", "HEAD"), bare
 
 
 def _last(out: str, name: str) -> str:
@@ -230,6 +245,20 @@ def main(argv: list[str]) -> int:
     said = r"^record this approval for vault rehearsal\? type yes: approval [0-9]+$"
     if code != 0 or not re.search(said, out, re.MULTILINE):
         fail("approve did not accept the recorded preview")
+    print("== preview 4. everything from the commit of a repository never checked out")
+    commit, bare = fetched_commit(project, base)
+    source = ["--config-in-commit", "airlock.toml", "--repo", str(bare)]
+    code, out = _run(
+        ["/usr/local/bin/airlock", "preview", commit, "--standin-in-commit", "invented",
+         *source, "--by", "ci"],
+        "yes\n",
+    )  # fmt: skip
+    if code != 0 or "recorded for commit " + commit not in out:
+        fail("a preview from the commit did not pass")
+    shape, bound = _last(out, "shape"), _last(out, "binding")
+    code, out = _run(["/usr/local/bin/airlock", *approve(shape, bound, commit), *source], "yes\n")
+    if code != 0 or f"taken from commit {commit}:" not in out:
+        fail("approve with the project file of the commit did not pass")
     if kit(["ledger-verify", LEDGER], "")[0] != 0:
         fail("the ledger does not verify")
     print("== preview: every refusal and every counter-test was shown")

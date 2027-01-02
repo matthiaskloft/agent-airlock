@@ -1422,7 +1422,7 @@ builds the forwarded command itself from the parsed arguments. It has no `--ledg
 | `airlock ledger-verify` | `ledger-verify <the fixed ledger>` |
 
 **The project's file travels with the request.** For `shape`, `approve` and `check` the launcher
-reads the project's `airlock.toml`, checks it against this machine's owner settings, and sends its
+reads the project's `airlock.toml` (for `approve` and `preview` also out of a commit, section 12.7), checks it against this machine's owner settings, and sends its
 bytes to the runner instance (`project-keep`, an internal command). The kit there checks them again,
 against the owner settings installed there, keeps the file under its SHA-256 and answers with that
 hash. The command then runs with `--config` naming the kept file, which is refused if it no longer
@@ -1771,7 +1771,8 @@ The repository and its `.git/config` are written by an agent. Nothing they name 
 
 - Only these git commands are used: `rev-parse`, `config` (to read), `cat-file -t` and
   `--batch-check`, `rev-list --objects --no-walk`, `pack-objects --stdout --window=0 --depth=0
-  --no-reuse-delta`. None of them checks out, compares, merges, signs, fetches or reads the
+  --no-reuse-delta`, and for single objects on the owner's side (section 12.7) `cat-file
+  --batch`. None of them checks out, compares, merges, signs, fetches or reads the
   index, so no filter, attribute, diff or merge driver, hook or signing program takes part.
 - A git older than 2.32 is refused on both sides (`git_too_old`, read from `git version`): it
   would not heed `GIT_CONFIG_GLOBAL`. A git that does not know `GIT_NO_LAZY_FETCH` is held back
@@ -1878,6 +1879,8 @@ A refusal names a code and at most the position of a `[run] code` entry, never a
 ```text
 airlock preview <commit> --standin <folder> --by <name> [--image sha256:<64 hex>] [--repo <folder>]
 ```
+
+The project's file and the stand-in data can also come from the commit (section 12.7).
 
 Run by the owner, on Windows (forwarded to the runner host) or on a Linux runner host as the
 runner user. It runs one commit on **invented** stand-in data and shows the shape of the export
@@ -2017,6 +2020,67 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
   those of the run that left the output.
 - **Only the run lock** stands between the clearing and a live run, and where the lock file is
   comes from `XDG_RUNTIME_DIR`: two processes with different values do not see each other.
+
+### 12.7 From the commit
+
+For scripts that arrive through a Git hosting service: the project's file and the stand-in data
+can come from the commit that is previewed, so that a repository an agent wrote is never checked
+out and the project's file cannot belong to another version than the code. The owner's guide is
+[preview-from-git.md](preview-from-git.md).
+
+```text
+airlock preview <commit> --config-in-commit <path> --standin-in-commit <path> --by <name> ...
+airlock approve <shape> ... --commit <commit> --config-in-commit <path> [--repo <folder>]
+```
+
+| Given | Result |
+|---|---|
+| `--config` and `--standin` (or `--config` left out) | as before: both are read from disk |
+| `--config-in-commit` and `--standin-in-commit` | both are read from the commit |
+| only one of the two at `preview`, or `--config` beside `--config-in-commit` | refused (exit 2), nothing read |
+| `--repo` at `approve` without `--config-in-commit` | refused (exit 2) |
+
+A mixture is refused because the file or folder that was not named would silently come from
+disk, where it may belong to another version.
+
+A path is a path inside the commit: plain names (section 11.3, step 5) separated by `/`, at most
+200 characters, no `\`, no `.` or `..`, no `/` at either end.
+
+**How it is read** (`agent_airlock.committed`, `code.Objects`). The repository passes the same
+checks as for packing (section 11.2) and is read with the same git calls and environment, with
+`cat-file --batch` for single objects. Nothing is checked out or written to disk; no filter,
+attribute, hook or setting of the repository takes part. git does not check content against its
+ID when it reads, so the kit hashes every commit, tree and file it uses, from the requested
+commit ID down (`object_mismatch` otherwise). This is the hash as such (SHA-1), without git's
+detection of prepared collisions; the code stream is still checked by git on the runner host
+(section 11.3).
+
+Only plain files (also executable ones) and folders are taken. A link, a submodule or another
+mode is refused, on the way to a path and inside the stand-in folder, and so are names that
+differ only in case. The limits are those of the project's file (64 KiB) and of the stand-in
+data (section 12.2), applied to sizes read from object headers, **before** content is held; a
+file that lies at several paths counts once per path. The trees read on the owner's side are at
+most 8 MiB together. The limits of the code stream (section 11.1) still apply to the whole commit,
+so stand-in data in the repository count towards them too.
+
+The stand-in stream is the one of section 12.2, so the same files give the same `standin` hash
+whether they come from a folder or from a commit. What is sent to the runner host is unchanged,
+and so is the runner host.
+
+**What is shown.** Before anything else: the commit, the path, size and SHA-256 of the
+project's file and, at `preview`, of the stand-in folder its path, number of files, size, hash
+and the first 20 files with their sizes. Then `preview` asks whether everything in that folder
+of the commit is invented, saying that whoever wrote the commit chose those data.
+
+**The project's file at `preview` and at `approve`.** An approval and its preview must agree on
+the commit, the shape and the hashes of the settings, images, `[run]` and `[limits]` (section 9).
+So `approve` with a project file that differs in any of these is refused, whether it comes from
+disk or from a commit. The project's name alone is a label and is not bound; `approve` shows the
+name of the file it read. `--config-in-commit` at `approve` reads the file from `--commit`.
+
+**Not covered.** That the data are invented; that the named commit is the one the approver
+reviewed; that the approver looked at the files listed; a fault of git when it reads what an
+agent wrote.
 
 ## 13 Vaults on a Windows host
 

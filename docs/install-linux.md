@@ -6,6 +6,8 @@
 > ledger file if it holds entries you need.
 
 For the owner of the machine. **An agent never runs `provision`, `install` or `selftest`.**
+Once installed: previewing scripts that arrive through Git is in
+[preview-from-git.md](preview-from-git.md).
 
 The kit, the ledger and the output area live on the runner host. On a Windows host that is the
 runner instance `airlock-runner-offline`, and the Windows half of `install` runs this Linux half
