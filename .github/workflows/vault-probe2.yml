@@ -1,0 +1,63 @@
+name: vault-probe2
+
+# The second probe for the vault on Windows (.github/vault_probe2.py says what it measures), on a
+# disposable machine after a real install, with invented files. About 20 minutes. By hand only:
+# its questions are answered.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vault-probe2:
+    name: Vault disk, second probe (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: "1"
+      # The same pinned image as in wsl-trial.yml.
+      IMAGE_URL: https://cloud-images.ubuntu.com/wsl/releases/noble/20240423/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz
+      IMAGE_SHA256: 8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea
+      IMAGE_SUMS: https://cloud-images.ubuntu.com/wsl/releases/noble/20240423/SHA256SUMS
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - name: BitLocker on this machine (a server needs the feature; information)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Install-WindowsFeature BitLocker | Format-List Success,RestartNeeded,ExitCode
+          Get-Service BDESVC | Format-List Name,Status
+      - name: Download and verify the pinned image
+        shell: pwsh
+        run: |
+          curl.exe --fail --location --output "$env:RUNNER_TEMP\ubuntu.tar.gz" $env:IMAGE_URL
+          $got = (Get-FileHash "$env:RUNNER_TEMP\ubuntu.tar.gz" -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:IMAGE_SHA256) { "hash mismatch: $got"; exit 1 }
+          "hash ok"
+      - name: Install, as in wsl-trial.yml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"; $PSNativeCommandUseErrorActionPreference = $true
+          $t = $env:RUNNER_TEMP
+          uv build --wheel --out-dir "$t\dist"
+          $wheel = (Get-ChildItem "$t\dist\*.whl").FullName
+          uv run python .github/runner_ci.py write-config $wheel "$t\airlock.toml" "$t\owner-draft.toml" "$t\pins-draft.toml" $env:IMAGE_URL $env:IMAGE_SHA256 $env:IMAGE_SUMS
+          uv run python .github/pins_ci.py windows "$t\owner-draft.toml" "$t\pins-draft.toml" "$t\airlock\wsl"
+          "airlock-agents-nodata airlock-runner-offline" | uv run airlock --config "$t\airlock.toml" install --apply --image-file "$t\ubuntu.tar.gz" --wheel $wheel --instances-dir "$t\airlock\wsl"
+          uv run python .github/runner_ci.py windows-pull-image
+      - name: The second probe
+        timeout-minutes: 18
+        shell: pwsh
+        # The disk lies in the account's own folder, so that a caller that is not elevated can
+        # open it.
+        run: uv run python .github/vault_probe2.py "$env:RUNNER_TEMP\airlock.toml" "$env:USERPROFILE\vault-probe2"
