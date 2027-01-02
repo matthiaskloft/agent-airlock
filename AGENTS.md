@@ -88,14 +88,16 @@ consumer accepts it.
   launcher).
 - `writers/`: reference writers for `export.tsv`, one per language.
 - `tests/`: unit tests with fakes; `tests/product/`: product checks.
-- `tools/check_public.py`: refuses private content (paths, addresses, tokens).
+- `tools/check_public.py`: refuses private content (paths, addresses, tokens). `tools/build_wheel.py`
+  and `tools/release_check.py`: the published wheel (`.github/workflows/release.yml`).
 - `tools/airlock_setup.py`: `--check` looks at a Windows computer before the installation and
   changes nothing. One file, standard library only, no import from the kit; values it shares with
   the kit are compared in `tests/test_airlock_setup.py`.
 - `examples/`: a small invented project; `templates/`: commented starting settings, the owner's and the
   project's.
 - `docs/`: the specification (`formats.md`), advice on settings (`disclosure-settings.md`) and
-  the owner's guides to install and self-test (`install-windows.md`, `install-linux.md`).
+  the owner's guides to install and self-test (`install-windows.md`, `install-linux.md`) and to publish
+  a version (`releasing.md`).
 - `.githooks/`: the pre-commit hook.
 - Planned, no folder yet: preview and run, vault adapters, and `specs/`
   for approved task specs (`specs/<issue>-<slug>/task.json`; never edit one after approval).
