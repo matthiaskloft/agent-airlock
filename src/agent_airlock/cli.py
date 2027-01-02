@@ -23,6 +23,7 @@ from pathlib import Path
 from agent_airlock import (
     binding,
     code,
+    committed,
     execute,
     export,
     ledger,
@@ -81,6 +82,8 @@ def _print_findings(findings: Sequence[Finding]) -> None:
 
 
 INDENT = "  "
+# Before the rest of a folded name, so that it cannot be read as a line of its own.
+CONTINUED = INDENT + "  ... "
 
 
 def _show(text: str) -> None:
@@ -895,7 +898,7 @@ def cmd_approve(config: Config, args: argparse.Namespace) -> int:
 
 NO_PREVIEW_TEXT = (
     "no preview of this commit gave this shape under these settings and images; run"
-    " `airlock preview <commit> --standin <folder>` first"
+    " `airlock preview` on this commit first"
 )
 
 
@@ -929,10 +932,21 @@ def _preview_arguments(args: argparse.Namespace) -> str | None:
     return None
 
 
-def _invented() -> bool:
-    """Ask before the stand-in folder is read; only the answer `yes` counts."""
-    print(INVENTED_ONLY)
-    print("Is everything in the folder invented? type yes: ", end="", flush=True)
+INVENTED_IN_COMMIT = (
+    "These data come from the commit, so whoever wrote the commit chose them, and an agent may"
+    " have. Before you answer, look at the files listed above on the computer you normally work"
+    " on, not by signing in here. Real data among them would be copied to the runner host, and"
+    " what the run prints is shown on the screen. The kit cannot tell invented data from real"
+    " data; if you are not sure, do not type yes."
+)
+
+
+def _invented(*, in_commit: bool) -> bool:
+    """Ask before the stand-in folder is read, or before what a commit holds is used; only the
+    answer `yes` counts."""
+    print(INVENTED_IN_COMMIT if in_commit else INVENTED_ONLY)
+    where = "that folder of the commit" if in_commit else "the folder"
+    print(f"Is everything in {where} invented? type yes: ", end="", flush=True)
     try:
         answer = sys.stdin.readline()
     except (OSError, ValueError):
@@ -969,13 +983,73 @@ def _standin_refusal(err: standin.StandinError) -> int:
     return EXIT_USAGE if name == "write_failed" else EXIT_REFUSED
 
 
+def _source_problem(args: argparse.Namespace) -> str | None:
+    """Why it is not clear where the project's file and the stand-in data come from, or None."""
+    inside = getattr(args, "config_in_commit", None)
+    if args.command == "preview" and (inside is None) != (args.standin_in_commit is None):
+        return "--config-in-commit and --standin-in-commit go together: give both, or neither"
+    if args.command == "approve" and inside is None and args.repo is not None:
+        return "--repo is only used with --config-in-commit"
+    if inside is None:
+        return None
+    if args.config is not None:
+        return "--config and --config-in-commit name two project files: give one"
+    if _COMMIT.fullmatch(args.commit) is None:
+        return "the commit is not 40 lower-case hex digits"
+    return None
+
+
+def _read_project(args: argparse.Namespace) -> bytes | int:
+    """The project's file, from the file --config names or from the commit; or the exit code.
+    From a commit, the stand-in data of a preview are read with it (`args.taken`). The caller
+    has checked the options (`_source_problem`). Raises ConfigError."""
+    if getattr(args, "config_in_commit", None) is None:
+        return read_project(args.config or Path("airlock.toml"))
+    data_path = getattr(args, "standin_in_commit", None)
+    try:
+        taken = committed.read(
+            args.repo or Path("."), args.commit, args.config_in_commit, data_path
+        )
+    except code.CodeError as err:
+        return _code_refusal(err)
+    except committed.CommittedError as err:
+        name = str(err)
+        print(f"refused: {err.what} in the commit: {name}: {committed.REASONS[name]}")
+        return EXIT_REFUSED
+    except standin.StandinError as err:
+        return _standin_refusal(err)
+    print(f"taken from commit {taken.commit}:")
+    _show_taken(committed.lines(taken))
+    args.taken = taken
+    return taken.project
+
+
+def _show_taken(lines: Sequence[str]) -> None:
+    """Print what was taken from a commit (plain names, printable ASCII), folded so that no line
+    wraps: a long name must neither reach the start of the screen nor, cut in two, look like a
+    line of its own."""
+    step = len(INDENT) + MESSAGE_WIDTH - len(CONTINUED)
+    for line in lines:
+        print(INDENT + line[:MESSAGE_WIDTH])
+        for at in range(MESSAGE_WIDTH, len(line), step):
+            print(CONTINUED + line[at : at + step])
+
+
 def _pack_preview(args: argparse.Namespace) -> tuple[bytes, bytes] | int:
-    """Ask, then pack the commit and the stand-in folder; or the exit code."""
-    if not _invented():
-        print("no preview: nothing was read or run")
+    """Ask, then pack the commit and the stand-in data; or the exit code."""
+    taken: committed.Taken | None = getattr(args, "taken", None)
+    from_commit = None if taken is None else taken.standin
+    if from_commit is None and args.standin is None:
+        print("refused: no stand-in data were taken from the commit")
+        return EXIT_REFUSED
+    if not _invented(in_commit=taken is not None):
+        print("no preview: nothing was read or run" if taken is None else "no preview: nothing ran")
         return EXIT_REFUSED
     try:
-        return code.pack(args.repo, args.commit), standin.pack(args.standin)
+        commit_stream = code.pack(args.repo, args.commit)
+        if from_commit is not None:
+            return commit_stream, from_commit
+        return commit_stream, standin.pack(args.standin)
     except code.CodeError as err:
         return _code_refusal(err)
     except standin.StandinError as err:
@@ -1460,8 +1534,8 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path("airlock.toml"),
-        help="the project's file (shape, approve and check read it, nothing else does)",
+        help="the project's file, default airlock.toml (shape, approve, check and preview read"
+        " it, nothing else does)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1495,6 +1569,11 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
     if not launcher:
         p.add_argument("--ledger", type=Path, required=True)
     p.add_argument("--by", required=True, help="who approves (a name, not a proof)")
+    p.add_argument(
+        "--config-in-commit", metavar="PATH",
+        help="instead of --config: the project's file as it is in --commit",
+    )  # fmt: skip
+    p.add_argument("--repo", type=Path, help="the repository, with --config-in-commit")
     p.set_defaults(func=cmd_approve)
 
     p = sub.add_parser("check", help="check an export against the rules and its approval")
@@ -1538,9 +1617,19 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
         " network, and record the shape of its export for approve. " + INVENTED_ONLY,
     )
     p.add_argument("commit", help="the commit, 40 hex digits")
+    data = p.add_mutually_exclusive_group(required=True)
+    data.add_argument(
+        "--standin", type=Path, help="a folder of INVENTED data; never confidential data"
+    )
+    data.add_argument(
+        "--standin-in-commit", metavar="PATH",
+        help="instead of --standin: a folder of INVENTED data inside the commit; needs"
+        " --config-in-commit",
+    )  # fmt: skip
     p.add_argument(
-        "--standin", type=Path, required=True,
-        help="a folder of INVENTED data; never confidential data",
+        "--config-in-commit", metavar="PATH",
+        help="instead of --config: the project's file inside the commit; needs"
+        " --standin-in-commit",
     )  # fmt: skip
     p.add_argument("--repo", type=Path, default=Path("."), help="the project's repository")
     p.add_argument("--image", help="the approved image to run, if more than one is approved")
@@ -1656,6 +1745,10 @@ def _entry(argv: list[str]) -> int:
 def _launch(args: argparse.Namespace) -> int:
     """Run a forwarded command inside the runner instance that the owner's settings name. The
     project's file is sent there first; it cannot say where."""
+    problem = _source_problem(args)
+    if problem is not None:
+        print(f"{args.command}: {problem}", file=sys.stderr)
+        return EXIT_USAGE
     command = forwarded_command(args)
     if isinstance(command, str):
         print(f"{args.command}: {command}", file=sys.stderr)
@@ -1669,7 +1762,9 @@ def _launch(args: argparse.Namespace) -> int:
     payload: bytes | None = None
     if args.command in PROJECT_COMMANDS:
         try:
-            data = read_project(args.config)
+            data = _read_project(args)
+            if isinstance(data, int):
+                return data
             parse_config(decode(data), state.settings)
         except ConfigError as err:
             print(f"configuration: {err}", file=sys.stderr)
@@ -1718,8 +1813,8 @@ def _project_data(args: argparse.Namespace) -> bytes | int:
         if len(data) > MAX_CONFIG_BYTES:
             raise ConfigError("configuration file is too large")
         return data
-    if not zone.kept_project(args.config):
-        return read_project(args.config)
+    if args.config is None or not zone.kept_project(args.config):
+        return _read_project(args)
     try:
         zone.check_kept(args.config)
     except zone.ZoneError as err:
@@ -1758,6 +1853,10 @@ def _main(args: argparse.Namespace) -> int:
         print("refused: " + state.note())
         return EXIT_REFUSED
     if args.command in PROJECT_COMMANDS:
+        problem = _source_problem(args)
+        if problem is not None:
+            print(f"{args.command}: {problem}", file=sys.stderr)
+            return EXIT_USAGE
         try:
             data = _project_data(args)
             if isinstance(data, int):

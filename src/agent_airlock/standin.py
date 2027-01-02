@@ -278,9 +278,16 @@ def pack(folder: Path) -> bytes:
     try:
         if not folder.is_dir() or code.is_link(folder):
             raise StandinError("not_a_folder")
-        found = sorted(_walk(folder))
+        found = _walk(folder)
     except OSError:
         raise StandinError("unreadable") from None
+    return stream_of(found)
+
+
+def stream_of(files: Sequence[tuple[str, bytes]]) -> bytes:
+    """The stream of these files, each (path with `/`, bytes). The limits of number and size are
+    the caller's to check before it holds the content; `parse` checks them again."""
+    found = sorted(files)
     if not found:
         raise StandinError("empty")
     problem = _paths_problem([path for path, _ in found])
@@ -363,4 +370,4 @@ def write(stream: bytes, target: Path) -> None:
         raise StandinError("write_failed") from None
 
 
-__all__ = ["REASONS", "StandinError", "digest", "pack", "parse", "write"]
+__all__ = ["REASONS", "StandinError", "digest", "pack", "parse", "stream_of", "write"]

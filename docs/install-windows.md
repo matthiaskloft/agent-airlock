@@ -6,7 +6,8 @@
 > ledger file if it holds entries you need.
 
 For the owner of the machine. **An agent never runs `install` or `selftest`.** Read the whole
-page, and [install-linux.md](install-linux.md), before the first `--apply`.
+page, and [install-linux.md](install-linux.md), before the first `--apply`. Once installed:
+previewing scripts that arrive through Git is in [preview-from-git.md](preview-from-git.md).
 
 `install` has two halves. The Windows half (this page) checks WSL, verifies the pinned image,
 makes two WSL 2 instances from it and writes their `/etc/wsl.conf`. Then it runs the Linux half
