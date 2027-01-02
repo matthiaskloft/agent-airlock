@@ -4,17 +4,22 @@ A version is one file, the *wheel* (`agent_airlock-1.2.3-py3-none-any.whl`), on 
 **Releases** page. GitHub's machines build it from a version tag, once on Linux and once on
 Windows, and publish it only if both files are the same byte for byte and you approve.
 
+Words used here: a **tag** is a fixed name for one state of the code, such as `v0.1.0`. A
+**release** is the page with a version's files; a **draft** is a release that is not public yet.
+The **value** of a file is its SHA-256, 64 letters and digits that change if the file changes.
+
 No version has been published yet. Building and comparing runs on pull requests; the publishing
 part has not run on GitHub and is **not tested**.
 
 ## Settings on GitHub (once, before the first version)
 
-Do all five **before** you create the first tag. Without number 4 the workflow stops.
+Do all six, in this order, **before** you create the first tag. Without number 4 the workflow
+stops. A **bypass list** names who a rule does not apply to.
 
 ### 1. Changes to `main` only through a checked pull request
 
-1. On the repository page: **Settings**, then under "Code, planning, and automation"
-   **Rulesets**, **New ruleset**, **New branch ruleset**.
+1. On the repository page: **Settings**, then in the left sidebar **Rules**, **Rulesets** (GitHub's
+   documentation names this entry "Rulesets" twice), **New ruleset**, **New branch ruleset**.
 2. **Ruleset name:** `main`. **Enforcement status:** *Active*.
 3. **Target branches**, **Add a target**: *Include default branch*.
 4. Leave the **Bypass list** empty.
@@ -43,7 +48,7 @@ Where this could lock you out:
 
 ### 2. Only you create version tags
 
-1. **Settings**, **Rulesets**, **New ruleset**, **New tag ruleset**.
+1. **Settings**, **Rules**, **Rulesets**, **New ruleset**, **New tag ruleset**.
 2. **Ruleset name:** `version tags`. **Enforcement status:** *Active*.
 3. **Target tags**, **Add a target**, include by pattern: `v*`.
 4. **Bypass list**, **Add bypass**: *Repository admin*, set to *Always allow*.
@@ -55,7 +60,7 @@ Without the entry in step 4 you could not create a version tag yourself.
 
 ### 3. Lock published versions
 
-**Settings**, section **Releases**: tick **Enable release immutability**. It applies only to
+**Settings** (the page **General**), scroll to **Releases**: tick **Enable release immutability**. It applies only to
 versions published afterwards. A locked version's files and tag can no longer be changed; its
 title and text still can.
 
@@ -69,9 +74,16 @@ title and text still can.
 4. Untick **Allow administrators to bypass configured protection rules**.
 5. **Save protection rules**.
 6. **Deployment branches and tags:** choose *Selected branches and tags*, **Add deployment branch
-   or tag rule**, **Ref type:** *Tag*, pattern `v*`, **Add rule**.
+   or tag rule**, **Ref type:** *Tag*, pattern `v*`, **Add rule**. This must be the only rule in
+   the list; remove any other.
 
-### 5. Your account
+### 5. Actions only by their exact version
+
+**Settings**, **Actions**, **General**, under **Actions permissions**: tick **Require actions to
+be pinned to a full-length commit SHA**. Borrowed build steps can then not be swapped under the
+same name. The workflows here already meet this.
+
+### 6. Your account
 
 Use two-factor sign-in (a passkey or a security key if you can).
 
@@ -95,38 +107,70 @@ Use two-factor sign-in (a passkey or a security key if you can).
    git push origin v0.1.0
    ```
 
-4. **Actions**, the run named `release`. When it waits: **Review deployments**, tick `release`,
-   **Approve and deploy**. Before you approve, look at the tag and the commit: you are the last
-   check.
-5. On the **Releases** page the version shows **Immutable**.
+4. **Actions**, the run named `release`. Wait until it asks for your approval. **Before** you
+   approve:
+   - The commit shown for the run must be the newest commit of `main` (on the repository's **Code**
+     page). Then the whole run, including its workflow file, is what is on `main`. A tag on any
+     other commit can carry a changed workflow: **Reject**.
+   - That newest commit of `main` must be a change you know.
+   - Open the job **same bytes on both** and **write down the value** it shows after `Linux:`, on
+     paper or on your phone. This is what you compare with later.
+5. **Review deployments**, tick `release`, **Approve and deploy**.
+6. On the **Releases** page the version shows **Immutable**.
 
-If the run stops, nothing is published, with one exception: if only the last step ("The published
-release is locked") fails, the release is out but not locked; check setting 3. If a draft was left
-over, delete the draft and run the failed job again. A version number that was published once
-cannot be used again.
+### If the run stops
+
+Nothing is published, except as follows.
+
+- **The job `tag, main, CI and environment` fails.** Its last lines say why. If they show
+  `HTTP 404`, the environment `release` or its tag rule is missing. If they show `HTTP 403`, the
+  workflow may not read the setting. This has not been tried on GitHub; report it. The same holds
+  if the message says GitHub does not say whether admins can skip the approval.
+- **The last step fails: the release was not locked.** It was public for a moment. The run turns
+  it back into a draft, or deletes it if that fails; the tag stays. Read the message of the run,
+  and look at the **Releases** page. Turn on setting 3, delete the draft, then **Re-run failed
+  jobs**.
+- **A draft was left over** after another failure: delete the draft, then re-run.
+
+A version number that was published and locked cannot be used again.
 
 ## Compare the file before you start it (user)
 
-Download the wheel from the version's page. Copy the line shown there into PowerShell and press
-Enter. It looks like this, with the real value in place of `VALUE`:
+You need the value from somewhere **else** than the download page:
+- **Owner:** the value you wrote down when you approved.
+- **Colleague:** ask the owner, who sends or tells it to you directly.
+
+Download the wheel from the version's page. Then **type** this line into PowerShell, with the
+version's number and your value between the last quotation marks (capitals do not matter), and
+press Enter:
 
 ```powershell
 (Get-FileHash "$HOME\Downloads\agent_airlock-0.1.0-py3-none-any.whl").Hash -eq "VALUE"
 ```
 
-It must print `True`. If it prints `False`, or an error, do not use the file.
+It must print `True`. If it prints `False`, check your typing; if it still does, do not use the
+file. Do not paste a line from a web page: a changed line can print `True` for any file.
+`Get-FileHash` is part of Windows, so the file is not asked to check itself.
 
-`Get-FileHash` is part of Windows, so the file is not asked to check itself. The same value is in
-the file `SHA256SUMS`, and GitHub shows its own value next to each file.
+The values on the release page (in `SHA256SUMS` and next to each file) come from the same place
+as the file. They show that the download arrived whole, not that the file is the right one.
+
+**What this comparison shows:** the file is the one built in the run that was approved. A file
+exchanged afterwards, or a release somebody else made, does not match. **What it does not show:**
+that the code is good; that no one changed the code or the workflow before you approved; that
+your computer showed you the truth. This guide can be changed by the same person who could
+change a release, so keep your own copy of the line.
 
 With GitHub's command line program `gh` you can also check GitHub's signed *attestation*, which
-says which workflow built the file. This is optional:
+says which workflow and tag built the file. This is optional:
 
 ```powershell
-gh attestation verify "$HOME\Downloads\agent_airlock-0.1.0-py3-none-any.whl" -R matthiaskloft/agent-airlock --signer-workflow matthiaskloft/agent-airlock/.github/workflows/release.yml
+gh attestation verify "$HOME\Downloads\agent_airlock-0.1.0-py3-none-any.whl" -R matthiaskloft/agent-airlock --signer-workflow matthiaskloft/agent-airlock/.github/workflows/release.yml --source-ref refs/tags/v0.1.0
 ```
 
 ## Build it yourself
+
+This is the stronger check: you do not rely on the file GitHub's machines made.
 
 You need `git` and [uv](https://docs.astral.sh/uv/) 0.12.12 (the version the workflow uses; other
 versions are not tried). In a fresh clone, with the version's tag:
@@ -138,8 +182,10 @@ git switch --detach v0.1.0
 uv run --no-project --python 3.13.12 tools/build_wheel.py --out-dir dist
 ```
 
-It prints the SHA-256, which must be the one on the version's page. `uv` downloads Python
-3.13.12 and the build tools listed in `tools/build-constraints.txt`, each checked by its value.
+The first command puts the clone on exactly that version, outside any branch (Git calls this
+"detached"). The second prints the value of the file it built, which must equal yours. `uv`
+downloads Python 3.13.12 and the build tools listed in `tools/build-constraints.txt`; it refuses
+a build tool whose value differs from the one written there.
 Files you added under `src/` would end up in the wheel, so use a fresh clone.
 
 ## What this does not protect against

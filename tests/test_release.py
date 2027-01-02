@@ -96,13 +96,26 @@ def test_without_a_successful_newest_run_it_is_refused(runs: str) -> None:
         release_check.check_runs(runs, COMMIT)
 
 
-def environment(*rules: str, bypass: bool = False) -> str:
-    listed = [{"type": rule} for rule in rules]
-    return json.dumps({"can_admins_bypass": bypass, "protection_rules": listed})
+def environment(*rules: str, bypass: bool = False, custom: bool = True) -> str:
+    return json.dumps(
+        {
+            "can_admins_bypass": bypass,
+            "protection_rules": [{"type": rule} for rule in rules],
+            "deployment_branch_policy": {"custom_branch_policies": custom},
+        }
+    )
 
 
-def test_an_environment_with_an_approval_nobody_skips_passes() -> None:
-    release_check.check_environment(environment("required_reviewers", "branch_policy"))
+def policies(*allowed: tuple[str, str]) -> str:
+    return json.dumps({"branch_policies": [{"type": t, "name": n} for t, n in allowed]})
+
+
+APPROVAL = environment("required_reviewers", "branch_policy")
+TAGS_ONLY = policies(("tag", "v*"))
+
+
+def test_an_environment_with_an_approval_for_version_tags_passes() -> None:
+    release_check.check_environment(APPROVAL, TAGS_ONLY)
 
 
 @pytest.mark.parametrize(
@@ -111,11 +124,28 @@ def test_an_environment_with_an_approval_nobody_skips_passes() -> None:
         environment(),
         environment("branch_policy", "wait_timer"),
         environment("required_reviewers", bypass=True),
-        '{"protection_rules": [{"type": "required_reviewers"}]}',
+        environment("required_reviewers", custom=False),
+        '{"protection_rules": [{"type": "required_reviewers"}], "deployment_branch_policy": null}',
         '{"message": "Not Found"}',
         "",
     ],
 )
 def test_an_unprotected_or_unreadable_environment_is_refused(described: str) -> None:
     with pytest.raises(release_check.RefusedError):
-        release_check.check_environment(described)
+        release_check.check_environment(described, TAGS_ONLY)
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    [
+        policies(),
+        policies(("branch", "v*")),
+        policies(("tag", "*")),
+        policies(("tag", "v*"), ("branch", "main")),
+        '{"message": "Forbidden"}',
+        "",
+    ],
+)
+def test_an_environment_open_to_more_than_version_tags_is_refused(allowed: str) -> None:
+    with pytest.raises(release_check.RefusedError):
+        release_check.check_environment(APPROVAL, allowed)

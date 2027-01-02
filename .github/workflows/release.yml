@@ -30,8 +30,9 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/environments/release" > "$RUNNER_TEMP/environment.json"
+          gh api "repos/$GITHUB_REPOSITORY/environments/release/deployment-branch-policies" > "$RUNNER_TEMP/policies.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push" \
-            | python3 tools/release_check.py "$GITHUB_REF_NAME" "$GITHUB_SHA" "$RUNNER_TEMP/environment.json"
+            | python3 tools/release_check.py "$GITHUB_REF_NAME" "$GITHUB_SHA" "$RUNNER_TEMP/environment.json" "$RUNNER_TEMP/policies.json"
 
   build:
     needs: check
@@ -72,26 +73,42 @@ jobs:
           subject-path: files/*
       - name: Draft with all files, then publish
         # A locked release takes no files later, so they are all in the draft first.
+        # The notes carry no value and no command to paste: they can be edited later.
         run: |
           set -euo pipefail
-          existing=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id")
+          existing=$(gh api --paginate "repos/$GH_REPO/releases" \
+            | jq -r --arg tag "$GITHUB_REF_NAME" '.[] | select(.tag_name == $tag) | .id')
           if [ -n "$existing" ]; then
             echo "There is already a release or draft for $GITHUB_REF_NAME. Nothing is changed."
             exit 1
           fi
           cat > notes.md <<NOTES
-          Compare the downloaded file before you start or install it. In PowerShell, this line must print True:
+          Compare the downloaded file before you start or install it, as docs/releasing.md says.
+          The value to compare with does not come from this page: ask the person who gave you the
+          link.
 
-          \`\`\`powershell
-          (Get-FileHash "\$HOME\\Downloads\\$WHEEL").Hash -eq "$SHA256"
-          \`\`\`
-
-          Built from commit $GITHUB_SHA. What this shows and what it does not: docs/releasing.md.
+          Built from commit $GITHUB_SHA.
           NOTES
           gh release create "$GITHUB_REF_NAME" files/* --draft --verify-tag \
             --title "$GITHUB_REF_NAME" --notes-file notes.md
           gh release edit "$GITHUB_REF_NAME" --draft=false
-      - name: The published release is locked
-        # The setting cannot be read before with this token. If this fails, the release is out
-        # and not locked: delete it, turn on immutable releases, publish the next version.
-        run: test "$(gh release view "$GITHUB_REF_NAME" --json isImmutable --jq .isImmutable)" = true
+      - name: The published release is locked, or it is taken back
+        # The setting cannot be read before with this token. Taken back only on a clear "false":
+        # a locked release that is deleted uses up its version number for good. The tag stays.
+        run: |
+          set -uo pipefail
+          locked=$(gh release view "$GITHUB_REF_NAME" --json isImmutable --jq .isImmutable) || locked=unknown
+          case "$locked" in
+            true) exit 0 ;;
+            false)
+              if gh release edit "$GITHUB_REF_NAME" --draft=true; then
+                echo "::error::Not locked. The release is a draft again. See docs/releasing.md."
+              elif gh release delete "$GITHUB_REF_NAME" --yes; then
+                echo "::error::Not locked. The release is deleted, the tag stays. See docs/releasing.md."
+              else
+                echo "::error::Not locked and still public. Delete it on the Releases page now."
+              fi
+              ;;
+            *) echo "::error::Could not tell whether the release is locked. Look on the Releases page." ;;
+          esac
+          exit 1

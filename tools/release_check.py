@@ -1,18 +1,20 @@
 """Refuse to publish a version whose tag, commit or checks are not in order.
 
 The release workflow runs this before anything is built. It needs the tag, the commit and the
-two answers of GitHub's API: the protection of the environment `release`, and the runs of
-`ci.yml` for that commit:
+three answers of GitHub's API: the protection of the environment `release`, the tags and
+branches allowed to use it, and the runs of `ci.yml` for that commit:
 
     gh api "repos/OWNER/REPO/actions/workflows/ci.yml/runs?head_sha=SHA&branch=main&event=push" \
-        | python tools/release_check.py v1.2.3 SHA environment.json
+        | python tools/release_check.py v1.2.3 SHA environment.json policies.json
 
-where `environment.json` holds `gh api repos/OWNER/REPO/environments/release`.
+where `environment.json` holds `gh api repos/OWNER/REPO/environments/release` and `policies.json`
+holds `gh api repos/OWNER/REPO/environments/release/deployment-branch-policies`.
 
 It passes only if the tag is `v` plus the version in `pyproject.toml`, the commit is on
 `origin/main`, CI ran for exactly that commit on `main` and its newest run succeeded, and the
-environment needs an approval that an admin cannot skip. Without that last check, a missing
-environment would be created by GitHub with no protection, and publishing would not wait.
+environment needs an approval that an admin cannot skip and is open to `v*` tags only. Without
+that last check, a missing environment would be created by GitHub with no protection, and
+publishing would not wait.
 
 These checks catch mistakes. They are no protection against someone who may create tags: a tag
 runs the workflow and this file as they are in the tagged commit.
@@ -68,18 +70,35 @@ def check_runs(answer: str, commit: str) -> None:
         raise RefusedError("the newest CI run for this commit has not succeeded (yet)")
 
 
-def check_environment(answer: str) -> None:
-    """`answer` is GitHub's description of the environment the publish job runs in."""
+def check_environment(answer: str, policies: str) -> None:
+    """`answer` is GitHub's description of the environment the publish job runs in, `policies`
+    the list of tags and branches that may use it."""
     try:
         environment = json.loads(answer)
         rules = [rule["type"] for rule in environment["protection_rules"]]
-        bypass = environment["can_admins_bypass"]
+        deployment = environment["deployment_branch_policy"]
     except (json.JSONDecodeError, KeyError, TypeError) as err:
         raise RefusedError("GitHub's answer about the environment could not be read") from err
     if "required_reviewers" not in rules:
         raise RefusedError("the environment release needs no approval (docs/releasing.md)")
-    if bypass is not False:
+    # GitHub's documentation does not list this field, though its answers have it.
+    if "can_admins_bypass" not in environment:
+        raise RefusedError(
+            "GitHub's answer does not say whether admins can skip the approval, so this cannot "
+            "be checked; nothing is wrong with your settings as far as is known "
+            "(docs/releasing.md)"
+        )
+    if environment["can_admins_bypass"] is not False:
         raise RefusedError("admins can skip the approval of the environment release")
+    only_tags = "the environment release must allow tags v* and nothing else (docs/releasing.md)"
+    if not isinstance(deployment, dict) or deployment.get("custom_branch_policies") is not True:
+        raise RefusedError(only_tags)
+    try:
+        allowed = [(rule["type"], rule["name"]) for rule in json.loads(policies)["branch_policies"]]
+    except (json.JSONDecodeError, KeyError, TypeError) as err:
+        raise RefusedError("GitHub's list of allowed tags could not be read") from err
+    if allowed != [("tag", "v*")]:
+        raise RefusedError(only_tags)
 
 
 def check_on_main(root: Path, commit: str) -> None:
@@ -98,11 +117,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("tag")
     parser.add_argument("commit", help="the full commit ID the tag points to")
     parser.add_argument("environment", type=Path, help="file with the environment's description")
+    parser.add_argument("policies", type=Path, help="file with the tags allowed to use it")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     try:
         check_tag(args.tag, (root / "pyproject.toml").read_text(encoding="utf-8"))
-        check_environment(args.environment.read_text(encoding="utf-8"))
+        check_environment(
+            args.environment.read_text(encoding="utf-8"),
+            args.policies.read_text(encoding="utf-8"),
+        )
         check_on_main(root, args.commit)
         check_runs(sys.stdin.read(), args.commit)
     except (RefusedError, OSError) as err:
