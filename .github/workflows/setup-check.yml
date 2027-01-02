@@ -1,6 +1,8 @@
 # The first half of the guided setup, for real, on GitHub's disposable Windows machine: runs
-# `airlock_setup.py --check` without WSL and, once WSL is there, without any Linux system
-# (.github/setup_check_ci.py). It installs WSL there; never on an owner's machine.
+# `airlock_setup.py --check` there (.github/setup_check_ci.py). That machine already has WSL and
+# no Linux system, so the run without WSL (and the WSL installation below) has never run: the
+# path for a computer without WSL is tested with invented answers only.
+
 name: setup check
 
 on:

@@ -38,7 +38,7 @@ folder where you saved it, in an ordinary PowerShell window:
 python -I airlock_setup.py --check
 ```
 
-Each line starts with one of four results:
+Each line starts with one of these results:
 
 | Result | What it means |
 |---|---|
