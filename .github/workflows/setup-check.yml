@@ -1,0 +1,49 @@
+# The first half of the guided setup, for real, on GitHub's disposable Windows machine: runs
+# `airlock_setup.py --check` there (.github/setup_check_ci.py). That machine already has WSL and
+# no Linux system, so the run without WSL (and the WSL installation below) has never run: the
+# path for a computer without WSL is tested with invented answers only.
+
+name: setup check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - tools/airlock_setup.py
+      - .github/setup_check_ci.py
+      - .github/workflows/setup-check.yml
+  pull_request:
+    paths:
+      - tools/airlock_setup.py
+      - .github/setup_check_ci.py
+      - .github/workflows/setup-check.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: setup --check (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The machine as GitHub hands it out
+        run: python .github/setup_check_ci.py
+      - name: WSL without any Linux system, if it was not there
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:ProgramFiles\WSL\wsl.exe")) {
+            wsl.exe --install --no-distribution --web-download; "install exit $LASTEXITCODE"
+            if (-not (Test-Path "$env:ProgramFiles\WSL\wsl.exe")) { exit 1 }
+            "installed=1" >> $env:GITHUB_ENV
+          }
+      - name: The machine with WSL
+        if: env.installed == '1'
+        run: python .github/setup_check_ci.py

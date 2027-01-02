@@ -26,6 +26,38 @@ image and the kit's wheel are pinned in **your pins file**, `pins.toml`. Only an
 write either (section 1). The project's `airlock.toml`, which an agent may edit, names none of
 these; one that tries is refused.
 
+## Before you start: look at the computer
+
+`setup --check` says what is there and what is missing. It changes nothing: it writes no file,
+starts no Linux system, asks for no administrator's rights and changes no setting. You need no
+kit for it, only Python 3.11 or later (from python.org) and one file,
+[`tools/airlock_setup.py`](../tools/airlock_setup.py) ("Download raw file" on GitHub). In the
+folder where you saved it, in an ordinary PowerShell window:
+
+```powershell
+python -I airlock_setup.py --check
+```
+
+Each line starts with one of these results:
+
+| Result | What it means |
+|---|---|
+| `ok` | nothing to do |
+| `missing` | something is needed first; the line says what |
+| `not supported` | the installation would not work as things are; the line says why |
+| `please close` | a running program to close before you install |
+| `could not be checked` | no answer; it does **not** mean that all is well |
+
+It looks at: the Windows version, free space (10 GB is an estimate), your user folder's name,
+WSL (only the current one, in Program Files; Windows' own `wsl.exe` is never started), Linux
+systems with the kit's names, whether Windows asks before administrator's rights are used and
+your account confirms them, the
+addresses the installation loads from, and running agent programs. For the addresses it asks
+each one for its headers with Windows' `curl.exe`: nothing is downloaded, and nothing about you
+is sent beyond what any connection shows. It does not look at virtualization, at connections
+from inside Linux, or at whether a download works. The guided installation itself is not built
+yet; without `--check` the file only says so. **An agent never runs it** on your computer.
+
 ## 1 Prerequisites
 
 - WSL 2.0.0 or later (`wsl.exe --version`). `install` refuses older or unreadable versions.

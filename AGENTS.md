@@ -90,6 +90,9 @@ consumer accepts it.
 - `tests/`: unit tests with fakes; `tests/product/`: product checks.
 - `tools/check_public.py`: refuses private content (paths, addresses, tokens). `tools/build_wheel.py`
   and `tools/release_check.py`: the published wheel (`.github/workflows/release.yml`).
+- `tools/airlock_setup.py`: `--check` looks at a Windows computer before the installation and
+  changes nothing. One file, standard library only, no import from the kit; values it shares with
+  the kit are compared in `tests/test_airlock_setup.py`.
 - `examples/`: a small invented project; `templates/`: commented starting settings, the owner's and the
   project's.
 - `docs/`: the specification (`formats.md`), advice on settings (`disclosure-settings.md`) and
