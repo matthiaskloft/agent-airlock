@@ -118,15 +118,29 @@ def values(settings: OwnerSettings) -> list[tuple[str, str]]:
         ("hosts.linux.user", settings.linux.user if settings.linux is not None else "none"),
         # getattr of None is None as well: a table that is not there has no value.
         *((f"hosts.windows.{name}", getattr(win, name, None) or "none") for name in names),
+        *([("agents.programs", ", ".join(settings.agents))] if settings.agents else []),
+        *(
+            (f"vault.{vault.label}.{key}", text)
+            for vault in settings.vaults
+            for key, text in (
+                ("file", vault.file),
+                ("id", vault.id),
+                ("folder", vault.folder or "(the whole disk)"),
+                ("simulated", "true" if vault.simulated else "false"),
+            )
+        ),
     ]
 
 
 def changed(old: OwnerSettings, new: OwnerSettings) -> list[tuple[str, str, str]]:
-    """The values that differ: name, old, new."""
+    """The values that differ: name, old, new. A vault only one side has reads `none` on the
+    other."""
+    before, after = dict(values(old)), dict(values(new))
+    names = [*before, *(name for name in after if name not in before)]
     return [
-        (name, before, after)
-        for (name, before), (_, after) in zip(values(old), values(new), strict=True)
-        if before != after
+        (name, before.get(name, "none"), after.get(name, "none"))
+        for name in names
+        if before.get(name) != after.get(name)
     ]
 
 

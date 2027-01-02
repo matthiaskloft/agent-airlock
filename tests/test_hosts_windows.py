@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_airlock import vault
 from agent_airlock.config import WindowsHost
 from agent_airlock.hosts import agent_room, windows
 from agent_airlock.hosts.windows import (
@@ -143,6 +144,7 @@ DATA_PROBE = ["find", agent_room.DATA_PATH, "-maxdepth", "0", "-type", "d", "-us
               "-group", AGENT_U, "-perm", "0700", "-print"]  # fmt: skip
 BENEATH = ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-c",
            agent_room.UNDER_HOME]  # fmt: skip
+PROPAGATION = ["findmnt", "-n", "-o", "PROPAGATION", vault.PARENT]
 FINDMNT = ["findmnt", "-n", "-r", "-o", "SOURCE", "-M", agent_room.HOME_PATH]
 
 
@@ -153,6 +155,7 @@ class Fake:
     version: CommandResult = field(default_factory=ok)
     quiet: CommandResult | None = None
     verbose: CommandResult | None = None
+    vault_parent: CommandResult = field(default_factory=lambda: ok(b"shared\n"))
     agent_conf: CommandResult = field(default_factory=lambda: ok(GOOD_CONF.encode()))
     agent_id: CommandResult = field(default_factory=lambda: ok(f"{AGENT_UID}\n".encode()))
     agent_groups: CommandResult = field(default_factory=lambda: ok(b"alice users\n"))
@@ -161,6 +164,7 @@ class Fake:
     agent_sudo: CommandResult = field(default_factory=fail)
     agent_probe: CommandResult = field(default_factory=lambda: ok(b"present\n"))
     agent_mounts: CommandResult = field(default_factory=lambda: ok(MOUNTS.encode()))
+    listing_ends: bool = True  # False: the listing of all tables is cut off
     agent_mnt: CommandResult = field(default_factory=lambda: ok(b"c\nwsl\nwslg\n"))
     agent_drive: CommandResult = field(default_factory=ok)
     runner_id: CommandResult = field(default_factory=lambda: ok(b"1001\n"))
@@ -250,8 +254,12 @@ class Fake:
             return self.agent_gids if agent else self.runner_gids
         if cmd[:2] == ["id", "-g"]:
             return self.agent_gid if agent else self.runner_gid
-        if cmd in (["cat", "/proc/mounts"], ["sh", "-c", MOUNT_TABLES_SCRIPT]):
+        if cmd == ["cat", "/proc/mounts"]:
             return self.agent_mounts if agent else self.runner_mounts
+        if cmd == ["sh", "-c", MOUNT_TABLES_SCRIPT]:
+            found = self.agent_mounts if agent else self.runner_mounts
+            end = b"complete\nend\n" if self.listing_ends else b""
+            return CommandResult(found.returncode, found.stdout + end, found.stderr)
         if cmd[:3] == ["find", "/", "("]:  # windows.folder_probe
             return self.agent_folders if agent else ok(b"")
         if cmd == ["sh", "-c", SUDO_PROBE]:
@@ -296,6 +304,8 @@ class Fake:
             return self.beneath
         if cmd == FINDMNT:
             return self.home_source
+        if cmd == PROPAGATION:
+            return self.vault_parent
         expected_mode = (
             "0755" if cmd[1:2] in ([agent_room.BOOT_PATH], [agent_room.SHELL_PATH]) else "0644"
         )
@@ -324,7 +334,7 @@ def test_all_ok() -> None:
 
 
 def test_check_names_fixed() -> None:
-    assert len(CHECK_NAMES) == 31
+    assert len(CHECK_NAMES) == 32
     assert CHECK_NAMES[0] == "wsl_installed"
     assert CHECK_NAMES[-1] == "runner_no_listeners"
     assert SHARE_CHECKS == ("runner_no_shared_mounts",)
@@ -533,6 +543,7 @@ SINGLE_FAULTS: list[tuple[str, Fake, set[str]]] = [
         {"agent_wsl_files_owned"},
     ),
     ("runner_no_shared_mounts", Fake(runner_mounts=ok(OBSERVED_MOUNTS.encode())), set()),
+    ("runner_vault_parent_shared", Fake(vault_parent=ok(b"private\n")), set()),
     (
         "runner_no_listeners",
         Fake(
@@ -846,6 +857,7 @@ ALLOWED_INSIDE = [
     [*DATA_PROBE[:7], "{user}", "-group", "{user}", *DATA_PROBE[10:]],
     BENEATH,
     FINDMNT,
+    PROPAGATION,
 ]  # fmt: skip
 ALLOWED_OUTSIDE = [
     ["wsl.exe", "--version"],
@@ -1659,8 +1671,11 @@ def run_tables_script(env: dict[str, str] | None = None) -> subprocess.Completed
 def test_the_mount_table_script_prints_tables_on_linux() -> None:
     done = run_tables_script()
     lines = done.stdout.decode().splitlines()
-    assert done.returncode == 0 and lines
-    assert all(len(line.split(" ")) == 6 for line in lines)
+    assert done.returncode == 0 and lines and lines.pop() == "end"
+    assert lines.count("complete") == 1
+    # Without root, `unreadable` can still stand for a thread that was ending while it was read.
+    tables = [line for line in lines if line not in ("complete", "unreadable")]
+    assert tables and all(len(line.split(" ")) == 6 for line in tables)
 
 
 # Each holds a tmpfs of a name of its own in a mount namespace of its own, says "ready" with
@@ -1723,13 +1738,203 @@ def test_the_mount_table_script_reaches_another_mount_namespace(program: str) ->
         if program is HOLD_AS_THREAD:
             assert name not in Path(f"/proc/{pid}/mounts").read_text()
         done = run_tables_script()
-    assert done.returncode == 0 and f"\n{name} " in done.stdout.decode()
+    lines = done.stdout.decode().splitlines()
+    assert done.returncode == 0 and any(line.split(" ")[0] == name for line in lines)
+
+
+# Two tasks of one mount namespace with different root folders: the parent, and a child that
+# changed into a folder holding the mount. Runs the script from inside, with rights over both.
+TWO_ROOTS = """
+import os, subprocess, sys, tempfile
+top = tempfile.mkdtemp()
+os.mkdir(top + "/inner")
+subprocess.run(["mount", "-t", "tmpfs", sys.argv[1], top + "/inner"], check=True)
+ready, done = os.pipe()
+wait, release = os.pipe()
+if os.fork() == 0:
+    os.close(release)
+    os.chroot(top)
+    os.write(done, b"x")
+    os.read(wait, 1)
+    os._exit(0)
+os.read(ready, 1)
+out = subprocess.run(["sh", "-c", sys.argv[2]], capture_output=True, check=True).stdout
+os.write(release, b"x")
+os.wait()
+print(top)
+sys.stdout.flush()
+sys.stdout.buffer.write(out)
+"""
 
 
 @ON_LINUX
-def test_the_mount_table_script_says_3_for_a_table_it_cannot_read(tmp_path: Path) -> None:
-    refusing = tmp_path / "cat"
-    refusing.write_text("#!/bin/sh\nexit 1\n")
-    refusing.chmod(0o755)
+def test_the_mount_table_script_reads_each_root_folder_of_a_namespace() -> None:
+    name = "airlock-test-" + secrets.token_hex(8)
+    for prefix in (["unshare", "--user", "--map-root-user"], ["sudo", "-n", "unshare"]):
+        done = subprocess.run(
+            [*prefix, "--mount", sys.executable, "-I", "-c", TWO_ROOTS, name, MOUNT_TABLES_SCRIPT],
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        if done.returncode == 0:
+            break
+    else:
+        if os.environ.get("CI"):
+            pytest.fail("no way to make a mount namespace")
+        pytest.skip("no way to make a mount namespace")
+    top, *lines = done.stdout.decode().splitlines()
+    points = {line.split(" ")[1] for line in lines if line.startswith(name + " ")}
+    assert points == {f"{top}/inner", "/inner"}
+
+
+THREADS = """
+import threading, sys
+stop = threading.Event()
+for _ in range(3):
+    threading.Thread(target=stop.wait, daemon=True).start()
+print("ready", flush=True)
+sys.stdin.read()
+"""
+
+
+@ON_LINUX
+def test_the_mount_table_script_reads_the_table_of_every_thread(tmp_path: Path) -> None:
+    log = tmp_path / "read"
+    logging = tmp_path / "cat"
+    logging.write_text(f"#!/bin/sh\necho $1 >> {log}\nexec /bin/cat $1\n")
+    logging.chmod(0o755)
     env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
-    assert run_tables_script(env).returncode == 3
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", THREADS], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as held:
+        assert held.stdout is not None and held.stdout.readline() == b"ready\n"
+        tasks = [p.name for p in Path(f"/proc/{held.pid}/task").iterdir()]
+        assert run_tables_script(env).returncode == 0
+        held.communicate(timeout=30)
+    asked = set(log.read_text().splitlines())
+    assert len(tasks) == 4
+    assert {f"/proc/{held.pid}/task/{task}/mounts" for task in tasks} <= asked
+
+
+def failing(tmp_path: Path, name: str) -> dict[str, str]:
+    tool = tmp_path / name
+    tool.write_text("#!/bin/sh\nexit 1\n")
+    tool.chmod(0o755)
+    return {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+
+
+@ON_LINUX
+def test_the_mount_table_script_marks_a_table_it_cannot_read(tmp_path: Path) -> None:
+    done = run_tables_script(failing(tmp_path, "cat"))
+    lines = done.stdout.decode().splitlines()
+    assert done.returncode == 0 and "unreadable" in lines and "complete" not in lines
+    assert lines[-1] == "end"
+
+
+@ON_LINUX
+def test_the_mount_table_script_fails_if_its_lines_cannot_be_sorted(tmp_path: Path) -> None:
+    assert run_tables_script(failing(tmp_path, "sort")).returncode != 0
+
+
+@ON_LINUX
+def test_the_mount_table_script_sends_each_line_once() -> None:
+    lines = run_tables_script().stdout.decode().splitlines()
+    assert len(lines) == len(set(lines)) and "complete" in lines and lines[-1] == "end"
+
+
+@pytest.mark.parametrize(
+    "table",
+    [ok(b"unreadable\n" + MOUNTS.encode()), ok(b""), CommandResult(1, MOUNTS.encode(), b"")],
+    ids=["a-marker", "nothing", "sort-failed"],
+)
+def test_the_drive_check_is_wrong_for_a_listing_that_is_not_whole(table: CommandResult) -> None:
+    found = statuses(Fake(agent_mounts=table, runner_mounts=table))
+    assert found["agent_drives_not_mounted"] == "wrong"
+    assert found["runner_drives_not_mounted"] == "wrong"
+
+
+@pytest.mark.parametrize(
+    "table",
+    [MOUNTS, MOUNTS[:-20], "", MOUNTS + "complete\n", MOUNTS + "end\n", "complete\nend\n"],
+    ids=["whole-lines", "mid-line", "none", "after-complete", "no-complete", "no-tables"],
+)
+def test_the_drive_check_is_wrong_for_a_cut_off_listing(table: str) -> None:
+    fake = Fake(agent_mounts=ok(table.encode()), runner_mounts=ok(table.encode()))
+    fake.listing_ends = False
+    found = statuses(fake)
+    assert found["agent_drives_not_mounted"] == "wrong"
+    assert found["runner_drives_not_mounted"] == "wrong"
+
+
+# --- an open vault in the runner instance ------------------------------------------------------
+
+# A line of /proc/mounts for a drive mounted as the holder mounts one: WSL records `path=X:`
+# (the recorded form; see test_vault_hold.py).
+VAULT_LINE = (
+    "X: {point} 9p {access},nosuid,nodev,noexec,relatime,aname=drvfs;path=X:;uid=1001;gid=1002,"
+    "cache=0x5,access=client,msize=65536,trans=fd,rfd=3,wfd=3 0 0\n"
+)
+
+
+def vault_table(point: str = vault.MOUNT, access: str = "ro") -> CommandResult:
+    return ok((MOUNTS + VAULT_LINE.format(point=point, access=access)).encode())
+
+
+def beside(table: CommandResult, point: str, old: str, new: str) -> CommandResult:
+    """The table with a second drive line at `point`, one thing about it changed."""
+    second = VAULT_LINE.format(point=point, access="ro").replace(old, new)
+    return ok(table.stdout + second.encode())
+
+
+@dataclass
+class Locked(Fake):
+    """A fake host that answers for the vault lock."""
+
+    lock_file: bool = True
+    held: bool = True
+
+    def __call__(self, argv: Sequence[str]) -> CommandResult:
+        if vault.LOCK_PATH in argv:
+            self.calls.append(list(argv))
+            if "test" in argv:
+                return ok() if self.lock_file else CommandResult(1, b"", b"")
+            return CommandResult(3 if self.held else 0, b"", b"")
+        return super().__call__(argv)
+
+
+@pytest.mark.parametrize(
+    ("fake", "status"),
+    [
+        (Locked(runner_mounts=vault_table()), "ok"),
+        (Locked(runner_mounts=vault_table("/data")), "ok"),
+        (Locked(runner_mounts=vault_table(), held=False), "wrong"),
+        (Locked(runner_mounts=vault_table(), lock_file=False), "wrong"),
+        (Locked(runner_mounts=vault_table(access="rw")), "wrong"),
+        (Locked(runner_mounts=vault_table("/srv/elsewhere")), "wrong"),
+        (Locked(runner_mounts=beside(vault_table(), "/data", "path=X:", "path=W:")), "wrong"),
+        (Locked(runner_mounts=beside(vault_table(), "/data", "9p", "drvfs")), "wrong"),
+        (Locked(runner_mounts=beside(vault_table(), "/data", "9p", "virtiofs")), "wrong"),
+    ],
+    ids=[
+        "open",
+        "in-a-container",
+        "no-holder",
+        "no-lock-file",
+        "writable",
+        "elsewhere",
+        "two-letters",
+        "another-type",
+        "one-served-otherwise",
+    ],
+)
+def test_the_one_drive_mount_doctor_lets_pass_is_an_open_vault(fake: Locked, status: str) -> None:
+    found = doctor(HOST, fake)
+    (check,) = [c for c in found if c.name == "runner_drives_not_mounted"]
+    assert check.status == status
+    assert ("vault open" in check.found) is (status == "ok")
+
+
+def test_the_agent_instance_has_no_open_vault() -> None:
+    found = statuses(Locked(agent_mounts=vault_table()))
+    assert found["agent_drives_not_mounted"] == "wrong"

@@ -373,7 +373,7 @@ cannot start a run.
 and `update` write files as root and, before the first change and in the dry run, check `/`, `/etc`,
 `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it, `/etc/agent-airlock`,
 `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`, `/opt/airlock`,
-`/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`: each that exists must be a real folder, root's, that neither its group nor
+`/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/srv/airlock-vault`, `/var` and `/var/lib`: each that exists must be a real folder, root's, that neither its group nor
 others may write to. So a `/home` that is a link, or that its group or others may write to,
 is refused; a home folder that lies elsewhere is not covered by this entry. `doctor` checks the
 same and reports it as `install_files_owned` `wrong`, with

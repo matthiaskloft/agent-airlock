@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from fakehost import fail, ok
 
+from agent_airlock import vault
 from agent_airlock.hosts import agent_room, linux, windows
 from agent_airlock.hosts.plan import UMASK_SCRIPT
 from agent_airlock.hosts.windows import SUDO_PROBE, CommandResult
@@ -29,6 +30,9 @@ def unwrapped(cmd: tuple[str, ...]) -> tuple[int | None, tuple[str, ...]]:
     if tuple(cmd[:4]) != ("python3", "-I", "-c", UMASK_SCRIPT):
         return None, cmd
     return int(cmd[4], 8), cmd[5:]
+
+
+PARENT_PROPAGATION = ("findmnt", "-n", "-o", "PROPAGATION", vault.PARENT)
 
 
 @dataclass
@@ -169,8 +173,10 @@ class LinuxWorld:
                 "-x": path in self.files,
             }[flag]
             return ok() if found else fail(1)
-        if cmd in (("cat", "/proc/mounts"), ("sh", "-c", windows.MOUNT_TABLES_SCRIPT)):
+        if cmd == ("cat", "/proc/mounts"):
             return ok(MOUNTS)
+        if cmd == ("sh", "-c", windows.MOUNT_TABLES_SCRIPT):
+            return ok(MOUNTS + b"complete\nend\n")
         if cmd in (("cat", "/etc/subuid"), ("cat", "/etc/subgid")):
             table = self.subuid if cmd[1] == "/etc/subuid" else self.subgid
             return ok("".join(f"{o}:{s}:{c}\n" for o, (s, c) in table.items()).encode())
@@ -264,6 +270,10 @@ class LinuxWorld:
             self.mounted = True
             self.dirs.add(linux.OUTPUT_AREA)
             return ok()
+        if cmd == ("systemctl", "enable", "--now", vault.UNIT):
+            return ok() if vault.UNIT_PATH in self.files else fail(1)
+        if cmd == PARENT_PROPAGATION:
+            return ok(b"shared\n") if vault.UNIT_PATH in self.files else fail(1)
         if cmd[:2] == ("loginctl", "enable-linger"):
             self.files[f"{linux.LINGER_DIR}/{cmd[2]}"] = b""
             return ok()

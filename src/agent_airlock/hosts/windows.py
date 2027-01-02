@@ -54,6 +54,7 @@ CHECK_NAMES: tuple[str, ...] = (
     "runner_default_user",
     "runner_wsl_files_owned",
     "runner_no_shared_mounts",
+    "runner_vault_parent_shared",
     "runner_no_listeners",
 )
 # Mounts that WSL itself puts into every instance: the agent instance removes them at every
@@ -82,7 +83,10 @@ LINUX_CHECK_NAMES: tuple[str, ...] = (
 WINDOWS_RUNNER_CHECKS = tuple(
     n
     for n in CHECK_NAMES
-    if n.startswith("runner_") and n not in (*SHARE_CHECKS, "runner_no_route_to_root")
+    if n.startswith("runner_")
+    # The vault's mount point is the Linux half's, like the listeners' rules: a kept runner
+    # instance of an older kit gets it when that half runs again.
+    and n not in (*SHARE_CHECKS, "runner_no_route_to_root", "runner_vault_parent_shared")
 )
 ALL_CHECK_NAMES = CHECK_NAMES + tuple("runner_" + n for n in LINUX_CHECK_NAMES)
 
@@ -110,16 +114,27 @@ _IDS_RE = re.compile(r"(0|[1-9][0-9]{0,9})( (0|[1-9][0-9]{0,9}))*\n?", re.ASCII)
 # own folder of Windows drivers. Other 9p mounts of WSL are not drives.
 _DRVFS_OPTION = re.compile(r"(?:^|[,;])aname=drvfs(?:[,;]|$)")
 _WSL_VIRTIOFS = ("/usr/lib/wsl/drivers",)
+# The letter a drive served as drvfs names. `mount -t drvfs X:` records `path=X:` and no more;
+# WSL's own drives record a backslash behind it, which /proc/mounts prints as \134.
+_DRVFS_LETTER = re.compile(r"(?:^|[,;])aname=drvfs;path=([A-Za-z]):(?:\\134|\\)?(?=[,;]|$)")
+
+
+def drive_letter(options: str) -> str | None:
+    """The drive letter a mount's options name, or None."""
+    found = _DRVFS_LETTER.search(options)
+    return None if found is None else found.group(1).upper()
+
+
 # Prints the mount table of every process and thread, run as root: a table shows only what its
-# own thread can reach, so one table answers for no other. A table is read once for each pair of
-# mount namespace and root folder. A thread that has gone is passed over; one that is there and
-# cannot be read ends the script with 3. No double quotes: it is handed through wsl.exe as it is.
+# own thread can reach, so one table answers for no other. A thread that has gone is passed
+# over; for one that is there and cannot be read a line `unreadable` is printed, which is no line
+# of a table. Lines that are alike are sent once, sorted. Two lines that are no table lines say
+# that the listing is whole: `complete`, sorted in with the rest, after the last table was read,
+# and `end`, the last line, after the sort. No double quotes: it is handed through wsl.exe as it is.
 MOUNT_TABLES_SCRIPT = (
-    "s=' '; for t in /proc/[0-9]*/task/[0-9]*; do "
-    "set -- $(stat -L -c %d-%i $t/ns/mnt $t/root 2>/dev/null); k=; test $# = 2 && k=$1+$2; "
-    "test $k && case $s in *' '$k' '*) continue;; esac; "
-    "if cat $t/mounts 2>/dev/null; then test $k && s=$s$k' '; continue; fi; "
-    "readlink $t/ns/mnt >/dev/null 2>&1 && exit 3; done; cat /proc/self/mounts"
+    "(for t in /proc/[0-9]*/task/[0-9]*; do cat $t/mounts 2>/dev/null && continue; "
+    "readlink $t/ns/mnt >/dev/null 2>&1 && echo unreadable; done; "
+    "cat /proc/self/mounts && echo complete) | LC_ALL=C sort -u && echo end"
 )
 
 
@@ -874,15 +889,80 @@ class _Host:
         if mounts.returncode != 0:
             return WRONG
         text = _decode_utf8(mounts.stdout)
-        if text is None or text == "":
+        if text is None:
             return WRONG
-        for line in text.splitlines():
+        lines = text.splitlines()
+        if not lines or lines.pop() != "end" or "complete" not in lines:
+            return WRONG
+        tables = [line for line in lines if line != "complete"]
+        if not tables:
+            return WRONG
+        drives: list[list[str]] = []
+        for line in tables:
             fields = line.split(" ")
             if len(fields) < 4:
                 return WRONG
             if is_drive_mount(fields[1], fields[2], fields[3]):
-                return WRONG
+                drives.append(fields)
+        if not drives:
+            return OK
+        if not self._open_vault(drives):
+            return WRONG
+        self.drives_found = ("vault open",)
+        # The allow-list of mounts lets the open vault through as well.
+        from agent_airlock import vault
+
+        self.extra_mounts = (*self.extra_mounts, (vault.MOUNT, "9p"))
         return OK
+
+    drives_found: tuple[str, ...] = ()
+    holds_vaults = False  # the runner instance alone
+
+    def _open_vault(self, drives: Sequence[Sequence[str]]) -> bool:
+        """Whether every drive mount of every table is the open vault: the runner instance's
+        place or a container's /data of it, served as 9p, read-only, all of one letter, while
+        a holder has the vault lock."""
+        if not self.holds_vaults:
+            return False
+        from agent_airlock import vault
+
+        letters = set()
+        for fields in drives:
+            point, kind, options = fields[1], fields[2], fields[3]
+            letter = drive_letter(options)
+            if point not in (vault.MOUNT, "/data") or kind != "9p" or letter is None:
+                return False
+            if options.split(",")[0] != "ro":
+                return False
+            letters.add(letter)
+        if len(letters) != 1:
+            return False
+        # flock would make a lock file that is not there: looked for first. It takes a free lock
+        # for an instant. That happens only while a drive is mounted and no holder has the lock,
+        # and a holder starting then is refused for the mounted drive anyway.
+        if self.run(_inside(self.dist, "root", ["test", "-f", vault.LOCK_PATH])).returncode != 0:
+            return False
+        held = self.run(
+            _inside(
+                self.dist, "root",
+                ["flock", "--nonblock", "--conflict-exit-code", "3", vault.LOCK_PATH, "true"],
+            )
+        )  # fmt: skip
+        return held.returncode == 3
+
+    def vault_parent_shared(self) -> str:
+        """The folder a vault is mounted below is a shared mount, as the unit install writes
+        makes it: without it Podman would not see a vault mounted after its start."""
+        if (blocked := self._usable()) is not None:
+            return blocked
+        from agent_airlock import vault
+
+        done = self.run(
+            _inside(self.dist, "root", ["findmnt", "-n", "-o", "PROPAGATION", vault.PARENT])
+        )
+        if done.returncode == 1:
+            return MISSING
+        return OK if done.returncode == 0 and done.stdout == b"shared\n" else WRONG
 
 
 _RESOLVED_STUB = ("127.0.0.53:53", "127.0.0.54:53")
@@ -1119,7 +1199,10 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
         versions,
         shares_distribution=same,
     )
-    runner.extra_mounts = (("/srv/airlock/out", "tmpfs"),)
+    from agent_airlock import vault
+
+    runner.extra_mounts = (("/srv/airlock/out", "tmpfs"), (vault.PARENT, "ext4"))
+    runner.holds_vaults = True
     # The agent user's home, which its boot script bind-mounts from the instance's own disk.
     agent.extra_mounts = ((agent_room.HOME_PATH, "ext4"),)
     agent.folders = AGENT_FOLDERS
@@ -1159,10 +1242,12 @@ def _windows_checks(windows: WindowsHost, run: Runner) -> tuple[Check, ...]:
             runner.default_user(),
             runner.files_owned(probe_record=False),
             runner.no_shared_mounts(),
+            runner.vault_parent_shared(),
             runner.no_listeners(),
         ]
     found = {
         "agent_wsl_files_owned": agent.folders_found,
+        "runner_drives_not_mounted": runner.drives_found,
         "runner_no_listeners": runner.listeners_found,
     }
     return tuple(Check(n, s, found.get(n, ())) for n, s in zip(CHECK_NAMES, statuses, strict=True))

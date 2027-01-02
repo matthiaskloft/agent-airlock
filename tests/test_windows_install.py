@@ -26,7 +26,7 @@ from wslprobe import (
     windows_side,
 )
 
-from agent_airlock import zone
+from agent_airlock import vault, zone
 from agent_airlock.config import WindowsHost
 from agent_airlock.hosts import agent_room, linux, windows
 from agent_airlock.hosts import linux_install as li
@@ -316,7 +316,9 @@ def linux_steps(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
 def test_written_wsl_conf_passes_the_real_doctor_parser() -> None:
     world = World()
     world.made_by_kit(AGENT_D, AGENT_U, wi.AGENT)
-    world.made_by_kit(RUNNER_D, RUNNER_U, wi.RUNNER)
+    runner = world.made_by_kit(RUNNER_D, RUNNER_U, wi.RUNNER)
+    # The one thing of the Linux half doctor looks at here: the vault's mount point.
+    runner.files[vault.UNIT_PATH] = vault.unit(1000)
     host = make(world)
     checks = doctor(HOST, lambda argv: host.run(list(argv)))
     status = {c.name: c.status for c in checks}

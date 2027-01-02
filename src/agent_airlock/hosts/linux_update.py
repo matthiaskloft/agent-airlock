@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from agent_airlock import runner, zone
+from agent_airlock import runner, vault, zone
 from agent_airlock.hosts import linux, linux_install
 from agent_airlock.hosts.command import Host
 from agent_airlock.hosts.linux import Target
@@ -406,6 +406,10 @@ def _file_steps(
         # start, and doctor measures the mounted area.
         steps += swap(target, linux.OUTPUT_UNIT_PATH, unit, "0644", "replace the mount unit")
         steps.append(reload)
+    if target.instance and _cat(target, host, vault.UNIT_PATH) != vault.unit(uid):
+        steps.append(linux_install.vault_folder_step(target))
+        steps += swap(target, vault.UNIT_PATH, vault.unit(uid), "0644", "replace the vault's unit")
+        steps += [reload, linux_install.vault_enable_step(target)]
     copies = [
         (path, data, what)
         for path, data, what in (
@@ -419,6 +423,18 @@ def _file_steps(
     for path, data, what in copies:
         steps += swap(target, path, data, "0644", what)
     return steps
+
+
+def _vault_steps(target: Target, host: Host, uid: int) -> list[Step]:
+    """Where the vault's unit is in place already, start it all the same: an update that stopped
+    between writing the file and starting it left the file and nothing else. A unit that differs
+    is replaced and started among the file steps."""
+    if not target.instance or _cat(target, host, vault.UNIT_PATH) != vault.unit(uid):
+        return []
+    return [
+        Step("reload systemd", target.root("systemctl", "daemon-reload"), target.instance),
+        linux_install.vault_enable_step(target),
+    ]
 
 
 def _folder_steps(target: Target, host: Host) -> list[Step]:
@@ -487,6 +503,7 @@ def make_plan(
         linux_install.leftover_venv(target, host, venv)  # refused if it is not root's folder
         plan.build_steps = build_steps(target, settings, venv)
     base.steps += _folder_steps(target, host)
+    base.steps += _vault_steps(target, host, uid)
     steps = _file_steps(target, host, settings, uid)
     steps += parts.agent_steps(state.unfinished)
     pin = linux.kit_pin(settings.wheel, settings.wheel_sha256)

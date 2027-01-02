@@ -22,6 +22,7 @@ from typing import Any
 from agent_airlock.code import REASONS as _CODE_REASONS
 from agent_airlock.code import listed_problem
 from agent_airlock.files import ReadError, read_limited
+from agent_airlock.ledger import VAULT_PATTERN
 from agent_airlock.pins import NAME_PATTERN as _PIN_NAME
 
 
@@ -85,6 +86,17 @@ class LinuxHost:
 
 
 @dataclass(frozen=True)
+class Vault:
+    """One `[vault.<label>]` table of the owner's file (docs/formats.md, section 13.2)."""
+
+    label: str
+    file: str  # the disk file, on a local drive of the Windows host
+    id: str  # 32 hex digits, which the marker on the disk repeats
+    folder: str  # what becomes /data; "" for the whole disk
+    simulated: bool  # invented data: no check for agent programs
+
+
+@dataclass(frozen=True)
 class Maximum:
     """The highest value a project may set for each of these. No defaults."""
 
@@ -114,6 +126,12 @@ class OwnerSettings:
     windows: WindowsHost | None
     linux: LinuxHost | None
     kit: str | None
+    vaults: tuple[Vault, ...] = ()  # in the order of their labels
+    # Agent programs the owner names beyond the kit's own (section 13.8). Never fewer.
+    agents: tuple[str, ...] = ()
+
+    def vault(self, label: str) -> Vault | None:
+        return next((v for v in self.vaults if v.label == label), None)
 
 
 @dataclass(frozen=True)
@@ -189,6 +207,15 @@ MAX_OUTPUT_ENTRIES = 100000
 MIN_LOG_BYTES = 1024
 MAX_LOG_BYTES = MIB
 _DIGEST = "sha256:[0-9a-f]{64}"
+MAX_VAULTS = 32
+MAX_PROGRAMS = 64
+_PROGRAM = "[A-Za-z0-9][A-Za-z0-9._ +-]{0,63}"
+MAX_VAULT_FILE = 240
+_VAULT_ID = "[0-9a-f]{32}"
+# A drive letter, a colon, a backslash and names separated by backslashes, ending in .vhdx. No
+# control character and none of the characters Windows does not allow in a name.
+_VAULT_PART = '[^\\x00-\\x1f\\x7f-\\x9f<>:"/|?*\\\\]+'
+_VAULT_FILE = re.compile(rf"[A-Za-z]:\\(?:{_VAULT_PART}\\)*{_VAULT_PART}\.[vV][hH][dD][xX]")
 _DISTRIBUTION = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _USER = "[a-z_][a-z0-9_-]{0,31}"
 _ENTRY_ARG = "[\\x20-\\x7e]{1,4096}"
@@ -347,7 +374,7 @@ _OWNER_EXPORT = ("count_mask_below", "n_base", "count_base", "estimate_digits")
 _OWNER_RUN = ("output_size", "output_entries")
 # Tables of the owner's file that a project's file never has. Tables added to the owner's file
 # later (for the review layer, say) belong here too.
-_OWNER_TABLES = ("limits", "maximum", "image", "hosts")
+_OWNER_TABLES = ("limits", "maximum", "image", "hosts", "vault", "agents")
 OWNER_ONLY = (
     ": set by the owner, not by the project. It belongs in the owner's settings file, owner.toml;"
     " remove it here (docs/formats.md, section 1.3, has the migration)"
@@ -404,7 +431,7 @@ def parse_owner(text: str) -> OwnerSettings:
     needed: the two names of pins entries, and the host table of a platform not in use (one of the
     two must be there, and both are validated if they are)."""
     data = _parse(text, "owner settings")
-    if set(data) - {"export", "limits", "run", "maximum", "image", "hosts"}:
+    if set(data) - {"export", "limits", "run", "maximum", "image", "hosts", "vault", "agents"}:
         raise ConfigError("unknown table")
     export = _required(data, "export", set(_OWNER_EXPORT))
     mask = _int(export, "export", "count_mask_below", MIN_COUNT_MASK_BELOW, MAX_BASE)
@@ -442,7 +469,60 @@ def parse_owner(text: str) -> OwnerSettings:
         windows=_windows_host(hosts),
         linux=_linux_host(hosts),
         kit=_pin_name(hosts, "hosts", "kit"),
+        vaults=_vaults(data),
+        agents=_agents(data),
     )
+
+
+def vault_file_allowed(path: str) -> bool:
+    """Whether a text is an allowed disk file path. It is only ever handed on as data."""
+    if len(path) > MAX_VAULT_FILE or _VAULT_FILE.fullmatch(path) is None:
+        return False
+    return all(part not in (".", "..") for part in path.split("\\"))
+
+
+def _vaults(data: dict[str, Any]) -> tuple[Vault, ...]:
+    """The vault tables. A message names the table by its label, a name of the kit's own form,
+    and never a value."""
+    tables = _table(data, "vault", required=False)
+    if tables is None:
+        return ()
+    if len(tables) > MAX_VAULTS:
+        raise ConfigError("too many vaults")
+    found: list[Vault] = []
+    for label in sorted(tables):
+        if VAULT_PATTERN.fullmatch(label) is None:
+            raise ConfigError("a vault's label is not of the form [a-z][a-z0-9-]{0,31}")
+        where = f"vault.{label}"
+        table = tables[label]
+        if not isinstance(table, dict):
+            raise ConfigError(f"[{where}] is not a table")
+        _keys(table, where, {"file", "id", "folder", "simulated"})
+        file, folder, simulated = table["file"], table["folder"], table["simulated"]
+        if type(file) is not str or not vault_file_allowed(file):
+            raise ConfigError(f"{where}.file is not allowed")
+        if type(folder) is not str or (folder != "" and listed_problem([folder]) is not None):
+            raise ConfigError(f"{where}.folder is not allowed")
+        if type(simulated) is not bool:
+            raise ConfigError(f"{where}.simulated is not true or false")
+        vault_id = _str(table, where, "id", _VAULT_ID)
+        found.append(Vault(label, file, vault_id, folder, simulated))
+    if len({v.id for v in found}) != len(found):
+        raise ConfigError("two vaults have the same id")
+    if len({v.file.casefold() for v in found}) != len(found):
+        raise ConfigError("two vaults name the same file")
+    return tuple(found)
+
+
+def _agents(data: dict[str, Any]) -> tuple[str, ...]:
+    """The owner's further agent programs, by the file name of a process."""
+    if "agents" not in data:
+        return ()
+    table = _required(data, "agents", {"programs"})
+    names = _str_list(table, "agents", "programs", _PROGRAM, non_empty=False, unique=True)
+    if len(names) > MAX_PROGRAMS:
+        raise ConfigError("agents.programs holds too many names")
+    return names
 
 
 def _owner_only(data: dict[str, Any]) -> list[str]:

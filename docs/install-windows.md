@@ -443,6 +443,7 @@ What `doctor` checks in each instance, beyond the instance and the user existing
 | `agent_home_gated` | the agent's home sits behind the boot script: `getent passwd <user>` gives `/srv/airlock-agent`; `/var/lib/airlock-agent` is `root:root 0700` and `/var/lib/airlock-agent/home` is `<user>:<user> 0700` (directories, not links); beneath its mount, `/srv/airlock-agent` is `root:root 0755` and empty (seen in a private mount namespace that ends with the command, `unshare --mount --propagation private`, which changes nothing outside it); once the marker is there, `findmnt` shows the data mounted on it. `wrong` without the marker |
 | `runner_no_route_to_root` | the same for the runner instance, but exactly `newuidmap` and `newgidmap` in `/usr/bin` with mode `4755` are allowed, and files of ordinary accounts (container images in the runner user's store) are not counted ([formats.md](formats.md), section 8) |
 | `agent_no_route_to_root` | beyond `agent_user_no_sudo`: root's and the agent user's passwords are locked in `/etc/shadow` (`!` or `*`: `su` cannot work), and a scan of every regular file on the root file system (run as root, `python3 -I -c <script> list`) finds no set-uid or set-gid bit and no file capability at all: the list of allowed ones is empty, so `sudo` (or anything else) with such a bit is `wrong` by name. The scan must report how many files it looked at (at least 1000), so an empty answer is not taken for a clean system. Install removed them all. **Not covered:** a flaw in the kernel, which all instances share; a polkit or D-Bus service that runs actions as root on request (none is installed in the agent instance by the kit, and there is no systemd there); anything root in another instance does |
+| `runner_vault_parent_shared` | the folder a vault is to be mounted below, `/srv/airlock-vault`, is a shared mount (vaults: section 10). `missing` on an instance of an earlier kit until `airlock update` |
 | `runner_no_listeners` | no process of the runner instance listens on TCP or UDP, or on an abstract Unix socket (`ss -H -l -n -p -t -u -x`, the lines with a process), except systemd-resolved's stub on `127.0.0.53`/`127.0.0.54` port 53 (which the agent user's rules refuse); and at least one line names a process (systemd's own sockets always do), so a listing that saw no process is not `ok`. When it is `wrong`, a `note` line (`info` in the self-test) names each socket found, or says that the listing could not be used; process names there are what the process calls itself. A socket in the runner's file system is not reachable from the agent instance's mount namespace; an abstract socket is, and no rule can narrow it |
 | `*_no_shared_mounts` | **every** line of `/proc/mounts` is on an allow-list of expected mounts by mount point and type (the root file system, `/proc`, `/sys` and its parts, `/dev` and its parts, `/run`, `/run/user/<uid>`, cgroup2, `binfmt_misc`, WSL's kernel modules and headers, the runner's `/srv/airlock/out` tmpfs in the runner only). Anything else is reported by name: a 9p of any `aname`, virtiofs, drvfs, CIFS or NFS; `/mnt/wsl` (a tmpfs shared by every instance, writable by all); `/mnt/wslg` and `/tmp/.X11-unix` (WSLg); `/usr/lib/wsl/drivers` and `/usr/lib/wsl/lib` (folders of Windows) |
 
@@ -711,7 +712,7 @@ names (`airlock clear` if the output area is not empty) and run `update --apply`
 and `update` write files as root and, before the first change and in the dry run, check, in the
 runner instance, `/`, `/etc`, `/etc/systemd`, `/etc/systemd/system`, `user@.service.d` in it,
 `/etc/agent-airlock`, `/etc/airlock`, `/usr`, `/usr/local`, `/usr/local/bin`, `/opt`,
-`/opt/airlock`, `/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/var` and `/var/lib`, and in the
+`/opt/airlock`, `/opt/airlock/wheels`, `/home`, `/srv`, `/srv/airlock`, `/srv/airlock-vault`, `/var` and `/var/lib`, and in the
 agent instance `/`, `/etc`, `/usr`, `/usr/local`, `/usr/local/sbin`, `/srv`, `/var`, `/var/lib` and
 `/var/lib/airlock-agent`: each that exists must be a real folder, root's, that neither its
 group nor others may write to. A `/home` that is a link, or that its group or others may write to, is
@@ -856,7 +857,7 @@ It does not show:
 - That it still holds later: a Windows update, a WSL update or a change by root can undo any
   of it. Run the self-test again after each.
 
-## 10 Vaults (designed, not built yet)
+## 10 Vaults (no command opens one yet)
 
 The design is in [formats.md](formats.md#13-vaults-on-a-windows-host). **No `airlock vault`
 command exists yet;** these are the owner's steps once it does.
@@ -872,8 +873,10 @@ the output area. Release or clear an output before any of the steps below that d
 
 **Once per computer**
 
-1. Update the installed kit (`airlock update`, section 6), then end the runner instance once so
-   that its new boot unit takes effect (this empties the output area).
+1. Install the kit, or update an installed one (`airlock update`, section 6). After either, end
+   the runner instance once (`wsl.exe --terminate airlock-runner-offline`; this empties the
+   output area): `doctor`'s `runner_vault_parent_shared` can be `ok` before Podman, which was
+   already running, sees the shared mount.
 2. Turn off WSL's swap. Open `.wslconfig` in your user folder, add the two lines below, save, and
    run `wsl.exe --shutdown`. This changes every WSL distribution you have, ends what runs in
    them and empties the output area. The kit never edits this file.

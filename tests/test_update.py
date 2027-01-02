@@ -15,7 +15,7 @@ from fakehost import FakeHost, fail, ok
 from linuxworld import LinuxWorld, LocalLinux
 from test_windows_install import AGENT_D, AGENT_U, HOST, RUNNER_D, RUNNER_U, World
 
-from agent_airlock import zone
+from agent_airlock import vault, zone
 from agent_airlock.hosts import agent_room, linux, windows
 from agent_airlock.hosts import linux_install as li
 from agent_airlock.hosts import linux_update as lu
@@ -588,6 +588,15 @@ def test_windows_update_replaces_the_pins_copy_and_leaves_the_agent_instance_alo
     assert {p: runner.files.get(p) for p in RECORDED} == RECORDED
     assert terminated(host) == []
     assert not any(argv[2:3] == (AGENT_D,) and "mv" in argv for argv, _ in host.calls)
+
+
+def test_an_update_starts_the_vaults_unit_also_where_its_file_is_in_place() -> None:
+    world, runner = windows_host()
+    assert vault.UNIT_PATH in runner.files  # as an update leaves it that stopped before starting
+    code, lines, host = windows_update(world)
+    assert code == 0, lines
+    started = [a for a, _ in host.calls if a[-3:] == ("enable", "--now", vault.UNIT)]
+    assert started and all(a[2] == RUNNER_D for a in started)
 
 
 def test_windows_update_replaces_an_older_boot_script_and_restarts_the_agent() -> None:

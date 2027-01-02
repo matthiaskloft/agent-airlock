@@ -390,8 +390,10 @@ def windows_responder(
             return answer
         if cmd == ("cat", "/etc/wsl.conf"):
             return ok(CONF)
-        if cmd in (("cat", "/proc/mounts"), ("sh", "-c", windows.MOUNT_TABLES_SCRIPT)):
+        if cmd == ("cat", "/proc/mounts"):
             return ok(b"none / ext4 rw 0 0\n")
+        if cmd == ("sh", "-c", windows.MOUNT_TABLES_SCRIPT):
+            return ok(b"none / ext4 rw 0 0\ncomplete\nend\n")
         if cmd[:2] == ("id", "-u"):
             return ok(b"1000\n")
         if cmd[:2] == ("id", "-nG"):
@@ -653,7 +655,7 @@ def test_interop_left_on_in_wsl_conf_fails_without_a_launch() -> None:
 def test_drives_fail_when_doctor_sees_a_drive() -> None:
     def drive(argv: tuple[str, ...], _: bytes | None) -> CommandResult | None:
         if argv[8:] == ("sh", "-c", windows.MOUNT_TABLES_SCRIPT):
-            return ok(b"C:\\ /mnt/c 9p rw,aname=drvfs;path=C:\\ 0 0\n")
+            return ok(b"C:\\ /mnt/c 9p rw,aname=drvfs;path=C:\\ 0 0\ncomplete\nend\n")
         return None
 
     assert run_windows(drive)["agent_no_windows_drives"] == "failed"
