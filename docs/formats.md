@@ -1133,6 +1133,7 @@ thing it concerns is absent and `wrong` otherwise; never `ok`.
 | `runner_user_no_sudo` | as above |
 | `runner_no_route_to_root` | as `agent_no_route_to_root`, but exactly `/usr/bin/newuidmap` and `/usr/bin/newgidmap` with mode `4755` are allowed (rootless Podman cannot start a container without them), and a set-uid or set-gid file whose owner and group are both ids of 1000 or more, or a capability that holds only in a user namespace, is not counted (container images in the runner user's store hold such files). Not part of what install needs to keep an existing instance: the Linux half strips it on every run |
 | `runner_drives_not_mounted` | as above, in the runner distribution, with one exception, the open vault: every drive line of every table is at `/srv/airlock-vault/disk` or `/data`, type `9p` with `aname=drvfs`, read-only, all of one drive letter, and `flock` on `/run/agent-airlock/vault.lock`, a file that is there, reports it held. Then `ok` with `vault open` in `found` |
+| `vaults_closed` | on Windows, after the checks of the owner's files: the disk file of every vault of the owner's settings can be opened for this caller alone, or is not there (13.5). `wrong` if one is attached or in use, `not_run` if it cannot be opened for another reason; a note names the vault by its label. `ok` with no vault |
 | `runner_vault_parent_shared` | `findmnt -n -o PROPAGATION /srv/airlock-vault` prints exactly `shared`: the unit that `install` and `update` write is in force. `missing` if it is no mount point, as on an instance of an earlier kit until `airlock update`. Not part of what install needs to keep an existing instance |
 
 Every command inside a distribution starts with `windows.wsl_exec(name, user)`:
@@ -2022,12 +2023,15 @@ the commit was refused, or the question was not answered `yes`. 2: could not run
 
 ## 13 Vaults on a Windows host
 
-**Planned in part. No vault can be opened yet, and no `airlock vault` command exists. Whatever this
+**Planned in part. No vault can be opened yet: of the `airlock vault` commands only `marker` exists. Whatever this
 section says the kit does is planned, and it becomes the specification of the code that follows.
 Built already are `doctor`'s drive check with its one exception and `runner_vault_parent_shared`
 (section 8), the runner instance's mount point with its unit, `/home` among the folders checked
 before root writes into the runner host, and the owner's `[vault.<label>]` and `[agents]` tables,
-which are read, checked and shown.
+which are read, checked and shown. Built too are `airlock vault marker`, `doctor`'s
+`vaults_closed`, the search for agent programs (13.8), which nothing calls yet, and inside the
+runner instance the commands `vault-hold` and `vault-try-inside`, which nothing on the Windows
+side starts yet.
 
 A **vault** is a disk file (VHDX) with one NTFS volume encrypted by BitLocker. It holds
 confidential data. It is open for one use at a time: attached to Windows **read-only**, unlocked
@@ -2419,6 +2423,17 @@ and command line), Codex, Cursor, Windsurf, Copilot's command line, Gemini's com
 aider. The owner adds further ones (13.2). The project cannot change the list. **Tray,
 background and updater processes of a listed program count** and must be quit first.
 
+A process counts by its file name: `claude.exe`, `codex.exe`, `cursor.exe`, `windsurf.exe`,
+`copilot.exe`, `gemini.exe`, `aider.exe` and the owner's names. For a script host, the script is
+the first word that is no option (node, Bun, Deno, after their `run`, `x` or `exec`, and also
+the word after it where the first may be an option's value; Python, or the module of `-m`), or the file of PowerShell's `-File` (or a first `.ps1`); code given as text
+(`-e`, `-c`, `-Command`) is not read, since what it starts is a process of its own. It matches if
+it lies in `node_modules` under `@anthropic-ai/claude-code`, `@openai/codex`, `@github/copilot`
+or `@google/gemini-cli` or names such a package (with or without `npm:`, a version or a path), lies in `site-packages/aider`, or is named
+`claude`, `codex`, `copilot`, `gemini` or `aider` (`.js`, `.mjs`, `.cjs`, `.ts`, `.py`, `.pyw`,
+`.ps1`, `-script.py`). Command lines are read with the limited right to query a process, not
+from its memory.
+
 A program on the list refuses with `agent_running`, which names the program from the list and
 neither its path nor its arguments. A list of processes that cannot be read refuses
 (`processes_unreadable`). A script host of the owner's whose command line cannot be read refuses
@@ -2462,7 +2477,7 @@ a drive
 (`drvfs`, `9p`, `virtiofs`) counts as a drive, and `drives_not_mounted` recognises all three and
 looks at the mount table of every process and thread. In the agent instance there is no exception.
 `doctor` also reports
-`runner_vault_parent_shared` and, planned, `vaults_closed` and `vault_helper_current`. Another
+`runner_vault_parent_shared`, `vaults_closed` and, planned, `vault_helper_current`. Another
 distribution of the owner's that starts while a vault is open may mount the drive by itself; the
 kit does not look into it.
 

@@ -859,8 +859,9 @@ It does not show:
 
 ## 10 Vaults (no command opens one yet)
 
-The design is in [formats.md](formats.md#13-vaults-on-a-windows-host). **No `airlock vault`
-command exists yet;** these are the owner's steps once it does.
+The design is in [formats.md](formats.md#13-vaults-on-a-windows-host). **Of the `airlock vault`
+commands only `marker` exists;** these are the owner's steps once the others do. `doctor`'s
+`vaults_closed` says already whether a listed disk file is attached or in use.
 
 A vault is a disk file with BitLocker. While it is open, every program under your Windows account
 can read it. Quit agents on this computer first. The planned command looks for the common ones and
