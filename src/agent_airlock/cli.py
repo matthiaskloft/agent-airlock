@@ -82,6 +82,8 @@ def _print_findings(findings: Sequence[Finding]) -> None:
 
 
 INDENT = "  "
+# Before the rest of a folded name, so that it cannot be read as a line of its own.
+CONTINUED = INDENT + "  ... "
 
 
 def _show(text: str) -> None:
@@ -1021,11 +1023,20 @@ def _read_project(args: argparse.Namespace) -> bytes | int:
     except standin.StandinError as err:
         return _standin_refusal(err)
     print(f"taken from commit {taken.commit}:")
-    # Folded as a run's messages are: a long name must not wrap to the start of the screen.
-    for line in message_lines("\n".join(committed.lines(taken)).encode("ascii")):
-        print(INDENT + line)
+    _show_taken(committed.lines(taken))
     args.taken = taken
     return taken.project
+
+
+def _show_taken(lines: Sequence[str]) -> None:
+    """Print what was taken from a commit (plain names, printable ASCII), folded so that no line
+    wraps: a long name must neither reach the start of the screen nor, cut in two, look like a
+    line of its own."""
+    step = len(INDENT) + MESSAGE_WIDTH - len(CONTINUED)
+    for line in lines:
+        print(INDENT + line[:MESSAGE_WIDTH])
+        for at in range(MESSAGE_WIDTH, len(line), step):
+            print(CONTINUED + line[at : at + step])
 
 
 def _pack_preview(args: argparse.Namespace) -> tuple[bytes, bytes] | int:

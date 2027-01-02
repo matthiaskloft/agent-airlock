@@ -503,6 +503,23 @@ def test_no_listed_name_reaches_the_start_of_a_line(
     assert len([line for line in out.splitlines() if line.startswith("binding ")]) == 1
 
 
+def test_the_rest_of_a_folded_name_is_marked(
+    site: Site,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A name made so that, cut where the line is folded, its rest reads like a digest line."""
+    fake = "sha256 " + "0" * 64
+    name = "a" + " " * (cli.MESSAGE_WIDTH - len("invented/a")) + fake
+    oid = put_commit(site, committed_spec(site, invented={name: b"x"}))
+    assert preview(site, oid) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    listed = out[: out.index("These data come from the commit")].splitlines()[1:]
+    assert cli.CONTINUED + fake[:70] in listed, listed
+    digests = [line for line in listed if line.lstrip().startswith("sha256 ")]
+    assert len(digests) == 2, listed  # the kit's own: project's file and folder
+    assert all(line.startswith("  ") and len(line) <= 78 for line in listed)
+
+
 def test_a_missing_object(
     site: Site,
     capsys: pytest.CaptureFixture[str],

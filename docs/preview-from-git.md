@@ -43,6 +43,9 @@ example on a USB stick. There:
 4. **Leave "Allow write access" unticked.** That makes the key read-only.
 5. **Add key**.
 
+**Add it only on the repository's own "Deploy keys" page, never on your account's "SSH and GPG
+keys" page.** A key added to your account can read and change every repository of the account.
+
 If there is no such button, or GitHub refuses the key, ask whoever administers the repository.
 A deploy key does not expire: delete it on the same page when the computer is no longer used.
 GitHub's own description:
@@ -61,6 +64,10 @@ Replace `OWNER/REPOSITORY` with the repository's name, and `<folder>` with a new
 ```powershell
 git clone --bare -c transfer.fsckObjects=true -c "core.sshCommand=ssh -i ~/.ssh/airlock_readonly -o IdentitiesOnly=yes -l git" ssh://github.com/OWNER/REPOSITORY.git <folder>
 ```
+
+On a managed computer whose home folder is on the network, `~` can mean another folder than
+`$HOME`: the key is then not found, and the download fails with "permission denied". Nothing is
+exposed; ask whoever manages the computer.
 
 `-l git` is the user name GitHub expects from everyone; it is not your account.
 

@@ -2072,8 +2072,9 @@ and so is the runner host.
 
 **What is shown.** Before anything else: the commit, the path, size and SHA-256 of the
 project's file and, at `preview`, of the stand-in folder its path, number of files, size, hash
-and the first 20 files with their sizes, folded at 76 characters and indented, as the messages
-of a run are. Then `preview` asks whether everything in that folder
+and the first 20 files with their sizes, indented. A line longer than 76 characters is folded, and what
+follows is indented further and begins with `...`, so that a part of a name cannot pass for a
+line of the list. Then `preview` asks whether everything in that folder
 of the commit is invented, saying that whoever wrote the commit chose those data.
 
 **The project's file at `preview` and at `approve`.** An approval and its preview must agree on
