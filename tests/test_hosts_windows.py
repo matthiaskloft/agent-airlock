@@ -1738,7 +1738,8 @@ def test_the_mount_table_script_reaches_another_mount_namespace(program: str) ->
         if program is HOLD_AS_THREAD:
             assert name not in Path(f"/proc/{pid}/mounts").read_text()
         done = run_tables_script()
-    assert done.returncode == 0 and f"\n{name} " in done.stdout.decode()
+    lines = done.stdout.decode().splitlines()
+    assert done.returncode == 0 and any(line.split(" ")[0] == name for line in lines)
 
 
 # Two tasks of one mount namespace with different root folders: the parent, and a child that
