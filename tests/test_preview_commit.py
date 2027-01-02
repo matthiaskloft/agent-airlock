@@ -40,7 +40,7 @@ from test_preview import (  # noqa: F401 - `site` is a fixture
     site,
 )
 
-from agent_airlock import cli, code, committed, standin
+from agent_airlock import cli, code, committed, standin, zone
 from agent_airlock.config import MAX_CONFIG_BYTES, Config
 
 DATA = {"table.csv": b"invented\r\nlines\n", "more": {"b.csv": Exe(b"1,2\n"), "c.csv": b""}}
@@ -229,6 +229,63 @@ def test_mixtures_at_approve(
     ]  # fmt: skip
     assert cli.main(argv) == cli.EXIT_USAGE
     assert why in capsys.readouterr().err
+
+
+def kept_file(site: Site, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A project's file as the launcher on Windows leaves it on the runner host: in the fixed
+    folder, named by its hash."""
+    folder = site.base / "projects"
+    folder.mkdir()
+    monkeypatch.setattr(zone, "PROJECTS_DIR", folder.as_posix())
+    monkeypatch.setattr(zone, "check_kept", lambda _path: None)
+    path = Path(zone.project_path(hashlib.sha256(project(site)).hexdigest()))
+    path.write_bytes(project(site))
+    assert zone.kept_project(path)
+    return path.as_posix()
+
+
+@pytest.mark.parametrize(
+    ("command", "options", "why"),
+    [
+        ("preview", INSIDE, "two project files"),
+        ("preview", ["--standin-in-commit", "invented"], "go together"),
+        ("approve", ["--config-in-commit", "airlock.toml"], "two project files"),
+        ("approve", ["--repo", "."], "--repo is only used with --config-in-commit"),
+    ],
+)
+def test_mixtures_are_refused_beside_a_kept_project_file(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    options: list[str],
+    why: str,
+) -> None:
+    oid = put_commit(site, committed_spec(site))
+    kept = kept_file(site, monkeypatch)
+    monkeypatch.setattr(code, "Objects", lambda *_: pytest.fail("read"))
+    rest = {
+        "preview": [oid, "--repo", str(site.repo), "--by", "tester"],
+        "approve": [
+            "x.shape", "--binding-hash", "0" * 64, "--commit", oid, "--vault", "rehearsal",
+            "--by", "tester", "--ledger", str(site.ledger),
+        ],
+    }[command]  # fmt: skip
+    assert cli.main(["--config", kept, command, *rest, *options]) == cli.EXIT_USAGE
+    assert why in capsys.readouterr().err
+    nothing_happened(site)
+
+
+def test_a_preview_without_any_stand_in_data_is_refused(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Should a path ever miss reading them from the commit: a refusal, not a crash."""
+    argv = ["preview", "0" * 40, *INSIDE, "--repo", str(site.repo), "--by", "tester"]
+    monkeypatch.setattr(code, "pack", lambda *_: pytest.fail("packed"))
+    assert cli._pack_preview(cli.build_parser().parse_args(argv)) == cli.EXIT_REFUSED
+    assert "no stand-in data" in capsys.readouterr().out
 
 
 # --- hostile commits --------------------------------------------------------------------------

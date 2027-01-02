@@ -1001,12 +1001,8 @@ def _source_problem(args: argparse.Namespace) -> str | None:
 
 def _read_project(args: argparse.Namespace) -> bytes | int:
     """The project's file, from the file --config names or from the commit; or the exit code.
-    From a commit, the stand-in data of a preview are read with it (`args.taken`). Raises
-    ConfigError."""
-    problem = _source_problem(args)
-    if problem is not None:
-        print(f"{args.command}: {problem}", file=sys.stderr)
-        return EXIT_USAGE
+    From a commit, the stand-in data of a preview are read with it (`args.taken`). The caller
+    has checked the options (`_source_problem`). Raises ConfigError."""
     if getattr(args, "config_in_commit", None) is None:
         return read_project(args.config or Path("airlock.toml"))
     data_path = getattr(args, "standin_in_commit", None)
@@ -1042,13 +1038,17 @@ def _show_taken(lines: Sequence[str]) -> None:
 def _pack_preview(args: argparse.Namespace) -> tuple[bytes, bytes] | int:
     """Ask, then pack the commit and the stand-in data; or the exit code."""
     taken: committed.Taken | None = getattr(args, "taken", None)
+    from_commit = None if taken is None else taken.standin
+    if from_commit is None and args.standin is None:
+        print("refused: no stand-in data were taken from the commit")
+        return EXIT_REFUSED
     if not _invented(in_commit=taken is not None):
         print("no preview: nothing was read or run" if taken is None else "no preview: nothing ran")
         return EXIT_REFUSED
     try:
         commit_stream = code.pack(args.repo, args.commit)
-        if taken is not None and taken.standin is not None:
-            return commit_stream, taken.standin
+        if from_commit is not None:
+            return commit_stream, from_commit
         return commit_stream, standin.pack(args.standin)
     except code.CodeError as err:
         return _code_refusal(err)
@@ -1745,6 +1745,10 @@ def _entry(argv: list[str]) -> int:
 def _launch(args: argparse.Namespace) -> int:
     """Run a forwarded command inside the runner instance that the owner's settings name. The
     project's file is sent there first; it cannot say where."""
+    problem = _source_problem(args)
+    if problem is not None:
+        print(f"{args.command}: {problem}", file=sys.stderr)
+        return EXIT_USAGE
     command = forwarded_command(args)
     if isinstance(command, str):
         print(f"{args.command}: {command}", file=sys.stderr)
@@ -1849,6 +1853,10 @@ def _main(args: argparse.Namespace) -> int:
         print("refused: " + state.note())
         return EXIT_REFUSED
     if args.command in PROJECT_COMMANDS:
+        problem = _source_problem(args)
+        if problem is not None:
+            print(f"{args.command}: {problem}", file=sys.stderr)
+            return EXIT_USAGE
         try:
             data = _project_data(args)
             if isinstance(data, int):
