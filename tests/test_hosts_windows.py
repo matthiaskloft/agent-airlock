@@ -1671,8 +1671,11 @@ def run_tables_script(env: dict[str, str] | None = None) -> subprocess.Completed
 def test_the_mount_table_script_prints_tables_on_linux() -> None:
     done = run_tables_script()
     lines = done.stdout.decode().splitlines()
-    assert done.returncode == 0 and lines
-    assert all(len(line.split(" ")) == 6 for line in lines)
+    assert done.returncode == 0 and lines and lines.pop() == "end"
+    assert lines.count("complete") == 1
+    # Without root, `unreadable` can still stand for a thread that was ending while it was read.
+    tables = [line for line in lines if line not in ("complete", "unreadable")]
+    assert tables and all(len(line.split(" ")) == 6 for line in tables)
 
 
 # Each holds a tmpfs of a name of its own in a mount namespace of its own, says "ready" with
