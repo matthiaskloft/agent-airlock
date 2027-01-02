@@ -56,6 +56,7 @@ EXIT_NOT_CHECKED = 2
 
 # The kit's values. The test compares each with the kit's own.
 MIN_WSL_VERSION = (2, 0, 0)
+_SYSTEM_NAME = re.compile(r"[A-Za-z0-9_.-]+", re.ASCII)
 AGENT_SYSTEM = "airlock-agents-nodata"
 RUNNER_SYSTEM = "airlock-runner-offline"
 INSTANCES_BELOW_LOCALAPPDATA = "agent-airlock\\wsl"
@@ -68,6 +69,8 @@ _VERSION = re.compile(r"(?<![0-9.])([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,6})(?:\.
 # the image, the two Linux systems and what is installed in them. `install` checks neither.
 MIN_WINDOWS_BUILD = 19041
 NEEDED_GB = 10
+# The release of the Ubuntu image the kit's CI installs from.
+UBUNTU_RELEASE = "noble"
 
 # Every address the installation needs later, by what it is for.
 ADDRESSES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -76,7 +79,11 @@ ADDRESSES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("The archive of the test image", ("https://registry-1.docker.io/", "https://auth.docker.io/")),
     (
         "Ubuntu's packages",
-        ("http://archive.ubuntu.com/ubuntu/", "http://security.ubuntu.com/ubuntu/"),
+        # Files that installing needs: the servers' front pages refuse an unknown client name.
+        (
+            f"http://archive.ubuntu.com/ubuntu/dists/{UBUNTU_RELEASE}/InRelease",
+            f"http://security.ubuntu.com/ubuntu/dists/{UBUNTU_RELEASE}-security/InRelease",
+        ),
     ),
 )
 CLIENT_NAME = "connection-check"
@@ -172,6 +179,23 @@ def run_look(
     return done.returncode, done.stdout
 
 
+def path_exists(path: str) -> bool:
+    """Whether something is there. Only "there is nothing" counts as no: a place that may not be
+    looked at raises, so that no check takes it for absent."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def as_number(value: object) -> "int | None":
+    """A registry value: None if it is not set, an error if it is not a number."""
+    if value is None or type(value) is int:
+        return value
+    raise ValueError("not a number")
+
+
 def real_computer() -> Computer:
     """This computer. Windows only."""
     if sys.platform != "win32":
@@ -192,8 +216,8 @@ def real_computer() -> Computer:
                 return None
 
     def policy(name: str) -> "int | None":
-        value = local_value(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", name)
-        return value if isinstance(value, int) else None
+        key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+        return as_number(local_value(key, name))
 
     def registered_systems() -> int:
         key = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
@@ -214,7 +238,7 @@ def real_computer() -> Computer:
         run=lambda command: run_look(system_folder, wsl_folder, command),
         windows_build=lambda: sys.getwindowsversion().build,
         free_bytes=lambda path: shutil.disk_usage(path).free,
-        exists=os.path.exists,
+        exists=path_exists,
         policy=policy,
         registered_systems=registered_systems,
         system_folder=system_folder,
@@ -338,15 +362,17 @@ def check_wsl(computer: Computer) -> Result:
 
 
 def _listed_systems(computer: Computer) -> "set[str] | None":
-    """The names of the Linux systems, or None if they cannot be told. WSL may answer "there are
-    none" with an error and a message in the user's language, so the registry is asked then
-    whether there is any."""
-    if _has_wsl(computer):
-        done = computer.run(WSL_LIST)
-        text = decode_wsl(done[1]) if done is not None and done[0] == 0 else None
-        if text is not None:
-            return {line.strip() for line in text.splitlines() if line.strip()}
-    return set() if computer.registered_systems() == 0 else None
+    """The names of the Linux systems, or None if they cannot be told. Without WSL there is no
+    list to ask for; the registry says then whether there is any."""
+    if not _has_wsl(computer):
+        return set() if computer.registered_systems() == 0 else None
+    done = computer.run(WSL_LIST)
+    text = decode_wsl(done[1]) if done is not None and done[0] == 0 else None
+    if text is None:
+        return None
+    names = {line.strip() for line in text.splitlines() if line.strip()}
+    # A line that cannot be a system's name: this is not a list of names.
+    return names if all(_SYSTEM_NAME.fullmatch(name) for name in names) else None
 
 
 def check_systems(computer: Computer) -> Result:
@@ -408,7 +434,9 @@ def check_administrator(computer: Computer) -> Result:
             name,
             "Another account would have to confirm them: not supported yet. Do not install.",
         )
-    if computer.policy("EnableLUA") == 0 or computer.policy("ConsentPromptBehaviorAdmin") == 0:
+    enabled = computer.policy("EnableLUA")
+    asks = computer.policy("ConsentPromptBehaviorAdmin")
+    if enabled == 0 or asks == 0:
         return Result(
             UNSUPPORTED,
             name,
@@ -422,13 +450,19 @@ def check_administrator(computer: Computer) -> Result:
             "This window already has administrator's rights; start the check again from an"
             " ordinary window.",
         )
-    if computer.policy("TypeOfAdminApprovalMode") == 2:
+    if not groups & {"S-1-16-8192", "S-1-16-8448"}:  # an ordinary window's level
+        return Result(UNKNOWN, name, "The rights of this window cannot be read.")
+    # Absent is how "Administrator protection" is off; it is not on every Windows.
+    mode = computer.policy("TypeOfAdminApprovalMode")
+    if mode == 2:
         return Result(
             UNSUPPORTED,
             name,
             'Windows\' "Administrator protection" is on, which uses another account: not'
             " supported yet.",
         )
+    if enabled != 1 or asks not in (1, 2, 3, 4, 5) or mode not in (None, 1):
+        return Result(UNKNOWN, name, "Windows' rules for these rights cannot be read.")
     return Result(OK, name, "Your own account confirms them. Nothing to do.")
 
 
@@ -441,17 +475,19 @@ def _reach(computer: Computer, address: str) -> str:
         return MISSING
     if code != 0 or not re.fullmatch(rb"[1-5][0-9]{2}", answer):
         return UNKNOWN
-    # 407: a proxy wants a sign-in. Ubuntu's two addresses answer with a page; an error there
-    # is a filter's.
-    refused = answer == b"407" or (address.startswith("http://") and answer >= b"400")
-    return MISSING if refused else OK
+    if answer == b"407":  # a proxy wants a sign-in
+        return MISSING
+    # A file that is there answers 2xx. A front page, asked over a checked connection, may also
+    # send elsewhere or refuse; that server was reached.
+    good = (b"2", b"3", b"4") if address.startswith("https://") else (b"2",)
+    return OK if answer[:1] in good else UNKNOWN
 
 
 def check_address(computer: Computer, name: str, addresses: tuple[str, ...]) -> Result:
     found = {address.split("/")[2]: _reach(computer, address) for address in addresses}
     for status, text in (
         (MISSING, "Not reached: {}. Look at your network, proxy or security software."),
-        (UNKNOWN, "No clear answer from {}; try again later."),
+        (UNKNOWN, "No clear answer from {}; a filter may refuse it, or try again later."),
     ):
         hosts = [host for host, reached in found.items() if reached == status]
         if hosts:
@@ -463,8 +499,10 @@ def check_agents(computer: Computer) -> Result:
     name = "Agent programs"
     done = computer.run(PROCESSES)
     text = done[1].decode("ascii", "replace") if done is not None and done[0] == 0 else ""
-    running = {row[0].lower() for row in csv.reader(text.splitlines()) if len(row) >= 2}
-    if not any(process.endswith(".exe") for process in running):
+    rows = [row for row in csv.reader(text.splitlines()) if row]
+    running = {row[0].lower() for row in rows}
+    whole = all(len(row) == 5 for row in rows)  # name, number, session, its number, memory
+    if not whole or not any(process.endswith(".exe") for process in running):
         return Result(UNKNOWN, name, "The list of running programs cannot be read.")
     found = sorted({label for process, label in AGENT_PROGRAMS.items() if process in running})
     if found:

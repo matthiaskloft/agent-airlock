@@ -2,6 +2,7 @@
 
 import ast
 import importlib.util
+import os
 import re
 import shutil
 import subprocess
@@ -32,6 +33,8 @@ PROFILE = "C:" + BS + "Users" + BS + "example"
 LOCAL = PROFILE + BS + "AppData" + BS + "Local"
 INSTANCES = LOCAL + BS + "agent-airlock" + BS + "wsl"
 WSL_FOLDER = "C:" + BS + "Program Files" + BS + "WSL"
+# Windows as it is handed out: it asks, and "Administrator protection" is not set.
+POLICIES = {"EnableLUA": 1, "ConsentPromptBehaviorAdmin": 5}
 GIB = 1024**3
 
 
@@ -89,7 +92,7 @@ class Invented:
             windows_build=lambda: build,
             free_bytes=lambda path: free,
             exists=lambda path: path in self.paths,
-            policy=(policies or {}).get,
+            policy={**POLICIES, **(policies or {})}.get,
             registered_systems=lambda: registered,
             system_folder=SYSTEM32,
             wsl_folder=WSL_FOLDER,
@@ -203,17 +206,9 @@ def test_without_wsl_old_systems_cannot_be_told() -> None:
     assert invented.status("Linux systems") == setup.UNKNOWN
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        (0, b""),  # what WSL's public source does
-        # What the kit's test of doctor models (tests/test_hosts_windows.py).
-        (1, utf16("Das Windows-Subsystem f\u00fcr Linux hat keine installierten Distributionen.")),
-    ],
-)
-def test_wsl_without_any_linux_system_is_fine(answer: tuple[int, bytes]) -> None:
-    invented = Invented(answers={setup.WSL_LIST: answer})
-    assert invented.status("Linux systems") == setup.OK
+def test_wsl_without_any_linux_system_is_fine() -> None:
+    # Seen on real WSL 3.0.5: exit 0 and no output.
+    assert Invented(answers={setup.WSL_LIST: (0, b"")}).status("Linux systems") == setup.OK
 
 
 def test_wsl_missing_says_how_to_install_it() -> None:
@@ -246,11 +241,21 @@ def test_linux_systems(listed: list[str], folders: tuple[str, ...], status: str,
     assert (result.status, says in result.text) == (status, True), result
 
 
-@pytest.mark.parametrize("answer", [None, (1, utf16("Fehler")), (0, b"odd")])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        (1, utf16("Fehler")),
+        (1, b""),
+        (0, b"odd"),
+        (0, b"airlock-agents-nodata\n"),  # not UTF-16
+        (0, utf16("Es gibt keine Systeme.\r\n")),
+    ],
+)
 def test_the_list_of_linux_systems_that_cannot_be_read(
     answer: "tuple[int, bytes] | None",
 ) -> None:
-    invented = Invented(answers={setup.WSL_LIST: answer}, registered=2)
+    invented = Invented(answers={setup.WSL_LIST: answer})
     assert invented.status("Linux systems") == setup.UNKNOWN
 
 
@@ -276,6 +281,9 @@ def test_administrator(answer: "tuple[int, bytes] | None", status: str) -> None:
     [
         ((0, b"200"), "ok"),
         ((0, b"301"), "ok"),
+        ((0, b"404"), "ok"),  # a front page may say so
+        ((0, b"503"), "could not be checked"),
+        ((0, b"101"), "could not be checked"),
         ((0, b"407"), "missing"),
         ((6, b"000"), "missing"),
         ((7, b"000"), "missing"),
@@ -291,11 +299,29 @@ def test_an_address(answer: "tuple[int, bytes] | None", status: str) -> None:
     assert invented.status("The maker of the Linux image") == status
 
 
+@pytest.mark.parametrize(
+    "answer, status",
+    [
+        (b"200", "ok"),
+        (b"301", "could not be checked"),
+        (b"403", "could not be checked"),
+        (b"404", "could not be checked"),
+        (b"407", "missing"),
+        (b"500", "could not be checked"),
+    ],
+)
+def test_a_file_of_ubuntu(answer: bytes, status: str) -> None:
+    address = setup.ADDRESSES[-1][1][0]
+    assert address.startswith("http://") and address.endswith("/InRelease")
+    invented = Invented(answers={connect(address): (0, answer)})
+    assert invented.status("Ubuntu's packages") == status
+
+
 def test_one_of_two_addresses_not_reached_is_named() -> None:
     invented = Invented(
         answers={
-            connect("http://archive.ubuntu.com/ubuntu/"): (0, b"403"),
-            connect("http://security.ubuntu.com/ubuntu/"): None,
+            connect(setup.ADDRESSES[-1][1][0]): (6, b"000"),
+            connect(setup.ADDRESSES[-1][1][1]): None,
         }
     )
     result = invented.results()["Ubuntu's packages"]
@@ -328,6 +354,121 @@ def test_a_check_that_fails_is_never_ok() -> None:
     results = {r.name: r for r in setup.checks(computer)}
     for name in ("WSL", "Linux systems", "Agent programs", "GitHub"):
         assert results[name].status == setup.UNKNOWN
+
+
+# --- what cannot be read is never ok ---
+
+
+def unreadable(*_: object) -> Any:
+    raise PermissionError("invented")
+
+
+def ok_despite(computer: Any, touched: list[bool]) -> list[str]:
+    """The checks that asked for the broken input and said ok all the same."""
+    wrong = []
+    results = setup.checks(computer)
+    while True:
+        touched.clear()
+        result = next(results, None)
+        if result is None:
+            return wrong
+        if touched and result.status == setup.OK:
+            wrong.append(result.name)
+
+
+@pytest.mark.parametrize(
+    "field, no_wsl",
+    [
+        ("run", False),
+        ("windows_build", False),
+        ("free_bytes", False),
+        ("exists", False),
+        ("exists", True),
+        ("policy", False),
+        ("registered_systems", True),
+    ],
+)
+def test_an_input_that_raises(field: str, no_wsl: bool) -> None:
+    touched: list[bool] = []
+
+    def broken(*_: object) -> Any:
+        touched.append(True)
+        unreadable()
+
+    invented = Invented(no_wsl_file=no_wsl)
+    computer = setup.Computer(**{**vars(invented.computer), field: broken})
+    assert ok_despite(computer, touched) == []
+
+
+@pytest.mark.parametrize("answer", [None, (1, b""), (0, b"nonsense"), (0, b"")])
+@pytest.mark.parametrize("command", sorted(setup.LOOKS), ids=lambda c: f"{c[0]} {c[-1]}")
+def test_a_command_without_a_clear_answer(
+    command: tuple[str, ...], answer: "tuple[int, bytes] | None"
+) -> None:
+    if command == setup.WSL_LIST and answer == (0, b""):
+        pytest.skip("that is how WSL says there is none")
+    invented = Invented(answers={command: answer})
+    touched: list[bool] = []
+
+    def run(asked: tuple[str, ...]) -> "tuple[int, bytes] | None":
+        if asked == command:
+            touched.append(True)
+        return invented.run(asked)
+
+    computer = setup.Computer(**{**vars(invented.computer), "run": run})
+    assert ok_despite(computer, touched) == []
+
+
+@pytest.mark.parametrize("name", ["LOCALAPPDATA", "USERPROFILE"])
+def test_a_variable_that_is_not_set(name: str) -> None:
+    environ = {"LOCALAPPDATA": LOCAL, "USERPROFILE": PROFILE}
+    del environ[name]
+    results = Invented(environ=environ).results()
+    assert results["User folder"].status == setup.UNKNOWN
+    if name == "LOCALAPPDATA":
+        assert results["Free space"].status == results["Linux systems"].status == setup.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "policies",
+    [
+        {"EnableLUA": None},
+        {"ConsentPromptBehaviorAdmin": None},
+        {"EnableLUA": 2},
+        {"ConsentPromptBehaviorAdmin": 9},
+        {"TypeOfAdminApprovalMode": 3},
+    ],
+)
+def test_a_rule_that_is_missing_or_unknown(policies: dict[str, Any]) -> None:
+    assert Invented(policies=policies).status("Administrator's rights") == setup.UNKNOWN
+
+
+def test_a_window_without_a_known_level() -> None:
+    groups = ADMIN_GROUPS.replace(b"S-1-16-8192", b"S-1-5-11")
+    invented = Invented(answers={setup.GROUPS: (0, groups)})
+    assert invented.status("Administrator's rights") == setup.UNKNOWN
+
+
+@pytest.mark.parametrize("value", ["0", b"\x00", True, [1]])
+def test_a_registry_value_of_another_type(value: object) -> None:
+    with pytest.raises(ValueError):
+        setup.as_number(value)
+    assert setup.as_number(None) is None and setup.as_number(0) == 0
+
+
+def test_a_place_that_may_not_be_looked_at_is_not_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert setup.path_exists(str(tmp_path))
+    assert not setup.path_exists(str(tmp_path / "nothing"))
+    monkeypatch.setattr(os, "stat", unreadable)
+    with pytest.raises(PermissionError):
+        setup.path_exists(str(tmp_path))
+
+
+def test_half_a_list_of_programs() -> None:
+    invented = Invented(answers={setup.PROCESSES: (0, PROCESSES + b'"claude.e\r\n')})
+    assert invented.status("Agent programs") == setup.UNKNOWN
 
 
 def test_exit_status() -> None:
@@ -442,8 +583,7 @@ def test_a_command_that_fails_to_run(error: Exception, monkeypatch: pytest.Monke
 MODULE_NAMES = {
     "os.environ",
     "os.environ.items",
-    "os.path",
-    "os.path.exists",
+    "os.stat",
     "shutil.disk_usage",
     "subprocess.CompletedProcess",
     "subprocess.DEVNULL",
@@ -477,11 +617,12 @@ PLAIN_CALLS = {
     "isinstance", "len", "print", "range", "set", "sorted", "str", "sum",
     # the file's own
     "Computer", "Result", "_connect", "_has_wsl", "_instances_folder", "_listed_systems",
-    "_reach", "check", "check_address", "check_administrator", "check_agents", "check_space",
+    "_reach", "as_number", "check", "check_address", "check_administrator",
+    "check_agents", "check_space",
     "check_systems", "check_user_folder", "check_windows", "check_wsl", "checks",
     "computer.exists", "computer.free_bytes", "computer.policy", "computer.registered_systems",
     "computer.run", "computer.windows_build", "decode_wsl", "exit_status", "local_value",
-    "main", "out", "parse_wsl_version", "real_computer", "run_look",
+    "main", "out", "parse_wsl_version", "type", "real_computer", "run_look",
     # the standard library's that only compute
     "argparse.ArgumentParser", "csv.reader", "dataclass", "re.compile", "re.findall",
     "re.fullmatch",
@@ -562,6 +703,12 @@ def test_a_file_beside_it_is_not_run(flags: list[str], tmp_path: Path) -> None:
 
 
 # --- the values that must agree with the kit ---
+
+
+def test_the_ubuntu_release_is_the_one_ci_installs() -> None:
+    trial = (ROOT / ".github" / "workflows" / "wsl-trial.yml").read_text(encoding="utf-8")
+    releases = set(re.findall(r"/wsl/releases/([a-z]+)/", trial))
+    assert releases == {setup.UBUNTU_RELEASE}
 
 
 def test_the_values_are_the_kits() -> None:
