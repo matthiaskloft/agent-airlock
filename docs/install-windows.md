@@ -45,10 +45,13 @@ Each line starts with one of four results:
 | `ok` | nothing to do |
 | `missing` | something is needed first; the line says what |
 | `not supported` | the installation would not work as things are; the line says why |
+| `please close` | a running program to close before you install |
 | `could not be checked` | no answer; it does **not** mean that all is well |
 
 It looks at: the Windows version, free space (10 GB is an estimate), your user folder's name,
-WSL, Linux systems with the kit's names, whose account confirms administrator's rights, the
+WSL (only the current one, in Program Files; Windows' own `wsl.exe` is never started), Linux
+systems with the kit's names, whether Windows asks before administrator's rights are used and
+your account confirms them, the
 addresses the installation loads from, and running agent programs. For the addresses it asks
 each one for its headers with Windows' `curl.exe`: nothing is downloaded, and nothing about you
 is sent beyond what any connection shows. It does not look at virtualization, at connections

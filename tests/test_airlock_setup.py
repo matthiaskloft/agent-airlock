@@ -10,6 +10,7 @@ import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -30,6 +31,7 @@ SYSTEM32 = "C:" + BS + "Windows" + BS + "System32"
 PROFILE = "C:" + BS + "Users" + BS + "example"
 LOCAL = PROFILE + BS + "AppData" + BS + "Local"
 INSTANCES = LOCAL + BS + "agent-airlock" + BS + "wsl"
+WSL_FOLDER = "C:" + BS + "Program Files" + BS + "WSL"
 GIB = 1024**3
 
 
@@ -65,7 +67,8 @@ class Invented:
         build: int = 26100,
         free: int = 200 * GIB,
         paths: tuple[str, ...] = (),
-        protection: bool = False,
+        policies: Mapping[str, int] | None = None,
+        registered: int = 0,
         environ: Mapping[str, str] | None = None,
         no_wsl_file: bool = False,
     ) -> None:
@@ -80,14 +83,16 @@ class Invented:
                 self.answers[connect(address)] = (0, b"200")
         self.answers.update(answers or {})
         self.asked: list[tuple[str, ...]] = []
-        self.paths = set(paths) | (set() if no_wsl_file else {SYSTEM32 + BS + "wsl.exe"})
+        self.paths = set(paths) | (set() if no_wsl_file else {WSL_FOLDER + BS + "wsl.exe"})
         self.computer = setup.Computer(
             run=self.run,
             windows_build=lambda: build,
             free_bytes=lambda path: free,
             exists=lambda path: path in self.paths,
-            administrator_protection=lambda: protection,
+            policy=(policies or {}).get,
+            registered_systems=lambda: registered,
             system_folder=SYSTEM32,
+            wsl_folder=WSL_FOLDER,
             environ=(
                 {"LOCALAPPDATA": LOCAL, "USERPROFILE": PROFILE} if environ is None else environ
             ),
@@ -120,7 +125,22 @@ def test_a_ready_computer_is_ok_everywhere() -> None:
         ("User folder", {"environ": {}}, "could not be checked"),
         ("WSL", {"no_wsl_file": True}, "missing"),
         ("WSL", {"environ": {"WSL_UTF8": "1"}}, "not supported"),
-        ("Administrator's rights", {"protection": True}, "not supported"),
+        (
+            "Administrator's rights",
+            {"policies": {"TypeOfAdminApprovalMode": 2}},
+            "not supported",
+        ),
+        ("Administrator's rights", {"policies": {"EnableLUA": 0}}, "not supported"),
+        (
+            "Administrator's rights",
+            {"policies": {"ConsentPromptBehaviorAdmin": 0}},
+            "not supported",
+        ),
+        (
+            "Administrator's rights",
+            {"policies": {"EnableLUA": 1, "ConsentPromptBehaviorAdmin": 5}},
+            "ok",
+        ),
     ],
 )
 def test_one_thing_wrong(name: str, keywords: dict[str, Any], status: str) -> None:
@@ -132,6 +152,19 @@ def test_a_user_folder_install_refuses(person: str) -> None:
     profile = "C:" + BS + "Users" + BS + person
     environ = {"USERPROFILE": profile, "LOCALAPPDATA": profile + BS + "AppData" + BS + "Local"}
     assert Invented(environ=environ).status("User folder") == setup.UNSUPPORTED
+
+
+@pytest.mark.parametrize(
+    "profile, says",
+    [
+        (BS + BS + "server" + BS + "home", "network"),
+        ("C:" + BS + "Users" + BS + "j\u00f6rg", "umlaut"),
+        ("C:" + BS + "Users" + BS + "a" * 70, "too long"),
+    ],
+)
+def test_why_a_user_folder_is_refused(profile: str, says: str) -> None:
+    invented = Invented(environ={"USERPROFILE": profile, "LOCALAPPDATA": LOCAL})
+    assert says in invented.results()["User folder"].text
 
 
 @pytest.mark.parametrize(
@@ -152,6 +185,35 @@ def test_a_user_folder_install_refuses(person: str) -> None:
 )
 def test_wsl(answer: "tuple[int, bytes] | None", status: str) -> None:
     assert Invented(answers={setup.WSL_VERSION: answer}).status("WSL") == status
+
+
+def test_without_wsl_no_wsl_program_is_started() -> None:
+    """Windows' own wsl.exe may be a placeholder that offers to install WSL."""
+    invented = Invented(no_wsl_file=True)
+    # The placeholder is there, the real one is not.
+    invented.paths.add(SYSTEM32 + BS + "wsl.exe")
+    results = invented.results()
+    assert results["WSL"].status == setup.MISSING
+    assert results["Linux systems"].status == setup.OK
+    assert not [command for command in invented.asked if command[0] == "wsl.exe"]
+
+
+def test_without_wsl_old_systems_cannot_be_told() -> None:
+    invented = Invented(no_wsl_file=True, registered=1)
+    assert invented.status("Linux systems") == setup.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (0, b""),  # what WSL's public source does
+        # What the kit's test of doctor models (tests/test_hosts_windows.py).
+        (1, utf16("Das Windows-Subsystem f\u00fcr Linux hat keine installierten Distributionen.")),
+    ],
+)
+def test_wsl_without_any_linux_system_is_fine(answer: tuple[int, bytes]) -> None:
+    invented = Invented(answers={setup.WSL_LIST: answer})
+    assert invented.status("Linux systems") == setup.OK
 
 
 def test_wsl_missing_says_how_to_install_it() -> None:
@@ -176,6 +238,7 @@ AGENT, RUNNER = setup.AGENT_SYSTEM, setup.RUNNER_SYSTEM
 )
 def test_linux_systems(listed: list[str], folders: tuple[str, ...], status: str, says: str) -> None:
     invented = Invented(
+        registered=len(listed),
         answers={setup.WSL_LIST: (0, utf16("".join(n + "\r\n" for n in listed), bom=True))},
         paths=tuple(INSTANCES + BS + name for name in folders),
     )
@@ -187,7 +250,8 @@ def test_linux_systems(listed: list[str], folders: tuple[str, ...], status: str,
 def test_the_list_of_linux_systems_that_cannot_be_read(
     answer: "tuple[int, bytes] | None",
 ) -> None:
-    assert Invented(answers={setup.WSL_LIST: answer}).status("Linux systems") == setup.UNKNOWN
+    invented = Invented(answers={setup.WSL_LIST: answer}, registered=2)
+    assert invented.status("Linux systems") == setup.UNKNOWN
 
 
 @pytest.mark.parametrize(
@@ -235,14 +299,18 @@ def test_one_of_two_addresses_not_reached_is_named() -> None:
         }
     )
     result = invented.results()["Ubuntu's packages"]
-    assert result.status == setup.MISSING and "archive.ubuntu.com" in result.text
+    assert result.status == setup.MISSING
+    assert result.text == (
+        "Not reached: archive.ubuntu.com. Look at your network, proxy or security software."
+    )
 
 
 def test_running_agents_are_named() -> None:
     processes = PROCESSES + b'"Claude.exe","1","Console","1","1 K"\r\n"codex.exe","2","","1",""\r\n'
     result = Invented(answers={setup.PROCESSES: (0, processes)}).results()["Agent programs"]
-    assert result.status == setup.UNSUPPORTED
+    assert result.status == setup.CLOSE
     assert "Claude" in result.text and "Codex" in result.text
+    assert setup.exit_status([result]) == setup.EXIT_IN_THE_WAY
 
 
 @pytest.mark.parametrize("answer", [None, (1, PROCESSES), (0, b""), (0, b"INFORMATION: none\r\n")])
@@ -270,6 +338,15 @@ def test_exit_status() -> None:
     assert status("ok", "missing", "could not be checked") == plan.EXIT_REFUSED
     assert status("not supported") == setup.EXIT_IN_THE_WAY
     assert status("ok", "could not be checked") == setup.EXIT_NOT_CHECKED == plan.EXIT_USAGE
+
+
+def test_a_32_bit_python_looks_at_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "maxsize", 2**31 - 1)
+    monkeypatch.setattr(setup, "real_computer", lambda: pytest.fail("looked"))
+    said: list[str] = []
+    assert setup.main(["--check"], out=said.append) == setup.EXIT_NOT_CHECKED
+    assert "32-bit" in said[0]
 
 
 def test_without_check_nothing_is_looked_at() -> None:
@@ -329,7 +406,7 @@ def test_another_command_is_never_started(
 ) -> None:
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("started"))
     with pytest.raises(ValueError):
-        setup.run_look(SYSTEM32, command)
+        setup.run_look(SYSTEM32, WSL_FOLDER, command)
 
 
 def test_how_a_command_is_started(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -342,8 +419,10 @@ def test_how_a_command_is_started(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "run", fake)
     monkeypatch.setenv("WSL_UTF8", "1")
     monkeypatch.setenv("SSLKEYLOGFILE", "keys.txt")
-    assert setup.run_look(SYSTEM32, setup.WSL_LIST) == (0, b"out")
-    assert started["argv"] == [SYSTEM32 + BS + "wsl.exe", "--list", "--quiet"]
+    assert setup.run_look(SYSTEM32, WSL_FOLDER, setup.GROUPS) == (0, b"out")
+    assert started["argv"][0] == SYSTEM32 + BS + "whoami.exe"
+    assert setup.run_look(SYSTEM32, WSL_FOLDER, setup.WSL_LIST) == (0, b"out")
+    assert started["argv"] == [WSL_FOLDER + BS + "wsl.exe", "--list", "--quiet"]
     assert started["timeout"] == setup.TIME_LIMIT and started["stdin"] == subprocess.DEVNULL
     assert started["cwd"] == SYSTEM32 and "shell" not in started
     assert not {"WSL_UTF8", "SSLKEYLOGFILE"} & set(started["env"])
@@ -355,24 +434,90 @@ def test_a_command_that_fails_to_run(error: Exception, monkeypatch: pytest.Monke
         raise error
 
     monkeypatch.setattr(subprocess, "run", fail)
-    assert setup.run_look(SYSTEM32, setup.WSL_VERSION) is None
+    assert setup.run_look(SYSTEM32, WSL_FOLDER, setup.WSL_VERSION) is None
+
+
+# Everything the file may take from a module that can reach the computer. Anything else, such
+# as os.replace, fails the test until it is added here by someone who looked at it.
+MODULE_NAMES = {
+    "os.environ",
+    "os.environ.items",
+    "os.path",
+    "os.path.exists",
+    "shutil.disk_usage",
+    "subprocess.CompletedProcess",
+    "subprocess.DEVNULL",
+    "subprocess.TimeoutExpired",
+    "subprocess.run",
+    "winreg.EnumKey",
+    "winreg.HKEY_CURRENT_USER",
+    "winreg.HKEY_LOCAL_MACHINE",
+    "winreg.OpenKey",
+    "winreg.QueryInfoKey",
+    "winreg.QueryValueEx",
+    "ctypes.create_unicode_buffer",
+    "ctypes.windll",
+    "ctypes.windll.kernel32",
+    "ctypes.windll.kernel32.GetSystemDirectoryW",
+    "sys.dont_write_bytecode",
+    "sys.flags",
+    "sys.flags.safe_path",
+    "sys.getwindowsversion",
+    "sys.maxsize",
+    "sys.path",
+    "sys.platform",
+    "sys.stderr",
+    "sys.stderr.write",
+    "sys.version_info",
+}
+# Every other function or method the file calls.
+PLAIN_CALLS = {
+    # built in
+    "OSError", "SystemExit", "ValueError", "all", "any", "bool", "frozenset", "getattr", "int",
+    "isinstance", "len", "print", "range", "set", "sorted", "str", "sum",
+    # the file's own
+    "Computer", "Result", "_connect", "_has_wsl", "_instances_folder", "_listed_systems",
+    "_reach", "check", "check_address", "check_administrator", "check_agents", "check_space",
+    "check_systems", "check_user_folder", "check_windows", "check_wsl", "checks",
+    "computer.exists", "computer.free_bytes", "computer.policy", "computer.registered_systems",
+    "computer.run", "computer.windows_build", "decode_wsl", "exit_status", "local_value",
+    "main", "out", "parse_wsl_version", "real_computer", "run_look",
+    # the standard library's that only compute
+    "argparse.ArgumentParser", "csv.reader", "dataclass", "re.compile", "re.findall",
+    "re.fullmatch",
+}  # fmt: skip
+METHODS = {
+    "add_argument", "append", "decode", "environ.get", "fullmatch", "get", "group", "isascii",
+    "items", "join", "lower", "parse_args", "replace", "rstrip", "search", "split",
+    "splitlines", "startswith", "strip", "endswith", "format", "upper",
+}  # fmt: skip
 
 
 def test_the_file_has_no_other_way_to_start_or_write() -> None:
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-    called: list[str] = []
+    modules = ("os", "shutil", "subprocess", "winreg", "ctypes", "sys")
+    used, calls, methods = set(), set(), set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            text = ast.unparse(node)
+            # An attribute of what a call returned is looked at with the calls below.
+            if text.split(".")[0] in modules and "(" not in text:
+                used.add(text)
         if isinstance(node, ast.Call):
-            called.append(ast.unparse(node.func))
-    assert called.count("subprocess.run") == 1
-    assert not [c for c in called if c in ("open", "exec", "eval", "__import__")]
-    assert not [
-        c
-        for c in called
-        if re.match(r"os\.(system|popen|spawn|exec|start|remove|mkdir|makedirs|rename)", c)
-        or re.match(r"(subprocess\.(Popen|call|check)|shutil\.(?!disk_usage))", c)
-        or re.search(r"\.(write_text|write_bytes|SetValue|SetValueEx|CreateKey|DeleteKey)", c)
-    ]
+            text = ast.unparse(node.func)
+            if text.split(".")[0] in modules:
+                continue
+            if text in PLAIN_CALLS or not isinstance(node.func, ast.Attribute):
+                calls.add(text)
+            else:
+                methods.add(node.func.attr)
+            if text == "getattr":
+                assert ast.unparse(node.args[0]) == "subprocess"
+    assert used <= MODULE_NAMES, used - MODULE_NAMES
+    assert calls <= PLAIN_CALLS, calls - PLAIN_CALLS
+    assert methods <= METHODS, methods - METHODS
+    started = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+    assert [ast.unparse(n.func) for n in started].count("subprocess.run") == 1
 
 
 def test_standard_library_only() -> None:
@@ -457,10 +602,13 @@ def test_wsl_output_is_read_as_the_kit_reads_it(data: bytes) -> None:
 
 
 def test_the_addresses_are_the_ones_the_kits_ci_installs_from() -> None:
-    hosts = {address.split("/")[2] for _, group in setup.ADDRESSES for address in group}
+    # Whole host names compared as sets: never a part of an address.
+    hosts = {urlsplit(address).hostname for _, group in setup.ADDRESSES for address in group}
     trial = (ROOT / ".github" / "workflows" / "wsl-trial.yml").read_text(encoding="utf-8")
-    images = re.findall(r"IMAGE_URL: https://([^/\s]+)/", trial)
+    images = {urlsplit(url).hostname for url in re.findall(r"IMAGE_URL: (\S+)", trial)}
     # The trial's other images only try wsl.exe; the installation uses Ubuntu's.
-    assert "cloud-images.ubuntu.com" in images and "cloud-images.ubuntu.com" in hosts
+    assert {"cloud-images.ubuntu.com"} <= images & hosts
     runner_ci = (ROOT / ".github" / "runner_ci.py").read_text(encoding="utf-8")
-    assert "docker.io/library/busybox" in runner_ci and "registry-1.docker.io" in hosts
+    registries = set(re.findall(r"\b([a-z.]+)/library/busybox", runner_ci))
+    assert registries == {"docker.io"}
+    assert {"registry-1.docker.io"} <= hosts

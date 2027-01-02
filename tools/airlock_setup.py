@@ -7,12 +7,15 @@ the kit (tests/test_airlock_setup.py compares the values both need). It changes 
 no file, starts no Linux system, asks for no administrator's rights and changes no setting. The
 only programs it starts are the ones in LOOKS. Run by the owner, never by an agent.
 
+It never starts the wsl.exe in Windows' own folder: on a Windows without WSL that one may only be
+a placeholder that offers to install it. WSL itself lies in Program Files.
+
 Exit status: 0 nothing is in the way, 1 something is missing or not supported, 2 something could
 not be checked (or the check could not run).
 """
 
-# The version comes first, and this whole file must parse on an older Python, or the person sees
-# a syntax error instead of the sentence: no `match`, no `:=`, no `from __future__`.
+# The version comes first, and this whole file must parse on an older Python (3.7 or later), or
+# the person sees a syntax error instead of the sentence: no `match`, no `:=`, no `from __future__`.
 import sys
 
 if sys.version_info < (3, 11):  # noqa: UP036
@@ -45,6 +48,7 @@ OK = "ok"
 MISSING = "missing"
 UNSUPPORTED = "not supported"
 UNKNOWN = "could not be checked"
+CLOSE = "please close"
 
 EXIT_OK = 0
 EXIT_IN_THE_WAY = 1
@@ -129,14 +133,20 @@ class Computer:
     windows_build: Callable[[], int]
     free_bytes: Callable[[str], int]
     exists: Callable[[str], bool]
-    administrator_protection: Callable[[], bool]
+    # A value of Windows' rules for administrator's rights; None if it is not set.
+    policy: Callable[[str], "int | None"]
+    # How many Linux systems the registry lists for this account.
+    registered_systems: Callable[[], int]
     system_folder: str
+    wsl_folder: str
     environ: Mapping[str, str]
 
 
-def run_look(system_folder: str, command: tuple[str, ...]) -> "tuple[int, bytes] | None":
-    """Start one of LOOKS from Windows' own folder, by its full path, without a window (so that
-    nothing can wait for a key press) and without input."""
+def run_look(
+    system_folder: str, wsl_folder: str, command: tuple[str, ...]
+) -> "tuple[int, bytes] | None":
+    """Start one of LOOKS by its full path (wsl.exe from WSL's folder, the others from Windows'),
+    without a window (so that nothing can wait for a key press) and without input."""
     if command not in LOOKS:
         raise ValueError("not one of the commands that only look")
     # WSL_UTF8 changes what wsl.exe prints; SSLKEYLOGFILE would make a connection write a file.
@@ -145,9 +155,10 @@ def run_look(system_folder: str, command: tuple[str, ...]) -> "tuple[int, bytes]
         for key, value in os.environ.items()
         if key.upper() not in ("WSL_UTF8", "SSLKEYLOGFILE")
     }
+    folder = wsl_folder if command[0] == "wsl.exe" else system_folder
     try:
         done = subprocess.run(
-            [system_folder + "\\" + command[0], *command[1:]],
+            [folder + "\\" + command[0], *command[1:]],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=TIME_LIMIT,
@@ -173,22 +184,41 @@ def real_computer() -> Computer:
         raise OSError("Windows' own folder cannot be found")
     system_folder = buffer.value
 
-    def administrator_protection() -> bool:
-        key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    def local_value(key: str, name: str) -> object:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as opened:
             try:
-                value, _ = winreg.QueryValueEx(opened, "TypeOfAdminApprovalMode")
+                return winreg.QueryValueEx(opened, name)[0]
             except FileNotFoundError:
-                return False
-        return bool(value == 2)
+                return None
+
+    def policy(name: str) -> "int | None":
+        value = local_value(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", name)
+        return value if isinstance(value, int) else None
+
+    def registered_systems() -> int:
+        key = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as opened:
+                count = winreg.QueryInfoKey(opened)[0]
+                # Each system is a key named {...}; WSL may keep other keys beside them.
+                return sum(winreg.EnumKey(opened, i).startswith("{") for i in range(count))
+        except FileNotFoundError:
+            return 0
+
+    program_files = local_value(r"SOFTWARE\Microsoft\Windows\CurrentVersion", "ProgramFilesDir")
+    if not isinstance(program_files, str):
+        raise OSError("the Program Files folder cannot be found")
+    wsl_folder = program_files + "\\WSL"
 
     return Computer(
-        run=lambda command: run_look(system_folder, command),
+        run=lambda command: run_look(system_folder, wsl_folder, command),
         windows_build=lambda: sys.getwindowsversion().build,
         free_bytes=lambda path: shutil.disk_usage(path).free,
         exists=os.path.exists,
-        administrator_protection=administrator_protection,
+        policy=policy,
+        registered_systems=registered_systems,
         system_folder=system_folder,
+        wsl_folder=wsl_folder,
         environ=os.environ,
     )
 
@@ -242,8 +272,8 @@ def check_space(computer: Computer) -> Result:
         return Result(
             MISSING,
             "Free space",
-            f"{free} GB are free where the Linux systems would lie; free up to {NEEDED_GB} GB"
-            " (an estimate).",
+            f"{free} GB are free where the Linux systems would lie; make room until at least"
+            f" {NEEDED_GB} GB are free (an estimate).",
         )
     return Result(OK, "Free space", f"{free} GB are free. Nothing to do.")
 
@@ -253,20 +283,33 @@ def check_user_folder(computer: Computer) -> Result:
     folders = (computer.environ.get("USERPROFILE"), _instances_folder(computer))
     if not all(folders):
         return Result(UNKNOWN, name, "Windows does not say where your user folder is.")
-    if any(WINDOWS_PATH.fullmatch(folder or "") is None for folder in folders):
-        return Result(
-            UNSUPPORTED,
-            name,
-            "Its name has a sign that `install` refuses (an umlaut, an accent or a special"
-            " sign); see section 3 of the guide (--instances-dir).",
-        )
+    for folder in folders:
+        if folder is not None and WINDOWS_PATH.fullmatch(folder) is None:
+            if folder.startswith("\\\\"):
+                why = "It lies on a network place"
+            elif not folder.isascii():
+                why = "Its name has an umlaut or an accent"
+            else:
+                why = "Its path has a special sign, is too long, or a part ends in a dot or space"
+            return Result(
+                UNSUPPORTED,
+                name,
+                f"{why}; `install` refuses that. See section 3 of the guide (--instances-dir).",
+            )
     return Result(OK, name, "`install` accepts its name. Nothing to do.")
 
 
+def _has_wsl(computer: Computer) -> bool:
+    """The WSL of today. The older one that came with Windows lies elsewhere, and `install`
+    refuses it."""
+    return computer.exists(computer.wsl_folder + "\\wsl.exe")
+
+
 INSTALL_WSL = (
-    "Open PowerShell as administrator, run `wsl --install --no-distribution` and restart the"
-    " computer. Keep `--no-distribution`: without it Windows also installs an Ubuntu, which"
-    " weakens the separation. If WSL is there already, run `wsl --update`."
+    "No current WSL is here. Open PowerShell as administrator, run"
+    " `wsl --install --no-distribution` and restart the computer. Keep `--no-distribution`:"
+    " without it Windows also installs an Ubuntu, which weakens the separation. If you have an"
+    " older WSL, run `wsl --update` instead."
 )
 
 
@@ -278,7 +321,7 @@ def check_wsl(computer: Computer) -> Result:
             "The variable WSL_UTF8 is set, and the kit cannot read WSL's answers with it;"
             " remove it.",
         )
-    if not computer.exists(computer.system_folder + "\\wsl.exe"):
+    if not _has_wsl(computer):
         return Result(MISSING, "WSL", INSTALL_WSL)
     done = computer.run(WSL_VERSION)
     if done is None:
@@ -294,16 +337,28 @@ def check_wsl(computer: Computer) -> Result:
     return Result(OK, "WSL", f"Version {version}. Nothing to do.")
 
 
+def _listed_systems(computer: Computer) -> "set[str] | None":
+    """The names of the Linux systems, or None if they cannot be told. WSL may answer "there are
+    none" with an error and a message in the user's language, so the registry is asked then
+    whether there is any."""
+    if _has_wsl(computer):
+        done = computer.run(WSL_LIST)
+        text = decode_wsl(done[1]) if done is not None and done[0] == 0 else None
+        if text is not None:
+            return {line.strip() for line in text.splitlines() if line.strip()}
+    return set() if computer.registered_systems() == 0 else None
+
+
 def check_systems(computer: Computer) -> Result:
     """The kit's two Linux systems, from the list of names and from their folders: starting one
     to look inside would change the computer's state."""
     name = "Linux systems"
     folder = _instances_folder(computer)
-    done = computer.run(WSL_LIST)
-    text = decode_wsl(done[1]) if done is not None and done[0] == 0 else None
-    if text is None or folder is None:
+    if folder is None:
+        return Result(UNKNOWN, name, "Windows does not say where your programs' data lies.")
+    listed = _listed_systems(computer)
+    if listed is None:
         return Result(UNKNOWN, name, "The list of Linux systems cannot be read; is WSL there?")
-    listed = {line.strip() for line in text.splitlines() if line.strip()}
     lowered = {entry.lower() for entry in listed}
     wanted = (AGENT_SYSTEM, RUNNER_SYSTEM)
     for system in wanted:
@@ -339,14 +394,27 @@ def check_systems(computer: Computer) -> Result:
 
 
 def check_administrator(computer: Computer) -> Result:
-    """Whether Windows' question about administrator's rights stays with this account. Only the
-    numbers of the groups are read: their names are in the user's language."""
+    """Whether Windows asks before administrator's rights are used, and this account answers.
+    Only the numbers of the groups are read: their names are in the user's language."""
     name = "Administrator's rights"
     done = computer.run(GROUPS)
     text = done[1].decode("ascii", "replace") if done is not None and done[0] == 0 else ""
     groups = set(re.findall(r"S-1(?:-[0-9]+)+", text))
     if "S-1-1-0" not in groups:  # "Everyone": every account has it
         return Result(UNKNOWN, name, "The groups of your account cannot be read.")
+    if "S-1-5-32-544" not in groups:
+        return Result(
+            UNSUPPORTED,
+            name,
+            "Another account would have to confirm them: not supported yet. Do not install.",
+        )
+    if computer.policy("EnableLUA") == 0 or computer.policy("ConsentPromptBehaviorAdmin") == 0:
+        return Result(
+            UNSUPPORTED,
+            name,
+            "Windows does not ask before they are used, so any program of yours could change the"
+            " kit's protected files. Turn Windows' question (User Account Control) on.",
+        )
     if groups & {"S-1-16-12288", "S-1-16-16384"}:
         return Result(
             UNKNOWN,
@@ -354,13 +422,7 @@ def check_administrator(computer: Computer) -> Result:
             "This window already has administrator's rights; start the check again from an"
             " ordinary window.",
         )
-    if "S-1-5-32-544" not in groups:
-        return Result(
-            UNSUPPORTED,
-            name,
-            "Another account would have to confirm them: not supported yet. Do not install.",
-        )
-    if computer.administrator_protection():
+    if computer.policy("TypeOfAdminApprovalMode") == 2:
         return Result(
             UNSUPPORTED,
             name,
@@ -407,7 +469,7 @@ def check_agents(computer: Computer) -> Result:
     found = sorted({label for process, label in AGENT_PROGRAMS.items() if process in running})
     if found:
         return Result(
-            UNSUPPORTED,
+            CLOSE,
             name,
             f"Running: {', '.join(found)}. Close them before you install; this check closes"
             " nothing.",
@@ -443,7 +505,7 @@ def checks(computer: Computer) -> Iterator[Result]:
 
 def exit_status(results: "list[Result]") -> int:
     statuses = {result.status for result in results}
-    if statuses & {MISSING, UNSUPPORTED}:
+    if statuses & {MISSING, UNSUPPORTED, CLOSE}:
         return EXIT_IN_THE_WAY
     if UNKNOWN in statuses:
         return EXIT_NOT_CHECKED
@@ -476,6 +538,12 @@ def main(
         if sys.platform != "win32":
             out("not supported: this looks at a Windows computer only.")
             return EXIT_IN_THE_WAY
+        if sys.maxsize < 2**32:  # Windows shows a 32-bit program other folders
+            out(
+                "could not be checked: this is a 32-bit Python. Install the 64-bit one from"
+                " python.org (WSL 2 needs a 64-bit Windows too)."
+            )
+            return EXIT_NOT_CHECKED
         try:
             computer = real_computer()
         except OSError:
