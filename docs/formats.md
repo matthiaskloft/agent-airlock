@@ -2058,8 +2058,11 @@ detection of prepared collisions; the code stream is still checked by git on the
 Only plain files (also executable ones) and folders are taken. A link, a submodule or another
 mode is refused, on the way to a path and inside the stand-in folder, and so are names that
 differ only in case. The limits are those of the project's file (64 KiB) and of the stand-in
-data (section 12.2), applied to sizes read from object headers, **before** content is held; a
-file that lies at several paths counts once per path. The trees read on the owner's side are at
+data (section 12.2), applied to sizes read from object headers, **before** content is read; a
+file that lies at several paths counts once per path. A header can state less than the object
+holds (a loose object written by hand), so git's output is taken only up to what the headers
+add up to, and git is ended beyond that (`object_mismatch`). What git itself needs in memory
+for such an object is not bounded by the kit. The trees read on the owner's side are at
 most 8 MiB together. The limits of the code stream (section 11.1) still apply to the whole commit,
 so stand-in data in the repository count towards them too.
 
@@ -2069,7 +2072,8 @@ and so is the runner host.
 
 **What is shown.** Before anything else: the commit, the path, size and SHA-256 of the
 project's file and, at `preview`, of the stand-in folder its path, number of files, size, hash
-and the first 20 files with their sizes. Then `preview` asks whether everything in that folder
+and the first 20 files with their sizes, folded at 76 characters and indented, as the messages
+of a run are. Then `preview` asks whether everything in that folder
 of the commit is invented, saying that whoever wrote the commit chose those data.
 
 **The project's file at `preview` and at `approve`.** An approval and its preview must agree on

@@ -932,10 +932,10 @@ def _preview_arguments(args: argparse.Namespace) -> str | None:
 
 INVENTED_IN_COMMIT = (
     "These data come from the commit, so whoever wrote the commit chose them, and an agent may"
-    " have. Look at the files listed above (on the hosting service, say) before you answer. Real"
-    " data among them would be copied to the runner host, and what the run prints is shown on"
-    " the screen. The kit cannot tell invented data from real data; if you are not sure, do not"
-    " type yes."
+    " have. Before you answer, look at the files listed above on the computer you normally work"
+    " on, not by signing in here. Real data among them would be copied to the runner host, and"
+    " what the run prints is shown on the screen. The kit cannot tell invented data from real"
+    " data; if you are not sure, do not type yes."
 )
 
 
@@ -1021,7 +1021,9 @@ def _read_project(args: argparse.Namespace) -> bytes | int:
     except standin.StandinError as err:
         return _standin_refusal(err)
     print(f"taken from commit {taken.commit}:")
-    _show("\n".join(committed.lines(taken)))
+    # Folded as a run's messages are: a long name must not wrap to the start of the screen.
+    for line in message_lines("\n".join(committed.lines(taken)).encode("ascii")):
+        print(INDENT + line)
     args.taken = taken
     return taken.project
 

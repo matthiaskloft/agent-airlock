@@ -19,6 +19,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import threading
 import time
 import zlib
 from collections.abc import Iterator, Sequence
@@ -183,6 +184,11 @@ def git_environment() -> dict[str, str]:
     return env
 
 
+def _argv(git: str, folder: Path, args: Sequence[str]) -> list[str]:
+    argv = [git, "--no-pager", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}"]
+    return [*argv, "-C", str(folder), *args]
+
+
 def _git(
     git: str,
     folder: Path,
@@ -191,8 +197,7 @@ def _git(
     stdin: BinaryIO | None = None,
 ) -> tuple[int, bytes]:
     """Run git in `folder`; return the exit code and standard output. Messages are not read."""
-    argv = [git, "--no-pager", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}"]
-    argv += ["-C", str(folder), *args]
+    argv = _argv(git, folder, args)
     feed: dict[str, Any] = {"input": input_bytes or b""} if stdin is None else {"stdin": stdin}
     try:
         done = subprocess.run(
@@ -214,6 +219,62 @@ def _ok(git: str, folder: Path, *args: str, input_bytes: bytes | None = None) ->
     if code != 0:
         raise CodeError("git_failed")
     return out
+
+
+def _ok_capped(git: str, folder: Path, *args: str, input_bytes: bytes, limit: int) -> bytes:
+    """As `_ok`, for output whose size the repository decides: at most `limit` bytes are taken.
+    git is ended if it writes more (`object_mismatch`) or runs longer than GIT_TIMEOUT."""
+    try:
+        process = subprocess.Popen(
+            _argv(git, folder, args),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=git_environment(),
+        )
+    except OSError:
+        raise CodeError("git_failed") from None
+    assert process.stdin is not None and process.stdout is not None
+    stdin, stdout = process.stdin, process.stdout
+
+    def feed() -> None:
+        # From a thread: git may fill its output before it has read all of its input.
+        with contextlib.suppress(OSError):
+            stdin.write(input_bytes)
+        with contextlib.suppress(OSError):
+            stdin.close()
+
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        process.kill()
+
+    writer = threading.Thread(target=feed, daemon=True)
+    timer = threading.Timer(GIT_TIMEOUT, expire)
+    try:
+        writer.start()
+        timer.start()
+        parts: list[bytes] = []
+        left = limit + 1
+        while left > 0 and (part := stdout.read(min(left, MIB))):
+            parts.append(part)
+            left -= len(part)
+        if left <= 0:
+            raise CodeError("object_mismatch")
+        if process.wait() != 0 or expired.is_set():
+            raise CodeError("git_failed")
+        return b"".join(parts)
+    except OSError:
+        raise CodeError("git_failed") from None
+    finally:
+        timer.cancel()
+        if process.poll() is None:
+            process.kill()
+        # Closed before waiting: a git started by a wrapper stops when it can no longer write.
+        stdout.close()
+        process.wait()
+        writer.join()
 
 
 def git_new_enough(stdout: bytes) -> bool:
@@ -353,18 +414,21 @@ class Objects:
 
     def read(self, sizes: dict[str, int], kind: str) -> dict[str, bytes]:
         """The content of the objects `sizes` names, each checked against its ID. The caller has
-        checked the sizes against its limits."""
-        out = _ok(
+        checked the sizes against its limits; a header may understate its content, so git's
+        output is taken only up to what the sizes add up to."""
+        headers = {oid: f"{oid} {kind} {size}\n".encode("ascii") for oid, size in sizes.items()}
+        out = _ok_capped(
             self._git,
             self._repository,
             "cat-file",
             "--batch",
             input_bytes="".join(oid + "\n" for oid in sizes).encode("ascii"),
+            limit=sum(len(headers[oid]) + size + 1 for oid, size in sizes.items()),
         )
         found: dict[str, bytes] = {}
         at = 0
         for oid, size in sizes.items():
-            header = f"{oid} {kind} {size}\n".encode("ascii")
+            header = headers[oid]
             start = at + len(header)
             data = out[start : start + size]
             if out[at:start] != header or len(data) != size:

@@ -6,22 +6,78 @@ scripts, the project's file and the invented data. Nothing is unpacked on your c
 
 ## 1 Download
 
-Once, with one command (`<address>` is the repository's address, `<folder>` a new folder):
+The computer that runs the scripts gets a key that can **only read this one repository**.
+
+- **Do not sign in to GitHub on that computer**, neither in a browser nor in Git.
+- **Do not use an `https://` address.** Windows would offer to sign you in through the browser.
+- **Never put a token into an address.** Git stores it in readable form.
+
+Do steps 1 to 4 once. You need Git and Windows' OpenSSH client (`ssh-keygen`).
+
+### Step 1: make the key, on the computer that runs the scripts
 
 ```powershell
-git -c transfer.fsckObjects=true clone --bare <address> <folder>
+New-Item -ItemType Directory -Force "$HOME\.ssh"
 ```
+
+```powershell
+ssh-keygen -t ecdsa -b 384 -C "airlock-read-only" -f "$HOME\.ssh\airlock_readonly"
+```
+
+It asks for a passphrase twice. Choose one and remember it; do not leave it empty. Two files
+appear. `airlock_readonly` is the private key: it never leaves this computer.
+`airlock_readonly.pub` is the public key, one line of text, and is not secret:
+
+```powershell
+Get-Content "$HOME\.ssh\airlock_readonly.pub"
+```
+
+### Step 2: register the public key, on your other computer
+
+Take the `.pub` file (or its one line) to the computer where you are signed in to GitHub, for
+example on a USB stick. There:
+
+1. Open the repository's page, then **Settings** (it may be under the **...** menu).
+2. In the sidebar, **Deploy Keys**, then **Add deploy key**.
+3. Enter a title, and paste the line into **Key**.
+4. **Leave "Allow write access" unticked.** That makes the key read-only.
+5. **Add key**.
+
+If there is no such button, or GitHub refuses the key, ask whoever administers the repository.
+A deploy key does not expire: delete it on the same page when the computer is no longer used.
+GitHub's own description:
+[managing deploy keys](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys).
+
+### Step 3: have GitHub's fingerprints at hand
+
+Open
+[GitHub's SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
+on your other computer. You need them in the next step.
+
+### Step 4: download, on the computer that runs the scripts
+
+Replace `OWNER/REPOSITORY` with the repository's name, and `<folder>` with a new folder:
+
+```powershell
+git clone --bare -c transfer.fsckObjects=true -c "core.sshCommand=ssh -i ~/.ssh/airlock_readonly -o IdentitiesOnly=yes -l git" ssh://github.com/OWNER/REPOSITORY.git <folder>
+```
+
+`-l git` is the user name GitHub expects from everyone; it is not your account.
+
+The first time, it shows a **fingerprint** and asks whether to go on. Compare it character by
+character with the one of the same type (for example ED25519) on GitHub's page. Type `yes` only
+if they are the same; otherwise type `no` and stop. Then it asks for your passphrase.
 
 `--bare` means: Git's store only, no files to open or run. `transfer.fsckObjects=true` makes Git
 check what it receives. Do not add `--depth` or `--filter`: the download must be complete.
 
-Later, to get what is new:
+### Later: get what is new
 
 ```powershell
-git -C <folder> -c transfer.fsckObjects=true fetch origin "+refs/heads/*:refs/heads/*"
+git -C <folder> fetch origin "+refs/heads/*:refs/heads/*"
 ```
 
-Use a key or token that can only read that one repository.
+It uses the same key, asks for the passphrase, and checks what it receives, as set up in step 4.
 
 ## 2 Preview
 
@@ -36,8 +92,8 @@ The two paths are paths **inside the commit**, written with `/`. Give both optio
 
 The command first lists what it took from the commit: the project's file and the files of the
 data folder, with their sizes. It then asks whether everything in that folder is invented. The
-data come from whoever wrote the commit, so **look at the files on the hosting service before
-you answer `yes`**. If you are not sure, do not.
+data come from whoever wrote the commit, so **look at the files on your other computer before
+you answer `yes`**, not by signing in here. If you are not sure, do not.
 
 ## 3 Approve
 

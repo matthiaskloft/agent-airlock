@@ -10,6 +10,7 @@ import hashlib
 import io
 import subprocess
 import sys
+import tracemalloc
 import zlib
 from pathlib import Path
 from typing import Any
@@ -123,8 +124,8 @@ def test_from_a_fetched_repository_that_was_never_checked_out(
     out = capsys.readouterr().out
     assert f"taken from commit {oid}:\n" in out
     digest = hashlib.sha256(project(site)).hexdigest()
-    assert f"  project's file airlock.toml: {len(project(site))} bytes, sha256 {digest}\n" in out
-    assert "  stand-in folder invented: 3 file(s), 20 bytes, sha256 " in out
+    assert f"  project's file airlock.toml: {len(project(site))} bytes\n  sha256 {digest}\n" in out
+    assert "  stand-in folder invented: 3 file(s), 20 bytes\n  sha256 " in out
     assert "  invented/more/b.csv: 4 bytes\n" in out
     # The listing comes before the question, which says where the data come from.
     assert out.index("invented/table.csv") < out.index("come from the commit")
@@ -173,7 +174,7 @@ def test_many_files_are_cut_short_on_the_screen() -> None:
     files = tuple((f"f{n:02}", 1) for n in range(25))
     taken = committed.Taken("0" * 40, "a.toml", b"", "d", b"", files)
     lines = committed.lines(taken)
-    assert len(lines) == 2 + committed.MAX_SHOWN + 1 and lines[-1] == "and 5 more file(s)"
+    assert len(lines) == 4 + committed.MAX_SHOWN + 1 and lines[-1] == "and 5 more file(s)"
 
 
 # --- one source, said clearly -----------------------------------------------------------------
@@ -433,6 +434,73 @@ def test_an_object_that_is_not_what_its_id_says(
         stored = b"blob %d\0%s" % (len(content), content)
     loose(site.repo, target).write_bytes(zlib.compress(stored))
     refused(site, oid, capsys, "object_mismatch")
+
+
+@pytest.mark.parametrize("name", ["airlock.toml", "invented/table.csv", "invented/more", ""])
+def test_a_header_that_understates_its_content_is_not_read_in_full(
+    site: Site,
+    name: str,
+) -> None:
+    """A loose object written by hand: the header, and so the size checked, says 5 bytes."""
+    oid = put_commit(site, committed_spec(site))
+    target = git(site.repo, "rev-parse", f"{oid}:{name}") if name else oid
+    kind = git(site.repo, "cat-file", "-t", target)
+    loose(site.repo, target).write_bytes(
+        zlib.compress(b"%s 5\0%s" % (kind.encode(), b"x" * (30 * code.MIB)))
+    )
+    tracemalloc.start()
+    try:
+        with pytest.raises(code.CodeError, match=r"object_mismatch|incomplete|git_failed"):
+            committed.read(site.repo, oid, "airlock.toml", "invented")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * code.MIB
+
+
+def test_a_commit_that_is_not_what_its_id_says(
+    site: Site,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    oid = put_commit(site, committed_spec(site))
+    other = put_commit(site, committed_spec(site, **{"analysis.sh": b"false\n"}))
+    content = git(site.repo, "cat-file", "commit", other).encode() + b"\n"
+    loose(site.repo, oid).write_bytes(zlib.compress(b"commit %d\0%s" % (len(content), content)))
+    refused(site, oid, capsys, "object_mismatch")
+
+
+def test_grafts_change_nothing_that_is_taken(
+    site: Site,
+) -> None:
+    oid = put_commit(site, committed_spec(site))
+    other = put_commit(site, committed_spec(site, **{"airlock.toml": b"other"}))
+    info = site.repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "grafts").write_text(f"{oid} {other}\n", newline="\n")
+    assert committed.read(site.repo, oid, "airlock.toml", None).project == project(site)
+
+
+def test_the_trees_read_together_are_limited(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    oid = put_commit(site, committed_spec(site))
+    monkeypatch.setattr(code, "MAX_READ_TREE_BYTES", 150)
+    refused(site, oid, capsys, "refused: code: too_large")
+
+
+def test_no_listed_name_reaches_the_start_of_a_line(
+    site: Site,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    name = "a" + " " * 100 + "binding " + "0" * 64
+    oid = put_commit(site, committed_spec(site, invented={name: b"x"}))
+    assert preview(site, oid) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    listed = out[: out.index("These data come from the commit")].splitlines()[1:]
+    assert all(line.startswith("  ") and len(line) <= 78 for line in listed), listed
+    assert len([line for line in out.splitlines() if line.startswith("binding ")]) == 1
 
 
 def test_a_missing_object(

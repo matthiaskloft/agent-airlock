@@ -156,13 +156,16 @@ def read(repository: Path, commit: str, project_path: str, standin_path: str | N
 def lines(taken: Taken) -> list[str]:
     """What was taken, to show under a heading of the kit. The paths are checked plain names."""
     digest = hashlib.sha256(taken.project).hexdigest()
-    shown = [f"project's file {taken.project_path}: {len(taken.project)} bytes, sha256 {digest}"]
+    shown = [
+        f"project's file {taken.project_path}: {len(taken.project)} bytes",
+        f"sha256 {digest}",
+    ]
     if taken.standin is not None:
         total = sum(size for _, size in taken.files)
-        shown.append(
-            f"stand-in folder {taken.standin_path}: {len(taken.files)} file(s), {total} bytes,"
-            f" sha256 {standin.digest(taken.standin)}"
-        )
+        shown += [
+            f"stand-in folder {taken.standin_path}: {len(taken.files)} file(s), {total} bytes",
+            f"sha256 {standin.digest(taken.standin)}",
+        ]
         shown += [
             f"{taken.standin_path}/{name}: {size} bytes" for name, size in taken.files[:MAX_SHOWN]
         ]
