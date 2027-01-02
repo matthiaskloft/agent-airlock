@@ -31,6 +31,8 @@ from agent_airlock import (
     runner,
     shape,
     standin,
+    vault,
+    vault_inside,
     zone,
 )
 from agent_airlock import pins as pins_file
@@ -41,6 +43,7 @@ from agent_airlock.config import (
     Config,
     ConfigError,
     OwnerSettings,
+    Vault,
     decode,
     owner_config,
     parse_config,
@@ -55,6 +58,7 @@ from agent_airlock.hosts import (
     linux_install,
     linux_update,
     windows,
+    windows_disk,
     windows_install,
     windows_selftest,
     windows_update,
@@ -250,6 +254,62 @@ def runner_copy(config: Config, data: bytes | None, path: str) -> str:
     return windows.OK if done.stdout == data else windows.WRONG
 
 
+def cmd_vault_marker(args: argparse.Namespace) -> int:
+    """`vault marker`: the marker of one vault of the owner's settings, into a folder that the
+    owner names. It never overwrites, and it opens nothing."""
+    state = owner.state()
+    if state.settings is None:
+        print("refused: " + state.note())
+        return EXIT_REFUSED
+    found = state.settings.vault(args.label)
+    if found is None:
+        print("refused: unknown_vault: the owner's settings name no vault of this label")
+        return EXIT_REFUSED
+    place = args.folder / vault.MARKER_NAME
+    try:
+        with place.open("xb") as handle:
+            handle.write(vault.marker(found.label, found.id, found.simulated))
+    except FileExistsError:
+        print(f"refused: {vault.MARKER_NAME} is there already; nothing was changed")
+        return EXIT_REFUSED
+    except OSError as err:
+        print(f"vault marker: the file could not be written: {err.strerror}", file=sys.stderr)
+        return EXIT_USAGE
+    kind = "invented data" if found.simulated else "real data"
+    print(f"wrote {vault.MARKER_NAME} for vault {found.label} ({kind})")
+    print("copy it to the top of the vault's disk; no command of this kit writes into a vault")
+    return EXIT_OK
+
+
+def cmd_vault_hold(args: argparse.Namespace) -> int:
+    return vault_inside.hold(args.label)
+
+
+def cmd_vault_try_inside(args: argparse.Namespace) -> int:
+    return vault_inside.try_inside(args.label)
+
+
+def vault_states(
+    vaults: Sequence[Vault], ask: Callable[[str], int] | None = None
+) -> tuple[str, list[str]]:
+    """Doctor's `vaults_closed`: whether every disk file of the owner's vaults is free. A note
+    names a vault by its label, never its file."""
+    asked = ask or windows_disk.open_error
+    status, notes = windows.OK, []
+    for each in vaults:
+        error = asked(each.file)
+        if error in windows_disk.IN_USE:
+            status = windows.WRONG
+            notes.append(f"{VAULTS_NAME}: vault {each.label}: the disk file is attached or in use")
+        elif error:
+            status = status if status == windows.WRONG else "not_run"
+            notes.append(
+                f"{VAULTS_NAME}: vault {each.label}: the disk file cannot be opened"
+                f" (Windows error {error})"
+            )
+    return status, notes
+
+
 def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
     state = pins_state()
     notes: list[str] = []
@@ -269,6 +329,11 @@ def cmd_doctor(config: Config, _args: argparse.Namespace) -> int:
         win = config.windows_host()
         target = linux.wsl_target(win.runner_distribution, win.runner_user)
         change = change_status(target, lambda argv: RealHost().run(list(argv)))
+        closed, closed_notes = vault_states(
+            settings.settings.vaults if settings.settings is not None else ()
+        )
+        extra.append((VAULTS_NAME, closed))
+        notes += closed_notes
     else:
         caller = _caller()
         if caller is None:
@@ -537,6 +602,7 @@ PINS_NAME = "pins_owner_only"
 RUNNER_PINS_NAME = "runner_pins_owner_only"
 OWNER_NAME = "owner_settings_owner_only"
 CHANGE_NAME = "owner_settings_change_finished"
+VAULTS_NAME = "vaults_closed"
 OPEN_TEXT = (
     "owner settings: the ledger holds a change that was begun and not finished; `airlock settings"
     " --apply` with the same draft finishes it, with the settings now in force it is recorded as"
@@ -1562,6 +1628,26 @@ def build_parser(*, launcher: bool = False) -> argparse.ArgumentParser:
         p = sub.add_parser("settings-close", help="(internal) record how that change ended")
         p.add_argument("--by", required=True)
         sub.add_parser("settings-open", help="(internal) say whether a change is open")
+        p = sub.add_parser(
+            "vault-hold", help="(internal) the holder of a vault, inside the runner instance"
+        )
+        p.add_argument("label")
+        p = sub.add_parser(
+            "vault-try-inside", help="(internal) the try of a vault, inside the runner instance"
+        )
+        p.add_argument("label")
+
+    p = sub.add_parser(
+        "vault",
+        help="a vault of the owner's settings; no command opens one yet",
+    )
+    actions = p.add_subparsers(dest="action", required=True)
+    p = actions.add_parser(
+        "marker",
+        help="write the marker file of a vault into a folder, to copy to the top of its disk",
+    )
+    p.add_argument("label", help="the vault's label in the owner's settings")
+    p.add_argument("folder", type=Path, help="an existing folder; nothing there is overwritten")
 
     p = sub.add_parser(
         "install",
@@ -1748,6 +1834,9 @@ def _main(args: argparse.Namespace) -> int:
         "settings-record": cmd_settings_record,
         "settings-close": cmd_settings_close,
         "settings-open": cmd_settings_open,
+        "vault": cmd_vault_marker,
+        "vault-hold": cmd_vault_hold,
+        "vault-try-inside": cmd_vault_try_inside,
     }
     if args.command in alone:
         return alone[args.command](args)

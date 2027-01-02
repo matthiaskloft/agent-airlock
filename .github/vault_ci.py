@@ -268,13 +268,13 @@ class Machine:
 
         say("== 1. closed by its input")
         holder = self.open(letter)
-        self.doctor("runner_no_shared_mounts", vault_open=True)
+        self.doctor("runner_no_shared_mounts,vaults_closed", vault_open=True)
         self.container()
         holder.word("release")
         holder.expect("released")
         holder.ended(0)
         self.freed("release")
-        self.doctor("runner_no_shared_mounts", vault_open=False)
+        self.doctor("runner_no_shared_mounts,vaults_closed", vault_open=False)
 
         say("== 2. closed at a signal")
         holder = self.open(letter)
@@ -298,7 +298,9 @@ class Machine:
         holder.proc.wait(timeout=60)
         if self.instance.state() != "mounted":
             fail("the mount of a killed holder is expected to stay")
-        self.doctor("runner_no_shared_mounts,runner_drives_not_mounted", vault_open=False)
+        self.doctor(
+            "runner_no_shared_mounts,runner_drives_not_mounted,vaults_closed", vault_open=False
+        )
         if run(["wsl.exe", "--terminate", self.instance.name])[0] != 0:
             fail("the instance could not be ended")
         self.freed("ending the instance")

@@ -72,7 +72,8 @@ user = "runner"
 
 # Vaults, on a Windows host only (docs/install-windows.md, section 10): any number of tables
 # [vault.<label>], each naming one BitLocker-encrypted disk file. Every key is required.
-# Planned in part: the tables are read and checked, and no command opens a vault yet.
+# Planned in part: the tables are read and checked, and no command opens a vault yet
+# (`airlock vault marker` only writes the marker file).
 # [vault.rehearsal]
 # file = 'D:\vaults\rehearsal.vhdx'        # a local drive, ends in .vhdx
 # id = "0123456789abcdef0123456789abcdef"  # 32 hex digits you draw once

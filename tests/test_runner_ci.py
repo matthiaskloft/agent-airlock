@@ -107,12 +107,13 @@ def test_the_linux_selftest_set_is_what_runner_selftest_returns() -> None:
         cli.RUNNER_PINS_NAME,
         cli.RUNNER_OWNER_NAME,
     )
-    assert ci.NAMES["windows-doctor"][-5:] == (
+    assert ci.NAMES["windows-doctor"][-6:] == (
         "pins_owner_only",
         "runner_pins_are_installed",
         "owner_settings_owner_only",
         "runner_owner_settings_are_installed",
         "owner_settings_change_finished",
+        "vaults_closed",
     )
 
 

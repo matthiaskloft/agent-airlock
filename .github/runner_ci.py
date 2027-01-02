@@ -187,6 +187,7 @@ NAMES = {
         cli.OWNER_NAME,
         "runner_owner_settings_are_installed",
         cli.CHANGE_NAME,
+        cli.VAULTS_NAME,
     ),
     "windows-selftest": (
         windows_selftest.WSL_HOST_NAME,
