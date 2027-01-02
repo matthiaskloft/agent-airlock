@@ -82,6 +82,13 @@ NPM = r"C:\tools\npm\node_modules"
         ("powershell.exe", ("-NoProfile", "-File", r"C:\x\npm\codex.ps1"), "codex.exe"),
         ("powershell.exe", ("-ExecutionPolicy", "Bypass", "-f", r"C:\x\claude.ps1"), "claude.exe"),
         ("pwsh.exe", (r"C:\x\npm\gemini.ps1",), "gemini.exe"),
+        # A value of an option that is not known to take one, and packages with a version.
+        ("node.exe", ("--max-old-space-size", "8192", NPM + r"\@openai\codex\x.js"), "codex.exe"),
+        ("bun.exe", ("--cwd", "work", "run", "claude"), "claude.exe"),
+        ("bun.exe", ("x", "@openai/codex@1.2.3"), "codex.exe"),
+        ("deno.exe", ("run", "npm:/@anthropic-ai/claude-code@latest/cli"), "claude.exe"),
+        ("bun.exe", ("x", "@openai/codex-sdk"), None),
+        ("node.exe", ("--title=x", "server.js", "claude.js"), None),
         # Not the script that runs, or not a script of the list.
         ("node.exe", ("server.js", NPM + r"\@openai\codex\bin\codex.js"), None),
         ("node.exe", ("-e", "claude.js"), None),

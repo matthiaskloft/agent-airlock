@@ -77,21 +77,29 @@ _SCRIPT = re.compile(
 )
 
 
-def _node(words: Sequence[str]) -> str | None:
-    at = 0
+def _node(words: Sequence[str]) -> list[str]:
+    """The words that can be the script. Which options take a value is not all known here, so
+    the first word after an option may be its value: then the next one counts too. In doubt a
+    program is found rather than missed."""
+    found: list[str] = []
+    at, doubtful = 0, False
     while at < len(words):
         word = words[at]
         if word in _NODE_INLINE:
-            return None
+            break
         if word == "--":
-            return words[at + 1] if at + 1 < len(words) else None
-        if not word.startswith("-"):
-            if word in _RUNNERS and at + 1 < len(words):
-                at += 1
-                continue
-            return word
-        at += 2 if word in _NODE_VALUES else 1
-    return None
+            return found + list(words[at + 1 : at + 2])
+        if word.startswith("-"):
+            doubtful = word not in _NODE_VALUES and "=" not in word
+            at += 2 if word in _NODE_VALUES else 1
+            continue
+        if word not in _RUNNERS:
+            found.append(word)
+            if not doubtful:
+                break
+        doubtful = False
+        at += 1
+    return found
 
 
 def _python(words: Sequence[str]) -> tuple[str | None, str | None]:
@@ -140,12 +148,17 @@ def script_program(host: str, command: Sequence[str]) -> str | None:
     elif host in ("powershell.exe", "pwsh.exe"):
         script = _powershell(words)
     else:
-        script = _node(words)
-    if script is None:
-        return None
+        return next(filter(None, map(_listed_script, _node(words))), None)
+    return None if script is None else _listed_script(script)
+
+
+def _listed_script(script: str) -> str | None:
+    """The listed program that this script, or package named like one, belongs to."""
     path = script.replace("\\", "/").lower()
     for program, package in _PACKAGES:
-        if f"/node_modules/{package}/" in path or path in (package, f"npm:{package}"):
+        # As `bun x` and deno name a package: with `npm:`, a version or a path inside it.
+        named = rf"(npm:/?)?{re.escape(package)}(@[^/]*)?(/.*)?"
+        if f"/node_modules/{package}/" in path or re.fullmatch(named, path):
             return program
     if "/site-packages/aider/" in path:
         return "aider.exe"

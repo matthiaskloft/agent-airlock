@@ -2425,11 +2425,11 @@ background and updater processes of a listed program count** and must be quit fi
 
 A process counts by its file name: `claude.exe`, `codex.exe`, `cursor.exe`, `windsurf.exe`,
 `copilot.exe`, `gemini.exe`, `aider.exe` and the owner's names. For a script host, the script is
-the first word that is no option (node, Bun, Deno, after their `run`, `x` or `exec`; Python, or
-the module of `-m`), or the file of PowerShell's `-File` (or a first `.ps1`); code given as text
+the first word that is no option (node, Bun, Deno, after their `run`, `x` or `exec`, and also
+the word after it where the first may be an option's value; Python, or the module of `-m`), or the file of PowerShell's `-File` (or a first `.ps1`); code given as text
 (`-e`, `-c`, `-Command`) is not read, since what it starts is a process of its own. It matches if
 it lies in `node_modules` under `@anthropic-ai/claude-code`, `@openai/codex`, `@github/copilot`
-or `@google/gemini-cli` or names such a package, lies in `site-packages/aider`, or is named
+or `@google/gemini-cli` or names such a package (with or without `npm:`, a version or a path), lies in `site-packages/aider`, or is named
 `claude`, `codex`, `copilot`, `gemini` or `aider` (`.js`, `.mjs`, `.cjs`, `.ts`, `.py`, `.pyw`,
 `.ps1`, `-script.py`). Command lines are read with the limited right to query a process, not
 from its memory.
