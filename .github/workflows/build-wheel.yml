@@ -1,0 +1,93 @@
+name: build-wheel
+
+# Builds the wheel on Linux and on Windows and stops unless both files are the same, byte for
+# byte. Nothing is published here: release.yml calls this for a version tag, and a pull request
+# that changes what goes into the wheel, or how it is built, runs it on its own.
+on:
+  workflow_call:
+    outputs:
+      wheel:
+        description: File name of the wheel in the artifact "release"
+        value: ${{ jobs.compare.outputs.wheel }}
+      sha256:
+        description: SHA-256 of that wheel
+        value: ${{ jobs.compare.outputs.sha256 }}
+  pull_request:
+    paths:
+      - ".gitattributes"
+      - ".github/workflows/build-wheel.yml"
+      - ".github/workflows/release.yml"
+      - "LICENSE"
+      - "README.md"
+      - "pyproject.toml"
+      - "src/**"
+      - "tools/build-constraints.txt"
+      - "tools/build_wheel.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-wheel-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.12"
+          enable-cache: false # nothing from an earlier run goes into a published file
+      - run: uv run --no-project --python 3.13.12 tools/build_wheel.py --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  compare:
+    name: same bytes on both
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      wheel: ${{ steps.same.outputs.wheel }}
+      sha256: ${{ steps.same.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-ubuntu-latest
+          path: linux
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-windows-latest
+          path: windows
+      - id: same
+        run: |
+          set -euo pipefail
+          (cd linux && sha256sum -- *) > linux.sums
+          (cd windows && sha256sum -- *) > windows.sums
+          echo "Linux:   $(cat linux.sums)"
+          echo "Windows: $(cat windows.sums)"
+          test "$(wc -l < linux.sums)" = 1
+          diff linux.sums windows.sums
+          wheel=$(ls linux)
+          cmp "linux/$wheel" "windows/$wheel"
+          echo "wheel=$wheel" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(cut -d' ' -f1 linux.sums)" >> "$GITHUB_OUTPUT"
+          cp linux.sums "linux/SHA256SUMS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: linux/
+          if-no-files-found: error
