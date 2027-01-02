@@ -82,6 +82,7 @@ title and text still can.
 **Settings**, **Actions**, **General**, under **Actions permissions**: tick **Require actions to
 be pinned to a full-length commit SHA**. Borrowed build steps can then not be swapped under the
 same name. The workflows here already meet this.
+If checks turn red right after you switch it on, switch it off again and report it.
 
 ### 6. Your account
 
@@ -112,6 +113,17 @@ Use two-factor sign-in (a passkey or a security key if you can).
    - The commit shown for the run must be the newest commit of `main` (on the repository's **Code**
      page). Then the whole run, including its workflow file, is what is on `main`. A tag on any
      other commit can carry a changed workflow: **Reject**.
+   - The two also differ if another pull request was merged after you created the tag. That is
+     harmless if you know that change, but **Reject** all the same. Nothing is published yet, so
+     the number is still free: delete the tag, wait for the green checks of `main`, and repeat
+     step 3.
+
+     ```powershell
+     git push origin --delete v0.1.0
+     ```
+     ```powershell
+     git tag -d v0.1.0
+     ```
    - That newest commit of `main` must be a change you know.
    - Open the job **same bytes on both** and **write down the value** it shows after `Linux:`, on
      paper or on your phone. This is what you compare with later.
@@ -126,10 +138,14 @@ Nothing is published, except as follows.
   `HTTP 404`, the environment `release` or its tag rule is missing. If they show `HTTP 403`, the
   workflow may not read the setting. This has not been tried on GitHub; report it. The same holds
   if the message says GitHub does not say whether admins can skip the approval.
-- **The last step fails: the release was not locked.** It was public for a moment. The run turns
-  it back into a draft, or deletes it if that fails; the tag stays. Read the message of the run,
-  and look at the **Releases** page. Turn on setting 3, delete the draft, then **Re-run failed
-  jobs**.
+- **The last step fails: the release is not confirmed as locked.** It may have been public, and
+  may still be. The workflow never deletes a release. Read the message of the run, then open the
+  **Releases** page:
+  - **It says the release is a draft again:** turn on setting 3, delete the draft, then
+    **Re-run failed jobs**.
+  - **Anything else** (GitHub did not say, or could not turn it back into a draft): if the version
+    shows **Immutable**, it is locked and nothing is wrong. If it does not, delete it there, turn
+    on setting 3, and **do not use that version number again**: publish the next one.
 - **A draft was left over** after another failure: delete the draft, then re-run.
 
 A version number that was published and locked cannot be used again.
@@ -140,16 +156,18 @@ You need the value from somewhere **else** than the download page:
 - **Owner:** the value you wrote down when you approved.
 - **Colleague:** ask the owner, who sends or tells it to you directly.
 
-Download the wheel from the version's page. Then **type** this line into PowerShell, with the
-version's number and your value between the last quotation marks (capitals do not matter), and
-press Enter:
+Download the wheel from the version's page. Then **type** the line below into PowerShell, with the
+version's number, and your value between the last quotation marks. The 64 characters you may type
+or paste from your own note or from the owner's message; only the command line itself must not
+come from a web page. Capitals do not matter, and a typing mistake gives `False`, never a wrong
+`True`. Press Enter:
 
 ```powershell
 (Get-FileHash "$HOME\Downloads\agent_airlock-0.1.0-py3-none-any.whl").Hash -eq "VALUE"
 ```
 
 It must print `True`. If it prints `False`, check your typing; if it still does, do not use the
-file. Do not paste a line from a web page: a changed line can print `True` for any file.
+file. A command line from a web page could have been changed to print `True` for any file.
 `Get-FileHash` is part of Windows, so the file is not asked to check itself.
 
 The values on the release page (in `SHA256SUMS` and next to each file) come from the same place

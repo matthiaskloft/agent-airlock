@@ -92,23 +92,20 @@ jobs:
           gh release create "$GITHUB_REF_NAME" files/* --draft --verify-tag \
             --title "$GITHUB_REF_NAME" --notes-file notes.md
           gh release edit "$GITHUB_REF_NAME" --draft=false
-      - name: The published release is locked, or it is taken back
-        # The setting cannot be read before with this token. Taken back only on a clear "false":
-        # a locked release that is deleted uses up its version number for good. The tag stays.
+      - name: The published release is locked, or it becomes a draft again
+        # The setting cannot be read before with this token. The lock may show a moment late, so
+        # it is read several times. This job never deletes a release: a locked release that is
+        # deleted uses up its version number for good.
         run: |
           set -uo pipefail
-          locked=$(gh release view "$GITHUB_REF_NAME" --json isImmutable --jq .isImmutable) || locked=unknown
-          case "$locked" in
-            true) exit 0 ;;
-            false)
-              if gh release edit "$GITHUB_REF_NAME" --draft=true; then
-                echo "::error::Not locked. The release is a draft again. See docs/releasing.md."
-              elif gh release delete "$GITHUB_REF_NAME" --yes; then
-                echo "::error::Not locked. The release is deleted, the tag stays. See docs/releasing.md."
-              else
-                echo "::error::Not locked and still public. Delete it on the Releases page now."
-              fi
-              ;;
-            *) echo "::error::Could not tell whether the release is locked. Look on the Releases page." ;;
-          esac
+          for attempt in 1 2 3 4 5 6 7; do
+            locked=$(gh release view "$GITHUB_REF_NAME" --json isImmutable --jq .isImmutable) || locked=unknown
+            if [ "$locked" = true ]; then exit 0; fi
+            if [ "$attempt" -lt 7 ]; then sleep 5; fi
+          done
+          if [ "$locked" = false ] && gh release edit "$GITHUB_REF_NAME" --draft=true; then
+            echo "::error::Not locked. The release is a draft again. See docs/releasing.md."
+          else
+            echo "::error::Not confirmed as locked, and it may be public. Open the Releases page now: docs/releasing.md."
+          fi
           exit 1
